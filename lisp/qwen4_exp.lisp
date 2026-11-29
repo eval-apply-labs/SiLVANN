@@ -450,6 +450,78 @@
     (< 0 1))
 
 
+;; ⭐ A PROMPT READ LAYER-MAJOR (STREAM, ▶ qwen4_exp.py `_prompt_slices`, NN-225, as qwen3_5.lisp's and glm5.lisp's): a
+;;   slice of chunks held on the card — sfR its rows' streams, ngrR its n-gram rows, m2R mr2R inj2R and hands what a chunk
+;;   keeps from its router to its close, routedR its routed rows, chunk c's angles in (nth CSRS c) and read through its
+;;   shape (nth Q4RS c) — and each layer runs once over it: every chunk's front in order (its n-gram site a row at a time,
+;;   its gated residual, its mixer, its router), then the layer's experts once over all the slice's rows, every pick the
+;;   card's through the tier's ring (NOTE_STREAM), then every chunk's close. An expert crosses to the card once a slice,
+;;   where read a chunk at a time it crosses once a chunk, and its GEMMs take the slice's rows; a mixer's scratch and the
+;;   attention's scores stay a chunk's. `w` rows a chunk, the slice's last chunk `last_n` of them.
+(if STREAM
+    (begin
+      ;; chunk `c`'s `n` rows of a slice's buffer `v`, `halves` a row
+      (defun (part_rows v c n halves w) (nn__vector__range v (* c (* w halves)) (* n halves)))
+      ;; chunk `c`'s tokens, from the slice's row `base`, into sfR, and their angles into its own
+      (defun (embed_slice first c n w)
+        (let ((r 0) (base (* c w)))
+          (while '(< r n)
+                 '(begin (embed (nth toks (+ base r)))
+                         (row_out (+ base r))
+                         (nn__rope__angles (in_row (nth CSRS c) r (* 2 ROT)) (+ first (+ base r)) THETA ROT)
+                         (set! r (+ r 1))))
+          (type sf)))
+      ;; layer `i`'s front for chunk `c`: as `rows_layer_card`'s, over the chunk's part of the slice
+      (defun (slice_front i c first n w)
+        (let ((t (nth LT i)) (shape (nth Q4RS c)) (r 0) (base (* c w)) (start (+ first (* c w))))
+          (if (nth NGRAM_AT i)
+              (while '(< r n)
+                     '(begin (row_in (+ base r))
+                             (nn__vector__copy (in_row ngrR (+ base r) HIDDEN) ngr HIDDEN)
+                             (ngram t (nth GVNS i) (+ start r))
+                             (row_out (+ base r))
+                             (set! r (+ r 1))))
+              (type sf))
+          (ai_qwen_4__gated_pre_rows (part_rows sfR c n (* 2 SW) w) t C_AN mR injR n shape)
+          (if (nth ATTN i)
+              (ai_qwen_4__attention_rows mR t (nth KCS i) (nth VCS i) (nth IKS i) (nth IPS i) start n yR shape)
+              (ai_qwen_4__deltanet_rows mR t (nth S32S i) (nth CWINS i) yR n shape))
+          (ai_qwen_4__inject_rows (part_rows sfR c n (* 2 SW) w) yR injR n shape)
+          (ai_qwen_4__gated_pre_rows (part_rows sfR c n (* 2 SW) w) t C_MN (part_rows m2R c n HIDDEN w)
+                                     (part_rows inj2R c n 8 w) n shape)
+          (ai_qwen_4__route_rows (part_rows m2R c n HIDDEN w) (part_rows mr2R c n HIDDEN w) t lgR
+                                 (part_rows hands c n HAND_HALVES w) n shape)
+          (nn__vector__top_k_rows lgR NE TOPK n (part_rows hands c n HAND_HALVES w) HAND_PICKS_AT HAND_W_AT HAND_ROW)))
+      ;; layer `i`'s close for chunk `c`: its shared expert, its routed rows and the shared one's into its streams
+      (defun (slice_close i c n w)
+        (let ((t (nth LT i)) (shape (nth Q4RS c)))
+          (ai_qwen_4__shared_rows (part_rows m2R c n HIDDEN w) (part_rows mr2R c n HIDDEN w) t (part_rows sdowR c n HIDDEN w)
+                                  n shape)
+          (nn__vector__add (part_rows routedR c n HIDDEN w) (part_rows sdowR c n HIDDEN w) yR (* n HIDDEN))
+          (ai_qwen_4__inject_rows (part_rows sfR c n (* 2 SW) w) yR (part_rows inj2R c n 8 w) n shape)))
+      (defun (slice_layer i first k last_n w)
+        (let ((c 0) (all (+ (* (- k 1) w) last_n)))
+          (while '(< c k) '(begin (slice_front i c first (if (eq? c (- k 1)) last_n w) w) (set! c (+ c 1))))
+          (nn__expert_tier__note hands nn__expert_tier i all HAND_ROW HAND_PICKS_AT
+                                 (+ nn__expert_major__vram_promotion_threshold_picks NOTE_STREAM))
+          (ai_qwen_3__experts_rows hands (nth EXPERTS_CARD_ROWS i) routedR all nn__expert_tier)
+          (set! c 0)
+          (while '(< c k) '(begin (slice_close i c (if (eq? c (- k 1)) last_n w) w) (set! c (+ c 1))))
+          (type sf)))
+      ;; the slice's tokens are in `toks`, its n-gram rows in `ngrR` (▶ qwen4_exp.py `_prompt_slices`); its last row's
+      ;; streams are left in `sf` for the head. Each layer collects what it left, as `prompt_rows`'
+      (defun (rows_slice first k last_n w)
+        (let ((c 0) (i 0))
+          (while '(< c k) '(begin (embed_slice first c (if (eq? c (- k 1)) last_n w) w) (set! c (+ c 1))))
+          (while '(< i RUN) '(begin (slice_layer i first k last_n w)
+                                    (sys__garbage_collection__collect)
+                                    (set! i (+ i 1))))
+          (row_in (+ (* (- k 1) w) (- last_n 1)))
+          (type sf))))
+    (defun (rows_slice first k last_n w)               ; no slice: the prompt is read a chunk at a time
+      (type sf)))
+
+
 ;; ── the head: the last mixer folds the streams, then the logits ─────────────────────────────────────────────────────
 (defun (logits)
   (begin (gated_pre HEADT C_AN C_AD C_AU 0 mh inj)

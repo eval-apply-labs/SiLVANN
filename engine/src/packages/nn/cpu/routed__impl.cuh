@@ -200,6 +200,27 @@ static bool nn__routed__zzprivate_stream_read(const nn__expert_tier* tier, uint6
     return ok;
 }
 
+/* A disk tier's reads of its layer, settled as each part's worker — the caches' every socket (▶ BACKINGS): those the
+ * layer left from before at its start, those asked ahead and not used at its end. */
+static void nn__routed__zzprivate_settle_parts(const nn__expert_tier* tier) {
+    const uint64_t parts = tier->parts > 1u ? tier->parts : 1u;
+    const int acting = sys__silicon__host_acting_as();
+    for (uint64_t p = 0u; p < parts; ++p) {
+        sys__silicon__host_act_as((int)(tier->part_worker + p));
+        (void)nn__expert__settle(tier->layer, tier->part_type);
+    }
+    sys__silicon__host_act_as(acting);
+}
+
+/* ⭐ A GROUP'S CARDS STREAM FROM THE DISK'S CACHE ONE AT A TIME (NN-228): each card runs its slice on its own worker's
+ *   thread, and from the disk every card reads into, gives up from and copies out of the same socket caches, as their
+ *   workers — whose index nn's loader keeps on one thread — each pinning only its own batch. So a card's streamed layer
+ *   from the disk holds this lock from its first read to its last copy settled: the cards' attention, routers and
+ *   closes still run together, and one card alone takes it at no cost. `MEASURED` node03, two MI50s, GLM D8E4 from the
+ *   disk without it: NNRE at the first slice, the two cards' threads in the one cache together in every MoE layer
+ *   (measurements/2026-11-29_two_cards_190_node03.md ②). */
+static sys__os__lock nn__routed__zzprivate_disk_lock = SYS__OS__LOCK_INIT;
+
 /* ⭐ AN EXPERT STREAMED (NN-115 ②): where the tier does not hold expert `e`, promoted into the ring from the tier's sources
  * — its copy queued, the card's queue waiting for it where it is settled — `pinned` (this batch's and the next's) kept
  * from being given up for it. A disk tier's cache not holding it, read into it first (▶ `stream_read`). 0, or the fault
@@ -622,10 +643,8 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
     /* ⭐ FROM THE DISK (NN-165): the first two batches' reads queued at once, each later batch's a batch ahead of its copy */
     const bool disk = stream && tier->exclusive == 2u && tier->backings != 0ull;
     if (disk) {                                                     /* the layer's reads left from before: settled first */
-        const int acting = sys__silicon__host_acting_as();
-        sys__silicon__host_act_as((int)tier->part_worker);
-        (void)nn__expert__settle(tier->layer, tier->part_type);
-        sys__silicon__host_act_as(acting);
+        sys__os__lock_take(&nn__routed__zzprivate_disk_lock);
+        nn__routed__zzprivate_settle_parts(tier);
     }
     if (disk && used > 0u && P > 0u && fault == 0u) {
         const uint64_t n2 = 2u * batch < used ? 2u * batch : used;
@@ -705,12 +724,13 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
     }
     /* ⭐ THE LAYER'S READS FROM THE DISK ASKED AHEAD AND NOT USED — the tier held the expert, or the batches ended — settled
      *   as the cache's worker, so their records are free for the next layer's and their experts admitted into the cache:
-     *   a prompt read layer-major visits no layer again until its next slice, and a worker holds FLIGHT_MAX records */
+     *   a prompt read layer-major visits no layer again until its next slice, and a worker holds FLIGHT_MAX records — every
+     *   part's: over two sockets the second's, left, took its worker's records from the next layer's reads (NN-229,
+     *   `MEASURED` node03, GLM from the disk: 58 of 64 held after a layer, its next layer's reads refused, NNRE —
+     *   measurements/2026-11-29_nn229_two_sockets_node03.md ②) */
     if (disk) {
-        const int acting = sys__silicon__host_acting_as();
-        sys__silicon__host_act_as((int)tier->part_worker);
-        (void)nn__expert__settle(tier->layer, tier->part_type);
-        sys__silicon__host_act_as(acting);
+        nn__routed__zzprivate_settle_parts(tier);
+        sys__os__lock_give(&nn__routed__zzprivate_disk_lock);
     }
     /* ③ a model's own addition to the picks' sums, then the rows: each its picks' sums added in pick order */
     if (fault == 0u && mask != 0 && P != 0u) fault = mask(model, ctx, P, laid, actr, wj_at, pairs_at + 8u * P, acc);

@@ -26,6 +26,7 @@ import numpy as np
 
 from . import expert_tier, experts_file, ram_table
 from .generate import STOPS_MOST, Generates
+from .machine import OPENCL_FAMILIES
 from .model_folder import NL, Refused
 from .ngram_qwen4 import NGram
 
@@ -103,7 +104,7 @@ class Qwen4Exp(Generates):
     def __init__(self, folder, machine, max_context=2048, experts_from="auto", experts_dir=None, experts_ram_gb=None,
                  experts_ahead="auto", chunk=512, experts_int8=False, sockets=1, verbs=True, rows_from=8, seats=1,
                  cards=None, prompt_on="auto", card_from=CARD_FROM, card_experts_gb=0, card_landing=1, layers=None,
-                 ngram_from="auto"):
+                 ngram_from="auto", stream=False):
         if folder.architecture not in ARCHITECTURES:
             raise Refused("%s is a %r model, not one of %s" % (folder.path, folder.architecture, ARCHITECTURES))
         if max_context > QSA_ALL and not verbs:
@@ -231,6 +232,22 @@ class Qwen4Exp(Generates):
         if self.PROMPT_CARD and (seats > 1 or sockets > 1 or not verbs):
             raise Refused("a prompt's experts on the card take a seat a card, one CPU worker and the verbs")
         self.CARD_FROM = card_from
+        # ⭐ A PROMPT READ LAYER-MAJOR (`stream`, NN-225, as GLM's and Qwen 3.5's, ▶ `_prompt_slices`): a slice of
+        #   SLICE_CHUNKS chunks held on the card, every layer once over all of it — each chunk's front in order, then the
+        #   layer's experts once over the slice's rows through the ring, then each chunk's close — so an expert crosses to
+        #   the card once a slice, where read a chunk at a time it crosses once a chunk, and the experts' GEMMs take a
+        #   slice's rows; the attention's scores stay a chunk's. `true` eight chunks, a number as many as its rows need.
+        #   The prompt's experts the card's (`prompt_on`); not through OpenCL, where it is not measured
+        if not (stream is False or stream is True or (isinstance(stream, int) and not isinstance(stream, bool) and stream >= 0)):
+            raise Refused("stream is true, false or a slice's rows, not %r" % (stream,))
+        if stream and not self.PROMPT_CARD:
+            raise Refused("stream reads a prompt's experts on the card: prompt_on \"card\" (or \"auto\" where it allows it)")
+        if stream and machine.silicon in OPENCL_FAMILIES:
+            raise Refused("stream is not measured through OpenCL (%s): the prompt is read a chunk at a time there"
+                          % machine.silicon)
+        self.STREAM_ON = bool(stream)
+        self.SLICE_CHUNKS = (8 if stream is True else max(1, -(-int(stream) // self.CHUNK))) if self.STREAM_ON else 1
+        self.SLICE_ROWS = self.SLICE_CHUNKS * self.CHUNK
         # ⭐ A CARD'S TIER OF ROUTED EXPERTS FOR ONE SEAT (`card_experts_gb`, NN-48's, as Qwen 3.5's): the card computes the
         #   picks it holds and the CPU the rest, the two sums added; an expert the CPU computed earns a slot by nn's
         #   qualifier and is copied whole from the CPU's memory while the card computes, `card_landing` a visit at most.
@@ -395,9 +412,14 @@ class Qwen4Exp(Generates):
             lg=self.EXPERTS * 2, wts=64, lgn=self.EXPERTS * 2, gwts=64, hand=2 * (H + 16 + I), routed=H * 2, routed1=H * 2, sgo=I * 2, suo=I * 2, sact=I * 2,
             sactr=I * 2, sdo=H * 2, segv=16, segs=16, sdow=H * 2, mh=H * 2, mhr=H * 2, logits_h=self.VOCAB * 2)
         C = self.CHUNK                             # a prompt's chunk: a row of each a position (▶ the program's `prompt_rows`)
-        self.BUFS.update(sfR=C * S * 4, ngrR=C * H * 2, csR=C * self.ROT * 4, lgR=C * self.EXPERTS * 2,
-                         hands=C * self.HAND_ROW, m2R=C * H * 2, mr2R=C * H * 2, inj2R=C * 16, sdowR=C * H * 2,
-                         routedR=C * H * 2)
+        # with `stream` a slice's rows (▶ the program's `rows_slice`): the ones it keeps from a chunk's router to its
+        #   close, its streams and its n-gram rows; a chunk's angles each its own
+        SR = self.SLICE_ROWS
+        self.BUFS.update(sfR=SR * S * 4, ngrR=SR * H * 2, csR=C * self.ROT * 4, lgR=C * self.EXPERTS * 2,
+                         hands=SR * self.HAND_ROW, m2R=SR * H * 2, mr2R=SR * H * 2, inj2R=SR * 16, sdowR=SR * H * 2,
+                         routedR=SR * H * 2)
+        for c in range(1, self.SLICE_CHUNKS):
+            self.BUFS["csR%d" % c] = C * self.ROT * 4
         # ai_qwen_4's scratch: the largest any verb carves of it, every piece on a 256-byte boundary (▶ its layer__abi)
         carve = lambda *halves: sum((2 * n + 255) // 256 * 256 for n in halves)
         QW, KVW, VH, VAL, M, R = self.QH * self.AD, self.KVH * self.AD, self.VH, self.VAL, self.HC, self.R
@@ -422,9 +444,9 @@ class Qwen4Exp(Generates):
         self.MIX_ROW = 2 * M + M * M
         self.BUFS.update(scoresR=C * self.QH * self.ATTENDED * 4, mixR=C * self.MIX_ROW * 4, mR=C * H * 2, yR=C * H * 2,
                          injR=C * 16)
-        if self.PROMPT_CARD:                       # the card's `experts_rows` over a chunk: its scratch, as the CPU's
-            P = C * self.TOPK
-            self.BUFS.update(krscratch=2 * C * H + 16 * P + 2 * P + 8 * P * I + 4 * C * self.TOPK * H + 4096)
+        if self.PROMPT_CARD:                       # the card's `experts_rows` over a chunk — or a slice: its scratch, as the CPU's
+            P = SR * self.TOPK
+            self.BUFS.update(krscratch=2 * SR * H + 16 * P + 2 * P + 8 * P * I + 4 * SR * self.TOPK * H + 4096)
         if self.TIER_ON:
             self.BUFS.update(zero_h=H * 2)
         if self.CARD_GB:                           # a position's: the card's experts' scratch, as Qwen 3.5's, its routed sum
@@ -716,7 +738,7 @@ class Qwen4Exp(Generates):
         expert_tier.bind(m, {k: "tier_card"}, len(self.workers()))
         # past any chunk's picks of one expert: a prompt's experts through the ring, none promoted by it — the tier is the
         #   positions' to fill
-        m.must("(sys__add_bindings %d '%s %d)" % (m.env, expert_tier.THRESHOLD, self.CHUNK + 1), "the promotion threshold",
+        m.must("(sys__add_bindings %d '%s %d)" % (m.env, expert_tier.THRESHOLD, self.SLICE_ROWS + 1), "the promotion threshold",
                "sys__value_true")
 
     def _buffers(self):
@@ -749,7 +771,7 @@ class Qwen4Exp(Generates):
         for seat in range(self.CARD_SEATS):
             m.node_array(self.seat_name("picks", seat), self.TOPK)
         m.node_array("guess", self.GUESS)
-        m.node_array("toks", self.CHUNK)          # a prompt's chunk's tokens, set by `prefill` before the chunk runs
+        m.node_array("toks", self.SLICE_ROWS)     # a prompt's chunk's tokens — or a slice's — set by `prefill` before it runs
         for seat in range(self.CARD_SEATS):        # what a seat's steps carry (▶ qwen4_exp.lisp's chain): layer, position, end
             m.node_array(self.seat_name("HERE", seat), 3)
 
@@ -796,6 +818,12 @@ class Qwen4Exp(Generates):
         qsa = [self.THETA, self.IH, self.ID, self.RATIO, self.BUDGET]
         m.table("Q4", ["signs", "ones", "q4s", "cs", "scores", "mix"] + shape + [1] + qsa + [repr(float(self.EPS))])
         m.table("Q4R", ["signs", "ones", "q4r", "csR", "scoresR", "mixR"] + shape + [self.CHUNK] + qsa + [repr(float(self.EPS))])
+        if self.STREAM_ON:                               # a slice's chunk c's shape: its own angles (▶ `rows_slice`)
+            for c in range(1, self.SLICE_CHUNKS):
+                m.table("Q4R%d" % c, ["signs", "ones", "q4r", "csR%d" % c, "scoresR", "mixR"] + shape + [self.CHUNK] + qsa
+                        + [repr(float(self.EPS))])
+            m.array("Q4RS", ["Q4R"] + ["Q4R%d" % c for c in range(1, self.SLICE_CHUNKS)])
+            m.array("CSRS", ["csR"] + ["csR%d" % c for c in range(1, self.SLICE_CHUNKS)])
         for seat in range(1, self.CARD_SEATS):           # a seat's own position shape: its angles
             m.table(self.seat_name("Q4", seat), ["signs", "ones", "q4s", self.seat_name("cs", seat), "scores", "mix"] + shape
                     + [1] + qsa + [repr(float(self.EPS))])
@@ -935,6 +963,7 @@ class Qwen4Exp(Generates):
                       RUN=len(self.run_layers), CONV_K=self.CONV_K, DIL=self.DIL, HIDDEN_BYTES=2 * H,
                       HAND_BYTES=2 * (H + 16), CPU=self.CPU, CARDS=self.CARDS, SOCKETS=self.SOCKETS, ACT_BYTES=self.ACT_BYTES,
                       VERBS=self.VERBS, SEATS=self.CARD_SEATS, PROMPT_CARD=self.PROMPT_CARD, CARD_TIER=self.CARD_GB > 0,
+                      STREAM=self.STREAM_ON,
                       STOPS=STOPS_MOST,
                       NOTE_STREAM=expert_tier.NOTE_STREAM,
                       QUARTER=1.0 / self.HC, TWO=2.0, NEG=-1.0, GATE_SIGMOID=1,
@@ -1103,7 +1132,35 @@ class Qwen4Exp(Generates):
             return out
         card = self.place(self.SEAT)[0]
         with self._card_locks[card]:
+            if self.STREAM_ON and len(tokens) >= self.CARD_FROM:
+                return self._prompt_slices(tokens, first, greedy, card)
             return self._prompt_rows(tokens, first, greedy, card)
+
+    def _prompt_slices(self, tokens, first, greedy, card):
+        """⭐ `prefill`'s slices (`stream`, NN-225) on card `card`, which the caller holds: SLICE_CHUNKS chunks at a time
+        through every layer at once (the program's `rows_slice`) — the host's part of a slice first, as a chunk's: its
+        n-gram rows into `ngrR`, its tokens into `toks`, a chunk's a program."""
+        out = None
+        prev2 = self._at("prev2")
+        back = [int(t) for t in np.frombuffer(self.m.read(prev2, 8), dtype="<i4")]
+        span = self.CHUNK * self.SLICE_CHUNKS
+        for a in range(0, len(tokens), span):
+            part = tokens[a:a + span]
+            seen = back + part
+            self.m.write(self.AT_OF[card]["ngrR"], _half(self.ng.rows(self.ng.chunk_ids(seen, 2, len(part)))))
+            back = seen[-2:]
+            self.m.write(prev2, np.array(back, dtype="<i4").tobytes())
+            for c0 in range(0, len(part), self.CHUNK):
+                given = " ".join("(sys__node_array__set toks %d %d)" % (c0 + r, t)
+                                 for r, t in enumerate(part[c0:c0 + self.CHUNK]))
+                self.m.run_in(card, self._inline("(begin %s 0)" % given), view=self.view_of(self.SEAT))
+            k = -(-len(part) // self.CHUNK)
+            last = a + len(part) == len(tokens)
+            out = self.m.run_in(card, self._inline("(begin (rows_slice %d %d %d %d) (ends %d))"
+                                                   % (first + a, k, len(part) - (k - 1) * self.CHUNK, self.CHUNK,
+                                                      self._end(greedy, last))),
+                                view=self.view_of(self.SEAT))[1]
+        return out
 
     def _prompt_rows(self, tokens, first, greedy, card):
         """`prefill`'s chunks on card `card`, which the caller holds."""

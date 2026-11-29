@@ -312,16 +312,6 @@ class Glm5(Generates):
         if self.CARD_GB and self.EXPERTS_FROM not in ("ram", "disk"):
             raise Refused("a card's tier of experts is copied from the experts in RAM or their cache there — experts_from "
                           "'ram' or 'disk', not %r" % self.EXPERTS_FROM)
-        # ⛳ NO STREAM OVER A GROUP FROM THE DISK: each card streams its share of a layer on its own worker's thread, and
-        #   from the disk every card reads into, and gives up from, the one cache in RAM — whose index nn's loader keeps on
-        #   one thread — each pinning only its own batch. `MEASURED` node03, two MI50s, GLM D8E4 from the disk with 40 GB of
-        #   RAM, a 4 GB tier a card, stream 512: NNRE at the first slice's layer 23, a read refused with the other card's
-        #   in the same layer, the two threads in that cache together in every MoE layer (an instrumented module); without
-        #   the stream the group 4 · 0 (measurements/2026-11-29_two_cards_190_node03.md). So refused, and autotune keeps the
-        #   chunks there; one card from the disk, and a group with its experts in RAM (NN-115 ④), stream
-        if self.STREAM_ON and self.P > 1 and self.EXPERTS_FROM == "disk":
-            raise Refused("stream over a group of %d cards with the experts from the disk is refused: every card would read "
-                          "into one cache in RAM at once — the prompt is read a chunk at a time" % self.P)
         # ⭐ FROM THE DISK, THE EXPERTS ARE A CACHE IN EACH WORKER'S OWN MEMORY — read from the worker's file into a slot
         #   when a token picks one that is not there, straight from the drive (`O_DIRECT`), the layer's least recently used
         #   given up for it; and a prompt's, a batch at a time, the next batch read while one computes. ⚖ *"the engine
@@ -1548,7 +1538,9 @@ class Glm5(Generates):
                          stream=self.T_STREAM, stream_batch=expert_tier.STREAM_BATCH, slots=t.get("slots"),
                          # ⭐ A PROMPT STREAMED FROM THE DISK (NN-165): an expert a slice picks that the cache does not hold
                          #   read into it from the layer's file, a batch ahead of its copy to the ring
-                         backings={l: self.BACKING[(t["slots"]["worker"], l)] for l in self.run_layers if self.moe[l]}
+                         #   — over two sockets each part into its socket's cache from its own file
+                         backings={l: [self.BACKING[(c["w"], l)] for c in self.CPUS] if self.PARTS > 1
+                                   else self.BACKING[(t["slots"]["worker"], l)] for l in self.run_layers if self.moe[l]}
                          if t.get("slots") and self.T_STREAM is not None else None)
 
     def _slice_plane(self, name):
@@ -1662,10 +1654,10 @@ class Glm5(Generates):
             # in a group every card a tier of its own, the picks shared out among them, and a slice of each layer's most picked
             #   every card keeps (NN-99 ③)
             slots = None
+            # from the disk the tier is fed from the sockets' caches (nn's EXCLUSIVE 2): over two sockets part p of an
+            #   expert in socket p's cache, worker CPUS[0] + p's, the stitch joining the parts on the card (NN-217, as
+            #   DeepSeek's) — not sources
             if self.EXPERTS_FROM == "disk":
-                if self.PARTS != 1:
-                    raise Refused("a card's tier of experts from the disk's cache copies each expert whole from one socket's "
-                                  "memory — sockets 1, not %d parts of each over the sockets" % self.PARTS)
                 fed, slots = None, dict(worker=self.CPUS[0]["w"], type=0)
             self._TIER[k] = dict(fed=fed, slots=slots)
             self._tier(k)

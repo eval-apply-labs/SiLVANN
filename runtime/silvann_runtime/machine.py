@@ -172,6 +172,22 @@ def _family_integrated(e, family, own):
     return bool(mine) and not any(mine)
 
 
+# ⭐ WINDOWS' TIMER AT A MILLISECOND: the engine waits for a step's answer spinning a while, then napping (▶ its
+#   abi/running.cuh), and Windows' Sleep rounds a nap up to its timer's tick — 15.6 ms by default — so a token that waits
+#   past the spin waits a tick. `MEASURED` 2026-11-29, Windows 10 at xesktop, an RTX PRO 6000 Blackwell through
+#   nvidia_cuda12: the 4B and the 35B both decoded 64 tokens in 1.00 s, 64.0 tokens/s, one tick a token; the 4B with
+#   the tick at a millisecond 110.9 (measurements/2026-11-29_windows_cuda_spill_xesktop.md). The process asks it of the
+#   system once, as the runtime loads; it ends with the process.
+if os.name == "nt":
+    try:
+        ctypes.WinDLL("winmm").timeBeginPeriod(1)
+    except (OSError, AttributeError):
+        pass
+
+# The evaluator's heap a boot asks for (▶ `Machine.boot`'s `alloc_mb`), which every worker registers with its card so a
+#   kernel writes a node in place (▶ the engine's abi/machine.cuh): RAM page-locked for the card (▶ autotune's `pinned`).
+HEAP_MB = 256
+
 class Machine:
     # ⛔ What a panic tells besides raising: a callable handed the `Panic`, once the machine is shut down — the server's
     #   way of stopping (▶ start_silvann_server.py's `_stopped`). None: the panic is raised and nothing else.
@@ -227,7 +243,7 @@ class Machine:
         self.held_files = []                 # descriptors held as long as the machine runs (▶ `shutdown`)
         self._abi_write = None
 
-    def boot(self, device_params, alloc_mb=256, workers=None, worker_params=None, bindings=512, slice_us=SLICE_US,
+    def boot(self, device_params, alloc_mb=None, workers=None, worker_params=None, bindings=512, slice_us=SLICE_US,
              slice_cycles=0):
         """Boot with one worker (or the list given), each with the device parameters given, or its own section from
         `worker_params` — {worker: text}. `bindings`: how many names the program's environment holds. `slice_us`:
@@ -235,6 +251,7 @@ class Machine:
         end of a verb (▶ sys's `scheduler__impl.cuh`, "THE SLICE"); SLICE_US by default, 0 for none. `slice_cycles`, if
         given, the slice in the processor's clock's cycles instead. A model's steps that share a worker's buffers
         between verbs run inside `compute_inline`, which no slice gives up."""
+        alloc_mb = HEAP_MB if alloc_mb is None else alloc_mb
         e = self.e
         slice_line = ("sys__scheduler__slice_cycles:%d\n" % slice_cycles if slice_cycles else
                       "sys__scheduler__slice_us:%d\n" % slice_us if slice_us else "")

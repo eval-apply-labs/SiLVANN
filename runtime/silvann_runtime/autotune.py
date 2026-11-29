@@ -59,7 +59,7 @@ import subprocess
 import time
 
 from . import expert_tier, experts_file
-from .machine import CPU_FAMILIES, OPENCL1_FAMILIES, OPENCL_FAMILIES, Machine, own_memory
+from .machine import CPU_FAMILIES, HEAP_MB, OPENCL1_FAMILIES, OPENCL_FAMILIES, Machine, own_memory
 from .model_folder import ModelFolder, Refused, retired_options
 from .system import LIBRARY_SUFFIX, card_budgets, cards_held, memory, past_the_card, spilled
 from .vision import video_ram
@@ -180,6 +180,31 @@ def _tables_mb(model):
     return -(-int(getattr(model, "cpu_arena", 0) or 0) // REGISTER_TABLES // 2**20)
 
 
+# ⭐ WHAT A BOOT PAGE-LOCKS IN THE PC'S RAM FOR ITS CARD ITSELF, UNDER CUDA: the heap every worker registers with its card
+#   (`HEAP_MB`, ▶ machine.py) and the embedding table card 0 reads in place (a model's TABLE_BYTES, its
+#   `nn__ram_buffer_table`) at the boot; after the load the experts registered with the card (`REGISTERED_GB`) and a
+#   tier's landing pad. Windows counts NVIDIA's mapped RAM in a process's Shared Usage as it counts RAM given in a card's
+#   place, so a spill there is what is past these. `MEASURED` 2026-11-29, Windows 10 at xesktop, an RTX PRO 6000
+#   Blackwell 96 GB through nvidia_cuda12 (driver 595.97): the 35B booted with its placement named held 3,643 MB of the
+#   card and 800 MB of Shared Usage — its table 485.5 MB, the heap 256, CUDA's own 58 — and 1.9.0 took that for the
+#   card's refusal of every setup (measurements/2026-11-29_windows_cuda_spill_xesktop.md). NVIDIA's OpenCL keeps mapped
+#   RAM on the card: the 35B's Shared Usage 58 – 112 MB there (measurements/2026-11-22_windows_card_memory_1080ti.md)
+PINNED_FAMILIES = ("nvidia_cuda12",)
+
+
+def pinned(model):
+    """The bytes a boot of `model` page-locks in the PC's RAM for its cards itself, where its family's mapped RAM is
+    counted as shared GPU memory (`PINNED_FAMILIES`); 0 elsewhere."""
+    if getattr(getattr(model, "m", None), "silicon", None) not in PINNED_FAMILIES:
+        return 0
+    own = (HEAP_MB << 20) + int(getattr(model, "TABLE_BYTES", 0) or 0)
+    own += int(float(getattr(model, "REGISTERED_GB", 0) or 0) * 2**30)
+    plan = getattr(model, "CPLAN", None) or getattr(model, "EPLAN", None)
+    if plan is not None and (getattr(model, "CARD_GB", 0) or getattr(model, "CARD_TIER", False)):
+        own += (expert_tier.PAD_UP + expert_tier.PAD_DOWN) * expert_tier.pad_bytes(plan.slot_bytes)
+    return own
+
+
 def _pad_mb(model):
     """The card memory, in MB, a setup's tier opens its landing pad in through OpenCL 1.2 (▶ `expert_tier.tier`): there the
     pad's mapped RAM is kept on the card as well, so a trial boot holds it beside the margin, as the tier takes it once
@@ -240,7 +265,7 @@ class _Prober:
                 machine.boot(params[0], workers=model.workers(), worker_params=params)
             else:
                 machine.boot(params)
-            why = self._past(before, asked)
+            why = self._past(before, asked, pinned(model))
             if why:
                 self.log("[autotune] Windows keeps part of this setup off the card (%s): taken as the card's refusal" % why)
                 return False
@@ -263,10 +288,11 @@ class _Prober:
         finally:
             machine.shutdown()
 
-    def _past(self, before, asked):
+    def _past(self, before, asked, own=0):
         """Why the boot just made holds more than its cards keep, as Windows counts it, or None — None on another
         system, where a card refuses what it cannot hold. `before` is what `_spilled` said before the boot, `asked`
-        each card's (bytes asked of it, its family) (▶ `_pools`).
+        each card's (bytes asked of it, its family) (▶ `_pools`), `own` what the boot page-locks for its cards itself
+        (▶ `pinned`), which no spill is.
         ⭐ ON WINDOWS A CARD DOES NOT REFUSE WHAT IT CANNOT HOLD. Short of the card's whole size the request is taken,
         and what does not fit is kept in the PC's RAM and brought to the card and back at every use: as "shared GPU
         memory" where the driver gives it so, and where NVIDIA's OpenCL keeps it itself in no counter at all. So a
@@ -285,7 +311,7 @@ class _Prober:
         held = _settled()
         if held is None:
             return None
-        given = spilled(held) - (before or 0)
+        given = spilled(held) - (before or 0) - own
         if given > SPILL_MB << 20:
             return "%.0f MB of the PC's RAM given it as shared GPU memory" % (given / 2**20)
         budgets = card_budgets() or {}
@@ -350,15 +376,17 @@ def _settled(wait=0.5, tries=6):
     return held
 
 
-def past_cards():
+def past_cards(model=None):
     """Why this process, a model booted in it, holds more than its cards keep as Windows counts it — RAM given it as
-    shared GPU memory, or a card's memory in use past Windows' budget for the process (▶ `_Prober._past`) — or None;
-    None on another system. What a config that names its own placement is told of, where no setup was tried."""
+    shared GPU memory past what `model` page-locks for them itself (▶ `pinned`), or a card's memory in use past
+    Windows' budget for the process (▶ `_Prober._past`) — or None; None on another system. What a config that names its
+    own placement is told of, where no setup was tried."""
     held = _settled()
     if held is None:
         return None
-    if spilled(held) > SPILL_MB << 20:
-        return "%.0f MB of the PC's RAM given it as shared GPU memory" % (spilled(held) / 2**20)
+    given = spilled(held) - (pinned(model) if model is not None else 0)
+    if given > SPILL_MB << 20:
+        return "%.0f MB of the PC's RAM given it as shared GPU memory" % (given / 2**20)
     return past_the_card(held, card_budgets() or {}, [])
 
 
@@ -724,8 +752,8 @@ def _least(p, ctx, options):
 
 def _tier_from_disk(p, options):
     """Whether the model takes a card's tier fed from the disk's cache beside these options (NN-164): Flash-Next, a Qwen
-    MoE, GLM on one socket — not GLM's experts over two, each expert whole in one socket's cache being what a promotion
-    copies. Asked of the largest tier, which the model plans without booting: a model whose experts are large takes no
+    MoE, GLM and DeepSeek on one socket or two (each part of an expert from its socket's cache, NN-217). Asked of the
+    largest tier, which the model plans without booting: a model whose experts are large takes no
     tier under a slot a MoE layer (its `TIER_LEAST`; GLM's past 0.5 GB), so the least step says nothing of whether it
     takes one."""
     try:
@@ -1010,7 +1038,7 @@ def _setup(p, ctx, options, takes, grow=False):
             computing = ", the integrated GPU (%s device %d) computing them in the CPU worker's place%s" % (igpu + (said,))
     # ⭐ FROM THE DISK, A TIER TOO (NN-164; ⚖ 2026-11-08 "yes"): where the family takes a card's tier fed from the disk's
     #   cache — each promotion copied from the slot that cache holds its expert in, a layer's most picked — the tier is
-    #   sized as from RAM; a family that refuses one beside these options (GLM's experts over two sockets) has none.
+    #   sized as from RAM; a family that refuses one beside these options has none.
     #   `MEASURED` the precision (measurements/2026-11-08_middle_row_tier_from_disk_precision.md), at 32 GB against the
     #   disk alone: a token 1.19× (Flash-Next, 9.5 GB) and 1.20× (the 122B, 6 GB), 1.43× and 1.36× over 700 tokens; the
     #   122B's prompt 1.55×. `MEASURED` node03, 28 cores, auto's 8.5 GB tier on a 16 GB card at 32 GB

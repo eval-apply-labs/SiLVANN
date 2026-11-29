@@ -568,7 +568,7 @@ def _boot(args):
     # ⛔ ON WINDOWS A CARD TAKES WHAT IT CANNOT HOLD, and keeps the rest in the PC's RAM: a config that names its own
     #   placement is told so in the log (the setup chosen for the machine stays within the card, ▶ autotune.py)
     try:
-        past = autotune.past_cards()
+        past = autotune.past_cards(S.model)
     except Exception:                                         # noqa: BLE001 — a reading that fails says nothing
         past = None
     if past:
