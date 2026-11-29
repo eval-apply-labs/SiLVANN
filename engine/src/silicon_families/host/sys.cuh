@@ -119,16 +119,6 @@ static inline bool host__memory_allocate_host_ram_mapped(void** at, void** card_
 /* ── A FILE, INTO THIS FAMILY'S MEMORY — ⚖ *"sys door"*. ▶ `sys/cpu/silicon/file.cuh`. The memory is the program's, so the bytes go straight in. */
 static inline bool host__file_open(const char* path, uint64_t* handle) { return sys__file__zzabi_open(path, handle); }
 static inline void host__file_close(uint64_t handle) { sys__file__zzabi_close(handle); }
-/* A file mapped as memory: a card's memory is not the machine's, so never here. */
-static inline bool host__memory_map_file(void* at, size_t bytes, uint64_t handle, uint64_t offset) {
-    (void)at; (void)bytes; (void)handle; (void)offset;
-    return false;
-}
-/* A range of this family's memory is always in it: nothing is paged in, so nothing is waited for. */
-static inline bool host__memory_prefetch(const void* at, size_t bytes) {
-    (void)at; (void)bytes;
-    return true;
-}
 static inline bool host__file_read(uint64_t handle, uint64_t offset, uint64_t bytes, void* to) {
     return sys__file__zzabi_read(handle, offset, bytes, to);
 }

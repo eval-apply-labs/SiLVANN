@@ -139,10 +139,6 @@ static inline void sys__gpu__file_close(sys__silicon_family__id family, uint64_t
     { SYS__SILICON__ZZPRIVATE_DOOR(file_close, )                    d->file_close(handle); }
 static inline bool sys__gpu__file_read(sys__silicon_family__id family, uint64_t handle, uint64_t offset, uint64_t bytes, void* to)
     { SYS__SILICON__ZZPRIVATE_DOOR(file_read, false)                return d->file_read(handle, offset, bytes, to); }
-static inline bool sys__gpu__memory_map_file(sys__silicon_family__id family, void* at, size_t bytes, uint64_t handle, uint64_t offset)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_map_file, false)          return d->memory_map_file(at, bytes, handle, offset); }
-static inline bool sys__gpu__memory_prefetch(sys__silicon_family__id family, const void* at, size_t bytes)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_prefetch, true)           return d->memory_prefetch(at, bytes); }
 /* ⭐ DIRECT ACCESS AND MARKS — what several devices of one family need to share work without the host between
  * them. A family without the doors answers false, so a caller that needs them refuses. */
 static inline bool sys__gpu__peer_access(sys__silicon_family__id family, uint32_t other)

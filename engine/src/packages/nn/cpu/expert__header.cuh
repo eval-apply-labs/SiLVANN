@@ -83,7 +83,7 @@ static __device__ inline uint64_t nn__expert__type_offset(uint64_t type);
  *          nothing of the collection is in a withheld slot, and nothing will be put there until it is live again. */
 static __device__ inline uint64_t nn__expert__type_live(uint64_t type);
 static __device__ inline bool nn__expert__lend(uint64_t type, uint64_t regions, uint64_t depth, const uint64_t* ends);
-static __device__ inline bool nn__expert__lent(uint64_t type, uint64_t live);
+static __device__ inline bool nn__expert__lent(sys__silicon_family__id family, uint64_t type, uint64_t live, uint64_t binding);
 
 /* TRUE when this collection's slots may never be taken back. ⛳ ANSWERS TRUE FOR A TYPE THAT DOES NOT
  * STAND, and for a table that could not be read at all — ▶ the polarity note in the block above, which is
@@ -143,9 +143,9 @@ static __device__ inline bool nn__expert__slot(uint64_t layer, uint64_t type, ui
 static __device__ inline bool nn__expert__admit(uint64_t layer, uint64_t expert, uint64_t at,
                                                 uint64_t type);
 static __device__ inline bool nn__expert__touch(uint64_t layer, uint64_t type, uint64_t expert);
+/* A resident expert made its band's oldest — the next its slot goes to (NN-218). A no-op on one not resident. */
+static __device__ inline bool nn__expert__age(uint64_t layer, uint64_t type, uint64_t expert);
 static __device__ inline bool nn__expert__evict(uint64_t layer, uint64_t type, uint64_t expert);
-/* `from`'s slot given to `to` without the free list — ▶ the impl. */
-static __device__ inline bool nn__expert__hand_over(uint64_t lf, uint64_t from, uint64_t lt, uint64_t to, uint64_t type);
 
 /* What an `nn__weights` hands over when its last hold goes — ▶ `NN__WEIGHTS__HELD`. A page view holds
  * nothing and returns at once; a buffer view moves the object it retained onto the chain the release
@@ -256,23 +256,16 @@ static __device__ inline bool nn__expert_tier__visit(sys__silicon_family__id fam
                                                      bool* held);
 static __device__ inline bool nn__expert_tier__chunk(sys__silicon_family__id family, const nn__expert_tier* tier, uint64_t* chosen,
                                                      uint64_t n, uint64_t threshold);
-/* An EXCLUSIVE tier (▶ NN__EXPERT_TIER__EXCLUSIVE): a promotion into a FREE slot with its demotion candidate sent OUTGOING,
- * the commit that sends the outgoing ones to RAM, and the wait a CPU makes for an expert still being written there. */
-static __device__ inline int  nn__expert_tier__promote(sys__silicon_family__id family, const nn__expert_tier* tier, uint64_t x,
-                                                       const uint64_t* pinned, unsigned npinned);
-static __device__ inline bool nn__expert_tier__commit(sys__silicon_family__id family, const nn__expert_tier* tier);
-static __device__ inline void nn__expert__wait_written(uint64_t layer, uint64_t type, uint64_t expert);
+/* The CPUs done with a layer: the promotions this worker held until then go (▶ `SILVANN_HOLD_PROMOTIONS`). */
 static __device__ inline void nn__expert_tier__written(void);
 static __device__ inline uint64_t nn__expert__zzpackage_owner(void);
-/* ⭐ WHERE THE SLOTS ARE A MAPPED FILE, "RESIDENT" SAYS ONLY THAT THE EXPERT HAS AN ADDRESS: its bytes are in memory
- * when the system has kept the file's pages. `in_memory` answers whether every byte of the slot at `at` is there now —
- * and when one is not, starts its reading without waiting, so a verb computes the experts that are here while the rest
- * arrive. Always true where the slots are memory of their own. */
-static __device__ inline bool nn__expert__in_memory(sys__silicon_family__id family, uint64_t type, uint64_t at);
 /* A backing node array, read into the struct the loader takes. False unless it is 13 integers. */
 static __device__ inline bool nn__expert__backing_of(uint64_t array, nn__expert__backing* backing);
 /* The loader threads joined, at the package's teardown. */
 static void nn__loader__zzpackage_stop(void);
+static void nn__expert_tier__zzpackage_given_back(uint64_t layer, uint64_t expert);
+static bool nn__expert_tier__zzpackage_hand_down(sys__silicon_family__id family, const nn__expert_tier* t, uint64_t layer,
+                                                 uint64_t expert, uint64_t card_at, uint8_t* stage, uint64_t stage_bytes);
 
 /* ══ ⭐⭐ THE LOAD PROTOCOL — THREE WORDS, AND THE HOST DRIVES IT ═════════════════════════════════════
  *

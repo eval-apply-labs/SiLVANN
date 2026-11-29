@@ -74,7 +74,7 @@ body:
       description: The command, or the steps in the chat — and the config if you changed it (the model folder's configs/*.json).
       placeholder: |
         silvann serve silvann_tq_D8E4_qwen3.6_35b_a3b
-        configs/default.json: {"max_context": 32768, "options": {"experts_on": "cpu"}}
+        configs/default.json: {"max_context": 32768, "options": {"experts_from": "ram"}}
     validations:
       required: true
   - type: dropdown

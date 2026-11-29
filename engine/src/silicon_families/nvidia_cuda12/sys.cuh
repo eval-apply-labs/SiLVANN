@@ -107,13 +107,21 @@ static inline bool nvidia_cuda12__memory_allocate_host_ram_mapped(void** at, voi
 
 /* Whether the card the vendor's runtime numbers `ordinal` is this family's, asked by its compute capability, as `sm_86`
  * — and by its name, as the program names it, so a Turing card without tensor cores is not (▶ `includes.cuh`). */
+/* ⛳ ASKED ONCE A CARD: `cudaGetDeviceProperties` is a driver query of every property, `MEASURED` 1.56 ms a call on the
+ *   precision's 5060 Ti (nsys), and the binding and the count ask this at every token's boundary — three calls, 4.7 ms
+ *   of Inkling 2 Mini's 23.5 ms token, the card idle through them. A card's model does not change in a process, so the
+ *   answer is kept: 0 not yet asked, 1 this family's, 2 not. Two threads asking at once each write the same answer. */
 static inline bool nvidia_cuda12__zzprivate_takes(int ordinal) {
+    static volatile uint8_t known[64];
+    if (ordinal >= 0 && ordinal < 64 && known[ordinal] != 0u) return known[ordinal] == 1u;
     cudaDeviceProp p;
     char card[24];
     if (cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) return false;
     snprintf(card, sizeof card, silicon_families__no_tensor_cores(p.major, p.minor, p.name) ? "sm_%d%d:tc-" : "sm_%d%d",
              p.major, p.minor);
-    return nvidia_cuda12__includes(card);
+    const bool mine = nvidia_cuda12__includes(card);
+    if (ordinal >= 0 && ordinal < 64) known[ordinal] = mine ? 1u : 2u;
+    return mine;
 }
 
 /* How many cards the vendor's runtime shows, whichever family they are. */
@@ -201,16 +209,6 @@ static inline bool nvidia_cuda12__mark_reached(void* mark) { return cudaEventSyn
 /* ── A FILE, INTO THIS FAMILY'S MEMORY — ⚖ *"sys door"*. ▶ `sys/cpu/silicon/file.cuh`. A card: through a bounce buffer and this family's own copy. */
 static inline bool nvidia_cuda12__file_open(const char* path, uint64_t* handle) { return sys__file__zzabi_open(path, handle); }
 static inline void nvidia_cuda12__file_close(uint64_t handle) { sys__file__zzabi_close(handle); }
-/* A file mapped as memory: a card's memory is not the machine's, so never here. */
-static inline bool nvidia_cuda12__memory_map_file(void* at, size_t bytes, uint64_t handle, uint64_t offset) {
-    (void)at; (void)bytes; (void)handle; (void)offset;
-    return false;
-}
-/* A range of this family's memory is always in it: nothing is paged in, so nothing is waited for. */
-static inline bool nvidia_cuda12__memory_prefetch(const void* at, size_t bytes) {
-    (void)at; (void)bytes;
-    return true;
-}
 static inline bool nvidia_cuda12__file_read(uint64_t handle, uint64_t offset, uint64_t bytes, void* to) {
     return sys__file__zzabi_read_through(handle, offset, bytes, to, nvidia_cuda12__memory_write);
 }

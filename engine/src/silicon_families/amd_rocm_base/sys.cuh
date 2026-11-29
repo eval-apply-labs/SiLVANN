@@ -201,16 +201,6 @@ static inline bool amd_rocm_base__mark_reached(void* mark) { return hipEventSync
 /* ── A FILE, INTO THIS FAMILY'S MEMORY — ⚖ *"sys door"*. ▶ `sys/cpu/silicon/file.cuh`. A card: through a bounce buffer and this family's own copy. */
 static inline bool amd_rocm_base__file_open(const char* path, uint64_t* handle) { return sys__file__zzabi_open(path, handle); }
 static inline void amd_rocm_base__file_close(uint64_t handle) { sys__file__zzabi_close(handle); }
-/* A file mapped as memory: a card's memory is not the machine's, so never here. */
-static inline bool amd_rocm_base__memory_map_file(void* at, size_t bytes, uint64_t handle, uint64_t offset) {
-    (void)at; (void)bytes; (void)handle; (void)offset;
-    return false;
-}
-/* A range of this family's memory is always in it: nothing is paged in, so nothing is waited for. */
-static inline bool amd_rocm_base__memory_prefetch(const void* at, size_t bytes) {
-    (void)at; (void)bytes;
-    return true;
-}
 static inline bool amd_rocm_base__file_read(uint64_t handle, uint64_t offset, uint64_t bytes, void* to) {
     return sys__file__zzabi_read_through(handle, offset, bytes, to, amd_rocm_base__memory_write);
 }

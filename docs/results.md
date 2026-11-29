@@ -15,28 +15,31 @@ with every model measured on that kind of machine, and the model's own page.
 | GPU | RAM | CPU | Disk | Model | Setup | Prefill | Decode | Max context | Or |
 |---|---|---|---|---|---|---|---|---|---|
 | [a phone](android.md) | 5.4 GB | 8 Arm cores | — | [Qwen 3.5 2B](models.md#qwen-35-2b) `D4` | Android (Termux), experimental | 15.2-15.9 positions/s | 8.02-9.60 tokens/s after 163 | — | — |
-| [none](results.md#no-graphics-card) | 16 GB | 4 cores | — | [Qwen 3.5 4B](models.md#qwen-35-4b) `D4` | the CPU alone | 18.9 positions/s | 7.95 tokens/s after 8k | 8,320 | — |
-| [8 GB](results.md#an-8-gb-card) | 32 GB | 4 cores | — | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | the experts in RAM, a tier on the card | 94.9 positions/s | 14.34 tokens/s after 100k | 262,144 | the 4B on the card |
-| [16 GB](results.md#a-16-gb-card) | 32 GB | 4 cores | NVMe, 5.7 GB/s | [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | the experts from the disk | 29.2-29.4 positions/s | 10.61-10.64 tokens/s after 2k | — | the 122B from the disk |
-| [16 GB](results.md#a-16-gb-card) | 14 GB | 4 cores | NVMe, 5.7 GB/s | [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | the experts from the disk | 9.1 positions/s | 2.21 tokens/s after 100k | 110,000 | — |
-| [16 GB](results.md#a-16-gb-card) | 16 GB | 4 cores | — | [Qwen 3.8 27B](models.md#qwen-38-27b) `D4` | on the card | 221.3 positions/s | 14.32 tokens/s after 35k | 35,840 | — |
-| [2× 16 GB](results.md#two-cards-or-more) | 125 GB | 28 cores | — | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | every layer over both cards, a tier on each | 85.9 positions/s | 32.22 tokens/s after 100k | 262,144 | the 35B on one card, faster after a short prompt |
-| [32 GB](results.md#a-24-or-32-gb-card) | 160 GB | 28 cores | — | [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | every expert in RAM, a tier on the card | 72.1 positions/s | 9.86 tokens/s after 100k | 1,048,576 | DeepSeek-V4.1-Flash, given RAM for its experts |
-| [32 GB](results.md#a-24-or-32-gb-card) | 1.5 TB (PMem 100) | 48 cores | — | [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | every expert in RAM, a CPU worker a socket | 27.6-29.5 positions/s | 10.9-11.6 tokens/s after 2k | 2,320 as run | every layer over two 32 GB cards |
+| [none](results.md#no-graphics-card) | 8 GB | 4 cores | — | [Qwen 3.5 4B](models.md#qwen-35-4b) `D8` | the CPU alone | 10.4 positions/s | 3.46 tokens/s after 32k | 32,768 | — |
+| [8 GB](results.md#an-8-gb-card) | 16 GB | 4 cores | — | [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | the experts in RAM, a tier on the card | 198.3 positions/s | 19.36 tokens/s after 100k | 264,192 | Qwen 3.6 35B-A3B, its experts in RAM and a tier on the card |
+| [16 GB](results.md#a-16-gb-card) | 16 GB | 4 cores | — | [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | on the card | 162.1 positions/s | 17.50 tokens/s after 95k | 95,232 | Qwen 3.8 27B on the card |
+| [16 GB](results.md#a-16-gb-card) | 16 GB | 4 cores | NVMe, 5.7 GB/s | [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | the experts from the disk | 42.6 positions/s | 7.89 tokens/s after 100k | 196,608 | the 122B from the disk |
+| [16 GB](results.md#a-16-gb-card) | 58 GB | 28 cores | NVMe, 3.6 GB/s | [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | the experts from the disk, a 50 GB cache | 31.8 positions/s | 12.15 tokens/s after 100k | 205,824 | — |
+| [16 GB](results.md#a-16-gb-card) | 32 GB | 4 cores | NVMe, 5.7 GB/s | [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | the experts from the disk, a tier lent the cache, the prompt streamed onto the card | 102.6 positions/s | 2.94 tokens/s after 100k | 302,080 | GLM 5.3 Flash with 14 GB of RAM |
+| [32 GB](results.md#a-24-or-32-gb-card) | 160 GB | 28 cores | — | [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | every expert in RAM, a tier on the card, `experts_int8` | 72.1 positions/s | 9.86 tokens/s after 100k | 1,048,576 | DeepSeek-V4.1-Flash, given RAM for its experts |
+| [16 GB](results.md#a-16-gb-card) | 62 GB | 4 cores | NVMe, 5.7 GB/s | [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | the experts from the disk, a tier on the card, the prompt streamed onto the card | 46.4 positions/s | 3.69 tokens/s after 100k | 1,048,576 | — |
+| [32 GB](results.md#a-24-or-32-gb-card) | 188 GB + 1.5 TB PMem | 48 cores | PMem, a socket's each | [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | the experts from each socket's PMem, a CPU worker a socket, the prompt streamed onto the card | 38.1 positions/s | 9.12 tokens/s after 100k | 1,048,576 | every layer over two 32 GB cards |
 <!-- /rates -->
 
 - **The low end** — a mini PC, an old desktop, no card: the 4B on the CPU, or on an integrated GPU through OpenCL 1.2,
   which should be faster than its CPU and leaves the CPU's cores free — not yet measured on one.
 - **An 8 GB card**: Qwen 3.6 35B-A3B, the dense part on the card and the experts in RAM.
-- **The middle** — a gaming PC, a 16 GB card, 32 GB of RAM and a fast NVMe drive: Qwen 3.8 Flash-Next, its experts read
-  from the disk into RAM — 1.30× the 122B's tokens a second there and 1.45× its prompt; or Qwen 3.5 122B-A10B the same
-  way; or GLM 5.3 Flash from the disk, slower, with as little as 14 GB.
+- **The middle** — a gaming PC, a 16 GB card, 16 GB of RAM or more and a fast NVMe drive: Qwen 3.8 Flash-Next, its experts
+  read from the disk into RAM — after 100k 7.9 tokens a second with 16 GB, 12.2 with 58 GB; with 32 GB 1.30× the 122B's
+  tokens a second and 1.45× its prompt; or Qwen 3.5 122B-A10B the same way; or GLM 5.3 Flash from the disk, slower, with
+  as little as 14 GB.
 - **The card alone**: Qwen 3.8 27B, the whole model on a 16 GB card.
 - **Two 16 GB cards**: Qwen 3.6 35B-A3B, every layer over both and a tier of its experts on each — faster than one of
   the cards at a long context (after 100k, 30.5 tokens a second against 25.9), slower by about a tenth after a short
   prompt.
-- **The top end** — RAM for every expert: GLM 5.3 Flash on one 32 GB card; DeepSeek-V4.1-Flash on one too, beside
-  two processors, its experts on a worker on each — or over two cards.
+- **The top end** — a 32 GB card and a server's memory: GLM 5.3 Flash with every expert in RAM; DeepSeek-V4.1-Flash beside
+  two processors, each socket's share of its experts on that socket's PMem and a worker on each, the prompt on the card —
+  or over two cards.
 
 ## By machine
 
@@ -62,16 +65,19 @@ The CPU alone: the model in RAM, or its experts read from the disk.
 | [Qwen 3.5 2B](models.md#qwen-35-2b) `D4` | none | 125 GB | Xeon E5-2680 v4, 4 threads | — | the CPU alone | 26.4 positions/s | 7.55-7.64 tokens/s after 163 | — | main |
 | [Qwen 3.5 4B](models.md#qwen-35-4b) `D8` | none | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the CPU alone | 51.4 positions/s | 11.7 tokens/s after 550 | — | v0.22.0 |
 | [Qwen 3.5 4B](models.md#qwen-35-4b) `D4` | none | 62 GB | Xeon W-2123 (4 cores) | — | the CPU alone | 18.9 positions/s | 7.95 tokens/s after 8k | 8,320 | v0.22.0 |
+| [Qwen 3.5 4B](models.md#qwen-35-4b) `D8` | none | 8 GB | Xeon W-2123 (4 cores) | — | the CPU alone | 10.4 positions/s | 3.46 tokens/s after 32k | 32,768 | v1.8.1 |
+| [Qwen 3.5 4B](models.md#qwen-35-4b) `D8` | none | 8 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the CPU alone | 25.1 positions/s | 5.89 tokens/s after 32k | 32,768 | v1.8.1 |
+| [Qwen 3.5 4B](models.md#qwen-35-4b) `D8` | none | 8 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the CPU alone | 51.5 positions/s | 10.52 tokens/s after 2k | 32,768 | v1.8.1 |
 | [Qwen 3.5 4B](models.md#qwen-35-4b) `D4` | none | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the CPU alone | 55.3 positions/s | 17.8 tokens/s after 550 | — | v0.22.0 |
 | [Qwen 3.5 4B](models.md#qwen-35-4b) `D8` | none | 251 GB | Xeon E5-2680 v4, 4 threads | — | the CPU alone | 9.8 positions/s | 2.3 tokens/s after 550 | — | v0.22.0 |
 | [Qwen 3.5 4B](models.md#qwen-35-4b) `D4` | none | 251 GB | Xeon E5-2680 v4, 4 threads | — | the CPU alone | 10.1 positions/s | 4.0 tokens/s after 550 | — | v0.22.0 |
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | none | 12 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array | the experts from the disk, 8 GB of them in RAM | 45-46 positions/s | 11.7-12.7 tokens/s after 1k | — | v0.20.0 |
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | none | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every expert in RAM | 65-68 positions/s | 16.1 tokens/s after 2k | — | v0.20.0 |
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | none | 62 GB | Xeon W-2123 (4 cores) | — | every expert in RAM | 28.0 positions/s | 8.7 tokens/s after 2k | — | v0.20.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | none | 60 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk | 6.4 positions/s | 1.4 tokens/s after 1k | — | v0.21.2 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | none | 30 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk | 6.8 positions/s | 1.2 tokens/s after 1k | — | v0.21.2 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | none | 60 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk | 3.4 positions/s | 1.2 tokens/s after 1k | — | v0.21.2 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | none | 30 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk | 3.1 positions/s | 0.7 tokens/s after 1k | — | v0.21.2 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | none | 60 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, `experts_int8` | 6.4 positions/s | 1.4 tokens/s after 1k | — | v0.21.2 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | none | 30 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, `experts_int8` | 6.8 positions/s | 1.2 tokens/s after 1k | — | v0.21.2 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | none | 60 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, `experts_int8` | 3.4 positions/s | 1.2 tokens/s after 1k | — | v0.21.2 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | none | 30 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, `experts_int8` | 3.1 positions/s | 0.7 tokens/s after 1k | — | v0.21.2 |
 <!-- /rates -->
 
 ### An 8 GB card
@@ -80,9 +86,11 @@ The CPU alone: the model in RAM, or its experts read from the disk.
 | Model | GPU | RAM | CPU | Disk | Setup | Prefill | Decode | Max context | Version |
 |---|---|---|---|---|---|---|---|---|---|
 | [Ministral 3 14B](models.md#ministral-3-14b) `D4` | 8 GB · RTX 5060 Ti, 7.8 GB free | 32 GB | Xeon W-2123 (4 cores) | — | on the card | 948 positions/s | 40.4 tokens/s after 2.6k | 4,096 | v0.20.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 8 GB · RTX 5060 Ti, 7.8 GB free | 16 GB | Xeon W-2123 (4 cores) | — | the experts in RAM, a 2.75 GB tier (the boot's), 4,096 rows a slice (`auto`) | 198.3 positions/s | 19.36 tokens/s after 100k | 264,192 | v1.9.0 |
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | 8 GB · RTX 5060 Ti, 7.8 GB free | 32 GB | Xeon W-2123 (4 cores) | — | the experts in RAM, a 1.75 GB tier | 94.9 positions/s | 14.34 tokens/s after 100k | 262,144 | v0.22.0 |
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | 8 GB · RTX 5060 Ti, 7.8 GB free | 32 GB | Xeon W-2123 (4 cores) | — | the experts in RAM, a 4 GB tier | 164 positions/s | 52.2 tokens/s after 2k | — | v0.21.0 |
 | [Qwen 3.5 122B-A10B](models.md#qwen-35-122b-a10b) `D8E4` | 8 GB · RTX 5060 Ti, 8 GB held | 32 GB | Xeon W-2123 (4 cores) | NVMe, 5 GB/s | the experts from the disk | 19.0 positions/s | 7.8 tokens/s after 1k | 33,792 | v0.19.0 |
+| [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 8 GB · MI50 16 GB, 8 GiB held | 16 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 3.6 GB/s | the experts from the disk, a 10 GB cache (`auto`) | 54.1 positions/s | 6.80 tokens/s after 2k | 29,696 | v1.8.1 |
 | [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 8 GB · MI50 16 GB, 8 GiB held | 128 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the experts in RAM, no tier; the n-gram table in RAM (`auto`) | 70.6 positions/s | 12.81 tokens/s after 2k | 40,960 | v0.29.0 |
 <!-- /rates -->
 
@@ -92,8 +100,8 @@ The CPU alone: the model in RAM, or its experts read from the disk.
 | Model | GPU | RAM | CPU | Disk | Setup | Prefill | Decode | Max context | Version |
 |---|---|---|---|---|---|---|---|---|---|
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | 12 GB · RTX 5060 Ti, 11.6 GB free | 62 GB | Xeon W-2123 (4 cores) | — | the experts in RAM, a 6.75 GB tier | 113 positions/s | 51.8 tokens/s after 2k | — | v0.11.0 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 12 GB · MI50 32 GB, 20 GiB held | 60 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk | 8.2 positions/s | 2.7 tokens/s after 1k | — | v0.21.2 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 12 GB · MI50 32 GB, 20 GiB held | 30 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk | 7.7 positions/s | 2.4 tokens/s after 1k | — | v0.21.2 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 12 GB · MI50 32 GB, 20 GiB held | 60 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, `experts_int8` | 8.2 positions/s | 2.7 tokens/s after 1k | — | v0.21.2 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 12 GB · MI50 32 GB, 20 GiB held | 30 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, `experts_int8` | 7.7 positions/s | 2.4 tokens/s after 1k | — | v0.21.2 |
 <!-- /rates -->
 
 ### A 16 GB card
@@ -107,6 +115,16 @@ The CPU alone: the model in RAM, or its experts read from the disk.
 | [Qwen 3.8 27B](models.md#qwen-38-27b) `D4` | 16 GB · RTX 5060 Ti | 16 GB | Xeon W-2123 (4 cores) | — | on the card, the context the card holds | 221.3 positions/s | 14.32 tokens/s after 35k | 35,840 | v0.22.0 |
 | [Qwen 3.8 27B](models.md#qwen-38-27b) `D4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | — | on the card | 552-553 positions/s | 23.8-23.9 tokens/s after 2k | 35,840 | v0.24.0 |
 | [Qwen 3.8 27B](models.md#qwen-38-27b) `D4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | — | on the card | 486 positions/s | 22.2 tokens/s after 6k | 35,840 | v0.20.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 16 GB · RTX 5060 Ti | 16 GB | Xeon W-2123 (4 cores) | — | on the card | 162.1 positions/s | 17.50 tokens/s after 95k | 95,232 | v1.8.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 16 GB · RTX 5060 Ti | 16 GB | Xeon W-2123 (4 cores) | — | the experts in RAM, a tier lent the cache's unreached rows (11.3 GB), 4,096 rows a slice (`auto`) | 219.3 positions/s | 33.36 tokens/s after 100k | 745,472 | v1.9.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the experts in RAM, a tier lent the cache's unreached rows (12.7 GB) | 150.8-151.7 positions/s | 36.65-36.99 tokens/s after 2k | 833,536 | v1.8.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the experts in RAM, a tier lent the cache's unreached rows (12.7 GB) | 101.6 positions/s | 31.92 tokens/s after 20k | 833,536 | v1.8.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the experts in RAM, a tier lent the cache's unreached rows (12.7 GB) | 64.6 positions/s | 24.05 tokens/s after 100k | 833,536 | v1.8.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the experts in RAM, a tier lent the cache's unreached rows (11.8 GB), the prompt streamed onto the card 4,096 rows a slice (`auto`) | 204.5 positions/s | 35.78 tokens/s after 2k | 775,168 | v1.9.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the experts in RAM, a tier lent the cache's unreached rows (11.8 GB), the prompt streamed onto the card 4,096 rows a slice (`auto`) | 129.6 positions/s | 31.42 tokens/s after 20k | 775,168 | v1.9.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the experts in RAM, a tier lent the cache's unreached rows (11.8 GB), the prompt streamed onto the card 4,096 rows a slice (`auto`) | 74.6 positions/s | 23.58 tokens/s after 100k | 775,168 | v1.9.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | on the card | 168.3-168.6 positions/s | 39.87-40.71 tokens/s after 2k | 119,808 | v1.8.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | on the card | 106.3-106.4 positions/s | 33.87-34.04 tokens/s after 20k | — | v1.8.0 |
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | — | the experts in RAM, an 11.75 GB tier | 194 positions/s | 59.4 tokens/s after 2k | 32,768 | v0.21.0 |
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | — | the experts in RAM, a 9.5 GB tier | 195-206 positions/s | 61.1-61.4 tokens/s after 2k | 262,144 | v0.24.0 |
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | — | the experts in RAM, a 9.5 GB tier | 185-204 positions/s | 60.6-61.3 tokens/s after 2k | 262,144 | v0.24.0 |
@@ -127,22 +145,36 @@ The CPU alone: the model in RAM, or its experts read from the disk.
 | [Qwen 3.5 122B-A10B](models.md#qwen-35-122b-a10b) `D8E4` | 16 GB · RTX 5060 Ti | 28 GB | Xeon W-2123 (4 cores) | NVMe, 5 GB/s | the experts from the disk | 18.8 positions/s | 7.5 tokens/s after 1k | — | v0.19.0 |
 | [Qwen 3.5 122B-A10B](models.md#qwen-35-122b-a10b) `D8E4` | 16 GB · RTX 5060 Ti | 61 GB | Xeon W-2123 (4 cores) | — | the experts in RAM, a 7.75 GB tier | 56.2 positions/s | 15.9 tokens/s after 2k | 32,768 | v0.21.0 |
 | [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk (`auto`) | 29.2-29.4 positions/s | 10.61-10.64 tokens/s after 2k | — | main |
+| [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts and the n-gram table from the disk (`auto`) | 55.2 positions/s | 10.04 tokens/s after 100k | 196,608 | v1.8.0 |
+| [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · RTX 5060 Ti | 14 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts and the n-gram table from the disk (`auto`), from a 100k checkpoint | 42.6 positions/s | 7.89 tokens/s after 100k | 196,608 | v1.8.1 |
+| [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · MI50 | 58 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 3.6 GB/s | the experts from the disk, a 50 GB cache (`auto`), from a 100k checkpoint | 31.8 positions/s | 12.15 tokens/s after 100k | 205,824 | v1.8.1 |
+| [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · MI50 | 32 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 3.6 GB/s | the experts from the disk, a 24 GB cache (`auto`), from a 100k checkpoint | 29.2 positions/s | 11.57 tokens/s after 100k | 205,824 | v1.8.1 |
+| [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · MI50 | 16 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 3.6 GB/s | the experts from the disk, a 10 GB cache (`auto`) | 54.4 positions/s | 6.63 tokens/s after 2k | 205,824 | v1.8.1 |
+| [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts and the n-gram table from the disk (`auto`) | 68.5 positions/s | 10.91 tokens/s after 100k | 196,608 | v1.8.0 |
 | [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, a 9.5 GB tier | 28.6 positions/s | 12.66-12.73 tokens/s after 2k | — | main |
 | [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | — | the experts in RAM, a 9.5 GB tier (`auto`) | 83.8 positions/s | 18.22-18.25 tokens/s after 2k | — | main |
 | [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · MI50 | 32 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array | the experts from the disk (`auto`) | 37.3-38.0 positions/s | 11.82-11.84 tokens/s after 2k | — | main |
 | [Qwen 3.8 Flash-Next](models.md#qwen-38-flash-next) `D8E4` | 16 GB · MI50 | 62 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the experts in RAM, a 10 GB tier (`auto`) | 81.0-82.2 positions/s | 21.37-21.55 tokens/s after 2k | — | main |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 14 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, the next layer's read ahead | 9.1 positions/s | 2.21 tokens/s after 100k | 110,000 | v0.22.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 16 GB | Xeon W-2123 (4 cores) | NVMe array (4 drives) | the experts from the disk, a 12 GiB cache, the next layer's read ahead | — | 2.31 tokens/s after 256 | 32,768 | v0.22.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk (`auto`) | 8.6-8.7 positions/s | 3.65-3.68 tokens/s after 2k | 110,000 | v0.24.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk (`auto`) | 8.2-8.7 positions/s | 2.51-2.94 tokens/s after 2k | 110,000 | v0.24.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk (`auto`) | 9.3 positions/s | 2.90 tokens/s after 100k | 110,000 | v0.24.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 60 GB | Xeon W-2123 (4 cores) | NVMe, 5 GB/s | the experts from the disk | 10.8 positions/s | 3.1 tokens/s after 1k | — | v0.20.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe, 5 GB/s | the experts from the disk | 11.0 positions/s | 2.3 tokens/s after 1k | — | v0.20.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 28 GB | Xeon W-2123 (4 cores) | NVMe, 5 GB/s | the experts from the disk | 11.1 positions/s | 2.2 tokens/s after 1k | — | v0.20.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · MI50 32 GB, 16 GiB held | 150 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every expert in RAM, a 1.5 GB tier | 49.6 positions/s | 9.2 tokens/s after 1k | 300,000 | v0.20.0 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · MI50 32 GB, 16 GiB held | 60 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk | 9.8-11.0 positions/s | 2.3-2.8 tokens/s after 1k | — | v0.21.2 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · MI50 32 GB, 16 GiB held | 30 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk | 7.4-7.6 positions/s | 2.4-2.6 tokens/s after 1k | — | v0.21.2 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · MI50 32 GB, 16 GiB held | 14 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk | 7.1-7.7 positions/s | 1.4-1.8 tokens/s after 1k | — | v0.21.2 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 14 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, the next layer's read ahead, `experts_int8` | 9.1 positions/s | 2.21 tokens/s after 100k | 110,000 | v0.22.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, a 0.5 GB tier lent the cache's unreached rows (4.4 GB), `experts_int8` | 14.2 positions/s | 2.98 tokens/s after 100k | 430,080 | v1.8.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, a 0.5 GB tier lent the cache's unreached rows (3.1 GB), the prompt streamed onto the card 4,096 rows a slice (`auto`) | 102.6 positions/s | 2.94 tokens/s after 100k | 302,080 | v1.9.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 16 GB | Xeon W-2123 (4 cores) | NVMe array (4 drives) | the experts from the disk, a 12 GiB cache, the next layer's read ahead, `experts_int8` | — | 2.31 tokens/s after 256 | 32,768 | v0.22.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk (`auto`), `experts_int8` | 8.6-8.7 positions/s | 3.65-3.68 tokens/s after 2k | 110,000 | v0.24.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk (`auto`), `experts_int8` | 8.2-8.7 positions/s | 2.51-2.94 tokens/s after 2k | 110,000 | v0.24.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk (`auto`), `experts_int8` | 9.3 positions/s | 2.90 tokens/s after 100k | 110,000 | v0.24.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 60 GB | Xeon W-2123 (4 cores) | NVMe, 5 GB/s | the experts from the disk, `experts_int8` | 10.8 positions/s | 3.1 tokens/s after 1k | — | v0.20.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 32 GB | Xeon W-2123 (4 cores) | NVMe, 5 GB/s | the experts from the disk, `experts_int8` | 11.0 positions/s | 2.3 tokens/s after 1k | — | v0.20.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · RTX 5060 Ti | 28 GB | Xeon W-2123 (4 cores) | NVMe, 5 GB/s | the experts from the disk, `experts_int8` | 11.1 positions/s | 2.2 tokens/s after 1k | — | v0.20.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 16 GB · MI50 32 GB, 16 GiB held | 150 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every expert in RAM, a 1.5 GB tier, `experts_int8` | 49.6 positions/s | 9.2 tokens/s after 1k | 300,000 | v0.20.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, a 7.25 GB tier on the card, `experts_int8` | 8.4-8.5 positions/s | 4.20-4.25 tokens/s after 2k | — | v1.8.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, a 3.75 GB tier on the card, `experts_int8` | 7.1 positions/s | 3.61 tokens/s after 100k | 1,048,576 | v1.8.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, a 2 GB tier on the card, the prompt streamed onto the card 4,096 rows a slice (`auto`), `experts_int8` | 46.7 positions/s | 3.64 tokens/s after 100k | 1,048,576 | v1.9.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, a 2 GB tier on the card, the prompt streamed onto the card 4,096 rows a slice (`auto`) | 46.1 positions/s | 3.51 tokens/s after 100k | 1,048,576 | v1.9.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, a 2 GB tier on the card, the prompt streamed onto the card 4,096 rows a slice (`auto`), the decode after 512 tokens | 46.4 positions/s | 3.69 tokens/s after 100k | 1,048,576 | v1.9.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · RTX 5060 Ti | 62 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | the experts from the disk, a 50 GB cache of them in RAM, `experts_int8` | 8.2 positions/s | 2.53-2.56 tokens/s after 1k | — | v1.0.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · MI50 32 GB, 16 GiB held | 60 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, `experts_int8` | 9.8-11.0 positions/s | 2.3-2.8 tokens/s after 1k | — | v0.21.2 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · MI50 32 GB, 16 GiB held | 30 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, `experts_int8` | 7.4-7.6 positions/s | 2.4-2.6 tokens/s after 1k | — | v0.21.2 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 16 GB · MI50 32 GB, 16 GiB held | 14 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, `experts_int8` | 7.1-7.7 positions/s | 1.4-1.8 tokens/s after 1k | — | v0.21.2 |
 <!-- /rates -->
 
 ### A 24 or 32 GB card
@@ -167,15 +199,19 @@ The CPU alone: the model in RAM, or its experts read from the disk.
 | [Qwen 3.5 122B-A10B](models.md#qwen-35-122b-a10b) `D8E4` | 32 GB · MI50 | 80 GB | 2× Xeon E5-2680 v4 (28 cores) | — | the experts in RAM, a 24 GB tier | 91-94 positions/s | 25.0 tokens/s after 2k | — | v0.20.0 |
 | [Qwen 3.5 122B-A10B](models.md#qwen-35-122b-a10b) `D8E4` | 32 GB · MI50 | 32 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe, 5 GB/s | the experts from the disk | 33.4 positions/s | 7.8 tokens/s after 1k | — | v0.20.0 |
 | [Qwen 3.5 122B-A10B](models.md#qwen-35-122b-a10b) `D8E4` | 32 GB · MI50 | 16 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe, 5 GB/s | the experts from the disk | 31.2 positions/s | 5.6-5.9 tokens/s after 1k | — | v0.20.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 9 GB/s | the experts from the disk, a 30 GB cache, the next layer's read ahead | — | 3.31 tokens/s after 256 | 576 | v0.22.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 9 GB/s | the experts from the disk, an 8 GB cache, the next layer's read ahead | — | 2.18 tokens/s after 256 | 576 | v0.22.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 160 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every expert in RAM, a 9.5 GB tier | 72.1 positions/s | 9.86 tokens/s after 100k | 1,048,576 | v0.22.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 1.5 TB (PMem 100) | 2× Xeon Gold 6252 (48 cores) | — | every expert in RAM, a 9.75 GB tier | 50.6 positions/s | 10.59 tokens/s after 100k | 110,000 | v0.24.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 1.5 TB (PMem 100) | 2× Xeon Gold 6252 (48 cores) | — | every expert in RAM, a 9.75 GB tier | 33.4-34.3 positions/s | 11.6-11.8 tokens/s after 2k | 110,000 | v0.24.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 150 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every expert in RAM, a 17.75 GB tier | 54 positions/s | 10.8 tokens/s after 1k | 300,000 | v0.20.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 128 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe, 5 GB/s | the experts from the disk | 13.2 positions/s | 5.7 tokens/s after 1k | — | v0.3 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 32 GB · MI50 | 1.5 TB (PMem 100) | 2× Xeon Gold 6252 (48 cores) | — | every expert in RAM, a CPU worker a socket | 27.6-29.5 positions/s | 10.9-11.6 tokens/s after 2k | 2,320 as run | v0.25.0 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, every byte of RAM the cache | 14.3-14.5 positions/s | 4.7-5.0 tokens/s after 1k | — | v0.21.2 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 9 GB/s | the experts from the disk, a 30 GB cache, the next layer's read ahead, `experts_int8` | — | 3.31 tokens/s after 256 | 576 | v0.22.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 9 GB/s | the experts from the disk, an 8 GB cache, the next layer's read ahead, `experts_int8` | — | 2.18 tokens/s after 256 | 576 | v0.22.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 160 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every expert in RAM, a 9.5 GB tier, `experts_int8` | 72.1 positions/s | 9.86 tokens/s after 100k | 1,048,576 | v0.22.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 1.5 TB (PMem 100) | 2× Xeon Gold 6252 (48 cores) | — | every expert in RAM, a 9.75 GB tier, `experts_int8` | 50.6 positions/s | 10.59 tokens/s after 100k | 110,000 | v0.24.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 1.5 TB (PMem 100) | 2× Xeon Gold 6252 (48 cores) | — | every expert in RAM, a 9.75 GB tier, `experts_int8` | 33.4-34.3 positions/s | 11.6-11.8 tokens/s after 2k | 110,000 | v0.24.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 150 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every expert in RAM, a 17.75 GB tier, `experts_int8` | 54 positions/s | 10.8 tokens/s after 1k | 300,000 | v0.20.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 32 GB · MI50 | 128 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe, 5 GB/s | the experts from the disk, `experts_int8` | 13.2 positions/s | 5.7 tokens/s after 1k | — | v0.3 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 32 GB · MI50 | 1.5 TB (PMem 100) | 2× Xeon Gold 6252 (48 cores) | — | every expert in RAM, a CPU worker a socket, `experts_int8` | 27.6-29.5 positions/s | 10.9-11.6 tokens/s after 2k | 2,320 as run | v0.25.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 32 GB · MI50 | 188 GB + 1.5 TB PMem 100 (App Direct) | 2× Xeon Gold 6252 (48 cores) | PMem 100, a socket's each | the experts from each socket's PMem, a CPU worker a socket, a 17.75 GB tier on the card, the prompt streamed onto the card 4,096 rows a slice (`auto`), `experts_int8` | 39.6 positions/s | 6.30 tokens/s after 100k | 1,048,576 | v1.9.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 32 GB · MI50 | 188 GB + 1.5 TB PMem 100 (App Direct) | 2× Xeon Gold 6252 (48 cores) | PMem 100, a socket's each | the experts from each socket's PMem, a CPU worker a socket, a 17.75 GB tier on the card, the prompt streamed onto the card 4,096 rows a slice (`auto`), the decode after 512 tokens | 38.1 positions/s | 9.12 tokens/s after 100k | 1,048,576 | v1.9.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 32 GB · MI50 | 188 GB + 1.5 TB PMem 100 (App Direct) | 2× Xeon Gold 6252 (48 cores) | PMem 100, a socket's each | the experts from each socket's PMem, a CPU worker a socket, a 17.75 GB tier on the card, the prompt streamed onto the card 4,096 rows a slice (`auto`), the decode after 512 tokens, `experts_int8` | 38.1 positions/s | 7.79 tokens/s after 100k | 1,048,576 | v1.9.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 32 GB · MI50 | 188 GB + 1.5 TB PMem 100 (App Direct) | 2× Xeon Gold 6252 (48 cores) | PMem 100, a socket's each | the experts from each socket's PMem, a CPU worker a socket, a 17.75 GB tier on the card, the prompt streamed onto the card 4,096 rows a slice (`auto`), `experts_int8` | 31.4 positions/s | 7.56 tokens/s after 2k | 1,048,576 | v1.9.0 |
+| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | the experts from the disk, every byte of RAM the cache, `experts_int8` | 14.3-14.5 positions/s | 4.7-5.0 tokens/s after 1k | — | v0.21.2 |
 <!-- /rates -->
 
 ### Two cards or more
@@ -188,14 +224,13 @@ A model's every layer split over the cards of one machine (`num_cards`), or its 
 |---|---|---|---|---|---|---|---|---|---|
 | [Qwen 3.8 27B](models.md#qwen-38-27b) `D4` | 4× 32 GB · MI50, 155 W | — | EPYC 7532 (32 cores) | — | every layer over 4 cards | 194 positions/s | 37.2 tokens/s after 2k | — | v0.11.0 |
 | [Qwen 3.8 27B](models.md#qwen-38-27b) `D4` | 2× 32 GB · MI50, 155 W | — | EPYC 7532 (32 cores) | — | every layer over 2 cards | 158 positions/s | 38.4 tokens/s after 2k | — | v0.11.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 2× 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over 2 cards, the experts a share on each | 186.0-186.3 positions/s | 35.53-35.55 tokens/s after 2k | 1,048,576 | v1.8.0 |
+| [Inkling 2 Mini](models.md#inkling-2-mini) `D8E4` | 2× 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over 2 cards, the experts a share on each | 87.8 positions/s | 27.04 tokens/s after 100k | 1,048,576 | v1.8.0 |
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | 2× 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over both cards, the experts in RAM, a 12.5 GB tier on each | 85.9 positions/s | 32.22 tokens/s after 100k | 262,144 | v0.24.0 |
 | [Qwen 3.6 35B-A3B](models.md#qwen-36-35b-a3b) `D8E4` | 2× 16 GB · MI50 | 125 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over both cards, the experts in RAM, a 12.5 GB tier on each | 251-256 positions/s | 46.0 tokens/s after 2k | 262,144 | v0.24.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 2× 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over both cards, every expert in RAM, a 14 GB tier on each | 54.6-56.4 positions/s | 11.2-11.3 tokens/s after 2k | 1,048,576 | v0.21.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 2× 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over both cards, every expert in RAM, a 14 GB tier on each | 74.4 positions/s | 11.2 tokens/s after 100k | 1,048,576 | v0.22.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 2× 32 GB · MI50 | 120 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over both cards, 114 GB of the experts in RAM, 14 GB exclusive tiers | 36.3 positions/s | 10.1 tokens/s after 2k | 1,048,576 | v0.21.0 |
-| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 6× 32 GB · MI50 over two machines | — | 2× Xeon E5-2680 v4 (28 cores) and an EPYC | — | a ring of six, every expert on the cards | — | 20.1 tokens/s after short | 1,048,576 | v0.22.0 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 2× 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over both cards, every expert in RAM, 22.5 GB exclusive tiers | 31.3 positions/s | 9.72 tokens/s after 100k | 1,048,576 | v0.22.0 |
-| [DeepSeek-V4.1-Flash](models.md#deepseek-v41-flash) `D8E4` | 2× 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over both cards, every expert in RAM, 22.5 GB exclusive tiers | 21.8-23.7 positions/s | 6.5-7.9 tokens/s after 2k | 1,048,576 | v0.21.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 2× 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over both cards, every expert in RAM, a 14 GB tier on each, `experts_int8` | 54.6-56.4 positions/s | 11.2-11.3 tokens/s after 2k | 1,048,576 | v0.21.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 2× 32 GB · MI50 | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | — | every layer over both cards, every expert in RAM, a 14 GB tier on each, `experts_int8` | 74.4 positions/s | 11.2 tokens/s after 100k | 1,048,576 | v0.22.0 |
+| [GLM 5.3 Flash](models.md#glm-53-flash) `D8E4` | 6× 32 GB · MI50 over two machines | — | 2× Xeon E5-2680 v4 (28 cores) and an EPYC | — | a ring of six, every expert on the cards, `experts_int8` | — | 20.1 tokens/s after short | 1,048,576 | v0.22.0 |
 <!-- /rates -->
 
 ### An older card or an integrated GPU

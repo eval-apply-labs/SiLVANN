@@ -109,10 +109,12 @@ static void nn__routed__zzprivate_rotate(const nn__doors* doors, unsigned int* o
                                (const uint16_t*)(uintptr_t)r->signs, I, over);
 }
 
-/* The activation of `pairs` gate-and-up pairs: SwiGLU, clamped where the model's is. */
+/* The activation of `pairs` gate-and-up pairs: SwiGLU, soft-capped or clamped where the model's is. */
 static void nn__routed__zzprivate_activate(const nn__doors* doors, unsigned int* over, const nn__routed* r, uint64_t act, uint64_t gu,
                                            uint64_t pairs) {
-    if (r->limit != 0.0f)
+    if (r->gate_cap != 0.0f)
+        doors->swiglu_softcapped((uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)gu, pairs, r->inter, r->gate_cap, r->up_cap, over);
+    else if (r->limit != 0.0f)
         doors->swiglu_clamped((uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)gu, pairs, r->inter, r->limit, over);
     else
         doors->swiglu_pairs((uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)gu, pairs, r->inter, over);
@@ -167,25 +169,33 @@ static uint64_t nn__routed__zzprivate_slot_in(const nn__routed* r, uint64_t ring
 }
 
 /* ⭐ FROM THE DISK (NN-165): expert `x` of the tier's layer (the tier's number) read into the disk tier's cache from the
- * layer's file — as PART_WORKER, whose cache it is and whose reads the loader keeps; that worker computes none of a
- * streamed chunk's picks, so it is idle meanwhile — `pinned` (the tier's numbers) kept from being given up for it; with
- * `wait`, landed before it answers. False where the tier names no file for the layer or the read is refused. */
+ * layer's file — each part p into its own socket's cache, as worker PART_WORKER + p, whose cache it is and whose reads the
+ * loader keeps (▶ BACKINGS: part p of the layer's at layer · PARTS + p); those workers compute none of a streamed
+ * chunk's picks, so they are idle meanwhile — `pinned` (the tier's numbers) kept from being given up for it; with
+ * `wait`, landed before it answers. False where the tier names no file for a part or a read is refused. */
 static bool nn__routed__zzprivate_stream_read(const nn__expert_tier* tier, uint64_t x, const uint64_t* pinned, unsigned npinned,
                                               bool wait) {
-    if (tier->exclusive != 2u || tier->backings == 0ull || tier->layer >= sys__node_array__length(tier->backings)) return false;
-    const sys__heap_node b = sys__node_array__borrow(tier->backings, tier->layer);
-    nn__expert__backing backing;
-    if (!sys__heap_node__carries_reference(b.dtype) || !nn__expert__backing_of(b.args[0], &backing)) return false;
-    const sys__engine__ctx* cpu = sys__engine__ctx_of((unsigned int)tier->part_worker);
-    if (cpu == 0) return false;
+    const uint64_t parts = tier->parts > 1u ? tier->parts : 1u;
+    if (tier->exclusive != 2u || tier->backings == 0ull || (tier->layer + 1u) * parts > sys__node_array__length(tier->backings))
+        return false;
     const int acting = sys__silicon__host_acting_as();
-    sys__silicon__host_act_as((int)tier->part_worker);
-    int got = nn__expert__request(cpu->family, tier->layer, tier->part_type, x, &backing, false, pinned, npinned, 0);
-    if (got == NN__EXPERT__REFUSED && wait) {          /* every read the worker may have in flight: they land first */
-        (void)nn__expert__settle(tier->layer, tier->part_type);
-        got = nn__expert__request(cpu->family, tier->layer, tier->part_type, x, &backing, false, pinned, npinned, 0);
+    bool ok = true;
+    for (uint64_t p = 0u; ok && p < parts; ++p) {
+        const sys__heap_node b = sys__node_array__borrow(tier->backings, tier->layer * parts + p);
+        nn__expert__backing backing;
+        const sys__engine__ctx* cpu = sys__engine__ctx_of((unsigned int)(tier->part_worker + p));
+        if (!sys__heap_node__carries_reference(b.dtype) || !nn__expert__backing_of(b.args[0], &backing) || cpu == 0) {
+            ok = false;
+            break;
+        }
+        sys__silicon__host_act_as((int)(tier->part_worker + p));
+        int got = nn__expert__request(cpu->family, tier->layer, tier->part_type, x, &backing, false, pinned, npinned, 0);
+        if (got == NN__EXPERT__REFUSED && wait) {      /* every read the worker may have in flight: they land first */
+            (void)nn__expert__settle(tier->layer, tier->part_type);
+            got = nn__expert__request(cpu->family, tier->layer, tier->part_type, x, &backing, false, pinned, npinned, 0);
+        }
+        ok = got != NN__EXPERT__REFUSED && (!wait || nn__expert__settle_one(tier->layer, tier->part_type, x));
     }
-    const bool ok = got != NN__EXPERT__REFUSED && (!wait || nn__expert__settle_one(tier->layer, tier->part_type, x));
     sys__silicon__host_act_as(acting);
     return ok;
 }
@@ -401,7 +411,7 @@ static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__doors* doo
         if (f != 0u) return f;
     }
     /* ① the picks this worker holds: the ones in memory now, and the others on their way — read into a slot where the
-     *   slots are a cache, their pages started where the slots are a mapped file */
+     *   slots are a cache */
     uint64_t slot[NN__TURBOQUANT__GROUPS_MAX], which[NN__TURBOQUANT__GROUPS_MAX];
     uint64_t away_slot[NN__TURBOQUANT__GROUPS_MAX], away[NN__TURBOQUANT__GROUPS_MAX], away_id[NN__TURBOQUANT__GROUPS_MAX];
     uint64_t ready = 0u, n_away = 0u;
@@ -412,7 +422,7 @@ static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__doors* doo
             uint64_t at = 0ull;
             const int got = nn__expert__request(ctx->family, layer, type, id - first, &r->backing, false, held, (unsigned)n_held, &at);
             if (got == NN__EXPERT__REFUSED) return NN__ROUTED__FAULT_EXPERT;
-            if (got == NN__EXPERT__RESIDENT && nn__expert__in_memory(ctx->family, type, at)) { slot[ready] = at; which[ready] = j; ++ready; }
+            if (got == NN__EXPERT__RESIDENT) { slot[ready] = at; which[ready] = j; ++ready; }
             else { away_id[n_away] = id - first; away[n_away] = j; ++n_away; }
             continue;
         }
@@ -425,12 +435,9 @@ static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__doors* doo
             slot[ready] = at; which[ready] = j; ++ready;
             continue;
         }
-        /* an expert an exclusive tier just sent back from the card is in its slot once its write has landed */
-        nn__expert__wait_written(layer, type, id - first);
         const uint64_t at = nn__routed__zzprivate_slot(r, id - first);
         if (at == 0ull) return NN__ROUTED__FAULT_EXPERT;
-        if (nn__expert__in_memory(ctx->family, type, at)) { slot[ready] = at; which[ready] = j; ++ready; }
-        else { away_slot[n_away] = at; away_id[n_away] = id - first; away[n_away] = j; ++n_away; }
+        slot[ready] = at; which[ready] = j; ++ready;
     }
     if (r->backing.file != 0ull) {
         nn__routed__zzprivate_waited(layer);
@@ -469,10 +476,13 @@ static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__doors* doo
     }
     if (n == 0u) {                                                   /* every pick another worker's: a sum of nothing */
         doors->vector_add((uint16_t*)(uintptr_t)routed, (const uint16_t*)(uintptr_t)r->zero, (const uint16_t*)(uintptr_t)r->zero, H, over);
+        if (tier == 0 && r->backing.file != 0ull) nn__expert_tier__drain(ctx->family, layer, type, &r->backing);   /* NN-218 */
         return 0u;
     }
     nn__routed__zzprivate_down(doors, over, r, hand, routed, gu, act, actr, all_slot, all_which, n);
     if (done != 0) for (uint64_t k = 0u; k < n; ++k) done->which[k] = all_which[k];
+    /* a disk's cache feeding a one-way tier: its notes for this layer taken, its picks computed (▶ NN-218's notes) */
+    if (tier == 0 && r->backing.file != 0ull) nn__expert_tier__drain(ctx->family, layer, type, &r->backing);
     return 0u;
 }
 
@@ -528,8 +538,8 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
         memcpy(weight, hand + (2u * H - past), (size_t)(2u * K));
         for (uint64_t j = 0u; j < K; ++j) {
             if (chosen[j] >= 3u * E) { fault = NN__ROUTED__FAULT_EXPERT; break; }
-            /* a pick numbered past `2·experts` is another card's of a group — its exclusive tiers', or a streaming group's
-             *   share: neither this card's to compute nor the CPUs' (▶ `nn__expert_tier__chunk`) */
+            /* a pick numbered past `2·experts` is another card's of a streaming group's share: neither this card's to
+             *   compute nor the CPUs' (▶ `nn__expert_tier__chunk`) */
             if (chosen[j] >= 2u * E) continue;
             const bool marked = chosen[j] >= E;                                    /* held by a card's tier */
             if (marked != holds) continue;
@@ -543,9 +553,8 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
     /* the used experts in the order they run, their picks laid out in that order. Where the slots are a cache, or a tier's,
      * from the least picked to the most — so the ones this chunk used most are its most recent when it ends, the ones a
      * token will want next (`MEASURED` on the 35B: in number order the answer after a prompt of rows hit 83%, where a
-     * prompt read a position at a time left 94%). Where they are a mapped file, the ones in memory first and the others'
-     * pages started on their way, so the chunk computes with what is here while the rest arrive */
-    uint64_t used = 0u, n_away = 0u;
+     * prompt read a position at a time left 94%). Elsewhere in number order */
+    uint64_t used = 0u;
     for (uint64_t e = 0u; e < count && fault == 0u; ++e) {
         if (picked[e] == 0u) continue;
         if (r->backing.file != 0ull || holds) {
@@ -556,10 +565,8 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
         }
         const uint64_t at = nn__routed__zzprivate_slot(r, e);
         if (at == 0ull) { fault = NN__ROUTED__FAULT_EXPERT; break; }
-        if (nn__expert__in_memory(ctx->family, type, at)) order[used++] = (uint32_t)e;
-        else order[count + n_away++] = (uint32_t)e;
+        order[used++] = (uint32_t)e;
     }
-    for (uint64_t k = 0u; k < n_away; ++k) order[used++] = order[count + k];
     for (uint64_t o = 0u, at = 0u; o < used; ++o) { begin[order[o]] = (uint32_t)at; at += picked[order[o]]; }
     const uint64_t xs = r->scratch, pairs_at = xs + ((2u * n * H + 7u) & ~7ull), wj_at = pairs_at + 16u * P;
     const uint64_t gu = (wj_at + 2u * P + 7u) & ~7ull, act = gu + 4u * P * I, actr = act + 2u * P * I, acc = (actr + 2u * P * I + 7u) & ~7ull;
@@ -614,6 +621,12 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
     uint64_t pinned[2u * NN__ROUTED__BATCH_MAX];
     /* ⭐ FROM THE DISK (NN-165): the first two batches' reads queued at once, each later batch's a batch ahead of its copy */
     const bool disk = stream && tier->exclusive == 2u && tier->backings != 0ull;
+    if (disk) {                                                     /* the layer's reads left from before: settled first */
+        const int acting = sys__silicon__host_acting_as();
+        sys__silicon__host_act_as((int)tier->part_worker);
+        (void)nn__expert__settle(tier->layer, tier->part_type);
+        sys__silicon__host_act_as(acting);
+    }
     if (disk && used > 0u && P > 0u && fault == 0u) {
         const uint64_t n2 = 2u * batch < used ? 2u * batch : used;
         uint64_t held[2u * NN__ROUTED__BATCH_MAX];
@@ -646,7 +659,6 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
             uint64_t k = 0u;
             for (; o < b1 && k < NN__EXPERT__GROUPS_MAX; ++o) {
                 const uint64_t e0 = order[o];
-                if (!holds) nn__expert__wait_written(layer, type, e0);    /* ▶ `position`: a write still landing */
                 const uint64_t at = nn__routed__zzprivate_slot_in(r, ring, e0);
                 if (at == 0ull) { fault = NN__ROUTED__FAULT_EXPERT; break; }
                 g.codes[k] = at; g.luts[k] = at + r->up_lut; g.out_rows[k] = 2u * I; g.d[k] = D;
@@ -691,6 +703,15 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
         }
         ++turn;
     }
+    /* ⭐ THE LAYER'S READS FROM THE DISK ASKED AHEAD AND NOT USED — the tier held the expert, or the batches ended — settled
+     *   as the cache's worker, so their records are free for the next layer's and their experts admitted into the cache:
+     *   a prompt read layer-major visits no layer again until its next slice, and a worker holds FLIGHT_MAX records */
+    if (disk) {
+        const int acting = sys__silicon__host_acting_as();
+        sys__silicon__host_act_as((int)tier->part_worker);
+        (void)nn__expert__settle(tier->layer, tier->part_type);
+        sys__silicon__host_act_as(acting);
+    }
     /* ③ a model's own addition to the picks' sums, then the rows: each its picks' sums added in pick order */
     if (fault == 0u && mask != 0 && P != 0u) fault = mask(model, ctx, P, laid, actr, wj_at, pairs_at + 8u * P, acc);
     if (fault == 0u) {
@@ -700,6 +721,8 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
     free(rows_seen);
     free(rows_of); free(slot_of); free(w_of); free(expert_of); free(picked); free(begin); free(fill); free(order);
     free(pairs); free(laid); free(wj);
+    /* a disk's cache feeding a one-way tier: its notes for this layer taken, the chunk's picks computed (▶ NN-218) */
+    if (fault == 0u && tier == 0 && r->backing.file != 0ull) nn__expert_tier__drain(ctx->family, r->layer, r->type, &r->backing);
     return fault;
 }
 

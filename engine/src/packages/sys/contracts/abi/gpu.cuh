@@ -64,8 +64,6 @@
     X(PKG, bool,     file_open,                       SYS__SILICON_FAMILY__OF_THIS(file_open),                       (const char* path, uint64_t* handle)) \
     X(PKG, void,     file_close,                      SYS__SILICON_FAMILY__OF_THIS(file_close),                      (uint64_t handle)) \
     X(PKG, bool,     file_read,                       SYS__SILICON_FAMILY__OF_THIS(file_read),                       (uint64_t handle, uint64_t offset, uint64_t bytes, void* to)) \
-    X(PKG, bool,     memory_map_file,                 SYS__SILICON_FAMILY__OF_THIS(memory_map_file),                 (void* at, size_t bytes, uint64_t handle, uint64_t offset)) \
-    X(PKG, bool,     memory_prefetch,                 SYS__SILICON_FAMILY__OF_THIS(memory_prefetch),                 (const void* at, size_t bytes)) \
     X(PKG, bool,     peer_access,                     SYS__SILICON_FAMILY__OF_THIS(peer_access),                     (uint32_t other)) \
     X(PKG, bool,     mark_open,                       SYS__SILICON_FAMILY__OF_THIS(mark_open),                       (void** mark)) \
     X(PKG, void,     mark_close,                      SYS__SILICON_FAMILY__OF_THIS(mark_close),                      (void* mark)) \
@@ -110,16 +108,6 @@
  *     file_read                                `bytes` of it at `offset` into THIS family's memory at `to`: straight
  *                                              in where the program shares that memory, through a bounce buffer
  *                                              and `memory_write` on a card. ▶ `sys/cpu/silicon/file.cuh`
- *     memory_map_file                          `bytes` of the file at `offset` AS this family's memory at `at`,
- *                                              read-only: a page is read from the disk when first touched and kept
- *                                              for as long as the system keeps a file's pages, so memory smaller
- *                                              than the file holds what is used and the disk the rest. Page-aligned
- *                                              `at` and `offset`. Only where the program's memory is the machine's
- *                                              own; a card answers false.
- *     memory_prefetch                          whether every page of the range is in memory now — and when one is not,
- *                                              its reading STARTED, not waited for, so a caller can compute with what
- *                                              is here while the rest arrives. Memory that is never paged out (a
- *                                              card's, an allocation) answers true.
  *     peer_access                              whether the bound device reads and writes device `other`'s memory
  *                                              directly — a kernel on it given an address of `other`'s memory
  *                                              loads and stores there, with no copy through RAM — and, when it

@@ -17,12 +17,6 @@
 extern "C" {
 SYS__OS__EXPORT int nn_abi_read(unsigned long long address, unsigned long long bytes, void* into);
 SYS__OS__EXPORT int nn_abi_write(unsigned long long address, unsigned long long bytes, const void* from);
-/* ⭐ AND A FILE AS A BUFFER'S BYTES: `bytes` of the file at `path`, from `offset`, mapped over the buffer at `address`
- *   read-only — the disk read as each page is first touched, the pages kept as the system keeps a file's. A routed
- *   expert collection larger than the machine's memory is this: its slots written once as a file in their own
- *   layout, and mapped. Page-aligned `address` and `offset`; a card, which cannot, answers 0. */
-SYS__OS__EXPORT int nn_abi_map_file(unsigned long long address, unsigned long long bytes, const char* path,
-                                     unsigned long long offset);
 }
 
 extern "C" {

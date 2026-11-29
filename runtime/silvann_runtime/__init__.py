@@ -16,16 +16,17 @@ import inspect
 import json
 import os
 
-from .model_folder import ModelFolder, Refused, architecture_of
+from .model_folder import ModelFolder, Refused, architecture_of, retired_options
 from .machine import Machine, EngineError, Panic
 from .qwen3_5 import Qwen35
 from .glm5 import Glm5
 from .mistral3 import Ministral3
 from .deepseek4 import DeepSeek4
 from .qwen4_exp import Qwen4Exp
+from .inkling2 import Inkling2
 
 ARCHITECTURES = {"qwen3_5_text": Qwen35, "qwen3_5_moe_text": Qwen35, "qwen3_vl_text": Qwen35, "glm5_next_text": Glm5, "ministral3": Ministral3,
-                 "deepseek_v41_text": DeepSeek4, "qwen4_exp_text": Qwen4Exp}
+                 "deepseek_v41_text": DeepSeek4, "qwen4_exp_text": Qwen4Exp, "inkling2_loop_text": Inkling2}
 
 
 def _yes_no(value, name):
@@ -44,7 +45,54 @@ def _routed(path):
     return any(int(c.get(k) or 0) > 0 for k in ("num_experts", "n_routed_experts", "num_local_experts"))
 
 
-def with_cards(path, num_cards, options, multi_user=None):
+def experts_placement(arch, name, options):
+    """`options` with the routed experts' place as the runtime takes it. A config names it with `experts_from` alone (⚖
+    2026-11-27 *"experts_from gpu is the old experts on gpu and the others are experts_on cpu"*): `"card"` every expert
+    on the card — the runtime's `experts_on` "card" —, `"ram"` or `"disk"` the CPU's from there — its `experts_on`
+    "cpu" —, `"auto"` both chosen at boot. `experts_on`, as configs before 1.8.0 name it, is read as it was. `MEASURED`
+    node03: Inkling 2 Mini's "card" and its old `experts_on` "card" alike, the 35B's "ram" on the CPU
+    (measurements/2026-11-27_experts_from_card_node03.md)."""
+    takes = inspect.signature(arch.__init__).parameters if arch is not None else {}
+    where = options.get("experts_from")
+    if "experts_on" not in takes:
+        if where == "card":
+            raise Refused("%s keeps its routed experts in RAM or reads them from the disk: experts_from 'auto', 'ram' or "
+                          "'disk', not 'card'" % name)
+        return options
+    on = options.get("experts_on")
+    if where == "card":
+        if on not in (None, "auto", "card"):
+            raise Refused("experts_from 'card' and experts_on %r say two things: experts_from alone" % (on,))
+        out = {k: v for k, v in options.items() if k != "experts_from"}
+        out["experts_on"] = "card"
+        return out
+    if where in ("ram", "disk") and on in (None, "auto"):
+        return dict(options, experts_on="cpu")
+    return options
+
+
+def cards_seen(visible=None):
+    """The cards a config's `num_cards` "auto" may use: the machine's first cards of the first one's size — a group's
+    cards each hold the same share, and it is the machine's first ones — as the vendor's tool lists them, narrowed by the
+    `*_VISIBLE_DEVICES` the runtime honours (▶ autotune.card_memory); `visible`, their sizes, given instead. 1 where none
+    is listed."""
+    if visible is None:
+        from .autotune import card_memory
+        visible = card_memory() or []
+    n = 0
+    while n < len(visible) and visible[n] == visible[0]:
+        n += 1
+    return max(1, n)
+
+
+def cards_split(options):
+    """How many cards `options` (a family's, as `with_cards` answers them) put the model on: its group, or its
+    conversations a card; 1 where neither."""
+    lists = [v for k, v in options.items() if k in ("cards", "seat_cards") and isinstance(v, (list, tuple))]
+    return max([int(options.get("tensor_parallel") or 1)] + [len(v) for v in lists])
+
+
+def with_cards(path, num_cards, options, multi_user=None, visible=None):
     """A config's `num_cards` and `multi_user` as its family's options. ⭐ `multi_user` says what several cards are
     (⚖ 2026-11-04, seats.md): "no" (the default) one conversation's model split over the machine's first `num_cards`
     cards — `tensor_parallel` for the Qwen models and GLM, the `cards` list for DeepSeek, every layer over the group;
@@ -58,16 +106,26 @@ def with_cards(path, num_cards, options, multi_user=None):
     keeps one, its tier inclusive. Over several cards, a conversation a card: each card keeps a tier of its own for its
     conversation where the family builds one (`TIER_A_CARD`, ⚖ 2026-11-02 *"one conversation per card cleanly, jack up the
     l1 cache"*) — the config's `card_experts_gb`, or the autotune's — and none where it does not yet. More cards refused for a family that runs on one or seats none, or where `options`
-    already names another number. `options`' own `tensor_parallel` is still read where `num_cards` is left out (the configs written before
-    it). `num_cards` and `multi_user` are the config's own keys, beside `options`: inside them refused, with where they
-    go."""
+    already names another number. ⭐ `num_cards` "auto", or left out (⚖ 2026-11-27 *"if you dont specify the num_gpu it takes
+    all the ones it can see"*): every card the machine shows of the first one's size (▶ `cards_seen`, `visible` their sizes
+    for a check) where the family uses several in the way `multi_user` asks — split for one conversation (`tensor_parallel`,
+    `cards`), a conversation a card for several — and one card where it does not: Ministral runs on one, Inkling 2 on two
+    at the most, Flash-Next splits nothing. A split the boot then refuses (no path between the cards, a LoRA, heads the
+    cards do not share evenly) is the server's to fall back from to one card. `MEASURED` node03, two MI50s: the 35B with `{}`
+    over both, a split the runtime refuses booted again on one (measurements/2026-11-27_num_cards_auto_node03.md). `options`' own `tensor_parallel` (or `cards`) is still read
+    where `num_cards` is left out, the configs written before it. `num_cards` and `multi_user` are the config's own keys,
+    beside `options`: inside them refused, with where they go."""
     options = dict(options)
     for key in ("num_cards", "multi_user"):
         if key in options:
             raise Refused("%s is a key of the config, beside options — not one of them: move \"%s\": %s out of options"
                           % (key, key, json.dumps(options[key])))
     many = _yes_no("no" if multi_user is None else multi_user, "multi_user")
-    num_cards = 1 if num_cards is None else num_cards
+    options = experts_placement(ARCHITECTURES.get(architecture_of(path)), os.path.basename(os.path.normpath(path)), options)
+    if num_cards is None or str(num_cards).strip().lower() == "auto":
+        if any(k in options for k in ("tensor_parallel", "cards", "seat_cards")):
+            return options                        # a config written before num_cards: its options name the cards
+        num_cards = _cards_auto(path, many, cards_seen(visible))
     n = int(num_cards)
     if n < 1:
         raise Refused("num_cards is 1 or more, not %r" % (num_cards,))
@@ -82,11 +140,6 @@ def with_cards(path, num_cards, options, multi_user=None):
     two = (seats or bool(getattr(arch, "SEATS_ON_A_CARD", False))) and _routed(path)
     name = os.path.basename(path.rstrip(os.sep))
     if many:
-        if options.get("card_exclusive"):
-            raise Refused("multi_user \"yes\" keeps the experts inclusive, each card's tier a copy of what RAM holds: no "
-                          "card_exclusive")
-        if "card_exclusive" in takes:
-            options["card_exclusive"] = False
         if n == 1 and not two:
             return options
         if options.get("experts_from", "auto") not in ("auto", "ram"):
@@ -136,6 +189,23 @@ def with_cards(path, num_cards, options, multi_user=None):
     return options
 
 
+def _cards_auto(path, many, seen):
+    """`num_cards` "auto" for the model at `path`: `seen` where its family uses that many cards the way `multi_user` asks
+    (`many`), else 1 (▶ `with_cards`)."""
+    if seen < 2:
+        return 1
+    arch = ARCHITECTURES.get(architecture_of(path))
+    if arch is None:
+        return 1
+    takes = inspect.signature(arch.__init__).parameters
+    if many:
+        apart = bool(getattr(arch, "CONVERSATION_A_CARD", False)) and _routed(path)
+        return seen if getattr(arch, "CARDS_ARE_SEATS", False) or apart else 1
+    if getattr(arch, "CARDS_ARE_SEATS", False):
+        return 1                                  # it splits nothing: a conversation a card is multi_user "yes"
+    return seen if "tensor_parallel" in takes or "cards" in takes else 1
+
+
 def open_model(path, lora=None, max_context=4096, silicon=None, progress=None, **options):
     """A model folder booted onto a card, loaded and ready for a conversation; `progress(done, total, what)` called as its
     load goes, a layer at a time."""
@@ -143,6 +213,8 @@ def open_model(path, lora=None, max_context=4096, silicon=None, progress=None, *
     arch = ARCHITECTURES.get(folder.architecture)
     if arch is None:
         raise Refused("no runtime for a %r model" % folder.architecture)
+    retired_options(options, inspect.signature(arch.__init__).parameters)
+    options = experts_placement(arch, os.path.basename(folder.path), options)
     machine = Machine(silicon=silicon)
     model = arch(folder, machine, max_context=max_context, **options)
     # ⭐ THE PROGRAMS ARE READ, NOT COMPOSED, when `programs.lisp` was written for this key
@@ -154,7 +226,16 @@ def open_model(path, lora=None, max_context=4096, silicon=None, progress=None, *
         machine.boot(params[0], workers=model.workers(), worker_params=params, bindings=getattr(model, "BINDINGS", 512))
     else:
         machine.boot(params)
-    model.load(progress)
+    try:
+        model.load(progress)
+    except BaseException:
+        # a load refused gives its cards back, so the next boot in this process finds them whole — a split refused at
+        #   its group's join, say, before the same model on one card (▶ `with_cards`, num_cards "auto")
+        try:
+            machine.shutdown()
+        except Exception:                                 # noqa: BLE001 — the load's own error is the one to raise
+            pass
+        raise
     # ⭐ THE MODEL AS THE PROGRAMS IT RUNS, beside it — written when they were composed, for the boots that follow
     if machine.read_from is None:
         try:

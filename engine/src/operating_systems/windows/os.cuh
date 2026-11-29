@@ -207,23 +207,13 @@ static inline int64_t sys__os__file_read_at(sys__os__file file, void* to, size_t
 }
 
 /* ⛳ MAPPED MEMORY IS COMMITTED: Windows has no pages without a reservation behind them, so a map larger than memory
- *   and the page file is refused here where Linux would map it — and a file is not mapped over memory already held
- *   (`memory_map_file` false), so the program reads a file in instead. One system node: no interleave, no binding. */
+ *   and the page file is refused here where Linux would map it. One system node: no interleave, no binding. */
 static inline void* sys__os__memory_map(size_t bytes) { return VirtualAlloc(0, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
 static inline void sys__os__memory_unmap(void* base, size_t bytes) { (void)bytes; (void)VirtualFree(base, 0, MEM_RELEASE); }
 static inline bool sys__os__memory_guard(void* at, size_t bytes) {
     DWORD was = 0u;
     return VirtualProtect(at, bytes, PAGE_NOACCESS, &was) != 0;
 }
-static inline bool sys__os__memory_map_file(void* at, size_t bytes, sys__os__file file, uint64_t offset) {
-    (void)at; (void)bytes; (void)file; (void)offset;
-    return false;
-}
-static inline bool sys__os__memory_resident(const void* at, size_t bytes, unsigned char* each) {
-    (void)at; (void)bytes; (void)each;
-    return false;
-}
-static inline void sys__os__memory_will_need(void* at, size_t bytes) { (void)at; (void)bytes; }
 static inline bool sys__os__memory_interleave(void* base, size_t bytes, const unsigned long* nodes, unsigned long most) {
     (void)base; (void)bytes; (void)nodes; (void)most;
     return false;

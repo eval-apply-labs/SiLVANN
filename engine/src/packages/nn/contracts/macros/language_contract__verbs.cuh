@@ -232,9 +232,8 @@
     /* A card's tier of experts given its share of a prompt chunk: the rows' picks it takes marked held, for the CPUs  */ \
     /* to skip. ▶ `cpu/opcodes/expert__abi.cuh`.                                                                      */ \
     X(PKG, 61, "nn__expert_tier__note", nn__expert_tier__zzabi_adapter_note,      NN__EXPERT_TIER__NOTE) \
-    /* Whether a copy to the card and one back run at once at full speed: their time together over one alone, × 1000.  */ \
-    X(PKG, 62, "nn__expert_tier__duplex", nn__expert_tier__zzabi_adapter_duplex,  NN__EXPERT_TIER__DUPLEX_PROBE) \
-    /* The CPUs done with a layer: an exclusive tier's writes back to RAM, held on half duplex, go now.               */ \
+    /* 62 is a retired number: a card's tier fed from a disk's cache is one way, and no copy comes back to measure.  */ \
+    /* The CPUs done with a layer: the promotions held until then go now.                                            */ \
     X(PKG, 63, "nn__expert_tier__written", nn__expert_tier__zzabi_adapter_written, NN__EXPERT_TIER__WRITTEN) \
     /* ⭐ A SAMPLER'S TWO WORDS — the repetition penalty over the logits, in place, and one draw from `top_k`'s weights     */ \
     /* after the top-p cut, its place among them answered as an integer: with `scale` and `top_k` between, a program.  */ \
@@ -280,6 +279,21 @@
     /* ⭐ AN N-GRAM MEMORY'S ROWS IN THE PROGRAM — ⚖ 2026-11-01 *"yes then it makes sense to turn it into an nn verb"*:   */ \
     /* a position's n-grams hashed and their rows read from the table's file, as Flash-Next's and DeepSeek V4's hosts   */ \
     /* did between tokens. ▶ `contracts/objects/ngram.cuh`.                                                               */ \
-    X(PKG, 86, "nn__ngram__rows",     nn__ngram__zzabi_adapter_rows,               NN__NGRAM__ROWS)
+    X(PKG, 86, "nn__ngram__rows",     nn__ngram__zzabi_adapter_rows,               NN__NGRAM__ROWS) \
+    /* ⭐ INKLING 2's WORDS (NN-207): `tanh`; rows held to a length; and an attention's two halves — its scores as they are */ \
+    /* before a softmax, and the mix — so a model's own addition goes between them: floats added to the scores, then the */ \
+    /* softmax it takes (`nn__attention__softmax_sink`). ▶ `cpu/opcodes/vector__abi.cuh`, `attention__abi.cuh`.           */ \
+    X(PKG, 87, "nn__vector__tanh",    nn__vector__zzabi_adapter_tanh,              NN__VECTOR__TANH) \
+    X(PKG, 88, "nn__vector__l2clip",  nn__vector__zzabi_adapter_l2clip,            NN__VECTOR__L2CLIP) \
+    X(PKG, 89, "nn__vector__add_fp32", nn__vector__zzabi_adapter_add_fp32,         NN__VECTOR__ADD_FP32) \
+    X(PKG, 90, "nn__attention__score", nn__attention__zzabi_adapter_score,       NN__ATTENTION__SCORE) \
+    X(PKG, 91, "nn__attention__mix",  nn__attention__zzabi_adapter_mix,            NN__ATTENTION__MIX) \
+    /* and its experts' activation, soft-capped — the door nn's routed experts take where a model's has caps.           */ \
+    X(PKG, 92, "nn__swiglu__softcapped", nn__swiglu__zzabi_adapter_softcapped,     NN__SWIGLU__SOFTCAPPED) \
+    /* Three of a model's sites a launch each: a short causal convolution's step, a gate between two vectors, and a few  */ \
+    /* queries' mix over a few states as wide as the model.                                                             */ \
+    X(PKG, 93, "nn__convolution__step", nn__vector__zzabi_adapter_convolution_step, NN__CONVOLUTION__STEP) \
+    X(PKG, 94, "nn__vector__gate_tanh", nn__vector__zzabi_adapter_gate_tanh,       NN__VECTOR__GATE_TANH) \
+    X(PKG, 95, "nn__attention__states", nn__attention__zzabi_adapter_states,       NN__ATTENTION__STATES)
 
 #endif /* SILVANN__PACKAGES_NN_CONTRACTS_MACROS_LANGUAGE_CONTRACT__VERBS_CUH */

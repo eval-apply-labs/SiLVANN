@@ -115,13 +115,6 @@ static inline void* sys__os__memory_map(size_t bytes) {
 }
 static inline void sys__os__memory_unmap(void* base, size_t bytes) { (void)munmap(base, bytes); }
 static inline bool sys__os__memory_guard(void* at, size_t bytes) { return mprotect(at, bytes, PROT_NONE) == 0; }
-static inline bool sys__os__memory_map_file(void* at, size_t bytes, sys__os__file file, uint64_t offset) {
-    return mmap(at, bytes, PROT_READ, MAP_SHARED | MAP_FIXED, file, (off_t)offset) == at;
-}
-static inline bool sys__os__memory_resident(const void* at, size_t bytes, unsigned char* each) {
-    return mincore((void*)at, bytes, each) == 0;
-}
-static inline void sys__os__memory_will_need(void* at, size_t bytes) { (void)madvise(at, bytes, MADV_WILLNEED); }
 /* `mbind` by its number: the C library has no wrapper for it, and libnuma is not linked */
 static inline bool sys__os__memory_interleave(void* base, size_t bytes, const unsigned long* nodes, unsigned long most) {
     return syscall(SYS_mbind, base, bytes, 3 /* MPOL_INTERLEAVE */, nodes, most, 0u) == 0;

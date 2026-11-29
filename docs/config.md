@@ -4,9 +4,9 @@
   <source media="(prefers-color-scheme: dark)" srcset="images/config_dark.svg">
   <img src="images/config_light.svg" alt="Where a model's parts live, and the setting in its config that moves each: the
   dense model on the card (card, num_cards), or in RAM with card cpu; the context's cache on the card, sized for
-  max_context (kv tiered or fp16); the routed experts every one on the card (experts_on card), or on the CPU (experts_on
-  cpu), copied into RAM, left to the system's page cache or read from the disk (experts_from ram, mapped or disk, auto
-  choosing by the memory there is), with a tier of the experts used most on the card (card_experts_gb), promoted from
+  max_context (kv tiered or fp16); the routed experts every one on the card (experts_from card), or on the CPU, copied into
+  RAM or read from the disk (experts_from ram or disk, auto choosing by the memory there is), with a
+  tier of the experts used most on the card (card_experts_gb), promoted from
   RAM as they are picked; the n-gram memory's tables (ngram_from for Qwen 3.8 Flash-Next, engram_in for DeepSeek)
   copied into RAM, read into the system's file cache, which gives the memory back to other programs as they need it, or
   read from the disk (ram, cache or disk); on Windows what a program puts on an NVIDIA card counts against the commit
@@ -28,9 +28,9 @@ and every option is explained here.
 - **A config is an override.** Every setting it leaves out is chosen for the machine at each boot — the context, the
   card, where the experts sit, the tier on the card and its sizes ([below](#what-the-config-leaves-out-is-chosen-for-the-machine)).
   The downloaded `default.json` leaves them all to the boot, and is the one to run: name a key or an option only to
-  hold it where you want it, and a placement you name is kept as it is. The one it does not choose is how many cards
-  the model runs on, `num_cards` — written in every config, `1` until you say more — and whether they serve one
-  conversation or several at once, `multi_user`.
+  hold it where you want it, and a placement you name is kept as it is. How many cards the model runs on, `num_cards`,
+  is `"auto"` in the downloaded config: every card the machine shows of the first one's size, where the model runs on
+  several (below). Whether they serve one conversation or several at once is `multi_user`.
 - **Leave a key out** to take its default. A config of `{}` is a valid config.
 - **A key starting with `_` is ignored**, so a config written by an earlier release, with its notes (`_note`,
   `_options` …), still loads.
@@ -38,7 +38,7 @@ and every option is explained here.
   - the keys at the top are the server's;
   - `options` are handed to the model's runtime, and each family takes its own (below).
 - **An option the model does not take stops the server** when it starts, with the option's name in the message.
-  `kv`, `chunk`, `experts_on`, `experts_from` and `picture_weights` refuse a value they do not list, the same way.
+  `kv`, `chunk`, `experts_from` and `picture_weights` refuse a value they do not list, the same way.
 
 ```json
 {
@@ -54,7 +54,7 @@ and every option is explained here.
 
 | key | default | what it sets |
 |---|---|---|
-| `max_context` | `"auto"` | The longest conversation, in positions. Its cache is on the card from boot, sized for it. `"auto"` (or `"max"`) means as many as the card holds beside the model, up to the model's own length — 262,144 for the Qwen models and Ministral, 1,048,576 for GLM and DeepSeek-V4.1-Flash — found when the server starts and kept for the conversations after. On a machine with no card of its own — the CPU alone, or an integrated GPU sharing the PC's RAM — there is no card to measure, and `"auto"` is 32,768 so that the cache does not take the RAM unasked; a number gives it more (the 2B's cache is about 12 KB a position, 3.2 GB at its whole 262,144). A number holds it there instead. A Qwen MoE model's or GLM's tier of experts holds experts in the part of that cache a conversation has not reached, and gives it back as the conversation grows ([below](#the-context-and-the-tier-share-the-card)). How many positions 100 MB of the card holds is [below](#how-many-positions-100-mb-of-the-card-holds). |
+| `max_context` | `"auto"` | The longest conversation, in positions. Its cache is on the card from boot, sized for it. `"auto"` (or `"max"`) means as many as the card holds beside the model, up to the model's own length — 262,144 for the Qwen models and Ministral, 1,048,576 for GLM, DeepSeek-V4.1-Flash and Inkling 2 Mini — found when the server starts and kept for the conversations after. On a machine with no card of its own — the CPU alone, or an integrated GPU sharing the PC's RAM — there is no card to measure, and `"auto"` is 32,768 so that the cache does not take the RAM unasked; a number gives it more (the 2B's cache is about 12 KB a position, 3.2 GB at its whole 262,144). A number holds it there instead. A Qwen MoE model's, GLM's or Inkling 2's tier of experts holds experts in the part of that cache a conversation has not reached, and gives it back as the conversation grows ([below](#the-context-and-the-tier-share-the-card)). How many positions 100 MB of the card holds is [below](#how-many-positions-100-mb-of-the-card-holds). |
 | `max_tokens_per_video` | `8192` | The most tokens a video attached to a message becomes. Its frames share them. Reading a video holds 57–74 KB of RAM a token, which the server counts when it chooses whether the experts fit in RAM. |
 | `thinking` | `true` | Whether the model reasons before it answers, in a new conversation. A conversation's own switch (the UI's **thinking mode**, `silvann_cli --nothink`) turns it off for that conversation. |
 | `system` | the model's own | The system prompt every conversation starts with. Left out, the model's own: Qwen's "You are a helpful AI assistant.", the `SYSTEM_PROMPT.txt` in Ministral's pack, none for GLM and DeepSeek. |
@@ -65,8 +65,8 @@ and every option is explained here.
 | `tools_config` | `"default"` | The machine's tools file: which of the REPL's tools are on, and their settings — the picture model, a SearXNG's address, a search API's key ([`tools.md`](tools.md#the-tools-file)). A name is `tools/<name>.json` beside the conversations; a path ending in `.json` is that file. `"default"` is `tools/default.json`, which the server makes at its first start. |
 | `lora` | `null` | A LoRA in the model's `loras/`, loaded at boot: the one a conversation runs under unless it names its own. An adapter is switched between conversations; a rank-1 mask stays for every conversation ([`tools.md`](tools.md#subagents)). |
 | `vram_margin_mb` | `50` | How much of each card the setup chosen at boot leaves free, in MB, for whatever else draws on it (a desktop, a browser). `0` on a card nothing else uses. |
-| `num_cards` | `1` | How many of the machine's cards the model runs on — the one placement a config is meant to name, as the boot does not choose it. `1`: one card. `2`, `4` …: with `multi_user` `"no"`, every layer split over the machine's first cards ([tensor parallelism](#tensor-parallelism), a developer preview) — for the Qwen models and GLM their `tensor_parallel`, for DeepSeek its `cards`. A model that runs on one card (Ministral) refuses more. A config written before it may still say `"options": {"tensor_parallel": 2}`; the two together must agree. |
-| `multi_user` | `"no"` | What several cards are for. `"no"`: one conversation at a time, its model split over the `num_cards` cards, and a card's tier of experts may be exclusive (GLM's `card_exclusive`, chosen at boot). `"yes"`: several conversations at once, one on each card, every expert in RAM and each card's tier a copy of some of them — never an exclusive tier. On a machine's one card, `"yes"` holds two conversations there for a Qwen MoE model (the 35B, the 122B, the 397B), for GLM 5.3 Flash and for DeepSeek-V4.1-Flash, the card on one's layers while the CPU computes the other's experts — every expert in RAM, on the CPU, and no tier of experts on the card: worth it as far as the card's part of a token takes as long as the CPU's (two at once 1.65-1.77× one's tokens a second for the 35B on an MI50, 1.31× for the 122B, whose token is mostly the CPU's, ~1.77× for GLM on a DL380, 1.53× for DeepSeek there, its experts on a CPU worker a socket). Over several cards `"yes"` holds a conversation on each card for a Qwen MoE model, for Qwen 3.8 Flash-Next, for GLM 5.3 Flash and for DeepSeek-V4.1-Flash — each card the whole dense model, the CPU the experts of every card's — and each card keeps a tier of its own for its one conversation (`card_experts_gb`, chosen at boot where the config names none), promoted by that conversation's picks alone and lent the rows of its own cache that conversation has not reached — DeepSeek's lent none. The tier is what makes a card each worth more than two on one card: after a 2,048-position prompt at the setup the boot chooses, the 35B on two MI50s 99.8 tokens/s together with a 10.25 GB tier on each against 62.9 with none (2.07× one conversation's), GLM on a DL380's two cards 27.3 against 23.2 (1.66×); DeepSeek 1.66× with none, a CPU worker a socket. `"no"` splits one conversation over them. A dense model (the 27B, the 4B, Ministral) holds one conversation, the conversations taking turns on the card as with `"no"` and only the tier inclusive. With the experts read from the disk `"yes"` is refused: RAM would be a cache of them that each conversation keeps its own way. |
+| `num_cards` | `"auto"` | How many of the machine's cards the model runs on. `"auto"`, or the key left out: every card the machine shows — those of the first card's size, from the first on (a group's cards each hold the same share), and the ones `HIP_VISIBLE_DEVICES` or `CUDA_VISIBLE_DEVICES` leave — where the model runs on several in the way `multi_user` asks, else one: Ministral runs on one and Inkling 2 Mini on two at the most, and Flash-Next seats a conversation a card only with `multi_user` `"yes"`. Where the boot then refuses the split — two cards with no path between them, a LoRA, heads the cards do not share evenly — the server runs the model on one card and says why. A config's `card` naming a card, or a ring's machine (`pipeline_parallelism`), is one card. `1`: one card. `2`, `4` …: with `multi_user` `"no"`, every layer split over the machine's first cards ([tensor parallelism](#tensor-parallelism), a developer preview) — for the Qwen models, GLM and Inkling 2 Mini their `tensor_parallel`, for DeepSeek its `cards`; a model that runs on one card refuses more. A config written before it may still say `"options": {"tensor_parallel": 2}`, which `"auto"` keeps; with a number the two must agree. |
+| `multi_user` | `"no"` | What several cards are for. `"no"`: one conversation at a time, its model split over the `num_cards` cards. `"yes"`: several conversations at once, one on each card, every expert in RAM and each card's tier a copy of some of them. On a machine's one card, `"yes"` holds two conversations there for a Qwen MoE model (the 35B, the 122B, the 397B), for GLM 5.3 Flash and for DeepSeek-V4.1-Flash, the card on one's layers while the CPU computes the other's experts — every expert in RAM, on the CPU, and no tier of experts on the card: worth it as far as the card's part of a token takes as long as the CPU's (two at once 1.65-1.77× one's tokens a second for the 35B on an MI50, 1.31× for the 122B, whose token is mostly the CPU's, ~1.77× for GLM on a DL380, 1.53× for DeepSeek there, its experts on a CPU worker a socket). Over several cards `"yes"` holds a conversation on each card for a Qwen MoE model, for Qwen 3.8 Flash-Next, for GLM 5.3 Flash and for DeepSeek-V4.1-Flash — each card the whole dense model, the CPU the experts of every card's — and each card keeps a tier of its own for its one conversation (`card_experts_gb`, chosen at boot where the config names none), promoted by that conversation's picks alone and lent the rows of its own cache that conversation has not reached — DeepSeek's lent none. The tier is what makes a card each worth more than two on one card: after a 2,048-position prompt at the setup the boot chooses, the 35B on two MI50s 99.8 tokens/s together with a 10.25 GB tier on each against 62.9 with none (2.07× one conversation's), GLM on a DL380's two cards 27.3 against 23.2 (1.66×); DeepSeek 1.66× with none, a CPU worker a socket. `"no"` splits one conversation over them. A dense model (the 27B, the 4B, Ministral) holds one conversation, the conversations taking turns on the card as with `"no"`. With the experts read from the disk `"yes"` is refused: RAM would be a cache of them that each conversation keeps its own way. |
 | `card` | `"auto"` | Which of the machine's cards to run on: `0`, `1` …, `"auto"` the first, or `"cpu"`, which uses no card (the CPU and its RAM). With `num_cards` above 1 leave it `"auto"`: the group is the first cards. |
 | `options` | `{}` | Handed to the model's runtime, below. |
 | `image` | the picture model's own | The settings of a picture the REPL draws, as a picture model's config has them (below). |
@@ -112,15 +112,27 @@ A picture model (Qwen-Image 2.1) reads `card` and `image`:
 
 ## What the config leaves out is chosen for the machine
 
-A model whose `options` do not name its whole placement — `experts_on`, `experts_from` and `card_experts_gb` — has one
-tried on the card when the server starts, fastest first:
+A model whose `options` do not name its whole placement — `experts_from` and `card_experts_gb` — has one
+tried on the card when the server starts:
 
-1. **The experts on the card**, if it holds them.
-2. **Otherwise the experts on the CPU**, in RAM when they fit there with about 3 GB to spare. That spare is the
-   server's own 2 GB, what reading a video holds, and 500 MB more; a container's memory limit counts. Otherwise the
-   experts are read from the disk.
-3. **With the experts in RAM**, the card's tier of experts gets the largest size that boots beside the context's cache,
-   in steps of 256 MB.
+1. **The whole model on the card**, where the card holds it beside the whole context — the `max_context` asked, or
+   with `"auto"` the model's own length. A dense model (the 27B, the 4B, the 2B, Ministral) is always on the card. A
+   MoE model there computes every expert on the card, the fastest it runs.
+2. **Otherwise the experts on the CPU, in RAM**, when they fit there with about 3 GB to spare (the server's own 2 GB,
+   what reading a video holds, and 500 MB more; a container's memory limit counts). The card keeps a copy of the
+   experts a conversation picks most, its tier, and computes those itself.
+3. **Otherwise the experts read from the disk**, into a cache in RAM of what the process may hold, the card's tier fed
+   from that cache. Here the card's tier and the RAM's cache hold different experts, so together they hold more of
+   them: an expert the card takes is the next the cache lets go, and one the card gives up is read back from the disk
+   at once — it was picked often enough to earn the card.
+4. **With the experts on the CPU**, the card's tier gets the largest size that boots beside the context's cache, in
+   steps of 256 MB.
+
+So a model takes the first of these the machine holds. A MoE model that does not fit the card beside its whole context
+runs from RAM rather than on the card with a shorter context — Inkling 2 Mini on a 16 GB card is on the card for
+`"max_context": 2400` (53 tokens/s on an RTX 5060 Ti), and in RAM for `"auto"`, at 802,816 positions. From the disk the
+RAM is what sets the pace: GLM 5.3 Flash on that card with a 4 GB tier answered 3.1 tokens/s with an 8 GB cache, 4.5
+with 24 GB and 5.9 with 55 GB.
 
 Every trial boot holds `vram_margin_mb` of each card beside it, so what is chosen leaves that much free for whatever else
 draws on the card — a desktop, a browser. 50 MB by default; `0` on a card nothing else uses. Where the experts' RAM is
@@ -129,8 +141,8 @@ registered with the card (`experts_register`), the trial also holds what maps it
 **The cache comes first.** The whole context's cache is sized before the tier: a smaller tier costs a little speed, but
 a cache too small refuses a conversation. Where the context `max_context` names does not fit beside the model, it gets as
 many positions as the card holds, down to 4,096, and the tier only what is left once it is whole. With `max_context`
-`"auto"` the experts stay on the card at the longest context it holds beside them, if that is 32,768 or more; otherwise
-they go to the CPU, and the context grows to the model's whole length as far as the card holds it. Where it is whole, the
+`"auto"` a MoE model's experts are on the card only where it holds them beside the model's whole length, and otherwise
+on the CPU, and the context grows to the model's whole length as far as the card holds it. Where it is whole, the
 tier gets what is left of the card. Where it is not, a tier lent the cache's unreached rows (below) keeps the least the
 model takes, a slot a layer, and the context the rest: GLM on 16 GB of an MI50 gets 790,528 positions and a 0.5 GB tier
 of its own, lent the rows a conversation has not reached. A tier lent nothing leaves the card to the context.
@@ -144,9 +156,11 @@ reads pictures on the CPU unless the config's `picture_pixels` gives them room.
 A Qwen model's cache, and GLM's, is sized at boot for the whole context, but a conversation only writes the positions it
 has reached. With the experts on the CPU, the card's tier of experts also holds experts in the rest of the cache, the
 rows no conversation has reached: on an RTX 5060 Ti 16 GB, the 35B-A3B at 262,144 positions lends its tier 2.4 GB of
-them; on a 32 GB MI50, GLM 5.3 Flash at its 1,048,576 lends its tier 11 GB. GLM's exclusive tier (`card_exclusive`) is
-lent none: what it gives back is RAM, sized at boot.
+them; on a 32 GB MI50, GLM 5.3 Flash at its 1,048,576 lends its tier 11 GB.
 As a conversation grows, the tier gives those rows back 8,192 positions at a time, before the conversation writes there.
+With the experts read from the disk, the experts the tier held in them are copied into the RAM's cache as the card lets
+them go, so a later pick finds them there rather than on the disk: the 35B-A3B handed 19 to 36 experts down at each
+8,192 positions, and every one still in RAM held the pack's bytes.
 When a shorter conversation comes onto the card, or one starts afresh, the tier is lent them again. So `"auto"` needs no
 tier size and no context to be set: a short conversation has nearly the whole card for its experts, and a long one
 has its cache. `"lend_cache": false` in the options keeps the tier to its own memory.
@@ -159,11 +173,11 @@ has its cache. `"lend_cache": false` in the options keeps the tier to its own me
 - If 1 GB more of a card is free than when the choice was made (another program held it then), or the card refuses
   the kept setup, the choice is made again.
 
-**What the config names is kept.** A placement named in full, or `"experts_on": "card"`, boots as it is, untried, at
+**What the config names is kept.** A placement named in full, or `"experts_from": "card"`, boots as it is, untried, at
 a `max_context` the config gives as a number; with `"auto"` its context is still found by trying. Otherwise the rest
 is chosen around what is named, and `"auto"` names nothing. A tier's size or `experts_int8` named alone puts a Qwen
 model's experts on the CPU, the only place they apply. For example,
-`{"experts_on": "cpu", "experts_from": "auto"}` has where the experts come from and the tier chosen, and
+`{"experts_from": "ram"}` has the experts on the CPU, in RAM, and the tier chosen, `{"experts_from": "auto"}` all of it, and
 `"card_experts": "no"` asks for no tier.
 
 ### How many positions 100 MB of the card holds
@@ -188,19 +202,16 @@ These options apply to Qwen 3.6 35B-A3B, Qwen 3.8 27B, and Qwen 3.5 122B-A10B an
 | `kv` | `"tiered"` by default, or `"fp16"` | The conversation's cache. `tiered` keeps the first 256 and the latest positions in halves, and the rest at 8 bits. |
 | `tiers` | `[sink, hot, warm]` | The tiers' sizes; `warm` may be `"rest"`. The default is `[256, 4096, "rest"]`. `[256, 4096, N]` keeps the `N` positions before the latest 4,096 at 8 bits and the older ones at 4 bits, for small cards. |
 | `chunk` | 1 to 256, default 256 | How many positions of a prompt go through a layer at once. |
-| `experts_on` | `"card"`, `"cpu"` | The routed experts on the card, or on the CPU (for a card too small to hold them). It is chosen at boot when the config does not say. |
-| `experts_from` | `"auto"`, `"ram"`, `"disk"`, `"mapped"` | With the experts on the CPU, where they are read from. `ram` copies them into RAM; on Windows each layer's experts are read ahead in long reads first, as Linux does on its own (`SILVANN_READ_AHEAD=1` or `0` asks for it or not anywhere). `disk` reads them from a file as they are needed and keeps the ones used in the engine's memory (`experts_ram_gb` sets how much). `mapped` leaves that to the system's page cache, and is slower. `auto` chooses by the memory there is. With no card (the CPU alone) name `experts_on: "cpu"` too: without it the CPU is the model's card, and every expert is loaded into RAM whatever this says. |
+| `experts_from` | `"auto"`, `"card"`, `"ram"`, `"disk"` | Where the routed experts are. `card`: every one of them on the card, which computes every pick. `ram` and `disk`: on the CPU, the card a tier of them — `ram` copies them into RAM; on Windows each layer's experts are read ahead in long reads first, as Linux does on its own (`SILVANN_READ_AHEAD=1` or `0` asks for it or not anywhere); `disk` reads them from a file as they are needed and keeps the ones used in the engine's memory (`experts_ram_gb` sets how much). `auto`: chosen at boot — the card where it holds them beside the whole context, else RAM where they fit, else the disk ([above](#what-the-config-leaves-out-is-chosen-for-the-machine)). A config from before 1.8.0 may say `experts_on` instead, which is still read: `"card"` is `"card"` here, `"cpu"` the other three. |
 | `experts_ram_gb` | gigabytes | With `experts_from: "disk"`, how much RAM keeps the experts used. By default, what the process may hold less a quarter of it (at least 3 GB, at most 8 GB) kept for everything else. |
 | `experts_ahead` | `"auto"` by default, `"no"`, or a number | With `experts_from: "disk"`, how many of the next layer's experts are read before it asks for them: each layer's router also guesses the next layer's picks, and the experts it guesses best that are not in memory are read while the layer computes. `auto` reads as many as the disk starts in that time, one or two. The answer is the same either way. |
-| `card_experts` | `"yes"` by default, or `"no"` | With the experts on the CPU from RAM, whether the card keeps its own tier of them, sized at boot ([`users.md`](users.md#the-cards-tier-of-experts)). |
-| `card_experts_gb` | gigabytes | The tier's size, rather than the size chosen at boot. Named alone, it puts the experts on the CPU. |
-| `card_landing` | `"auto"` by default, or a number | The most experts a layer copies onto the card while the CPU computes the picks the card does not hold. `"auto"` times one CPU expert and one expert's upload at boot and takes as many uploads as fit in the CPU expert's time, to the nearest whole number and at least 1. `MEASURED` on node-01 (an MI50 beside a Xeon E5-2680 v4): the 35B 0.08 ms against 0.42, GLM 0.21–0.24 ms against 2.9–3.3 — 1 for both. |
-| `card_shared` | `"auto"` by default, or a share such as `0.1` | With `num_cards` above 1, the share of each card's tier kept on every card: the experts picked most, any card computing them. `"auto"` times a CPU expert against a card's at boot and keeps 10% where the CPU is less than four times slower, none where it is more. One card ignores it. |
+| `card_experts` | `"yes"` by default, or `"no"` | With the experts on the CPU, in RAM or read from the disk, whether the card keeps its own tier of them, sized at boot ([`users.md`](users.md#the-cards-tier-of-experts)). |
+| `card_experts_gb` | gigabytes | The tier's size, rather than the size chosen at boot. Named alone, it puts the experts on the CPU. With `experts_from: "disk"` the tier is fed from the disk's cache in RAM, which then keeps none of the experts the card holds ([above](#what-the-config-leaves-out-is-chosen-for-the-machine)). |
 | `lend_cache` | `true` by default, or `false` | With a tier, whether it also holds experts in the cache's rows a conversation has not reached, given back as it grows ([above](#the-context-and-the-tier-share-the-card)). |
 | `experts_int8` | `false` by default, or `true` | With the experts on the CPU, a generated token's experts are multiplied in integers: faster, and slightly less exact. Named alone, it puts the experts on the CPU. |
 | `experts_lock` | `false` by default, or `true` | With the experts copied into RAM (`experts_from: "ram"`), lock them there, so the system never swaps them out to keep files cached (Linux's `mlock`). The boot refuses where the experts are more than the process may lock (`ulimit -l`): raise `memlock` for the user in `/etc/security/limits.conf` and log in again. The system setting `vm.swappiness` 1 makes the system unwilling to swap any process out, though it does not forbid it. |
 | `experts_register` | `"auto"` by default, `true` or `false` | With a card's tier (`card_experts_gb`) fed from the experts in RAM, register that RAM with the card, so the card copies an expert it takes straight from where it lies — no thread copying it through a buffer of its own first, which takes the CPUs' memory from the experts they compute. Registered memory is page-locked, so the system keeps the experts in RAM as `experts_lock` does. `"auto"` registers nowhere: on AMD's cards it bought no speed, and where the setup's trials had left the card all but full (91 MB) the first prompt after the boot waited 15 s; on an NVIDIA card it made the prompt 9-25% slower (`MEASURED` on an RTX 5060 Ti, the answer the same). `true` registers on Linux — not on Windows; where the system refuses it, the boot is refused. |
-| `igpu_cpu` | ⚗ experimental — `"auto"` by default, `"yes"`, `"no"` | On one card beside an integrated GPU — a laptop's or a desktop's Intel GPU beside its NVIDIA card — what a CPU worker would do, the integrated GPU does instead: the experts in RAM (`experts_on: "cpu"`, `experts_from: "ram"`) and an OpenCL 1.2 card's embedding, read where they lie (its memory is the RAM), the processors left free. `"auto"` uses one where the machine has one and the setup allows it — no card tier, no int8 experts, no lock or registration, the experts in RAM, one card — and the CPU otherwise; `"yes"` refuses where it cannot; `"no"` keeps the CPU. Windows names an integrated GPU itself; Linux names Intel's only with `SILVANN_IGPU_CPU=1` in the environment, and otherwise leaves the work to the CPU (a container needs `--device /dev/dri`, ▶ docker/README.md). Its answers are the CPU worker's within the bench's bounds (checked with a CPU's OpenCL standing in), and it has run on a laptop's Intel GPU beside its NVIDIA card — reported, not measured here: the 35B-A3B at 12 tokens a second with its experts on the integrated GPU, 5 with them on the processors; how free it leaves the processors is not reported yet. The Qwen models'. |
+| `igpu_cpu` | ⚗ experimental — `"auto"` by default, `"yes"`, `"no"` | On one card beside an integrated GPU — a laptop's or a desktop's Intel GPU beside its NVIDIA card — what a CPU worker would do, the integrated GPU does instead: the experts in RAM (`experts_from: "ram"`) and an OpenCL 1.2 card's embedding, read where they lie (its memory is the RAM), the processors left free. `"auto"` uses one where the machine has one and the setup allows it — no card tier, no int8 experts, no lock or registration, the experts in RAM, one card — and the CPU otherwise; `"yes"` refuses where it cannot; `"no"` keeps the CPU. Windows names an integrated GPU itself; Linux names Intel's only with `SILVANN_IGPU_CPU=1` in the environment, and otherwise leaves the work to the CPU (a container needs `--device /dev/dri`, ▶ docker/README.md). Its answers are the CPU worker's within the bench's bounds (checked with a CPU's OpenCL standing in), and it has run on a laptop's Intel GPU beside its NVIDIA card — reported, not measured here: the 35B-A3B at 12 tokens a second with its experts on the integrated GPU, 5 with them on the processors; how free it leaves the processors is not reported yet. The Qwen models'. |
 | `stream` | `false` by default, `true`, or a number of positions | With the experts on the CPU and a card's tier (`card_experts_gb`, one card), read a prompt a layer at a time over up to 2,048 of its positions (`true`), or over as many as the number given: each layer's experts are streamed onto the card once for those positions, through a small ring of its own, and the card computes every one of them while the CPUs compute none. The 35B-A3B reads a 2,000-position prompt about twice as fast; its first answers are a little slower, the tier warmer after a prompt read a chunk at a time. A number holds that many positions on the card between layers — about 120 KB a position for the 35B-A3B. With the experts read from the disk (`experts_from` `"disk"`), an expert the RAM's cache does not hold is read from the pack a batch ahead of its copy to the card: the 122B-A10B held to 32 GB on a 16 GB card reads a 2,000-position prompt at 88-89 positions a second, against 31 with the same tier and no `stream`. |
 | `embed_on` | `"auto"` by default, `"card"` or `"cpu"` | Where a token's row of the embedding is decoded, on one card. `"cpu"` keeps the embedding table in RAM for a CPU worker to decode — the experts' worker, or one of its own for a dense model — and only the decoded row is copied to the card, so the table takes no room on the card. `"card"` has the card read its row from RAM where it lies. `"auto"` chooses `"cpu"` on a card through OpenCL 1.2 (`nvidia_opencl1`, `intel_opencl1_igpu`), which would otherwise keep the whole table on the card and copy it across PCIe every token, and `"card"` elsewhere, where reading in place costs nothing. |
 | `experts_dir` | a folder | With the experts read from the disk, where they are written when they cannot be read in place ([`users.md` §5](users.md#5-the-experts-on-the-disk)): `experts/` in the model's folder by default — another drive, say. |
@@ -212,27 +223,25 @@ These options apply to Qwen 3.6 35B-A3B, Qwen 3.8 27B, and Qwen 3.5 122B-A10B an
 ### Tensor parallelism
 
 **Developer preview: tested on AMD (gfx906) only.** `"num_cards": 2` (or 4 …) splits every layer's heads over the
-machine's first cards — the runtime's `tensor_parallel`. It runs three kinds of model:
+machine's first cards — the runtime's `tensor_parallel`. It runs four kinds of model:
 
 - **a dense model** (the 27B), with every layer on the cards;
-- **a Qwen MoE** (the 35B, the 122B, the 397B), with its experts on the CPU (`experts_on: "cpu"`, chosen at boot
-  where the config does not say). A
+- **a Qwen MoE** (the 35B, the 122B, the 397B), with its experts on the CPU (`experts_from` `"ram"` or `"disk"`,
+  chosen at boot where the config does not say). A
   `card_experts_gb` tier is then that many gigabytes on each card, and a position's experts go to the cards that
   hold them, the rest to the CPU;
-- **GLM**, with its experts in RAM. Each card keeps its own tier of experts, and `card_shared` of a card's slots are
-  experts every card holds: `"auto"` (the default) times a CPU's expert against a card's at boot and keeps 10% where
-  the CPU is less than four times slower, none where it is more (two MI50s beside two Xeon E5-2680 v4: 12–15 times,
-  none), or a number says the share. A mask runs over the group, each card with its share of it, and the tier is lent
-  the cache's rows a conversation has not reached, as on one card. `MEASURED` on four MI50s: 109 ms a token on one
-  card, 100.7 on two, 80.9–86.5 on four. With `card_exclusive: true` every expert outside the slice is on one card or in
-  RAM: each card's tier holds experts no other card holds and swaps its own, so the group gives back every card's tier
-  of RAM. Its slice is `card_shared` as a number (`"auto"` keeps none): that share of a card's slots a layer holds the
-  layer's most picked experts on every card and in no RAM slot. As the picks change, an expert joins the slice from the
-  card holding it, the one leaving stays with the card that has computed the fewest picks, and where those are two
-  cards the second gives the first one of its own for the room — the cards trade among themselves, and no RAM slot
-  changes hands. `MEASURED` on two MI50s: its answers one card's within the group's rounding, every expert in one place
-  after 4,884 promotions, the same logits from boot to boot; with a quarter of the slots the slice, 168 experts joined
-  it over 128 tokens, every expert still in one place, the same logits from boot to boot.
+- **GLM**, with its experts in RAM. Each card keeps its own tier of experts, and a share of each card's slots holds
+  experts every card holds: the boot times a CPU's expert against a card's and keeps 10% where the CPU is less than four
+  times slower, none where it is more (two MI50s beside two Xeon E5-2680 v4: 12–15 times, none). A mask runs over the
+  group, each card with its share of it, and the tier is lent the cache's rows a conversation has not reached, as on one
+  card. `MEASURED` on four MI50s: 109 ms a token on one card, 100.7 on two, 80.9–86.5 on four;
+- **Inkling 2 Mini**, over two cards: each card holds its half of every layer's heads and half of the experts
+  (`experts_from: "card"`, as the boot chooses it there), so the whole model is on the cards and the context is what
+  they hold beside it — with its cache in tiers (`kv`, below), the model's whole length. `MEASURED` on two 16 GB MI50s:
+  1,048,576 positions (544,768 with `kv: "fp16"`); its prompt 186 positions a second against 169 on one card with every
+  expert on it, a token 35.5 tokens a second against 39.9 — two sums over the cards each of its 48 layer applications
+  cost the token more than the halves save; after 100,000 positions 87.8 positions a second and 27.0 tokens, against
+  one card's 64.6 and 24.1 with its experts in RAM, its tier lent the cache.
 
 The server refuses it at boot when:
 
@@ -241,13 +250,16 @@ The server refuses it at boot when:
 - two cards cannot reach each other's memory (peer access);
 - the cards do not split the model's heads evenly;
 - a LoRA is loaded (a GLM mask runs), or the model is a ring's stage;
-- for GLM: `mtp` is on, or `fused` is off.
+- for GLM: `mtp` is on, or `fused` is off;
+- for Inkling 2 Mini: more than two cards — a card's heads' columns of the output must be whole blocks of 512 —, its
+  experts named anywhere but on the cards, or `embed_on: "cpu"`.
 
 Pictures are not read under tensor parallelism yet: the model boots, and a message's picture is refused. A GLM group
 reads a prompt as rows, a chunk at a time, as one card does. A conversation's state is not saved, so a conversation
 brought back reads its tokens again.
 
-**Its program:** a Qwen model's folder needs `qwen3_5_tp.lisp` in its program; GLM's runs the pack's own `glm5.lisp`. A
+**Its program:** a Qwen model's folder needs `qwen3_5_tp.lisp` in its program, Inkling 2 Mini's `inkling2_tp.lisp`;
+GLM's runs the pack's own `glm5.lisp`. A
 boot, or `silvann download <model>`, fetches this release's program from the pack, and a pack that does not carry the
 file yet cannot run tensor parallelism.
 
@@ -266,18 +278,30 @@ number of cards.
 **Measured:** on 4 MI50s (gfx906) the 27B generated a token in 29.9 ms on one card, 23.1 ms on two and 24.9 ms on
 four.
 
+## Inkling 2 Mini's options
+
+| option | values | what it sets |
+|---|---|---|
+| `kv` | `"tiered"` by default, or `"fp16"` | The cache of the four layers that attend the whole context — eight of a position's applications, as two of them run in the loop three times. `tiered` keeps every key and value rotated a head at a time, every position at 8 bits and the first positions and the latest in halves too: 16.6 KB a position, where `fp16` keeps every position in halves, 32.3 KB. The other layers' window of 1,024 positions is in halves either way. |
+| `tiers` | `[first, hot]` | The positions `tiered` keeps in halves: the first `first`, and a window of the latest `hot` to `2·hot` that moves `hot` at a time. The default is `[256, 4096]`; `hot` is 1,280 or more — every position the position bias reaches, 1,024, and a prompt's chunk. |
+| `experts_from` | `"auto"`, `"card"`, `"ram"`, `"disk"` | As the Qwen models'. Over two cards (`num_cards`) the experts are the cards', half on each. |
+| `card_experts_gb` | a number | As the Qwen models': with the experts on the CPU, the card's tier of them; chosen at boot when the config does not say. |
+| `prompt_rows` | `256` by default, `0` … `256` | A prompt's positions read a chunk at a time, every layer over the chunk at once; `0` reads a prompt a position at a time. |
+| `stream` | chosen at boot — `4096` where the experts are on the CPU and the card holds a tier, else `false`; or a number of positions, at most 16,384; refused through OpenCL, where its slices gain the prompt little and part from a position at a time | As GLM's: a prompt read a layer at a time over that many of its positions, each expert streamed onto the card once a slice and computed there, the loop's passes over the slice. After 100,000 positions with its experts in 16 GB of RAM: on an RTX 5060 Ti 219.3 positions a second against 107.3, on an Instinct MI50 74.6 against 64.6. |
+| `embed_on` | `"auto"` by default, `"card"` or `"cpu"` | As the Qwen models'; `"cpu"` is one card's. |
+| `experts_int8` | `false` by default, or `true` | With the experts on the CPU, a position's experts multiplied in integers. |
+
 ## Qwen 3.8 Flash-Next's options
 
 | option | values | what it sets |
 |---|---|---|
-| `experts_from` | `"auto"`, `"ram"`, `"disk"`, `"mapped"` | Where its routed experts (57 GB) are read from, as GLM's. `auto` holds them in RAM where they fit beside the server, else reads them from the disk. |
+| `experts_from` | `"auto"`, `"ram"`, `"disk"` | Where its routed experts (57 GB) are read from, as GLM's. `auto` holds them in RAM where they fit beside the server, else reads them from the disk. |
 | `experts_ram_gb` | gigabytes | With `experts_from: "disk"`, how much RAM keeps the experts used. |
 | `experts_ahead` | `"auto"` by default, `"no"`, or a number | As GLM's: with the experts on the disk, the next layer's likeliest experts read before it asks for them. |
 | `experts_dir` | a folder | As the Qwen models'. |
-| `card_experts` | `"yes"` by default, or `"no"` | With the experts in RAM, whether the card keeps its own tier of experts, sized at boot. |
-| `card_experts_gb` | gigabytes | The tier's size, rather than the size chosen at boot — with the experts in RAM, or from the disk, its promotions then copied from the disk's cache (chosen at boot too). |
-| `card_landing` | `1` by default, or a number | The most promotions a layer's visit starts. |
-| `chunk` | positions, default `512`, at most `1024` | How many positions of a prompt go through a layer at once. |
+| `card_experts` | `"yes"` by default, or `"no"` | With the experts in RAM or read from the disk, whether the card keeps its own tier of experts, sized at boot. |
+| `card_experts_gb` | gigabytes | The tier's size, rather than the size chosen at boot — with the experts in RAM, or from the disk, its promotions then copied from the disk's cache, which keeps none of the experts the card holds (chosen at boot too). |
+| `chunk` | positions, default `512`, at most `4096` | How many positions of a prompt go through a layer at once; with the experts from the disk the boot chooses `1024`. `4096` read a 20,000-position prompt at 154.9 positions a second against 93.2, its context 64,512 positions against 196,608. |
 | `rows_from` | positions, default `8` | A prompt shorter than this is read a position at a time, a longer one as rows. |
 | `prompt_on` | `"auto"` by default, `"cpu"` or `"card"` | Where a prompt's routed experts are computed: `card`, the ones the tier holds from it and the rest streamed onto the card a batch ahead, the CPU left to other conversations; `cpu`, the CPU's. `auto`: the card where the boot allows it — a conversation a card, one CPU worker, the experts in RAM or read from the disk. From the disk an expert the RAM's cache does not hold is read from the pack first: on an RTX 5060 Ti a 2,000-position prompt at 87 positions a second against 30 on the CPU held to 32 GB, 97 against 30 at 62 GB, the tokens after it as fast; on an MI50 1.4×, its tokens 3-5% slower. |
 | `card_from` | positions, default `128` | With the prompt on the card, a chunk shorter than this is the CPU's: below it the card was slower. |
@@ -291,44 +315,35 @@ With `ngram_from` `"disk"`, keep the pack on an NVMe drive.
 
 | option | values | what it sets |
 |---|---|---|
-| `experts_on` | `"cpu"`, `"card"` | Where the routed experts of the layers this machine runs are. `cpu`: in the CPUs' memory (`experts_from`), the card a tier of them (`card_experts_gb`). `card`: every one of them on the card, written there at boot, the card computing every pick — no RAM for them, no tier, no warming up. A whole GLM's 142 GB fits no card; a ring's machine running a few layers does — seven MoE layers are 24 GB, which a 32 GB card holds. Chosen at boot when the config does not say: the card wherever it holds them beside the context — with `max_context` `"auto"`, beside 32,768 positions or more. Not with a group of cards (`num_cards`), `card_experts_gb`, `stream` or `mtp`. |
-| `experts_from` | `"auto"`, `"ram"`, `"disk"`, `"mapped"` | Where its routed experts (142 GB) are read from. `ram` holds them in RAM. `disk` reads them from a file as they are needed and keeps the ones used in the engine's memory (`experts_ram_gb` sets how much). `mapped` leaves that to the system's page cache. `auto` puts them in RAM when the available memory holds them with about 3 GB to spare, which is about 145 GB. |
+| `experts_from` | `"auto"`, `"card"`, `"ram"`, `"disk"` | Where the routed experts (142 GB) of the layers this machine runs are. `card`: every one of them on the card, written there at boot, the card computing every pick — no RAM for them, no tier, no warming up. A whole GLM's 142 GB fits no card; a ring's machine running a few layers does — seven MoE layers are 24 GB, which a 32 GB card holds. Not with a group of cards (`num_cards`), `card_experts_gb`, `stream` or `mtp`. `ram` holds them in RAM, the card a tier of them (`card_experts_gb`). `disk` reads them from a file as they are needed and keeps the ones used in the engine's memory (`experts_ram_gb` sets how much), the card a tier of them. `auto`: the card where it holds them beside the whole context; else RAM when the available memory holds them with about 3 GB to spare, which is about 145 GB; else the disk. `experts_on`, from before 1.8.0, is still read: `"card"` is `"card"` here, `"cpu"` the other three. |
 | `experts_ram_gb` | gigabytes | With `experts_from: "disk"`, how much RAM keeps the experts used. |
 | `experts_ahead` | `"auto"` by default, `"no"`, or a number | With `experts_from: "disk"`, how many of the next MoE layer's experts are read before it asks for them: each MoE layer's router also guesses the next one's picks, and the experts it guesses best that are not in memory are read while the layer computes. `auto` reads as many as the disk starts in that time, one or two: from a 9 GB/s array with 8 GB of experts in RAM, two, and the answer 12% faster. The answer is the same either way. |
 | `chunk` | positions, default 256 | How many positions of a prompt go through a layer at once. With the experts on the disk 1024 reads a prompt faster, and is chosen at boot. |
 | `experts_dir` | a folder, or a list of them | As the Qwen models'. Over two sockets the model's folder keeps each socket's share of the experts in its `experts/` and frees them from the layers' files: split there at the first boot over two sockets and put back at the first boot over one, a layer at a time, so the disk needs one layer's experts spare — `silvann split MODEL` and `silvann stitch MODEL` do either ahead of a boot. A folder reached through a symbolic link, or on a filesystem that cannot free part of a file, stays whole and keeps the shares beside it. A list of two: each socket's share read from a file in its own folder — a drive on that socket, such as its persistent memory — written there at the first boot, or ahead of it by `silvann split MODEL DIR0 DIR1`, which also writes the rest of the pack beside the first, so `silvann stitch DIR0 DIR1 OUT` puts the pack back together from them; the model's folder then stays whole. |
 | `sockets` | `1`, `2` | The CPU sockets the experts are split over. By default, all of them; `1` keeps one on a two-socket machine, the folder then put back whole (▶ `experts_dir`). |
-| `experts_int8` | `true` by default, or `false` | The experts are multiplied in integers on the CPU. |
+| `experts_int8` | `false` by default, or `true` | The experts multiplied in integers on the CPU: faster, and slightly less exact. |
 | `experts_lock` | `false` by default, or `true` | With the experts copied into RAM (`experts_from: "ram"`), lock them there, so the system never swaps them out to keep files cached (Linux's `mlock`). The boot refuses where the experts are more than the process may lock (`ulimit -l`): raise `memlock` for the user in `/etc/security/limits.conf` and log in again. The system setting `vm.swappiness` 1 makes the system unwilling to swap any process out, though it does not forbid it. |
 | `experts_register` | `"auto"` by default, `true` or `false` | With a card's tier (`card_experts_gb`) fed from the experts in RAM, register that RAM with the card, so the card copies an expert it takes straight from where it lies — no thread copying it through a buffer of its own first, which takes the CPUs' memory from the experts they compute. Registered memory is page-locked, so the system keeps the experts in RAM as `experts_lock` does. `"auto"` registers nowhere, as the Qwen models'. `true` registers on Linux, not on Windows — where the experts are split between sockets each is still copied a row at a time through the buffer, however it is registered; where the system refuses it, the boot is refused. |
-| `card_experts` | `"yes"` by default, or `"no"` | With the experts in RAM, whether the card keeps its own tier of experts, sized at boot. |
+| `card_experts` | `"yes"` by default, or `"no"` | With the experts in RAM or read from the disk, whether the card keeps its own tier of experts, sized at boot. |
 | `card_experts_gb` | gigabytes | The tier's size, rather than the size chosen at boot. |
-| `stream` | `false` by default, `true`, or a number of positions | As the Qwen models', with an inclusive tier on one card. A number of positions as long as the prompt streams each layer's experts once for the whole of it: a 10,000-position prompt about 1.6 times as fast with `10240` as with `true`. The positions held on the card between layers take about 320 KB each — 3.3 GB at 10,240. |
-| `lend_cache` | `true` by default, or `false` | As the Qwen models': an inclusive tier also holds experts in the latent cache's rows a conversation has not reached. |
-| `card_landing` | `"auto"` by default, or a number | As the Qwen models'. |
+| `stream` | chosen at boot — `4096` where the experts are on the CPU and the card holds a tier, else `false`; `true`, or a number of positions; refused over several cards (`tensor_parallel`) with the experts read from the disk | As the Qwen models', with a tier on one card: each expert streamed onto the card once for that many of a prompt's positions and computed there. After 100,000 positions on a 16 GB card with 32 GB of RAM, 102.6 positions a second against 14.2 on the CPU. A number of positions as long as the prompt streams each layer's experts once for the whole of it: a 10,000-position prompt about 1.6 times as fast with `10240` as with `true`. The positions held on the card between layers take about 320 KB each — 3.3 GB at 10,240. |
+| `lend_cache` | `true` by default, or `false` | As the Qwen models': the tier also holds experts in the latent cache's rows a conversation has not reached. |
 | `tensor_parallel` | set by `num_cards` | Every layer split over this many cards, a tier of experts on each ([below](#tensor-parallelism)): the server's `num_cards` sets it. |
-| `card_shared` | `"auto"` by default, or a share such as `0.1` | As the Qwen models'. With `card_exclusive` in a group, a number deals that share as the slice at boot, changed between the cards as the picks go ([below](#tensor-parallelism)); `"auto"` keeps none. |
-| `card_exclusive` | chosen at boot; `false`, `true` | With `experts_from: "ram"`, an expert the card's tier holds is not also kept in RAM ([`users.md`](users.md#the-cards-tier-of-experts)). Chosen where the tier is a quarter of the experts or more and the card copies both ways at once. `true` needs `card_experts_gb`. |
 | `picture_pixels` | default `4194304` | As the Qwen models'. |
 | `embed_on` | `"auto"` by default, `"card"` or `"cpu"` | As the Qwen models': the first socket decodes a token's row of the embedding from the table in its RAM, and the card copies the row across. `"cpu"` is one card's. |
 | `mtp` | `"no"` by default, or `"yes"` | The model's multi-token prediction layer, which is in every GLM pack: it drafts the token after the next one, and the model checks the draft and the next token together, keeping the draft when it is the token the model would have picked. A greedy answer is the same tokens either way; whether it is faster depends on the machine and the context. Through the server, a 33-token chat prompt and 159 tokens of answer: 1.18× on two Xeon sockets with the experts in RAM, 0.99× on one socket with the experts from the disk. On a 1,600-token prompt it was slower, 0.92–0.94×, though 81% of the drafts were kept: a check reads both positions over the whole context. A sampled answer runs without it, for now. It adds the MTP layer's weights (about 127 MB of the card) and its experts beside the others, about 141 MB of the card for the check, and to the prompt about 8–12 ms a position (about +10%). |
 
 ### Options for measuring
 
-These are for measuring the engine rather than for use: their defaults are the ones to run with.
+These are for measuring the engine rather than for use: their defaults are the ones to run with. The card's tier
+takes its own measures at boot, none of them a config's.
 
 | option | family | what it sets |
 |---|---|---|
-| `card_line` | Qwen MoE, GLM | How many of a prompt chunk's rows must pick an expert for it to be copied to the card rather than computed by the CPU. Measured at boot by default (one expert's copy against the CPU's experts over a chunk); a number fixes it, as a repeat of a run must. |
 | `fused_moe` | Qwen MoE | `true` by default: the MoE as one verb over the rows' table; `false` as three. |
 | `mtp_rows`, `mtp_pairs` | Qwen MoE | With `mtp` and the experts on the CPU, how a draft's check hands the CPU its two positions: as two rows (`mtp_rows`, off: 0.84× on the 35B) or both in one call a site (`mtp_pairs`, on: 1.12×). |
 | `grid` | GLM | `true` by default: a token as one program over both of a card's blocks. |
 | `fused` | GLM | `true` by default: a layer as the model package's verbs. `false` runs it as nn's words, without a card tier or a mask. |
-| `card_hot` | GLM | A router log (`test/src_glm5_router_log.py`) whose most picked experts fill the tier at boot; without one the tier fills itself. |
-| `card_free` | GLM | `16` by default: an exclusive tier's landing slots a layer, empty at boot for promotions. |
-| `card_duplex`, `card_duplex_line` | GLM | Whether an exclusive tier copies to and from the card at once: measured at boot against the line (`1200` by default); `card_duplex` a ratio ×1000 to use instead. |
-| `card_landing_line` | GLM, DeepSeek | `3` by default: past this many of a position's picks on the card, a layer lands at most one expert, whatever `card_landing` says. |
-| `card_visit_first` | GLM | `false` by default: with `num_cards` above 1, the tier's picks marked and the CPU's started before the card's experts are queued — slower on the MI50s. |
 | `mtp_hidden` | GLM | `"hn"` by default: which head state the MTP layer reads, after the final norm (`hn`) or before it (`hm`). |
 | `layers` | every family | A run of the layers. The server sets it from `pipeline_parallelism_layers`; a config does not. |
 
@@ -336,21 +351,19 @@ These are for measuring the engine rather than for use: their defaults are the o
 
 | option | values | what it sets |
 |---|---|---|
-| `experts_from` | chosen at boot; `"ram"`, `"mapped"`, `"disk"` | Where its routed experts (272 GB, 6.8 GB a layer) are. `ram` copies every layer's into RAM. `mapped` copies the first `experts_in_ram` layers into RAM and maps the others from the pack, which the system's page cache reads (a pack from before v0.18.1 is refused: download it again). `disk` reads every layer's from the pack as they are needed, straight from the drive, and keeps the ones used in the engine's memory (`experts_ram_gb` sets how much); not with a card's tier. At boot: `ram` where every layer fits beside the server's own memory, a spare and a tenth of what the process may hold (for the system and the files read in place), otherwise `disk` — or `mapped` with as many layers in RAM as fit, where the config names a card's share of the experts (`card_experts_gb`, `card_experts`), which is copied from RAM. From the disk a 16 GB card's machine reads a prompt and answers about 7 times as fast as `mapped` with the same RAM, and the server starts in seconds. |
-| `experts_in_ram` | layers | With `experts_from: "mapped"`, how many of the first layers are in RAM. |
+| `experts_from` | chosen at boot; `"ram"`, `"disk"` | Where its routed experts (272 GB, 6.8 GB a layer) are. `ram` copies every layer's into RAM. `disk` reads every layer's from the pack as they are needed, straight from the drive, and keeps the ones used in the engine's memory (`experts_ram_gb` sets how much). At boot: `ram` where every layer fits beside the server's own memory, a spare and a tenth of what the process may hold (for the system and the files read in place), otherwise `disk`; a pack from before v0.18.1 is refused from the disk: download it again. |
 | `experts_ram_gb` | gigabytes | With `experts_from: "disk"`, how much RAM keeps the experts used. By default, what the process may hold less a quarter of it (at least 3 GB, at most 8 GB) kept for everything else. |
 | `sockets` | chosen at boot; `1`, `2` | The CPU sockets the experts are split over, a worker on each holding its part of every expert (1,024 and 1,280 of its 2,304 inner rows). By default two where the machine has two — every expert in RAM or read from the disk, no group of cards — the folder split for them (▶ `experts_dir`); `1` keeps one, the folder then put back whole. |
 | `experts_dir` | a folder, or a list of two | One socket reads the experts from the pack in place. Over two sockets, from RAM or the disk, the model's folder keeps each socket's share in its `experts/`, split and put back a layer at a time as GLM's; a list of two names a folder a socket, as GLM's, and the model's folder stays whole. |
 | `engram_from` | a folder | Where the n-gram memory's tables (203 GB) are read from, a row at a time: by default the pack's `engram/`. Another folder — on a faster drive — holds the same two files and their index. |
 | `engram_in` | `"auto"` by default, `"ram"`, `"cache"`, `"disk"` | Where the n-gram memory's tables are held. `ram` copies them from `engram_from` into RAM as the server starts — the tables of the layers this machine runs, 101 GB a layer — and no token reads them from the disk; `cache` reads them through into the system's file cache, as Flash-Next's `ngram_from` does; `disk` reads each row from the files as a token asks for it. `auto`: RAM where they fit beside the experts' memory, the server's own and a tenth of what the process may hold — about 530 GB of RAM available with every expert in RAM — else the disk; on Windows `cache` where they fit beside the experts' memory and the server's own, else the disk. With `experts_from` `"disk"` and no `experts_ram_gb`, `ram` leaves the tables' room out of the experts' cache; at boot, the experts are placed in what the tables leave. The answer is the same either way. |
-| `experts_int8` | `true` by default, or `false` | The experts are multiplied in integers on the CPU. |
+| `experts_int8` | `false` by default, or `true` | The experts multiplied in integers on the CPU: faster, and slightly less exact. |
 | `experts_lock` | `false` by default, or `true` | As GLM's: the layers copied into RAM are locked there. |
 | `experts_register` | `"auto"` by default, `true` or `false` | As the Qwen models': `true` registers the layers copied into RAM with the cards' tiers on Linux; `"auto"` registers nowhere. |
 | `embed_on` | `"auto"` by default, `"card"` or `"cpu"` | As the Qwen models': the CPU worker decodes a token's row of the embedding, and the card copies it across. `"cpu"` is one card's. |
-| `card_experts_gb` | chosen at boot; gigabytes | A tier of the experts used most on the card, promoted from RAM as they are picked, which the card computes while the CPU computes the rest. Chosen at boot where every expert is in RAM — the largest the card holds beside the context — and none where they are read from the disk; `0` none. A layer mapped from its file feeds none. Over two sockets an expert's copy is put together from both sockets' parts; with `multi_user` `"yes"` over several cards each card keeps its own, inclusive. |
-| `card_exclusive` | `false` by default, or `true` | With `card_experts_gb`, an expert a card's tier holds is not also kept in RAM — the cards' tiers are RAM given back, which can bring a layer mapped from its file into RAM. Each card starts with its share of every layer in RAM; a promotion sends one back. A prompt's chunk gives each card the picks it holds. Not chosen at boot. |
-| `card_line` | default `8` | With `card_exclusive`, how many of a prompt chunk's rows an expert must have to be copied onto a card. |
+| `card_experts_gb` | chosen at boot; gigabytes | A tier of the experts used most on the card, promoted from RAM as they are picked, which the card computes while the CPU computes the rest. Chosen at boot where every expert is in RAM — the largest the card holds beside the context — and where they are read from the disk, promoted from the cache each socket keeps, which then keeps none of the experts the card holds; `0` none. Over two sockets an expert's copy is put together from both sockets' parts; with `multi_user` `"yes"` over several cards each card keeps its own. |
 | `chunk` | positions, default 128 | How many positions of a prompt go through a layer at once. |
+| `stream` | chosen at boot — `4096` where the card holds a tier, else `false`; or a number of positions, at most 4,096 | As GLM's: a prompt read a layer at a time over that many of its positions, each expert streamed onto the card once a slice and computed there — over one CPU socket or two, each socket's part read into its own cache and joined on the card. The slice takes about 1.4 GB of the card at 4,096. After 100,000 positions on a 16 GB card with 62 GB of RAM, 46.4 positions a second against 7.1 on the CPU; on two Gold 6252 with their PMem in App Direct, 38.1 against 27.0. |
 | `picture_pixels` | default `4194304` | Room on the card for its vision tower: its planes and the scratch of the largest picture, about 620 MB. A picture is at most 1,024 tokens (about 1.8 megapixels, a token a 3 × 3 block of 14-pixel patches) whatever the value; a smaller one makes room for fewer, and a picture is then made smaller to fit. `0` keeps none, and a message's picture is refused. |
 
 It reads pictures, not videos. Its options for measuring, whose defaults are the ones to run with:
@@ -359,8 +372,7 @@ It reads pictures, not videos. Its options for measuring, whose defaults are the
 |---|---|
 | `cards` | The machine's cards that split every layer, as a list: the server's `num_cards` sets it, its first cards. On two MI50s no faster, the CPU's experts being its time. |
 | `card` | `0` by default: the card it runs on, without `cards`. |
-| `card_experts` | `0` by default: experts 0 to n − 1 of every layer kept on the cards, a fixed share rather than a tier, each card its part of their width. Not with `card_experts_gb`. |
-| `card_shared`, `card_landing`, `card_landing_line`, `card_duplex` | As GLM's — `card_shared` with `card_exclusive` a slice dealt at boot and changed between the cards. |
+| `card_experts` | `0` by default: experts 0 to n − 1 of every layer kept on the cards, a fixed share rather than a tier, each card its part of their width, copied from RAM at the boot. Not with `card_experts_gb`, nor with the experts read from the disk. |
 | `socket` | One CPU socket for the routed experts — its threads and its memory — rather than the whole machine, as a stage of a pipeline a socket. |
 | `layers` | As the others'. |
 
@@ -378,7 +390,7 @@ card holds beside it: on a 16 GB card about 32,000 positions beside its D4. It t
 **The 35B with its experts on the CPU, in RAM, and older positions at 4 bits:**
 
 ```json
-{ "max_context": 131072, "options": { "experts_on": "cpu", "experts_from": "ram", "tiers": [256, 4096, 65536] } }
+{ "max_context": 131072, "options": { "experts_from": "ram", "tiers": [256, 4096, 65536] } }
 ```
 
 **The 27B over two cards of one size:**

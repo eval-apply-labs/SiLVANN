@@ -25,9 +25,8 @@ typedef struct arm_base__held {
     uint64_t bytes;                            /* the bytes asked for */
 } arm_base__held;
 #define ARM_BASE__ZZPRIVATE_PAGE 4096u
-/* ⭐ A LARGE ALLOCATION IS MAPPED ON THE WHOLE MACHINE TOO, AND WITHOUT A RESERVATION: an expert arena can be larger
- *   than the machine's memory when a file is mapped over it (`memory_map_file`), and the system refuses such a
- *   mapping outright unless it is told nothing is reserved. Its pages are page-aligned, which the file needs. */
+/* ⭐ A LARGE ALLOCATION IS MAPPED ON THE WHOLE MACHINE TOO (`sys__os__memory_map`, nothing reserved behind it), its
+ *   pages page-aligned, so that they can be interleaved over the nodes or bound to one (below). */
 #define ARM_BASE__ZZPRIVATE_LARGE (1ull << 30)
 #define ARM_BASE__ZZPRIVATE_GUARDED (1ull << 63)   /* in `mapped`: the allocation sits between two guard pages */
 /* ⭐ WHERE THE SYSTEM PLACES NO PAGE BY NODE — a container whose seccomp filter refuses `mbind`, a kernel without NUMA
@@ -136,23 +135,18 @@ static inline bool arm_base__memory_allocate(void** at, size_t bytes) {
     *at = (uint8_t*)base + ARM_BASE__ZZPRIVATE_PAGE;
     return true;
 }
-static void arm_base__zzprivate_pagers_let_go(uintptr_t from, uintptr_t to);   /* below, with the pagers */
 static inline void arm_base__memory_free(void* at) {
     if (at == 0) return;
     const arm_base__held* h = (const arm_base__held*)((uint8_t*)at - sizeof(arm_base__held));
     if (h->mapped & ARM_BASE__ZZPRIVATE_GUARDED) {
         uint8_t* base = (uint8_t*)at - h->offset;
         const size_t bytes = h->mapped & ~ARM_BASE__ZZPRIVATE_GUARDED;
-        arm_base__zzprivate_pagers_let_go((uintptr_t)base, (uintptr_t)base + bytes);
         sys__os__memory_unmap(base, bytes);
     } else if (h->mapped != 0u) {
         uint8_t* base = (uint8_t*)at - ARM_BASE__ZZPRIVATE_PAGE;
         const size_t bytes = h->mapped;
-        arm_base__zzprivate_pagers_let_go((uintptr_t)base, (uintptr_t)base + bytes);
         sys__os__memory_unmap(base, bytes);
     } else {
-        /* the process's heap unmaps a large piece as it frees it, so a file mapped over one is let go of the same way */
-        arm_base__zzprivate_pagers_let_go((uintptr_t)at - 64u, (uintptr_t)at + (uintptr_t)h->bytes);
         sys__os__memory_aligned_free((uint8_t*)at - 64u);
     }
 }
@@ -222,155 +216,6 @@ static inline uint32_t arm_base__bound_device(void) { return arm_base__zzprivate
 /* ── A FILE, INTO THIS FAMILY'S MEMORY — ⚖ *"sys door"*. ▶ `sys/cpu/silicon/file.cuh`. The memory is the program's, so the bytes go straight in. */
 static inline bool arm_base__file_open(const char* path, uint64_t* handle) { return sys__file__zzabi_open(path, handle); }
 static inline void arm_base__file_close(uint64_t handle) { sys__file__zzabi_close(handle); }
-/* A file mapped as memory, over memory the program already holds — the pages there are replaced by the file's, read
- * from the disk when first touched and kept as the system keeps a file's pages. `sys__file__zzabi_open`'s handle is
- * the descriptor plus one. The mapping outlives the handle, and `memory_free` unmaps it with the rest. */
-/* ⭐ WHERE A FILE IS MAPPED — the ranges `memory_map_file` made, so `memory_prefetch` asks the system of those alone: the
- *   rest is memory this family allocated, in memory already. A runtime maps a file a layer or a part (▶ deepseek4.py,
- *   experts_file.py); past the table's room every range is asked of, as before it. A range freed and allocated again
- *   is still asked of, which is slower and no less right. */
-#define ARM_BASE__ZZPRIVATE_FILE_RANGES 256u
-static uintptr_t     arm_base__zzprivate_file_from[ARM_BASE__ZZPRIVATE_FILE_RANGES];
-static uintptr_t     arm_base__zzprivate_file_to[ARM_BASE__ZZPRIVATE_FILE_RANGES];
-static uint32_t      arm_base__zzprivate_file_ranges = 0u;            /* past the room: ARM_BASE__ZZPRIVATE_FILE_RANGES + 1 */
-static sys__os__lock arm_base__zzprivate_file_lock = SYS__OS__LOCK_INIT;
-
-static inline bool arm_base__memory_map_file(void* at, size_t bytes, uint64_t handle, uint64_t offset) {
-    if (at == 0 || bytes == 0u || handle == 0ull || (uintptr_t)at % ARM_BASE__ZZPRIVATE_PAGE != 0u
-        || offset % ARM_BASE__ZZPRIVATE_PAGE != 0ull)
-        return false;
-    sys__os__lock_take(&arm_base__zzprivate_file_lock);
-    const uint32_t n = arm_base__zzprivate_file_ranges;
-    if (n < ARM_BASE__ZZPRIVATE_FILE_RANGES) {
-        arm_base__zzprivate_file_from[n] = (uintptr_t)at;
-        arm_base__zzprivate_file_to[n] = (uintptr_t)at + bytes;
-    }
-    /* recorded before the mapping is made, so no reader ever takes the range for the family's own */
-    __atomic_store_n(&arm_base__zzprivate_file_ranges, n < ARM_BASE__ZZPRIVATE_FILE_RANGES ? n + 1u : ARM_BASE__ZZPRIVATE_FILE_RANGES + 1u,
-                     __ATOMIC_RELEASE);
-    sys__os__lock_give(&arm_base__zzprivate_file_lock);
-    return sys__os__memory_map_file(at, bytes, sys__file__zzabi_descriptor(handle), offset);
-}
-/* Whether `[from, to)` may hold a file's pages: it meets a range a file was mapped over, or the table ran out of room. */
-static inline bool arm_base__zzprivate_file_backed(uintptr_t from, uintptr_t to) {
-    const uint32_t n = __atomic_load_n(&arm_base__zzprivate_file_ranges, __ATOMIC_ACQUIRE);
-    if (n > ARM_BASE__ZZPRIVATE_FILE_RANGES) return true;
-    for (uint32_t i = 0u; i < n; ++i)
-        if (from < arm_base__zzprivate_file_to[i] && arm_base__zzprivate_file_from[i] < to) return true;
-    return false;
-}
-/* ⭐ THE PAGERS — a few threads that do nothing but bring a range's pages into memory, by touching them: a page not in
- * memory is read from the disk by the thread that touches it, so several of them keep the disk reading several
- * pieces at once (`MEASURED` on the Optane under node03's test: one thread faulting reads 1.6 GB/s, four 2.3 GB/s, the
- * drive's own rate). A range is handed over and not waited for; a computing thread that reaches a page still on its
- * way waits for that page alone. Started the first time a range is handed over (`SILVANN_PAGERS`, 4 by default). */
-#define ARM_BASE__ZZPRIVATE_PAGER_RING    1024u
-#define ARM_BASE__ZZPRIVATE_PAGERS_MAX    16u
-static uintptr_t       arm_base__zzprivate_pager_from[ARM_BASE__ZZPRIVATE_PAGER_RING];
-static uintptr_t       arm_base__zzprivate_pager_to[ARM_BASE__ZZPRIVATE_PAGER_RING];
-static unsigned        arm_base__zzprivate_pager_head = 0u;
-static unsigned        arm_base__zzprivate_pager_tail = 0u;
-static unsigned        arm_base__zzprivate_pagers = 0u;
-static sys__os__lock arm_base__zzprivate_pager_lock = SYS__OS__LOCK_INIT;
-static sys__os__condition arm_base__zzprivate_pager_work = SYS__OS__CONDITION_INIT;
-static volatile uint64_t arm_base__zzprivate_pager_sink = 0u;
-/* the piece each pager has in hand, [from, to) — both 0 while it has none: what a range being unmapped waits to see */
-static uintptr_t       arm_base__zzprivate_pager_in_hand_from[ARM_BASE__ZZPRIVATE_PAGERS_MAX];
-static uintptr_t       arm_base__zzprivate_pager_in_hand_to[ARM_BASE__ZZPRIVATE_PAGERS_MAX];
-
-static void* arm_base__zzprivate_pager(void* which) {
-    const unsigned me = (unsigned)(uintptr_t)which;
-    for (;;) {
-        sys__os__lock_take(&arm_base__zzprivate_pager_lock);
-        arm_base__zzprivate_pager_in_hand_from[me] = 0u; arm_base__zzprivate_pager_in_hand_to[me] = 0u;
-        while (arm_base__zzprivate_pager_head == arm_base__zzprivate_pager_tail)
-            sys__os__condition_wait(&arm_base__zzprivate_pager_work, &arm_base__zzprivate_pager_lock);
-        const unsigned k = arm_base__zzprivate_pager_tail;
-        const uintptr_t from = arm_base__zzprivate_pager_from[k], to = arm_base__zzprivate_pager_to[k];
-        arm_base__zzprivate_pager_tail = (k + 1u) % ARM_BASE__ZZPRIVATE_PAGER_RING;
-        arm_base__zzprivate_pager_in_hand_from[me] = from; arm_base__zzprivate_pager_in_hand_to[me] = to;
-        sys__os__lock_give(&arm_base__zzprivate_pager_lock);
-        uint64_t sum = 0u;
-        for (uintptr_t a = from; a < to; a += ARM_BASE__ZZPRIVATE_PAGE) sum += *(volatile const uint8_t*)a;
-        arm_base__zzprivate_pager_sink += sum;
-    }
-    return 0;
-}
-
-/* ⛔ BEFORE A RANGE IS UNMAPPED ITS PAGERS LET GO OF IT (⚖ 2026-11-19, the code review's row 9): the pieces of it still
- *   queued are dropped, and a piece of it a pager has in hand is waited for — a pager that reads a page no longer
- *   mapped ends the process. A model put down in a living server (a picture drawn, a card lent) unmaps the room its
- *   experts' file is mapped over, while the last prefetch's pieces may still be queued. Another range's pieces stay. */
-static void arm_base__zzprivate_pagers_let_go(uintptr_t from, uintptr_t to) {
-    for (;;) {
-        bool in_hand = false;
-        sys__os__lock_take(&arm_base__zzprivate_pager_lock);
-        unsigned keep = arm_base__zzprivate_pager_tail;
-        for (unsigned k = arm_base__zzprivate_pager_tail; k != arm_base__zzprivate_pager_head; k = (k + 1u) % ARM_BASE__ZZPRIVATE_PAGER_RING) {
-            if (arm_base__zzprivate_pager_to[k] > from && arm_base__zzprivate_pager_from[k] < to) continue;      /* the range's: dropped */
-            arm_base__zzprivate_pager_from[keep] = arm_base__zzprivate_pager_from[k];
-            arm_base__zzprivate_pager_to[keep] = arm_base__zzprivate_pager_to[k];
-            keep = (keep + 1u) % ARM_BASE__ZZPRIVATE_PAGER_RING;
-        }
-        arm_base__zzprivate_pager_head = keep;
-        for (unsigned p = 0u; p < arm_base__zzprivate_pagers; ++p)
-            if (arm_base__zzprivate_pager_in_hand_to[p] > from && arm_base__zzprivate_pager_in_hand_from[p] < to) in_hand = true;
-        sys__os__lock_give(&arm_base__zzprivate_pager_lock);
-        if (!in_hand) return;
-        const struct timespec nap = { 0, 200000L };      /* a piece is 64 pages: its reader is done in a moment */
-        sys__os__sleep(&nap);
-    }
-}
-
-/* `[from, to)` handed to the pagers, a piece of `ARM_BASE__ZZPRIVATE_PAGE`s each so several share a long range; a full
- * ring drops the rest, which the computing thread then reads itself. */
-static void arm_base__zzprivate_page_in(uintptr_t from, uintptr_t to) {
-    const uintptr_t piece = 64u * ARM_BASE__ZZPRIVATE_PAGE;
-    sys__os__lock_take(&arm_base__zzprivate_pager_lock);
-    if (arm_base__zzprivate_pagers == 0u) {
-        unsigned want = 4u;
-        const char* said = getenv("SILVANN_PAGERS");
-        if (said != 0) { const long n = strtol(said, 0, 10); if (n > 0) want = (unsigned)n; }
-        if (want > ARM_BASE__ZZPRIVATE_PAGERS_MAX) want = ARM_BASE__ZZPRIVATE_PAGERS_MAX;
-        for (unsigned t = 0u; t < want; ++t) {
-            sys__os__thread id;
-            if (!sys__os__thread_start(&id, arm_base__zzprivate_pager, (void*)(uintptr_t)t)) break;
-            sys__os__thread_detach(id);
-            ++arm_base__zzprivate_pagers;
-        }
-    }
-    for (uintptr_t a = from; a < to; a += piece) {
-        const unsigned next = (arm_base__zzprivate_pager_head + 1u) % ARM_BASE__ZZPRIVATE_PAGER_RING;
-        if (next == arm_base__zzprivate_pager_tail) break;
-        arm_base__zzprivate_pager_from[arm_base__zzprivate_pager_head] = a;
-        arm_base__zzprivate_pager_to[arm_base__zzprivate_pager_head] = a + piece < to ? a + piece : to;
-        arm_base__zzprivate_pager_head = next;
-    }
-    sys__os__condition_wake_all(&arm_base__zzprivate_pager_work);
-    sys__os__lock_give(&arm_base__zzprivate_pager_lock);
-}
-
-/* Whether every page of the range is in memory, from the system's own record (`sys__os__memory_resident`), a page-aligned run at a time;
- * when one is not, the range is handed to the pagers and not waited for. Memory the program allocated is always in it, and
- * is answered at once: asking the system of a routed expert's 4,320 pages took ~0.1 ms of a DeepSeek layer's 2 ms on the
- * CPU, six experts a position — `MEASURED` node03 2026-10-21 (measurements/2026-10-21_cpu_experts_node03.md). */
-static inline bool arm_base__memory_prefetch(const void* at, size_t bytes) {
-    if (at == 0 || bytes == 0u) return true;
-    const uintptr_t first = (uintptr_t)at / ARM_BASE__ZZPRIVATE_PAGE * ARM_BASE__ZZPRIVATE_PAGE;
-    const uintptr_t end = (uintptr_t)at + bytes;
-    if (!arm_base__zzprivate_file_backed(first, end)) return true;
-    unsigned char in[1024];
-    bool all = true;
-    for (uintptr_t a = first; a < end && all; a += sizeof in * ARM_BASE__ZZPRIVATE_PAGE) {
-        const size_t pages = (end - a + ARM_BASE__ZZPRIVATE_PAGE - 1u) / ARM_BASE__ZZPRIVATE_PAGE;
-        const size_t n = pages < sizeof in ? pages : sizeof in;
-        if (!sys__os__memory_resident((const void*)a, n * ARM_BASE__ZZPRIVATE_PAGE, in)) return true;   /* not a mapping it can say of */
-        for (size_t k = 0; k < n && all; ++k) all = (in[k] & 1u) != 0u;
-    }
-    if (all) return true;
-    arm_base__zzprivate_page_in(first, end);
-    return false;
-}
 static inline bool arm_base__file_read(uint64_t handle, uint64_t offset, uint64_t bytes, void* to) {
     return sys__file__zzabi_read(handle, offset, bytes, to);
 }

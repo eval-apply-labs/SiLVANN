@@ -143,7 +143,7 @@ desktop's applications menu. A model downloaded on one system is there on the ot
   a snap's may), the default browser opens the UI and a small message box stands for the window: its OK ends the app.
   On Linux with no display at all (over ssh) it says the address and runs until Ctrl-C.
 - **The cards:** an NVIDIA card through CUDA (its driver from CUDA 12's line on), an AMD or Intel GPU through OpenCL with
-  its own driver, and the CPU alone (AVX2) where there is neither. On Windows these are the libraries `install.ps1`
+  its own driver, and the CPU alone (AVX2, or SSE4.2 on a processor without it) where there is neither. On Windows these are the libraries `install.ps1`
   takes — with them, from 1.6.0, AMD's own family for a Radeon RX 9060 or 9070, not yet run on a card
   ([below](#on-windows)); on Linux an AMD card goes through OpenCL too, as ROCm's own families open the ROCm a system
   has installed and are built by [`install.sh`](#on-linux-installed) and the AMD images instead.
@@ -184,7 +184,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 It fetches the release into `.\silvann` (a git clone), makes its Python environment and takes the libraries GitHub built
-for the release — `silvann_windows_x64.zip` on the release's page, used when git's hashes of the engine and `scripts/build.py`
+for the release — `silvann_windows_libraries_update_x64.zip` on the release's page (`silvann_windows_x64.zip` up to 1.6.0; it is
+what this installer fetches, not the app: that is `silvann_portable_x64.zip`), used when git's hashes of the engine and `scripts/build.py`
 it was built from are the folder's — then writes `silvann.cmd` and `silvann_cli.cmd` into the folder and puts the folder
 on your PATH, from the next PowerShell you open (in the one it ran in, `.\silvann\silvann`). The `silvann` command is
 Linux's: `list`, `download`, `serve`, `ui`, `models <folder>`, `update`, `build`, `help`. Where the libraries are not the
@@ -223,8 +224,7 @@ this file"*). Where they are refused: install a release's own libraries, turn Sm
 turned on again without resetting Windows — or run SiLVANN on Linux ([below](#on-windows-linux-on-a-usb-ssd)). A PC
 upgraded from Windows 10, or one where it is off, is not affected.
 
-**What differs from Linux:** a model's experts are never mapped from their file — `experts_from` `"mapped"` is refused,
-and `"disk"` reads them as they are wanted; the processors count as one NUMA node; the model's tool has `(powershell …)`
+**What differs from Linux:** the processors count as one NUMA node; the model's tool has `(powershell …)`
 beside `(bash …)`, bash being Git for Windows' ([`tools.md`](tools.md)). It has run on one PC — an RTX 5070 Ti, a Ryzen
 7 5800X, 32 GB of RAM: built from source with CUDA 13.4, Ministral 3 14B `D4` on the card answered in the chat at 58
 tokens a second (v0.12.0); with v0.21.2, Qwen 3.6 35B-A3B `D8E4` — its experts on the CPU beside the card — at 48. The
@@ -426,7 +426,10 @@ Which model suits a machine — the card, the RAM, the CPU — and how fast each
 [`results.md`](results.md#which-model-for-your-machine).
 
 On a machine with no card the model runs on the CPU's own cores (the `x86_avx2` family, which needs AVX2, FMA and F16C:
-Intel from Haswell, 2013, AMD from Excavator, 2015; an older processor has no family to run on). The pack for it is
+Intel from Haswell, 2013, AMD from Excavator, 2015; a processor without them, from SSE4.2 and POPCNT on, runs the
+`x86_base` family, nn's own arithmetic — correct, and many times slower: the 35B with its experts on the test machine's
+Xeons, told they have no AVX2, answered at 2.3 tokens a second beside an MI50, against 31.6 with AVX2; v1.8.0). The pack
+for it is
 `silvann_tq_D8E4_qwen3.6_35b_a3b`, the one for a card too: on the test machine's two Xeons it answers at 14-16 tokens a
 second after a 1,000-position prompt, and at 11.9 held to 12 GB of RAM with its experts read from the disk (v0.18.1). On a processor with AVX-512 (F, BW, VL and DQ) the family's matrix products use it: on a four-core Xeon
 W-2123 with two DDR4-2400 sticks the 35B D8E4 alone ran at 9.0 tokens a second against 1.7 with AVX2, and with its
@@ -724,18 +727,20 @@ tokens a second with a 300,000-position cache and a 6 GB tier in 16 GB, and to 8
 model's default, the cache is sized for the model's whole length where the card holds it, and the tier holds experts in the cache's
 rows no conversation has reached yet — on an RTX 5060 Ti 16 GB the 35B-A3B lends its tier 2.4 GB that way at 262,144
 positions, and on a 32 GB MI50 GLM 11 GB at 1,048,576. As a conversation
-grows the tier gives them back 8,192 positions at a time, before the conversation writes there, and a shorter
+grows the tier gives them back 8,192 positions at a time, before the conversation writes there — with the experts read
+from the disk, the experts it held there are copied into RAM's cache as the card lets them go — and a shorter
 conversation or a new one has them lent again: nothing to size, and no context to choose
 ([`config.md`](config.md#the-context-and-the-tier-share-the-card)). A config written before v0.11.0 keeps the
 `max_context` it names; set it to `"auto"` in the Options view to have this.
 
-With `card_exclusive: true` (GLM 5.3 Flash, experts in RAM), an expert is on the card or in RAM, never both: the card
-starts with its share of every layer, and each expert it takes in sends one back, written into the RAM the newcomer
-left. The memory the tier holds is RAM given back — about 18 GB for an 18 GB tier — so a box short of RAM by about the
-tier's size runs the model without the disk. It costs speed where a card cannot copy both ways at once: on our MI50 a
-token went from 107 to 138 ms. The engine measures that at boot and, on such a card, sends an expert back only after
-the one coming in has arrived. Over a group of cards (`num_cards`) each card's exclusive tier is its own: an expert
-is on one card or in RAM, and the group gives back the RAM of every card's tier.
+**From the disk, the card and RAM hold different experts.** Where the experts are read from the disk into a cache in
+RAM (`experts_from: "disk"`), the card's tier is filled from that cache, and an expert the card holds is not also kept
+there: the cache holds others in its place, so together they hold more of the model. An expert the card gives up is read
+back from the disk at once, as one used often enough to have earned the card. On our MI50 with Qwen 3.6 35B-A3B, a 1 GB
+tier and a 6 GB cache, a token took 56.7 ms against 64.4 with the card's experts kept in the cache too (41.0 against 46.8
+with the pack in the system's file cache), and the disk read a quarter fewer experts a token. Where the disk sets the
+rate the read-backs cost about what they save: GLM 5.3 Flash on an RTX 5060 Ti, 338 ms a token against 330;
+DeepSeek-V4.1-Flash over two sockets, 507–532 against 488–498.
 
 ### The experts in RAM, and swap
 
@@ -768,9 +773,8 @@ the disk starts while a layer computes — and the answer is the same either way
 
 DeepSeek-V4.1-Flash reads its experts from the disk the same way, where RAM does not hold all 272 GB of them (chosen at
 boot from v0.21.2): straight from its pack, which lays each expert out as the engine holds it, nothing written beside it.
-On a 16 GB card's machine it reads a prompt and answers about 7 times as fast as with the layers it cannot hold mapped
-through the system's page cache with the same RAM (`experts_from: "mapped"`, which a config can still name), and the
-server starts in seconds; a pack downloaded before v0.18.1 is refused, and is downloaded again
+On a 16 GB card's machine the server starts in seconds; a pack downloaded before v0.18.1 is refused, and is downloaded
+again
 ([`config.md`](config.md#deepseek-v41-flashs-options)).
 
 ## 6. A model over several machines
@@ -792,7 +796,7 @@ its server the same way; its config (`configs/default.json`) says its part:
 The machine whose layers begin at 0 is the first: it answers the UI and holds the conversations. The one whose layers end
 at the model's last runs its head, draws the next token there, and hands it back to the first. Each machine chooses its
 own setup for its layers (▶ section 4) — where its experts sit, its card's tier. A machine whose card holds every expert of
-its layers keeps them all there (GLM's `experts_on` `"card"`, chosen at boot): seven of GLM's MoE layers are 24 GB, which
+its layers keeps them all there (GLM's `experts_from` `"card"`, chosen at boot): seven of GLM's MoE layers are 24 GB, which
 a 32 GB card holds, so six such cards hold the whole model with nothing of it in RAM. For GLM over two machines:
 ```
   PC A (192.0.2.2):  "pipeline_parallelism": "yes", "pipeline_parallelism_layers": "0-22",

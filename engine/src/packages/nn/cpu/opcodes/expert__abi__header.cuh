@@ -16,12 +16,9 @@ static __device__ SYS__NOINLINE void nn__expert__zzabi_adapter_settle(sys__heap_
 /* A card's tier given its share of a prompt chunk. ▶ `expert__abi.cuh`. */
 static sys__heap_node nn__expert_tier__zzabi_apply_note(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 static __device__ SYS__NOINLINE void nn__expert_tier__zzabi_adapter_note(sys__heap_node* base, uint64_t form);
-/* The CPUs done: the writes held back go. ▶ `expert__abi.cuh`. */
+/* The CPUs done: the promotions held back go. ▶ `expert__abi.cuh`. */
 static sys__heap_node nn__expert_tier__zzabi_apply_written(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 static __device__ SYS__NOINLINE void nn__expert_tier__zzabi_adapter_written(sys__heap_node* base, uint64_t form);
-/* Whether the link is full duplex, timed. ▶ `expert__abi.cuh`. */
-static sys__heap_node nn__expert_tier__zzabi_apply_duplex(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static __device__ SYS__NOINLINE void nn__expert_tier__zzabi_adapter_duplex(sys__heap_node* base, uint64_t form);
 
 /* Slots lent to a collection, and how many are live (NN-93). ▶ `expert__abi.cuh`. */
 static sys__heap_node nn__expert__zzabi_apply_lend(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);

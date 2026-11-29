@@ -22,10 +22,8 @@
 #define SYS__PAD__CHUNKS_MAX  32u    /* a pad's chunks at most, both ways */
 #define SYS__PAD__MARKS       64u    /* a way's marks, a send's each in turn: tickets further back are waited through a later one */
 #define SYS__PAD__PADS_MAX    16u    /* cards with a pad at once */
-/* ⛳ THE TWO WAYS NEED NOT BE THE SAME SIZE: a chunk up is free once its copy has landed, but what an exclusive tier sends
- *   down waits in its chunk until the swap commits (▶ nn's `nn__expert_tier__commit`), several visits on — so the down way
- *   is also the parking its evictions wait in, a chunk a swap in flight (⚖ 2026-10-24 *"we have to keep the parking if we
- *   want to do it in full duplex"*), and a chunk is taken wherever one is free, not only the next in its ring. */
+/* ⛳ THE TWO WAYS NEED NOT BE THE SAME SIZE, and a chunk is taken wherever one is free, not only the next in its ring: a
+ *   chunk up is free once its copy has landed, a chunk down once what came down has been read out of it. */
 #define SYS__PAD__UP           0u    /* RAM -> card */
 #define SYS__PAD__DOWN         1u    /* card -> RAM */
 

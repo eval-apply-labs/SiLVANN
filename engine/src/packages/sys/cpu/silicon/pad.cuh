@@ -206,10 +206,6 @@ static uint8_t* sys__pad__zzprivate_claim(sys__pad* p, unsigned way, uint64_t by
 static inline uint8_t* sys__pad__claim(sys__pad* p, unsigned way, uint64_t bytes, sys__pad__hold* h) {
     return sys__pad__zzprivate_claim(p, way, bytes, h, true);
 }
-/* A claim that does not wait for a chunk to be given back: 0 where every chunk but the open one still has regions out. */
-static inline uint8_t* sys__pad__try_claim(sys__pad* p, unsigned way, uint64_t bytes, sys__pad__hold* h) {
-    return sys__pad__zzprivate_claim(p, way, bytes, h, false);
-}
 
 /* The copy just queued on way `way`'s channel numbered, and a mark recorded after it: its ticket. Lock held. */
 static bool sys__pad__zzprivate_number(sys__pad* p, unsigned way, sys__pad__ticket* t) {
@@ -260,18 +256,6 @@ static bool sys__pad__send_from(sys__pad* p, const void* host_from, void* card_t
     const bool queued = sys__gpu__side_memory_write_queued(p->family, card_to, host_from, (size_t)bytes,
                                                            p->way[SYS__PAD__UP].channel);
     const bool ok = sys__pad__zzprivate_number(p, SYS__PAD__UP, t) && queued;
-    sys__os__lock_give(&sys__pad__zzprivate_lock);
-    return ok;
-}
-
-/* ⭐ BYTES FETCHED TO OUTSIDE THE PAD: `bytes` of the card at `card_from` queued into RAM at `host_to` — pinned already —
- * on the down way's channel, in its order and under its marks, with no chunk claimed. */
-static bool sys__pad__fetch_to(sys__pad* p, void* host_to, const void* card_from, uint64_t bytes, sys__pad__ticket* t) {
-    if (p == 0 || bytes == 0ull) return false;
-    sys__os__lock_take(&sys__pad__zzprivate_lock);
-    const bool queued = sys__gpu__side_memory_read_queued(p->family, host_to, card_from, (size_t)bytes,
-                                                          p->way[SYS__PAD__DOWN].channel);
-    const bool ok = sys__pad__zzprivate_number(p, SYS__PAD__DOWN, t) && queued;
     sys__os__lock_give(&sys__pad__zzprivate_lock);
     return ok;
 }

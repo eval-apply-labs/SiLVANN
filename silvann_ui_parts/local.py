@@ -74,7 +74,7 @@ def new_config(model: str) -> dict:
             # what the card holds beside the model, up to its length, a tier sharing the card with the cache (NN-93)
             "max_context": "auto",
             "max_tokens_per_video": 8192, "thinking": True, "sampler": "generation",
-            "tools": "chill", "tools_folder": None, "lora": None, "num_cards": 1, "multi_user": "no", "card": "auto",
+            "tools": "chill", "tools_folder": None, "lora": None, "num_cards": "auto", "multi_user": "no", "card": "auto",
             "vram_margin_mb": 50, "tools_config": "default", "workers": [],
             "options": {},
             "pipeline_parallelism": "no",

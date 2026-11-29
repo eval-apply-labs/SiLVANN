@@ -13,23 +13,23 @@ picks them by trying them on the card and measuring the RAM:
                (`experts_file.in_ram`; `experts_file.limit`: its cgroup's limit — a container's, a capped scope's — else
                what the system has available), else they are read from the disk.
 
-  ① the experts on the card, where the card boots with them
-  ② else on the CPU: from RAM, the largest tier the card boots with beside the context, in steps of STEP_GB; from the disk, no tier (a tier copies its experts from RAM), and GLM's prompt DISK_CHUNK positions at a
-     time — `MEASURED` 2026-10-14, held to 28 GB on the RTX 5060 Ti: 10.6 positions/s against 8.3 at 256, the answer
-     the same
-  ③ the context as long as the card holds beside the model, up to the number asked (or the model's length, "max"),
+  ① a dense model on the card; a MoE model's experts on the card where it boots with them beside the whole context
+  ② else on the CPU, in RAM where they fit, the card a tier of them kept in RAM too: the largest the card boots with
+     beside the context, in steps of STEP_GB
+  ③ else read from the disk into a cache in RAM, the card a tier fed from that cache one way — RAM holds what the card
+     does not — and GLM's prompt DISK_CHUNK positions at a time (`MEASURED` 2026-10-14, held to 28 GB on the RTX 5060
+     Ti: 10.6 positions/s against 8.3 at 256, the answer the same)
+  ④ the context as long as the card holds beside the model, up to the number asked (or the model's length, "max"),
      down to MIN_CONTEXT — the tier only once the context is whole (⚖ 2026-11-09)
   every trial with the config's `vram_margin_mb` (VRAM_MARGIN_MB by default) of each card held beside it (`_held`), so
   what is chosen leaves that much free for whatever else draws on the card
-  and GLM's tier exclusive (each expert on the card or in RAM) where it is a quarter of the experts or more and the card
-  copies both ways at once — else inclusive (⚖ 2026-10-14)
 
 The context comes first: the conversation's cache for the whole context is the card's before any tier (a tier a little
 smaller costs a little speed; a cache too small refuses a conversation). The context grows to what the card holds
 beside the model, up to the number the config's `max_context` names — or, `"max"` (⚖ 2026-10-14), up to the model's own
-length (`model_length`) — and a tier only once the context is whole (⚖ 2026-11-09, for a number too). The experts stay on the card at the longest context it
-holds beside them where that is CARD_CONTEXT or more (⚖ 2026-10-17, NN-93) — else they go to the CPU for the whole
-length, and the tier is lent the cache's rows a conversation has not reached (▶ qwen3_5's and glm5's `_lend`), so
+length (`model_length`) — and a tier only once the context is whole (⚖ 2026-11-09, for a number too). A MoE model's
+experts are the card's where it holds them beside that whole context, else the CPU's — in RAM where they fit, else read
+from the disk (⚖ 2026-11-26) — and the tier is lent the cache's rows a conversation has not reached (▶ qwen3_5's and glm5's `_lend`), so
 the context costs the tier only what a conversation uses of it. Where the whole length does not fit beside the model,
 a tier so lent is kept at the least the model takes — a slot a layer — and the context takes the rest of the card
 (⚖ 2026-10-17: *"you set up the max tokens against the available space … it sizes the l1 cache against the actual
@@ -40,8 +40,8 @@ and memory where its vendor's tool says them), the machine's RAM (its cgroup's l
 and the release (`_release`: an update chooses again) —
 and the next boot on the same takes it without trying; a boot the card refuses all the same chooses again (`fresh`).
 
-A config's options win: what it names of the placement (`experts_on`, `experts_from`, `card_experts_gb`) is kept and the
-rest chosen around it — `"auto"` names nothing, so `{"experts_on": "cpu", "experts_from": "auto"}` chooses where from and
+A config's options win: what it names of the placement (`experts_from` — the runtime's `experts_on` with it — and `card_experts_gb`) is kept and the
+rest chosen around it — `"auto"` names nothing, so `{"experts_from": "ram"}` keeps the experts on the CPU, in RAM, and chooses
 the tier — and its other options are kept in every candidate; a placement it names in full is booted as it is. A machine with no card is not tried — its "card" is the CPU's memory — nor an
 integrated GPU before Gen9 (`intel_opencl1_igpu`), whose memory is the PC's RAM — where pictures are read on the CPU unless the
 config's `picture_pixels` gives them room.
@@ -58,9 +58,9 @@ import shutil
 import subprocess
 import time
 
-from . import experts_file
-from .machine import CPU_FAMILIES, OPENCL_FAMILIES, Machine, own_memory
-from .model_folder import ModelFolder, Refused
+from . import expert_tier, experts_file
+from .machine import CPU_FAMILIES, OPENCL1_FAMILIES, OPENCL_FAMILIES, Machine, own_memory
+from .model_folder import ModelFolder, Refused, retired_options
 from .system import LIBRARY_SUFFIX, card_budgets, cards_held, memory, past_the_card, spilled
 from .vision import video_ram
 
@@ -80,14 +80,20 @@ NOT_A_CARD = CPU_FAMILIES + ("host", "intel_opencl1_igpu")   # silicon whose poo
                          # an NVIDIA card through OpenCL 1.2 (`nvidia_opencl1`, NN-96) is a card
 TIER_MAX_GB = 128        # the binary search's ceiling, past any card's memory
 DISK_CHUNK = 1024        # GLM's prompt rows a step with its experts on the disk (Qwen's chunk is at most 256)
+# ⭐ A PROMPT'S EXPERTS STREAMED ONTO THE CARD A SLICE OF ROWS AT A TIME (NN-115, NN-225; ⚖ 2026-11-28 *"the point is to
+#   notify node03 once you get the rates then make this the auto default"* · *"i do think that 4096 is going to be the sweet
+#   spot, for half a gb of vram you almost double the prefill rate"*): where the model takes `stream` and the card holds a
+#   tier, the tier and the context are sized with the ring and the slice beside them. `MEASURED` the precision, GLM D8E4
+#   from the disk at 62G (measurements/2026-11-28_glm_stream_precision.md): 20k at 62.4 positions/s with 2,048 rows, 101.5
+#   with 4,096 (the tier 2.0 GB), 172.3 with 10,240 — the CPU's path 11–14
+STREAM_ROWS = 4096
 FREED_GB = 1             # a card this much emptier than when a kept choice was made chooses again (`_freed`)
-RULES = 11               # the rules' version, in what a kept choice was made for: a change to them chooses again
+RULES = 12               # the rules' version, in what a kept choice was made for: a change to them chooses again
 REGISTER_TABLES = 512    # registered RAM over the card memory that maps it: an 8-byte page-table entry a 4 KiB page.
                          # MEASURED node03 2026-10-26: GLM's 142 GiB registered took 281 MiB more of the MI50 at its peak
                          # (measurements/2026-10-26_v0200_r730_rows_node03.md, vram_register.sh); held beside the margin,
                          # since a card filled to it then has no room for them — at 150 GB of RAM a 17.75 GB tier's load
                          # took 1,036 s against 251 s unregistered, and registered nothing in the end
-CARD_CONTEXT = 32768     # growing, the experts stay on the card where it holds this much context beside them (NN-93)
 FILES_SHARE = experts_file.FILES_SHARE   # what DeepSeek's experts in RAM leave of what this process may hold (▶ there)
 SPILL_MB = 256           # a trial boot Windows gave this much of the PC's RAM in a card's place is the card's refusal
                          # (▶ `_Prober.boots`)
@@ -126,6 +132,13 @@ def _refused_by_card(ex):
     return w is None or w[1] not in CPU_FAMILIES + ("host",)
 
 
+def _family_refused(ex):
+    """Whether a boot failed because a worker's family took back the device it was asked for — an OpenCL family whose
+    compiler does not build nn's kernels refuses its card as the boot binds it (▶ khronos_opencl1_base's `bind_device`),
+    and the engine then finds no family for that worker."""
+    return "no silicon family was offered" in str(ex)
+
+
 def refused_by_processor(ex):
     """What to say of a boot whose pool a processor's worker refused — its RAM, not a card's memory — or None where none
     did. On a two-socket machine each socket is a worker of its own (`sockets`), its pool on its own node."""
@@ -144,14 +157,18 @@ def refused_by_processor(ex):
     return said
 
 
-def _held(params, workers, mb, machine):
+def _held(params, workers, mb, machine, integrated=None):
     """A trial boot's sections with each card's pool `mb` larger, so what boots leaves `mb` of every card free when it
-    boots for real. `params` one section (the card's) or {worker: section}; `workers` (silicon, device) a worker."""
+    boots for real. `params` one section (the card's) or {worker: section}; `workers` (silicon, device) a worker;
+    `integrated` the worker that is an integrated GPU in the CPU's place (a model's `IGPU`), whose pool is the PC's RAM
+    and is held nothing — `MEASURED` node03, PoCL standing in, the 35B from the disk under 16 GB with 10 GB held of the card:
+    the trial's room grew by the 10 GB in RAM and the limit killed it (measurements/2026-11-26_v180_candidate.md)."""
     grow = lambda text: POOL.sub(lambda m: "nn__expert_cache_l1__size_mb:%d" % (int(m.group(1)) + mb), text, count=1)  # noqa: E731
     if not mb:
         return params
     if isinstance(params, dict):
-        return {w: grow(t) if w < len(workers) and _a_card(workers[w][0], machine) else t for w, t in params.items()}
+        return {w: grow(t) if w < len(workers) and _a_card(workers[w][0], machine) and tuple(workers[w]) != integrated else t
+                for w, t in params.items()}
     return grow(params)
 
 
@@ -161,6 +178,20 @@ def _tables_mb(model):
     if not getattr(model, "EXPERTS_REGISTER", False):
         return 0
     return -(-int(getattr(model, "cpu_arena", 0) or 0) // REGISTER_TABLES // 2**20)
+
+
+def _pad_mb(model):
+    """The card memory, in MB, a setup's tier opens its landing pad in through OpenCL 1.2 (▶ `expert_tier.tier`): there the
+    pad's mapped RAM is kept on the card as well, so a trial boot holds it beside the margin, as the tier takes it once
+    the experts are loaded. `MEASURED` the precision's 5060 Ti through nvidia_opencl1: GLM's auto at max refused at the
+    pad with 50 MB kept free (its pad four of its experts and 4 MB, ~58 MB), booted with 150
+    (measurements/2026-11-29_streams_opencl1_precision.md ③)."""
+    if model.m.silicon not in OPENCL1_FAMILIES or not (getattr(model, "CARD_GB", 0) or getattr(model, "CARD_TIER", False)):
+        return 0
+    plan = getattr(model, "CPLAN", None) or getattr(model, "EPLAN", None)
+    if plan is None:
+        return 0
+    return -(-(expert_tier.PAD_UP + expert_tier.PAD_DOWN) * expert_tier.pad_bytes(plan.slot_bytes) // 2**20)
 
 
 class _Prober:
@@ -174,6 +205,10 @@ class _Prober:
         #   the least Windows budgets this process on a card it boots on; None until a boot has shown them
         self.beside = None
         self.budget = None
+        # what the last setup whose worker this machine has none of said — a CPU worker on a processor no CPU family takes —
+        #   and what the search found of an integrated GPU in its place: said if nothing else runs (▶ `choose`)
+        self.missing = None
+        self.integrated_note = None
 
     def model(self, max_context, options):
         """The architecture's model for these options, unbooted: what it plans, and refuses, before the card."""
@@ -185,7 +220,15 @@ class _Prober:
         `self.answer`."""
         model = self.model(max_context, options)
         machine = model.m
-        params = _held(model.device_params(), model.workers(), self.margin_mb + _tables_mb(model), machine)
+        # a setup with a worker this machine has no device for does not run here, whatever its size: the search goes on
+        missing = machine.missing_worker(model.workers())
+        if missing:
+            declined = getattr(model, "IGPU_DECLINED", None)
+            self.missing = missing + ("; %s" % declined if declined else "")
+            return False
+        igpu = getattr(model, "IGPU", None)
+        params = _held(model.device_params(), model.workers(), self.margin_mb + _tables_mb(model) + _pad_mb(model), machine,
+                       tuple(igpu) if igpu else None)
         asked = _pools(params, model.workers(), machine)
         pools = [bytes_ for bytes_, _ in asked]
         if pools and self.beside is not None and self.budget and max(pools) + self.beside > self.budget:
@@ -209,6 +252,13 @@ class _Prober:
             said = refused_by_processor(ex)
             if said:
                 raise Refused("%s: %s" % (self.folder.path, said)) from ex
+            if _family_refused(ex):
+                # ⭐ A WORKER'S FAMILY REFUSED ITS DEVICE AS THE SETUP BOOTED — an integrated GPU in the CPU worker's place
+                #   whose compiler does not build nn's kernels: this setup does not run here, whatever its size, and the
+                #   search goes on (▶ `choose`, which tries the setups with no such worker). The family said why above.
+                self.missing = ("a worker's family refused its device as the setup booted (%s): its own line above says why"
+                                % ", ".join("%s device %d" % w for w in model.workers()))
+                return False
             raise
         finally:
             machine.shutdown()
@@ -268,14 +318,6 @@ class _Prober:
             self.boots(MIN_CONTEXT, small)
         except Exception:                                   # noqa: BLE001 — a setup wrong in itself is said where it is chosen
             pass
-
-    def duplex(self, max_context, options):
-        """The card's duplex ratio ×1000 for this setup's tier — a copy of an expert to the card and one back run at once,
-        over the copy to the card alone (▶ `expert_tier.duplex`) — measured on a boot of it; None where it does not boot."""
-        def probe(model):
-            model.m.act_as(0)                                          # the card is worker 0
-            return model.m.must("(nn__expert_tier__duplex %d)" % model.CPLAN.slot_bytes, "the duplex probe")
-        return self.answer if self.boots(max_context, options, probe) else None
 
     def position_bytes(self, max_context, options):
         """What one more position costs a conversation's state near `max_context`, in bytes — the model's own sizes,
@@ -449,11 +491,79 @@ def _remembered(folder, key):
 
 def _remember(folder, key, options, max_context, why, used):
     try:
+        kept = _measures(folder)
         with open(os.path.join(folder.path, "autotune.json"), "w") as f:
             json.dump({"key": key, "options": options, "max_context": max_context, "why": why, "card_used": used,
-                       "chosen": datetime.datetime.now().isoformat(timespec="seconds")}, f, indent=2)
+                       "chosen": datetime.datetime.now().isoformat(timespec="seconds"), "measured": kept}, f, indent=2)
     except OSError:
         pass                          # a read-only folder chooses again at each boot
+
+
+def _measures(folder):
+    """What `silicon` measured and kept in the folder's autotune.json, by its key: {} where nothing is."""
+    try:
+        with open(os.path.join(folder.path, "autotune.json")) as f:
+            return dict(json.load(f).get("measured") or {})
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _measure_kept(folder, key, value):
+    """`value` kept under `key` in the folder's autotune.json, beside the setup it holds."""
+    path = os.path.join(folder.path, "autotune.json")
+    try:
+        try:
+            with open(path) as f:
+                got = json.load(f)
+        except (OSError, ValueError):
+            got = {}
+        got.setdefault("measured", {})[key] = value
+        with open(path, "w") as f:
+            json.dump(got, f, indent=2)
+    except OSError:
+        pass                          # a read-only folder measures again at each boot
+
+
+def silicon(path, options=None, log=print):
+    """The silicon to boot `path`'s model on: None — the machine's own choice — or "cpu" where that choice is an integrated
+    GPU, the only GPU, and the cores beside it ran the model's products faster: a token's picks of one layer's experts
+    counted for every layer, and the head, at the model's widths (▶ PROBE_READINGS). Measured once for this machine and
+    the model's shapes, kept in its autotune.json."""
+    machine = Machine()
+    where = machine.silicon
+    if where not in OPENCL_FAMILIES or own_memory(machine):
+        return None
+    folder = ModelFolder(path)
+    from . import ARCHITECTURES
+    arch = ARCHITECTURES.get(folder.architecture)
+    if arch is None:
+        return None
+    try:
+        model = arch(folder, Machine(silicon=where), max_context=MIN_CONTEXT, **(options or {}))
+    except Exception:                                       # noqa: BLE001 — a setup refused here is refused at its boot
+        return None
+    shapes = _shapes(model, head=True)
+    if not shapes:
+        return None
+    # as a token runs them: a layer's experts every layer, the head once
+    layers = len(getattr(model, "run_layers", None) or ()) or int(getattr(model, "LAYERS", 1) or 1)
+    weights = [layers] * (len(shapes) - 1) + [1] if len(shapes) > 1 else [1]
+    names = [c["card"] for c in machine.e.cards()]
+    key = json.dumps({"rules": RULES, "integrated": where, "cards": names, "cores": machine.cpu, "shapes": shapes,
+                      "weights": weights, "release": _release(machine.e.__file__, where)}, sort_keys=True)
+    kept = _measures(folder).get(key)
+    if kept is None:
+        timed = _against_cores(where, 0, machine.cpu, shapes, weights)
+        if timed is None:
+            return None
+        kept = {"integrated_ms": timed[0] * 1e3, "cores_ms": timed[1] * 1e3,
+                "measured": datetime.datetime.now().isoformat(timespec="seconds")}
+        _measure_kept(folder, key, kept)
+    faster = kept["cores_ms"] < kept["integrated_ms"]
+    log("[autotune] the integrated GPU (%s) against the cores (%s): a token's experts' and head's products %.1f ms on it, "
+        "%.1f on the cores — %s" % (where, machine.cpu, kept["integrated_ms"], kept["cores_ms"],
+                                    "the cores run the model" if faster else "the integrated GPU runs it"))
+    return "cpu" if faster else None
 
 
 def choose(path, max_context, options=None, silicon=None, fresh=False, log=print, video_tokens=None, margin_mb=None):
@@ -471,6 +581,9 @@ def choose(path, max_context, options=None, silicon=None, fresh=False, log=print
     if arch is None:
         raise Refused("no runtime for a %r model" % folder.architecture)
     takes = set(inspect.signature(arch.__init__).parameters)
+    retired_options(options, takes)
+    from . import experts_placement                     # `experts_from` "card", "ram" or "disk" as the runtime's own two
+    options = experts_placement(arch, os.path.basename(folder.path), options)
     # ⚖ 2026-10-14 *"it should be auto sized and just be a yes/no"*: `card_experts` "yes" (the default) has the card's
     #   tier of experts sized here, "no" has none; `card_experts_gb` pins a size instead. ⛔ A NUMBER, WHERE THE MODEL TAKES
     #   `card_experts` ITSELF, IS ITS OWN — DeepSeek's experts 0 .. n-1 of every layer kept on the cards — and stays in the
@@ -523,6 +636,22 @@ def choose(path, max_context, options=None, silicon=None, fresh=False, log=print
     #   the disk at 62 GB, measurements/2026-11-08_owed_rows_precision.md ②d): 100,384 asked was halved to 50,192 and a
     #   4.5 GB tier, where 90,973 boots with none.
     found = _setup(p, top, options, takes, grow=True)
+    # ⭐ WHERE THE WORKER BESIDE THE CARD DOES NOT RUN HERE (▶ `boots`): the integrated GPU's place the CPU's again, and —
+    #   where that worker was the embedding's alone, a dense model's on an OpenCL 1.2 card (▶ qwen3_5.py `embed_on`) — no
+    #   worker beside the card, the table read on the card. A PC with no AVX2 and an integrated GPU whose compiler does not
+    #   build nn's kernels runs a model that fits its card so.
+    missing = p.missing
+    for key, value in (("igpu_cpu", "no"), ("embed_on", "card")):
+        if found is not None or not p.missing or key not in takes or key in options:
+            continue
+        log("[autotune] %s — tried again with %s '%s'" % (p.missing, key, value))
+        options = dict(options, **{key: value})
+        found = _setup(p, top, options, takes, grow=True)
+    p.missing = missing if found is None else p.missing
+    if found is None and p.missing:
+        # nothing ran, and some setup needed a worker this machine has none of: that, not the card's size, is the reason
+        raise Refused("%s: no setup runs here — %s%s" % (folder.path, p.missing,
+                                                         "; %s" % p.integrated_note if p.integrated_note else ""))
     if found is None:
         moe = bool(getattr(p.model(MIN_CONTEXT, options), "MOE", False)) or "experts_on" not in takes and "card_experts_gb" in takes
         raise Refused("%s does not fit this card even at a %d-token context%s: a larger card, or a smaller pack"
@@ -554,13 +683,17 @@ def _table(p, ctx, options, why):
 
 def model_length(folder):
     """The longest conversation the model was made for: its configuration's `max_position_embeddings` — or less where its
-    runtime holds less (its architecture's `longest_context`, where it has one)."""
+    runtime holds less (its architecture's `longest_context`, where it has one). A configuration that names no
+    `max_position_embeddings` (Inkling 2's says `model_max_length`) has its runtime's `longest_context` for its length,
+    and NO_CARD_CONTEXT where that runtime has none either."""
     c = folder.config
-    length = int((c.get("text_config") or c).get("max_position_embeddings") or NO_CARD_CONTEXT)
+    named = (c.get("text_config") or c).get("max_position_embeddings")
     from . import ARCHITECTURES
     longest = getattr(ARCHITECTURES.get(folder.architecture), "longest_context", None)
     held = longest(c) if longest else None
-    return min(length, held) if held else length
+    if not named:
+        return held or NO_CARD_CONTEXT
+    return min(int(named), held) if held else int(named)
 
 
 def _most(p, options, top):
@@ -592,12 +725,147 @@ def _least(p, ctx, options):
 def _tier_from_disk(p, options):
     """Whether the model takes a card's tier fed from the disk's cache beside these options (NN-164): Flash-Next, a Qwen
     MoE, GLM on one socket — not GLM's experts over two, each expert whole in one socket's cache being what a promotion
-    copies."""
+    copies. Asked of the largest tier, which the model plans without booting: a model whose experts are large takes no
+    tier under a slot a MoE layer (its `TIER_LEAST`; GLM's past 0.5 GB), so the least step says nothing of whether it
+    takes one."""
     try:
-        p.model(MIN_CONTEXT, dict(options, card_experts_gb=STEP_GB))
+        p.model(MIN_CONTEXT, dict(options, card_experts_gb=TIER_MAX_GB))
         return True
     except Refused:
         return False
+
+
+def _integrated(p, cpu, options, takes):
+    """(the setup, the integrated GPU's worker) where the model gives the CPU worker's part to an integrated GPU beside the
+    card in `cpu` — `igpu_cpu` auto or yes, the experts in RAM or read from the disk into its cache — or None where it
+    does not. A card's tier beside it is sized after, as the CPU's is (NN-216)."""
+    if "igpu_cpu" not in takes or options.get("igpu_cpu", "auto") in ("no", False) or cpu.get("experts_from") not in ("ram", "disk"):
+        return None
+    setup = dict(cpu)
+    try:
+        igpu = getattr(p.model(MIN_CONTEXT, setup), "IGPU", None)
+    except Refused:
+        return None
+    return (setup, igpu) if igpu is not None else None
+
+
+# ⭐ AN INTEGRATED GPU AGAINST THE CORES BESIDE IT, MEASURED (⚖ 2026-11-25 *"go with the boot measurement"* · *"if server
+#   type chips also have igpus then it becomes less defined"*). An integrated GPU reads the PC's RAM as the cores do, so
+#   which of them runs a model's products faster is their two sizes, not a rule: `MEASURED` on a Xeon E-2388G (8 cores,
+#   AVX2) and its UHD P750 (32 units; measurements/2026-11-25_nn214_intel_opencl_phoenixnap.md), Inkling 2 Mini 6.5
+#   tokens/s on the cores alone and 4.6 with the GPU's help; a laptop's the other way (NN-142, as the architect relayed it:
+#   the 35B-A3B 5 → 12 tokens/s with its integrated GPU in the CPU worker's place). So where an integrated GPU would take
+#   a model's work — in the CPU worker's place beside a card (`_setup`), or as the only GPU (`silicon`) — the products a
+#   token runs, at the model's own shapes and widths, are timed on it and on the cores, and the faster keeps the work.
+PROBE_READINGS = 5
+# ⛳ WARMED FIRST, half a second of the products at least: the cores' clocks rise with their load, and a reading of cores at
+#   rest is the processor's idle clock, not its speed. `MEASURED` on the box above (`box/boot_measure/`): the cores at rest
+#   (`schedutil`, 800 MHz) read a token's products 117 ms against the GPU's 60 — the GPU chosen — and 52 ms by the sixth
+#   machine in a row; the GPU 60 at every one.
+PROBE_WARM_S = 0.5
+# a machine of one worker with nn's span and a pool of buffers: the main class each shape's codes, the logits class its
+#   scales, `x` and answer — nn boots its span only with a model's shape named too (▶ main/silvann_base_repl.py's NN_POOLS,
+#   which these follow)
+PROBE_POOLS = """nn__buffer_resid__size_bytes:4096
+nn__buffer_resid__qty:8
+nn__buffer_main__size_bytes:%(main)d
+nn__buffer_main__qty:%(qty)d
+nn__buffer_attn_out__size_bytes:4096
+nn__buffer_attn_out__qty:4
+nn__buffer_logits__size_bytes:%(small)d
+nn__buffer_logits__qty:%(smalls)d
+nn__buffer_partials__size_bytes:4096
+nn__buffer_partials__qty:4
+nn__expert_cache_l1__size_mb:8
+nn__cartridge_sink__tokens:4
+nn__cartridge_sink__bytes_per_token_layer:512
+nn__cartridge_tq4__tokens:16
+nn__cartridge_tq4__bytes_per_token_layer:512
+nn__cartridge_tq6__tokens:16
+nn__cartridge_tq6__bytes_per_token_layer:512
+nn__cartridge_fp32__tokens:16
+nn__cartridge_fp32__bytes_per_token_layer:512
+nn__model__kv_cache_layers_fullattn:1
+nn__model__kv_cache_layers_deltanet:3
+nn__conversation__text_size_kb:4
+nn__deltanet_state__bytes_per_layer:4096
+nn__model__layer_types:dddf
+nn__ram_buffer_result__size_bytes:65536
+nn__ram_buffer_result__qty:16
+nn__ram_buffer_experts__size_bytes:4096
+nn__ram_buffer_experts__qty:1
+nn__ram_buffer_table__size_bytes:128
+nn__ram_buffer_table__qty:1
+"""
+
+
+def _shapes(model, head=False):
+    """The products the comparison times, as (rows, cols, bits): a token's picks of one layer's experts — their gate and up
+    as one matrix, their downs as one — read off the model's expert plan, and with `head` its head; [] where the model has
+    none of them (no expert plan, or widths no product door takes)."""
+    shapes = []
+    plan, k, h = getattr(model, "EPLAN", None), getattr(model, "TOPK", None), getattr(model, "H", None)
+    if plan is not None and k and h:
+        up_rows, down_rows = plan.up_lut // 2, plan.down_lut // 2
+        if up_rows and down_rows and plan.up_data % up_rows == 0 and plan.down_data % down_rows == 0:
+            up_row, down_row = plan.up_data // up_rows, plan.down_data // down_rows
+            bits = up_row * 8 // h
+            if bits in (4, 8) and up_row * 8 == bits * h and (down_row * 8) % bits == 0:
+                shapes += [(k * up_rows, h, bits), (down_rows, k * (down_row * 8 // bits), bits)]
+    vocab, head_bits = getattr(model, "VOCAB", None), getattr(model, "HEAD_BITS", None)
+    if head and vocab and h and head_bits in (4, 8):
+        shapes.append((vocab, h, head_bits))
+    return shapes
+
+
+def products_seconds(family, device, shapes, readings=PROBE_READINGS):
+    """The seconds `family`'s device `device` takes for each of `shapes` — (rows, cols, bits): nn's product over random
+    codes, scales and `x`, its answer read back so a card's queue is done — the best of `readings` each, after runs of
+    them all that warm it (▶ PROBE_WARM_S; an OpenCL card builds its program at its first). A machine of that one worker, booted for it
+    and shut down."""
+    import numpy as np
+    main = -(-max(r * c * b // 8 for r, c, b in shapes) // (1 << 20)) << 20
+    small = -(-max(max(r, c) * 2 for r, c, _ in shapes) // 4096) * 4096
+    qty, smalls = len(shapes) + 1, 3 * len(shapes) + 1
+    m = Machine(silicon=family)
+    m.boot(PROBE_POOLS % {"main": main, "qty": qty, "small": small, "smalls": smalls},
+           alloc_mb=(qty * main + smalls * small >> 20) + 64, workers=[(family, device)])
+    try:
+        m.act_as(0)
+        rng = np.random.default_rng(0)
+        calls = []
+        for i, (rows, cols, bits) in enumerate(shapes):
+            m.buffer(rows * cols * bits // 8, "probe_codes%d" % i, rng.integers(0, 256, rows * cols * bits // 8, dtype=np.uint8).tobytes())
+            m.buffer(rows * 2, "probe_scales%d" % i, rng.uniform(0.01, 0.05, rows).astype("<f2").tobytes())
+            m.buffer(cols * 2, "probe_x%d" % i, rng.uniform(-1.0, 1.0, cols).astype("<f2").tobytes())
+            out = m.buffer(rows * 2, "probe_out%d" % i)
+            calls.append(("(begin (nn__turboquant__gemv probe_codes%d probe_scales%d probe_x%d probe_out%d %d %d %d) 0)"
+                          % (i, i, i, i, rows, cols, bits), out))
+
+        def once(text, out):
+            a = time.perf_counter()
+            m.must(text, "a product the integrated GPU is measured by")
+            m.read(out, 2)
+            return time.perf_counter() - a
+        spent, a = 0.0, time.perf_counter()
+        while spent < PROBE_WARM_S:
+            for text, out in calls:
+                once(text, out)
+            spent = time.perf_counter() - a
+        return [min(once(text, out) for _ in range(readings)) for text, out in calls]
+    finally:
+        m.shutdown()
+
+
+def _against_cores(family, device, cores, shapes, weights=None):
+    """(the integrated GPU's seconds, the cores' seconds) for `shapes`, each shape's counted `weights[i]` times (once where
+    none are given) — or None where either refused to run them."""
+    weights = weights or [1] * len(shapes)
+    try:
+        timed = products_seconds(family, device, shapes), products_seconds(cores, 0, shapes)
+    except Exception:                                       # noqa: BLE001 — a probe that does not run decides nothing
+        return None
+    return tuple(sum(w * t for w, t in zip(weights, each)) for each in timed)
 
 
 def _takes_card(p, options):
@@ -608,6 +876,26 @@ def _takes_card(p, options):
         return True
     except Refused:
         return False
+
+
+def _takes_cpu(p, options):
+    """Whether the model takes its experts on the CPU beside these options — Inkling 2 over a group of cards does not,
+    every expert a card's share."""
+    try:
+        p.model(MIN_CONTEXT, dict(options, experts_on="cpu", experts_from="ram"))
+        return True
+    except Refused:
+        return False
+
+
+def _streams(p, options):
+    """Whether the model takes `stream` beside these options before its tier is sized — GLM's does; Qwen's refuses one
+    without a named `card_experts_gb` (▶ qwen3_5.py's `_plan`), and keeps its prompt as it was."""
+    try:
+        p.model(MIN_CONTEXT, dict(options, stream=STREAM_ROWS))
+    except Refused:
+        return False
+    return True
 
 
 def _setup(p, ctx, options, takes, grow=False):
@@ -625,13 +913,13 @@ def _setup(p, ctx, options, takes, grow=False):
     #   FILES_SHARE (`experts_file.in_ram`'s rule, a layer at a time, less the share the files it reads in place need);
     #   else read from the disk into a cache of what the process may hold (NN-133). ⛳ `MEASURED` (measurements/
     #   2026-10-27_nn133_deepseek_disk_node03.md): on a 16 GB card's room the disk read the prompt 6.7 times as fast as
-    #   "mapped" with the same 80 GB and answered 7.0 times as fast; on one MI50 with 251 GB, against 34 layers in RAM and
-    #   6 mapped, the prompt 17% faster and the answer 12% slower by its 300th token, the boot 20 s against 6 minutes.
-    #   A card's share of the experts (a tier, a fixed share) is copied from RAM, so it keeps "mapped" as before.
-    #   ⭐ Every layer in RAM and the card's share not named, the card's tier is sized below as any family's — inclusive
-    #   over two sockets (NN-167; ⚖ 2026-11-09 *"let's size it with the autotune"*), a conversation a card's alike.
+    #   the file mapped with the same 80 GB and answered 7.0 times as fast. A card's fixed share (`card_experts`) is
+    #   copied from RAM at the load, so from the disk it is refused, with what to change (▶ deepseek4.py).
+    #   ⭐ The card's share not named, the card's tier is sized below as any family's — from RAM where every layer fits,
+    #   inclusive over two sockets (NN-167; ⚖ 2026-11-09 *"let's size it with the autotune"*), a conversation a card's
+    #   alike; else fed from the disk's cache (NN-217), one way.
     said = "experts_from" in options
-    if "experts_in_ram" in takes and not said:
+    if "card_experts" in takes and not said:
         whole = p.model(MIN_CONTEXT, dict(options, experts_from="ram"))
         layers, held = len(whole.run_layers), experts_file.limit()
         a_layer = whole.cpu_arena // layers
@@ -641,16 +929,13 @@ def _setup(p, ctx, options, takes, grow=False):
         room = (held * (1 - FILES_SHARE) - max(experts_file.OWN, getattr(p.arch, "HOST_OWN", 0) or 0) - experts_file.SPARE
                 - video_ram(p.folder.config, p.video_tokens) - tables)
         n = int(max(0, min(layers, room // a_layer)))
-        carded = float(options.get("card_experts_gb") or 0) or int(options.get("card_experts") or 0)
-        if n == layers and "card_experts_gb" in takes and "card_experts_gb" not in options and "card_experts" not in options:
-            options = dict(options, experts_from="ram")
+        if "card_experts_gb" in takes and "card_experts_gb" not in options and "card_experts" not in options:
+            # the card's tier sized below as any family's: from RAM where every layer fits, else fed from the disk's
+            #   cache (NN-217, one socket's or two's) and one way, as any family's from the disk
+            options = dict(options, experts_from="ram" if n == layers else "disk")
         else:
-            placed = (dict(options, experts_from="ram") if n == layers else
-                      dict(options, experts_from="mapped", experts_in_ram=n) if carded else
-                      dict(options, experts_from="disk"))
+            placed = dict(options, experts_from="ram" if n == layers else "disk")
             why = ("the experts on the CPU, in RAM" if n == layers else
-                   "the experts on the CPU, %d of %d layers' in RAM and the rest mapped from the pack (or their files)"
-                   % (n, layers) if carded else
                    "the experts on the CPU, read from the disk into a cache in RAM (%d of %d layers' would fit in it)"
                    % (n, layers))
             got = sized(placed)
@@ -669,20 +954,27 @@ def _setup(p, ctx, options, takes, grow=False):
     if options.get("experts_on") == "card":
         got = sized(options)
         return None if got is None else (options, got, "the experts on the card, as the config says")
-    if "experts_on" in takes and "experts_on" not in options and _takes_card(p, options):
-        if p.boots(ctx, dict(options, experts_on="card")):
-            return dict(options, experts_on="card"), ctx, "the experts on the card"
-        # ⚖ 2026-10-17 (NN-93): growing, the experts on the card beat a longer context — they stay there at the longest
-        #   context the card holds beside them, if that is CARD_CONTEXT or more, before the CPU takes them for the whole
-        #   length (a 24 GB card keeps the 35B whole on it rather than reading 262,144 positions with a tier)
-        if grow:
-            got = _most(p, dict(options, experts_on="card"), ctx)
-            if got is not None and got >= CARD_CONTEXT:
-                return dict(options, experts_on="card"), got, "the experts on the card"
+    # a model that takes none of its experts on the CPU beside these options — Inkling 2 over a group of cards, every
+    #   expert a card's share — keeps them on the cards, its context what they hold beside them
+    if "experts_on" in takes and "experts_on" not in options and not _takes_cpu(p, options) and _takes_card(p, options):
+        placed = dict(options, experts_on="card")
+        got = sized(placed)
+        return None if got is None else (placed, got, "the experts on the cards, a share each: the CPU takes none of them "
+                                                      "over a group")
     cpu = dict(options, experts_on="cpu") if "experts_on" in takes else dict(options)
     need = p.model(MIN_CONTEXT, dict(cpu, experts_from="ram")).cpu_arena
     held = experts_file.limit()
     gb = "%.0f GB of experts, %.0f GB this process may hold" % (need / 2**30, held / 2**30)
+    # ⚖ 2026-11-26 THE THREE SETUPS: *"experts on gpu is the fully resident, experts on ram is the inclusive setup and
+    #   experts on disk is the exclusive setup. the default keeps the experts on gpu when it is a dense model or it is a moe
+    #   that fits the whole context, otherwise it tries to see if all the experts fit in ram and if so it does the inclusive
+    #   setup and if that does not work it reads from disk"* — the experts on the card where it boots with them beside the
+    #   whole context (the number asked, or with `grow` the model's length); else in RAM where they fit, the card a tier
+    #   of them; else read from the disk, the card a tier fed one way (▶ below)
+    if ("experts_on" in takes and "experts_on" not in options and "experts_from" not in options
+            and "card_experts_gb" not in options and _takes_card(p, options)
+            and p.boots(ctx, dict(options, experts_on="card"))):
+        return dict(options, experts_on="card"), ctx, "the experts on the card, the whole context beside them (%s)" % gb
     if "experts_from" in options:
         source, gb = options["experts_from"], gb + ("; where from, as the config says" if said else "")
     else:
@@ -690,6 +982,32 @@ def _setup(p, ctx, options, takes, grow=False):
         source = "ram" if experts_file.in_ram(need, held, video_ram(p.folder.config, p.video_tokens),
                                               getattr(p.arch, "HOST_OWN", None)) else "disk"
     cpu["experts_from"] = source
+    # ⭐ THE INTEGRATED GPU FIRST (⚖ 2026-11-25 *"ideally the igpu on auto should first try to work instead of using the cpu,
+    #   so this does not block the server launch"*): where the model gives the CPU worker's part to an integrated GPU beside
+    #   the card — `igpu_cpu` auto, the experts in RAM — that setup is tried before any of the CPU's, with no tier on the
+    #   card, which an integrated GPU's slots cannot feed (▶ qwen3_5.py, NN-142). Only where it does not boot are the CPU's
+    #   tried — and where the processors are no worker (x86_avx2 on a CPU without AVX2) those find none (▶ `boots`).
+    # ⭐ ONE CPU WORKER, ITS ARITHMETIC THE FASTER OF THE CORES AND THE INTEGRATED GPU (NN-216, ⚖ 2026-11-25 *"the igpu
+    #   becomes a subsetup of the non-avx one … the same cpu code but with the igpu doing the compute"*): the CPU keeps the
+    #   memory, the cache, the disk's reads and a tier's copies either way; the integrated GPU, where it is no slower, runs
+    #   the experts' products — and the setups after this are the same for both, a card's tier beside it too.
+    computing = ""
+    integrated = _integrated(p, cpu, options, takes)
+    if integrated is not None:
+        igpu_options, igpu = integrated
+        # ...where its products are no slower than the cores' (▶ PROBE_READINGS above): a token's picks of one layer, timed
+        #   on each; a probe that does not run leaves it the integrated GPU's
+        shapes = _shapes(p.model(MIN_CONTEXT, igpu_options))
+        timed = _against_cores(igpu[0], igpu[1], Machine(silicon=p.silicon).cpu, shapes) if shapes else None
+        said = (" (a token's picks of a layer %.2f ms on it, %.2f on the cores)" % (timed[0] * 1e3, timed[1] * 1e3)
+                if timed else "")
+        if timed and timed[1] < timed[0]:
+            p.integrated_note = "the integrated GPU (%s device %d) runs the experts' products slower than the cores%s" % (igpu + (said,))
+            p.log("[autotune] %s: the CPU's" % p.integrated_note)
+            if "igpu_cpu" not in options:
+                cpu["igpu_cpu"] = "no"
+        else:
+            computing = ", the integrated GPU (%s device %d) computing them in the CPU worker's place%s" % (igpu + (said,))
     # ⭐ FROM THE DISK, A TIER TOO (NN-164; ⚖ 2026-11-08 "yes"): where the family takes a card's tier fed from the disk's
     #   cache — each promotion copied from the slot that cache holds its expert in, a layer's most picked — the tier is
     #   sized as from RAM; a family that refuses one beside these options (GLM's experts over two sockets) has none.
@@ -706,20 +1024,31 @@ def _setup(p, ctx, options, takes, grow=False):
         if "card_experts_gb" in options:
             why += (", %s GB of the card a tier of them, as the config says" % options["card_experts_gb"]
                     if float(options["card_experts_gb"]) else ", no tier on the card, as the config says")
-        # GLM's prompt from the disk: more rows a step read each expert for more of them (its chunk reaches past 256)
-        if source == "disk" and "experts_on" not in takes and "chunk" in takes and "chunk" not in options:
+        # GLM's prompt from the disk: more rows a step read each expert for more of them (its chunk reaches past 256) —
+        #   not DeepSeek's (`card_experts`, its own option), whose prompt from the disk at 1,024 a step is not measured: its
+        #   own chunk is what its rows were measured at. Its buffers at 1,024 are counted now (▶ deepseek4's `_card_census`;
+        #   before it, a 5.5 GB tier with chunk 1024 exhausted the pool at the load — `MEASURED` the precision, 4509a07e,
+        #   and node03, measurements/2026-11-26_nn218_trial_buffers_node03.md)
+        if source == "disk" and "experts_on" not in takes and "chunk" in takes and "chunk" not in options and "card_experts" not in takes:
             got = sized(dict(cpu, chunk=DISK_CHUNK))
             if got is not None:
-                return dict(cpu, chunk=DISK_CHUNK), got, why + ", the prompt %d positions a step" % DISK_CHUNK
+                return dict(cpu, chunk=DISK_CHUNK), got, why + ", the prompt %d positions a step" % DISK_CHUNK + computing
         got = sized(cpu)
-        return None if got is None else (cpu, got, why)
+        return None if got is None else (cpu, got, why + computing)
+    streamed = ""
+    if "stream" in takes and "stream" not in options and cpu.get("experts_on", "cpu") == "cpu" and _streams(p, cpu):
+        cpu["stream"], streamed = STREAM_ROWS, ", the prompt's experts streamed onto the card %d rows a slice" % STREAM_ROWS
     chunked = ""
-    if from_disk and "experts_on" not in takes and "chunk" in takes and "chunk" not in options \
+    if from_disk and "experts_on" not in takes and "chunk" in takes and "chunk" not in options and "card_experts" not in takes \
             and sized(dict(cpu, chunk=DISK_CHUNK)) is not None:
         cpu["chunk"], chunked = DISK_CHUNK, ", the prompt %d positions a step" % DISK_CHUNK
     got = sized(cpu)
+    if got is None and streamed:                    # no room for the slice beside the least it takes: the CPU's prompt
+        del cpu["stream"]
+        streamed, got = "", sized(cpu)
     if got is None:
         return None
+    chunked += streamed
     if got < ctx:
         # the whole length does not fit beside the model: a tier lent the cache's unreached rows keeps the least it takes
         #   and the context the rest, so a short conversation has the card's free memory for its experts and a long one
@@ -727,39 +1056,24 @@ def _setup(p, ctx, options, takes, grow=False):
         least = _least(p, ctx, cpu)
         most = _most(p, dict(cpu, card_experts_gb=least), ctx) if least else None
         if most is not None:
-            return (dict(cpu, card_experts_gb=least), most, "the experts on the CPU from %s (%s), a tier of %g GB of its "
-                    "own lent the cache's rows a conversation has not reached%s" % (where, gb, least, chunked))
-        return cpu, got, "the experts on the CPU from %s (%s), no tier: the context has the card%s" % (where, gb, chunked)
+            lent = dict(cpu, card_experts_gb=least)
+            return (lent, most, "the experts on the CPU from %s (%s), a tier of %g GB of its own lent the cache's rows a "
+                    "conversation has not reached%s" % (where, gb, least, chunked) + computing)
+        return cpu, got, "the experts on the CPU from %s (%s), no tier: the context has the card%s" % (where, gb, chunked) + computing
     # the context whole: the largest tier the card boots with beside it, the margin held, in steps of STEP_GB
+    #   — none under the least the model takes (a slot a MoE layer, its `TIER_LEAST`), which it refuses
+    least = getattr(p.model(ctx, dict(cpu, card_experts_gb=TIER_MAX_GB)), "TIER_LEAST", 0)
     lo, hi = 0, int(TIER_MAX_GB / STEP_GB)
     while hi - lo > 1:
         mid = (lo + hi) // 2
-        if p.boots(ctx, dict(cpu, card_experts_gb=mid * STEP_GB)):
+        if mid * STEP_GB * 2**30 >= least and p.boots(ctx, dict(cpu, card_experts_gb=mid * STEP_GB)):
             lo = mid
         else:
             hi = mid
     tier = lo * STEP_GB
     if not tier:
-        return cpu, ctx, "the experts on the CPU from %s (%s), no room on the card for a tier%s" % (where, gb, chunked)
+        return cpu, ctx, "the experts on the CPU from %s (%s), no room on the card for a tier%s" % (where, gb, chunked) + computing
     cpu["card_experts_gb"] = tier
     why = "the experts on the CPU from %s (%s), %g GB of the card a tier of them%s" % (
         where, gb, tier, ", fed from the disk's cache in RAM" if from_disk else "") + chunked
-    # ⚖ 2026-10-14 *"if the l1 is less than 1/4 of the l2 it stays inclusive, and if the full duplex test fails it also
-    #   stays inclusive"*: an exclusive tier (each expert on the card or in RAM, never both — GLM's) gives back the tier's
-    #   RAM for a swap each promotion, worth it only where the tier is a large share and the card copies both ways at once
-    if source == "ram" and "card_exclusive" in takes and "card_exclusive" not in options:   # exclusive: RAM's alone
-        if tier * 2**30 < need / 4:
-            why += "; inclusive, the tier under a quarter of the experts"
-        else:
-            line = int(options.get("card_duplex_line", inspect.signature(p.arch.__init__).parameters["card_duplex_line"].default))
-            try:
-                ratio = p.duplex(ctx, dict(cpu, card_exclusive=True))
-            except Refused:                                # a family that keeps its tier inclusive here (DeepSeek's
-                ratio = None                               #   over two sockets) refuses the exclusive one
-            if ratio is not None and ratio < line:
-                cpu["card_exclusive"] = True
-                why += "; exclusive, the card's copies both ways at once (%.2f)" % (ratio / 1000)
-            else:
-                why += "; inclusive, the card's copies not both ways at once (%s)" % (
-                    "%.2f" % (ratio / 1000) if ratio is not None else "the exclusive tier does not boot")
-    return cpu, ctx, why
+    return cpu, ctx, why + computing

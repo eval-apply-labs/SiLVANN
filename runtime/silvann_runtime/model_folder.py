@@ -52,6 +52,44 @@ def retired_words(text):
     return named
 
 
+# ⭐ THE OPTIONS RETIRED, each with what does its work now (⚖ 2026-11-26 *"yes agreed that card exclusive and experts from
+#   mapped should be removed. the tuning knobs are not user options, so the autotune can deal with them and if they dont
+#   help anymore they can go"*): a config written for an earlier release that names one is refused at the boot with
+#   what to change, where the runtime would otherwise stop on an option it does not take. One a runtime still takes
+#   (GLM's `card_line`, the prompt's promotion line) is that runtime's option still.
+RETIRED_OPTIONS = {
+    "card_exclusive": "where the experts are decides the card's tier now — in RAM it copies from them, read from the disk "
+                      "it keeps nothing in RAM the card holds: remove card_exclusive",
+    "card_duplex": "the exclusive tier's measure, retired with it: remove card_duplex",
+    "card_duplex_line": "the exclusive tier's measure, retired with it: remove card_duplex_line",
+    "card_free": "the exclusive tier's landing slots, retired with it: remove card_free",
+    "card_line": "this model's was the exclusive tier's prompt line, retired with it: remove card_line",
+    "experts_in_ram": "the layers experts_from 'mapped' copied into RAM, retired with it: remove experts_in_ram",
+}
+# ...and the values retired of an option a runtime still takes
+RETIRED_VALUES = {
+    ("experts_from", "mapped"): "the file mapped over the experts' slots, the system's page cache their cache — 'disk' "
+                                "reads them from it into a cache of their own: set experts_from 'disk', or leave it out "
+                                "for the boot to choose",
+}
+
+
+def retired_value(option, value):
+    """The refusal's text for `option` set to `value` where that value is retired, else None."""
+    why = RETIRED_VALUES.get((option, value)) if isinstance(value, str) else None
+    return None if why is None else "retired in 1.8.0 — %s %r: %s" % (option, value, why)
+
+
+def retired_options(options, takes):
+    """Refused, naming what to change, where `options` names one a runtime that takes `takes` has retired, or sets one
+    to a value retired."""
+    options = options or {}
+    said = ["%s: %s" % (k, RETIRED_OPTIONS[k]) for k in RETIRED_OPTIONS if k in options and k not in takes]
+    said += ["%s %r: %s" % (k, v, RETIRED_VALUES[(k, v)]) for (k, v) in RETIRED_VALUES if options.get(k) == v]
+    if said:
+        raise Refused("retired in 1.8.0 — %s" % "; ".join(said))
+
+
 # ⭐ A PACK CARRIES A PROGRAM FOR EACH RELEASE WHOSE PROGRAM CHANGED, `lisp/v<X.Y.Z>/`, and a boot reads the one of the
 #   highest release at or below its own: an older release keeps reading the program written for its words, so a pack
 #   an older engine reads never needs a `defun` of a word a newer one retired. ⚖ 2026-11-06 *"lisp would have

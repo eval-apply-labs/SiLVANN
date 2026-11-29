@@ -5,7 +5,6 @@
  * arithmetic is the door's. ▶ `vector__abi.cuh` for the shape and the refusals. */
 
 #include "../doors.cuh"
-#include "../../../../operating_systems/os.cuh"   /* the duplex copy's two threads and the clock: the system's */
 #include <stdlib.h>                                /* a note's rows read across: malloc, free */
 #include <string.h>                                /* ...and their picks taken from them and put back: memcpy */
 
@@ -38,10 +37,10 @@ SYS__ENGINE__ABI__BRIDGE(nn__expert__zzabi_adapter_multiply_fp16, nn__expert__zz
 
 /* `(nn__expert__misses which)` -> the loader's counts: 0 reads picks asked for, 1 reads predictions queued, 2 of
  * those, how many a pick then wanted, 3 the ns layers waited on reads, 4 how many times they waited — and the tier's:
- * 5 promotions, 6 demotions, 7 failed writes into RAM, 8 the ns promotions waited for a channel, 9 the ns CPUs waited
- * for a write into RAM, 10 promotions refused with every channel held — and 14 a tier's picks, 15 those a card held,
- * 16 + r those card r of a group computed, 24 the most one card of a group computed summed over its visits, 25 those
- * visits. */
+ * 5 promotions (6 – 10 count nothing), 11 the ns from a promotion queued to its landing, 12 those landed, 13 picks
+ * still on their way to the card — and 14 a tier's picks, 15 those a card held, 16 + r those card r of a group computed,
+ * 24 the most one card of a group computed summed over its visits, 25 those visits; the rest ▶ NN__EXPERT__COUNT_* in
+ * `contracts/objects/expert.cuh`. */
 static sys__heap_node nn__expert__zzabi_apply_misses(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
     (void)ctx;
     if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
@@ -164,10 +163,10 @@ static sys__heap_node nn__expert_tier__zzabi_apply_note(const sys__heap_node* ar
 }
 SYS__ENGINE__ABI__BRIDGE(nn__expert_tier__zzabi_adapter_note, nn__expert_tier__zzabi_apply_note)
 
-/* ── ⭐ THE CPUS DONE: AN EXCLUSIVE TIER'S HELD WRITES GO ────────────────────────────────────────────────────────────────
+/* ── ⭐ THE CPUS DONE: THE HELD PROMOTIONS GO ─────────────────────────────────────────────────────────────────────────
  * `(nn__expert_tier__written nn__expert_tier)` -> the binding. Said by the card's program once the CPUs have handed back
- * a layer's experts: on half duplex the writes of experts sent back to RAM wait for this, so they run while the card
- * computes the next attention and not against the CPUs' experts for the memory (▶ `nn__expert_tier__commit`). With
+ * a layer's experts: where promotions are held until then (`SILVANN_HOLD_PROMOTIONS`, ▶ loader__impl's `hold_gathers`)
+ * they go now, while the card computes the next attention and not against the CPUs' experts for the memory. With
  * nothing held it does nothing. */
 static sys__heap_node nn__expert_tier__zzabi_apply_written(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
     (void)ctx;
@@ -177,65 +176,6 @@ static sys__heap_node nn__expert_tier__zzabi_apply_written(const sys__heap_node*
     return nn__doors_answer(&argv[0]);
 }
 SYS__ENGINE__ABI__BRIDGE(nn__expert_tier__zzabi_adapter_written, nn__expert_tier__zzabi_apply_written)
-
-/* ── ⭐ WHETHER THE LINK IS FULL DUPLEX ─────────────────────────────────────────────────────────────────────────────────
- * `(nn__expert_tier__duplex bytes)` -> an integer: how long a copy of `bytes` to the card and one back take run at once,
- * over the copy to the card alone, × 1000 — the best of five each, each copy on its own thread and side channel, from
- * and into pinned memory. ⚖ *"can we make it so that we can see if the system supports full duplex? if so we can launch
- * the read and write together, if not we need to send to vram first and receive to ram later. i think it should be a
- * lisp binding"* — the runtime binds `nn__expert_tier_duplex` from it (1 below ~1.2, the NN-48 rule). `MEASURED` on the
- * R730's MI50 by `test/expert_swap_timing.cpp`: 1.65 — half duplex. */
-typedef struct nn__expert_tier__duplex_job { sys__silicon_family__id family; void* to; const void* from; size_t bytes; bool up; bool ok; } nn__expert_tier__duplex_job;
-static void* nn__expert_tier__zzprivate_duplex_copy(void* a) {
-    nn__expert_tier__duplex_job* j = (nn__expert_tier__duplex_job*)a;
-    void* side = 0;
-    j->ok = sys__gpu__side_open(j->family, &side)
-         && (j->up ? sys__gpu__side_memory_write(j->family, j->to, j->from, j->bytes, side)
-                   : sys__gpu__side_memory_read(j->family, j->to, j->from, j->bytes, side));
-    if (side != 0) sys__gpu__side_close(j->family, side);
-    return 0;
-}
-static double nn__expert_tier__zzprivate_seconds(void) {
-    struct timespec t;
-    sys__os__clock(&t);
-    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
-}
-static sys__heap_node nn__expert_tier__zzabi_apply_duplex(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    if (argv[0].dtype != SYS__KIND__VALUE_INT || argv[0].args[0] == 0u || argv[0].args[0] > (1ull << 30))
-        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const size_t bytes = (size_t)argv[0].args[0];
-    void *h_up = 0, *h_down = 0, *c_up = 0, *c_down = 0, *d_up = 0, *d_down = 0;
-    bool ok = sys__gpu__memory_allocate_host_ram_mapped(ctx->family, &h_up, &c_up, bytes)
-           && sys__gpu__memory_allocate_host_ram_mapped(ctx->family, &h_down, &c_down, bytes)
-           && sys__gpu__memory_allocate(ctx->family, &d_up, bytes) && sys__gpu__memory_allocate(ctx->family, &d_down, bytes);
-    double alone = 1e30, both = 1e30;
-    for (int rep = 0; ok && rep < 6; ++rep) {
-        nn__expert_tier__duplex_job up = { ctx->family, d_up, h_up, bytes, true, false };
-        nn__expert_tier__duplex_job down = { ctx->family, h_down, d_down, bytes, false, false };
-        double t0 = nn__expert_tier__zzprivate_seconds();
-        nn__expert_tier__zzprivate_duplex_copy(&up);
-        const double a = nn__expert_tier__zzprivate_seconds() - t0;
-        sys__os__thread th[2];
-        t0 = nn__expert_tier__zzprivate_seconds();
-        ok = sys__os__thread_start(&th[0], nn__expert_tier__zzprivate_duplex_copy, &up);
-        ok = ok && sys__os__thread_start(&th[1], nn__expert_tier__zzprivate_duplex_copy, &down);
-        if (ok) { sys__os__thread_join(th[0]); sys__os__thread_join(th[1]); }
-        const double b = nn__expert_tier__zzprivate_seconds() - t0;
-        ok = ok && up.ok && down.ok;
-        if (rep > 0) { if (a < alone) alone = a; if (b < both) both = b; }    /* the first is a warm-up */
-    }
-    if (d_up != 0) sys__gpu__memory_free(ctx->family, d_up);
-    if (d_down != 0) sys__gpu__memory_free(ctx->family, d_down);
-    if (h_up != 0) sys__gpu__memory_free_host_ram(ctx->family, h_up);
-    if (h_down != 0) sys__gpu__memory_free_host_ram(ctx->family, h_down);
-    if (!ok || alone <= 0.0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    sys__heap_node answer = sys__heap_node__nothing();
-    answer.dtype = SYS__KIND__VALUE_INT;
-    answer.args[0] = (uint64_t)(1000.0 * both / alone + 0.5);
-    return answer;
-}
-SYS__ENGINE__ABI__BRIDGE(nn__expert_tier__zzabi_adapter_duplex, nn__expert_tier__zzabi_apply_duplex)
 
 /* ── ⭐⭐ SLOTS LENT TO A COLLECTION (NN-93) ─────────────────────────────────────────────────────────────────────────────
  * `(nn__expert__lend type depth ends)` -> how many slots were lent: `ends` a node array of integers, each the END of a run
@@ -264,12 +204,13 @@ static sys__heap_node nn__expert__zzabi_apply_lend(const sys__heap_node* argv, u
 SYS__ENGINE__ABI__BRIDGE(nn__expert__zzabi_adapter_lend, nn__expert__zzabi_apply_lend)
 
 static sys__heap_node nn__expert__zzabi_apply_lent(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    (void)ctx;
-    if (argc != 1u && argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    if (argv[0].dtype != SYS__KIND__VALUE_INT || (argc == 2u && argv[1].dtype != SYS__KIND__VALUE_INT))
+    if (argc < 1u || argc > 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argv[0].dtype != SYS__KIND__VALUE_INT || (argc >= 2u && argv[1].dtype != SYS__KIND__VALUE_INT)
+     || (argc == 3u && !sys__heap_node__carries_reference(argv[2].dtype)))
         return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t type = argv[0].args[0];
-    if (argc == 2u && !nn__expert__lent(type, argv[1].args[0])) return sys__engine__abi__error(NN__EXPERT__FAULT_LEND);
+    const uint64_t type = argv[0].args[0], binding = argc == 3u ? argv[2].args[0] : 0ull;
+    if (argc >= 2u && !nn__expert__lent(ctx->family, type, argv[1].args[0], binding))
+        return sys__engine__abi__error(NN__EXPERT__FAULT_LEND);
     sys__heap_node answer = sys__heap_node__nothing();
     answer.dtype = SYS__KIND__VALUE_INT;
     answer.args[0] = nn__expert__type_live(type) - nn__expert__type_slots(type);

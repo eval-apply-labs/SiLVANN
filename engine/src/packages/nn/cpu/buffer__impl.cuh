@@ -304,18 +304,6 @@ int nn_abi_write(unsigned long long address, unsigned long long bytes, const voi
     if (!sys__gpu__memory_write(ctx->family, (void*)(uintptr_t)address, from, (size_t)bytes)) return 0;
     return sys__gpu__compute_completed(ctx->family) ? 1 : 0;
 }
-
-int nn_abi_map_file(unsigned long long address, unsigned long long bytes, const char* path, unsigned long long offset) {
-    const sys__engine__ctx* ctx = sys__engine__ctx_current();
-    if (path == 0 || address == 0ull || bytes == 0ull || ctx == 0 || ctx->family == SYS__SILICON_FAMILY__NONE) return 0;
-    if (sys__heap__holds((uint64_t)address, (uint64_t)bytes)) return 0;
-    if (!sys__gpu__compute_completed(ctx->family)) return 0;              /* nothing still reading what is replaced */
-    uint64_t handle = 0ull;
-    if (!sys__gpu__file_open(ctx->family, path, &handle)) return 0;
-    const bool mapped = sys__gpu__memory_map_file(ctx->family, (void*)(uintptr_t)address, (size_t)bytes, handle, (uint64_t)offset);
-    sys__gpu__file_close(ctx->family, handle);                           /* the mapping keeps the file */
-    return mapped ? 1 : 0;
-}
 }
 #endif
 

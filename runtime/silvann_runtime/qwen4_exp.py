@@ -151,13 +151,13 @@ class Qwen4Exp(Generates):
         #   hand row is ai_qwen_3's — the hand, then its picks as words (AI_QWEN_3__HAND__ROW)
         #   ⚖ 2026-10-31 *"we need to set a variable with the threshold where single token is better and then for the rest
         #   do the gemv, up to the chunk we specify"*: a prompt shorter than `rows_from` positions is read a position at a
-        #   time, a longer one as rows, `chunk` at a time — up to 1,024 (ai_qwen_3's experts_rows takes 16,384), the CPU
+        #   time, a longer one as rows, `chunk` at a time — up to 4,096 (ai_qwen_3's experts_rows takes 16,384), the CPU
         #   reading each expert a chunk picks once: a chunk of 64 picks ~367 of a layer's 512, one of 512 nearly all.
         #   `MEASURED` node03 2026-10-31 with the rows verbs (measurements/2026-10-31_nn141_flash_next_node03.md): rows are
         #   faster from 8 positions (6 a tie), and the server's 474-position first turn takes 17.1 s at a chunk of 64, 14.1
         #   at 128, 11.7 at 256, 11.4 at 512 — the defaults, 8 and 512
-        if not isinstance(chunk, int) or isinstance(chunk, bool) or not 1 <= chunk <= 1024:
-            raise Refused("chunk is a number of positions from 1 to 1,024, not %r" % (chunk,))
+        if not isinstance(chunk, int) or isinstance(chunk, bool) or not 1 <= chunk <= 4096:
+            raise Refused("chunk is a number of positions from 1 to 4,096, not %r" % (chunk,))
         if not isinstance(rows_from, int) or isinstance(rows_from, bool) or rows_from < 1:
             raise Refused("rows_from is the prompt's length from which it is read as rows, 1 or more, not %r" % (rows_from,))
         self.CHUNK = min(chunk, max_context)
@@ -196,7 +196,7 @@ class Qwen4Exp(Generates):
         #   steps between them need none
         self._card_locks = [threading.Lock() for _ in range(self.CARDS)]
         self.SEATS, self.SEAT = self.CARDS * seats, 0
-        # where the routed experts are held: RAM, the disk or the file mapped (▶ experts_file.choose)
+        # where the routed experts are held: RAM or the disk (▶ experts_file.choose)
         self.EPLAN = NL.expert_plan(b, 0, self.EXPERTS)
         self.EXPERTS_FROM = experts_file.choose(experts_from, self.EXPERTS * self.LAYERS * self.EPLAN.slot_bytes)
         # ⛔ SEVERAL CONVERSATIONS AT ONCE TAKE EVERY EXPERT IN RAM (▶ experts_file's SEATED_FROM_DISK)
@@ -824,7 +824,7 @@ class Qwen4Exp(Generates):
         return out
 
     def _cpu_experts(self, progress):
-        """The CPU worker: every layer's experts in its memory, mapped, or a cache of them read from their file; the
+        """The CPU worker: every layer's experts in its memory, or a cache of them read from their file; the
         scratch every card's hand-off shares (▶ `_cpu_hand_off` for a card's own) and each layer's experts table
         (ai_qwen_3's cells)."""
         m, H, e, CPU = self.m, self.H, self.EPLAN, self.CPU
@@ -836,9 +836,6 @@ class Qwen4Exp(Generates):
             backing = self._backing = experts_file.cache_experts(m, self.b, [(CPU, 0, 1)], e, layers, self.EXPERTS,
                                                                  self.experts_dir, self._expert_pieces, layers,
                                                                  progress=progress)
-        elif self.EXPERTS_FROM == "mapped":
-            experts_file.map_experts(m, self.b, [(CPU, 0, 1)], e, layers, self.EXPERTS, self.experts_dir,
-                                     self._expert_pieces, layers, progress=progress)
         else:
             m.act_as(CPU)
             loader = m.loader()

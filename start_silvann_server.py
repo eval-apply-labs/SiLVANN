@@ -496,8 +496,13 @@ def _boot(args):
     # a video's tokens at most, and what reading one holds of RAM beside the experts (▶ vision.MAX_VIDEO_TOKENS)
     S.video_tokens = int(cfg.get("max_tokens_per_video", MAX_VIDEO_TOKENS))
     # how many of the machine's cards the model runs on, and whether they serve one conversation split over them or a
-    #   conversation each (`multi_user`) — the placement a config names (▶ `SR.with_cards`)
-    options = SR.with_cards(str(folder), cfg.get("num_cards"), cfg.get("options", {}), cfg.get("multi_user"))
+    #   conversation each (`multi_user`) — the placement a config names (▶ `SR.with_cards`); `num_cards` "auto", or left out,
+    #   every card the machine shows of the first one's size where the model uses them, else one — and a ring's machine
+    #   one, its layers on its card
+    auto_cards = str(cfg.get("num_cards", "auto")).strip().lower() == "auto"
+    ring_asked = str(cfg.get("pipeline_parallelism", "no")).lower() in ("yes", "true", "1")
+    options = SR.with_cards(str(folder), 1 if auto_cards and ring_asked else cfg.get("num_cards"), cfg.get("options", {}),
+                            cfg.get("multi_user"))
     # the model's tool (▶ the classifier): what its commands may do unasked in a new conversation — or "no", no
     #   conversation has it
     S.tools = str(cfg.get("tools", "chill")).lower()
@@ -516,9 +521,13 @@ def _boot(args):
         # a ring's machines share one context: the same number in each config that names one, and every machine left to
         #   "auto" boots with what its card holds beside its layers — the ring then holds the least of them (▶ `pipeline._agree`)
         options["layers"] = layers
-    with _one_boot_at_a_time():
+    def set_up(options):
+        """The setup chosen around `options` and the model opened with it: (options, max_context, silicon)."""
         named = options                                   # the config's own: what a second choice is made around
-        options, max_context, why = autotune.choose(str(folder), asked, named, video_tokens=S.video_tokens,
+        # ⭐ AN INTEGRATED GPU, THE ONLY GPU, RUNS THE MODEL ONLY WHERE ITS PRODUCTS ARE NO SLOWER THAN THE CORES' — measured
+        #   once for the machine and the model, kept in autotune.json (▶ autotune.silicon); a config's `card` names its own
+        silicon = autotune.silicon(str(folder), named) if card in (None, "auto") else None
+        options, max_context, why = autotune.choose(str(folder), asked, named, silicon=silicon, video_tokens=S.video_tokens,
                                                     margin_mb=cfg.get("vram_margin_mb"))
         arch = SR.ARCHITECTURES.get(SR.architecture_of(str(folder)))
         apart = getattr(arch, "CONVERSATION_A_CARD_OPTION", "cards")          # a conversation a card's option (▶ with_cards)
@@ -530,15 +539,32 @@ def _boot(args):
         S.why = why
         print("[silvann_server] the setup: %s" % why, flush=True)
         try:
-            S.model = SR.open_model(str(folder), lora=cfg.get("lora"), max_context=max_context, progress=_loading(), **options)
+            S.model = SR.open_model(str(folder), lora=cfg.get("lora"), max_context=max_context, silicon=silicon,
+                                    progress=_loading(), **options)
         except Exception as ex:                               # noqa: BLE001 — the engine's refusal is a plain error
             if "kept in autotune.json" not in why or not autotune.refused_by_card(ex):
                 raise
-            options, max_context, why = autotune.choose(str(folder), asked, named, fresh=True,
+            options, max_context, why = autotune.choose(str(folder), asked, named, fresh=True, silicon=silicon,
                                                         video_tokens=S.video_tokens, margin_mb=cfg.get("vram_margin_mb"))
             S.why = why
             print("[silvann_server] the card refused the setup kept for it; chosen again: %s" % why, flush=True)
-            S.model = SR.open_model(str(folder), lora=cfg.get("lora"), max_context=max_context, progress=_loading(), **options)
+            S.model = SR.open_model(str(folder), lora=cfg.get("lora"), max_context=max_context, silicon=silicon,
+                                    progress=_loading(), **options)
+        return options, max_context, silicon
+
+    with _one_boot_at_a_time():
+        try:
+            options, max_context, silicon = set_up(options)
+        except SR.Refused as ex:
+            # ⭐ "auto" OVER SEVERAL CARDS, REFUSED, IS ONE CARD: a split the cards or the model will not take — no path
+            #   between them, a LoRA, heads they do not share evenly — runs on the first card, and the log says why
+            split = SR.cards_split(options)
+            if not auto_cards or split < 2:
+                raise
+            print("[silvann_server] the model over %d cards was refused (%s): num_cards \"auto\" runs it on one card"
+                  % (split, ex), flush=True)
+            options, max_context, silicon = set_up(SR.with_cards(str(folder), 1, cfg.get("options", {}),
+                                                                 cfg.get("multi_user")))
     # ⛔ ON WINDOWS A CARD TAKES WHAT IT CANNOT HOLD, and keeps the rest in the PC's RAM: a config that names its own
     #   placement is told so in the log (the setup chosen for the machine stays within the card, ▶ autotune.py)
     try:
@@ -563,7 +589,8 @@ def _boot(args):
         say("the first machine of the ring: layers %d-%d of %d" % (layers[0], layers[-1], total))
         S.model = pipeline.Pipeline(S.model, link, say, fixed=asked != "max")
         max_context = S.model.max_context                 # the ring's, agreed
-    S.setup = dict(folder=str(folder), lora=cfg.get("lora"), max_context=max_context, options=options, ring=ring)
+    S.setup = dict(folder=str(folder), lora=cfg.get("lora"), max_context=max_context, options=options, ring=ring,
+                   silicon=silicon)
     S.runtime = _runtime_for(S.model)
     S.chat = Chat(S.model.folder)
     S.model_id = folder.name
@@ -1252,7 +1279,8 @@ def _runtime_for(model):
 def _bring_back():
     """The text model booted again as it booted first (`S.setup`), and the runtime handed it."""
     up = S.setup
-    S.model = SR.open_model(up["folder"], lora=up["lora"], max_context=up["max_context"], progress=_loading(), **up["options"])
+    S.model = SR.open_model(up["folder"], lora=up["lora"], max_context=up["max_context"], silicon=up.get("silicon"),
+                            progress=_loading(), **up["options"])
     S.runtime.model = S.model
 
 
@@ -1271,12 +1299,23 @@ def _lend(folder, conf, rt=None):
     try:
         asked = conf.get("max_context", "auto")
         asked = "max" if str(asked).lower() in ("max", "auto") else int(asked)
-        options, ctx, why = autotune.choose(str(folder), asked, SR.with_cards(str(folder), conf.get("num_cards"),
-                                                                          conf.get("options") or {},
-                                                                          conf.get("multi_user")),
-                                            video_tokens=S.video_tokens,
-                                            margin_mb=conf.get("vram_margin_mb", S.config.get("vram_margin_mb")))
-        m = SR.open_model(str(folder), lora=conf.get("lora"), max_context=ctx, progress=_loading(), **options)
+        named = SR.with_cards(str(folder), conf.get("num_cards"), conf.get("options") or {}, conf.get("multi_user"))
+        silicon = autotune.silicon(str(folder), named) if S.config.get("card", "auto") in (None, "auto") else None
+
+        def opened(named):
+            options, ctx, why = autotune.choose(str(folder), asked, named, silicon=silicon, video_tokens=S.video_tokens,
+                                                margin_mb=conf.get("vram_margin_mb", S.config.get("vram_margin_mb")))
+            return SR.open_model(str(folder), lora=conf.get("lora"), max_context=ctx, silicon=silicon, progress=_loading(),
+                                 **options), why
+        try:
+            m, why = opened(named)
+        except SR.Refused as ex:
+            # num_cards "auto" over several cards, refused: one card, as at a boot (▶ `_boot`)
+            if str(conf.get("num_cards", "auto")).strip().lower() != "auto" or SR.cards_split(named) < 2:
+                raise
+            print("[agent] %s over %d cards was refused (%s): num_cards \"auto\" runs it on one card"
+                  % (Path(folder).name, SR.cards_split(named), ex), flush=True)
+            m, why = opened(SR.with_cards(str(folder), 1, conf.get("options") or {}, conf.get("multi_user")))
     except Exception:
         _bring_back()
         holder.done.set()
@@ -2644,7 +2683,7 @@ def main():
         if not autotune.refused_by_card(ex):
             raise
         raise SystemExit("[silvann_server] ⛔ not started: the card has no room for this setup (%s) — in the config, set "
-                         "experts_on and experts_from to \"auto\" in its options, and lower max_context or set it to "
+                         "experts_from to \"auto\" in its options, and lower max_context or set it to "
                          "\"auto\", as long as the card holds" % getattr(S, "why", ""))
     import uvicorn
     S.endpoint = "http://127.0.0.1:%d" % args.port   # the server itself, where a subagent of its own model talks to it

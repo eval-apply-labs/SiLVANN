@@ -86,9 +86,6 @@ static inline int64_t sys__os__file_read_at(sys__os__file file, void* to, size_t
  *                       than the machine maps, and fails only where it is touched — or 0; `memory_unmap` gives back
  *                       what one map took, whole
  *   `memory_guard`      those pages untouchable: a touch is a fault
- *   `memory_map_file`   `bytes` of a file at `offset`, read only, AS the mapped pages at `at`; false when it will not
- *   `memory_resident`   a byte a page into `each`, bit 0 set when the page is in memory; false when it cannot say
- *   `memory_will_need`  those pages read ahead
  *   `memory_interleave` / `memory_bind`  a map's pages from the nodes in `nodes` (a bit a node, `most` bits) in turn,
  *                       or from those alone
  *   `memory_policy_refused`  on the thread whose `memory_interleave` or `memory_bind` just answered false, asked
@@ -100,9 +97,6 @@ static inline int64_t sys__os__file_read_at(sys__os__file file, void* to, size_t
 static inline void* sys__os__memory_map(size_t bytes);
 static inline void sys__os__memory_unmap(void* base, size_t bytes);
 static inline bool sys__os__memory_guard(void* at, size_t bytes);
-static inline bool sys__os__memory_map_file(void* at, size_t bytes, sys__os__file file, uint64_t offset);
-static inline bool sys__os__memory_resident(const void* at, size_t bytes, unsigned char* each);
-static inline void sys__os__memory_will_need(void* at, size_t bytes);
 static inline bool sys__os__memory_interleave(void* base, size_t bytes, const unsigned long* nodes, unsigned long most);
 static inline bool sys__os__memory_bind(void* base, size_t bytes, const unsigned long* nodes, unsigned long most);
 static inline bool sys__os__memory_policy_refused(void);

@@ -36,10 +36,10 @@ import threading
 
 import numpy as np
 
-from . import experts_file, expert_tier, ram_table, sampling
+from . import census, experts_file, expert_tier, ram_table, sampling
 from .generate import STOPS_MOST, Generates
 from .machine import CPU_FAMILIES, EngineError, OPENCL1_FAMILIES, own_memory
-from .model_folder import NL, Refused
+from .model_folder import NL, Refused, retired_value
 
 ARCHITECTURES = ("deepseek_v41_text",)
 CARD = 0                           # the first card is worker 0; the CPU worker comes after the cards (`self.CPU`)
@@ -77,11 +77,22 @@ class DeepSeek4(Generates):
     #   every token (▶ session.py's `GENERATES`)
     GENERATES = False
 
-    def __init__(self, folder, machine, max_context=512, layers=None, experts_int8=True, engram_from=None,
-                 experts_from="ram", experts_in_ram=0, experts_ram_gb=None, experts_dir=None, experts_lock=False, experts_register="auto", socket=None, card=0, cards=None,
+    def __init__(self, folder, machine, max_context=512, layers=None, experts_int8=False, engram_from=None,
+                 experts_from="ram", experts_ram_gb=None, experts_dir=None, experts_lock=False, experts_register="auto", socket=None, card=0, cards=None,
                  card_experts=0, chunk=128, card_experts_gb=0, card_shared="auto", card_landing="auto", card_landing_line=3,
-                 card_exclusive=False, card_free=16, card_duplex_line=1200, card_duplex=None, card_line=8,
-                 picture_pixels=1 << 22, embed_on="auto", seats=1, seat_cards=None, sockets=None, engram_in="auto"):
+                 picture_pixels=1 << 22, embed_on="auto", seats=1, seat_cards=None, sockets=None, engram_in="auto", stream=False):
+        # ⭐ A PROMPT READ LAYER-MAJOR, ITS EXPERTS STREAMED ONTO THE CARD (`stream`, NN-115 ③, NN-224 — ▶ glm5.py's and
+        #   qwen3_5.py's `_prefill_streamed`): a slice of SLICE_CHUNKS chunks, every layer once over it — each chunk's
+        #   n-gram memory, attention and router, then the layer's routed experts once over all the slice's rows on the card,
+        #   the tier's and the rest through its ring, then each chunk's close. `true` eight chunks, a number as many as it
+        #   needs. The plan makes the ring and the slice only where the card holds a tier (▶ `_plan`); else the CPU's prompt
+        self.STREAM_ASKED = bool(stream) and bool(int(chunk)) and not card_experts
+        self.SLICE_CHUNKS = (8 if stream is True else max(1, -(-int(stream) // int(chunk)))) if self.STREAM_ASKED else 1
+        self.SLICE_ROWS = int(chunk) * self.SLICE_CHUNKS
+        if self.STREAM_ASKED and self.SLICE_ROWS > 4096:
+            raise Refused("a streamed slice is at most 4,096 rows (ai_deepseek_4's AI_DEEPSEEK_4__ROWS_MAX), not %d"
+                          % self.SLICE_ROWS)
+        self.T_STREAM = self.T_SLICE = self.SLICE = self.SLICE_AT = None
         if folder.architecture not in ARCHITECTURES:
             raise Refused("%s is a %r model, not one of %s" % (folder.path, folder.architecture, ARCHITECTURES))
         # ⭐ SEATS (NN-155 ④, as the Qwen MoE's): `seats` conversations held on a card at once, the weights one — what each
@@ -113,6 +124,9 @@ class DeepSeek4(Generates):
         self.YARN = dict(theta=float(c["compress_rope_theta"]), original=int(rs.get("original_max_position_embeddings", 0)),
                          factor=float(rs.get("factor", 1.0)), beta_fast=rs.get("beta_fast", 32), beta_slow=rs.get("beta_slow", 1))
         self.max_context = max_context
+        # exact by default, as every model's (▶ glm5.py's): on the whole model a prompt a position at a time exact against in
+        #   integers KL 4.2e-10 (MEASURED the Precision, measurements/2026-11-28_deepseek_sides_precision.md) — eight layers
+        #   alone part them, 0.319 (measurements/2026-11-28_deepseek_rows_exact_node03.md), the truncation's
         self.EXPERTS_INT8 = experts_int8
         self.run_layers = list(range(self.LAYERS)) if layers is None else list(layers)
         self.ENG = None
@@ -204,19 +218,16 @@ class DeepSeek4(Generates):
         if embed_on == "cpu" and self.P > 1:
             raise Refused("embed_on 'cpu' is one card's: a group's card 0 reads the table in place")
         self.EMBED_CPU = embed_on == "cpu" or (embed_on == "auto" and self.P == 1 and machine.silicon in OPENCL1_FAMILIES)
-        # ⭐ THE ROUTED EXPERTS IN RAM, MAPPED FROM THE PACK, OR A CACHE READ FROM THE DISK (▶ `experts_file`) — the 40 layers'
-        #   are 272 GB and node-01 has 251 GB of RAM. `"mapped"`: the first `experts_in_ram` layers this machine runs copied
-        #   into RAM as `"ram"` copies them all, the rest mapped from the pack over their slots — the page cache holds the
-        #   ones in use, the drive the rest. `"disk"` (NN-133), as GLM's: every layer's experts a cache in the CPU worker's
+        # ⭐ THE ROUTED EXPERTS IN RAM, OR A CACHE READ FROM THE DISK (▶ `experts_file`) — the 40 layers' are 272 GB and
+        #   node-01 has 251 GB of RAM. `"disk"` (NN-133), as GLM's: every layer's experts a cache in the CPU worker's
         #   own memory, `experts_ram_gb` of it (else what the process may hold, less what it keeps for the rest), an expert
         #   a token picks and the cache does not hold read from the pack straight into a slot (`O_DIRECT`), the least
         #   recently used given up for it (▶ nn's loader)
-        if experts_from not in ("ram", "mapped", "disk"):
-            raise Refused("experts_from is 'ram', 'mapped' or 'disk', not %r" % (experts_from,))
-        if experts_from == "disk" and experts_in_ram:
-            raise Refused("experts_in_ram is how many layers 'mapped' copies into RAM; from the disk every layer's experts "
-                          "are a cache, experts_ram_gb its size")
-        self.EXPERTS_FROM, self.EXPERTS_IN_RAM = experts_from, int(experts_in_ram)
+        if retired_value("experts_from", experts_from):
+            raise Refused(retired_value("experts_from", experts_from))
+        if experts_from not in ("ram", "disk"):
+            raise Refused("experts_from is 'ram' or 'disk', not %r" % (experts_from,))
+        self.EXPERTS_FROM = experts_from
         self.EXPERTS_RAM_GB = experts_ram_gb
         self.experts_dir = experts_dir or os.path.join(folder.path, "experts")    # a list: a directory a socket (▶ `sockets`)
         # the experts' files named elsewhere: copies there, the folder kept as it is (▶ `experts_split.settle`)
@@ -238,7 +249,7 @@ class DeepSeek4(Generates):
         # ⭐ A TIER A CARD (NN-99): `card_experts_gb` of each card's memory a cache of whole routed experts, promoted from the
         #   CPU's RAM as they are picked (▶ nn's `nn__expert_tier`) — in a group every card a tier of its own, a position's
         #   picks shared out among them and `card_shared` of each card's slots a layer the most picked, kept on every card;
-        #   the CPU computes the rest. A layer mapped from its file feeds no tier: its picks stay the CPU's. `card_landing`
+        #   the CPU computes the rest. `card_landing`
         #   ("auto": ▶ `_from_speeds`) and `card_landing_line` as GLM's (▶ `expert_tier.tier`).
         self.CARD_GB = float(card_experts_gb or 0)
         self.CARD_SHARED = None if card_shared in (None, "auto") else float(card_shared)   # "auto": ▶ `_from_speeds`
@@ -249,38 +260,24 @@ class DeepSeek4(Generates):
             raise Refused("card_experts (a fixed share on the cards) or card_experts_gb (a tier a card), not both")
         if self.CARD_GB and self.TOPK > 12:
             raise Refused("a tier takes at most 12 picks a position, not %d" % self.TOPK)
-        # a tier copies an expert from its place in RAM, which a cache read from the disk gives up as it fills (GLM's rule)
-        if experts_from == "disk" and (self.CARD_GB or self.NK):
-            raise Refused("a card's share of the experts is copied from the experts in RAM, and from the disk they are a "
-                          "cache — experts_from 'ram' or 'mapped', or no card_experts%s" % ("_gb" if self.CARD_GB else ""))
-        # ⭐ AN EXCLUSIVE TIER (NN-106 ④), as GLM's: each expert of a layer in RAM on a card OR in the CPU's memory, never
-        #   both, so the cards' share is RAM given back — node03's case, 253 GiB of experts beside 251 GB of RAM. Each card
-        #   starts with its share of every layer copied into RAM (and in a group the slice, `card_shared` of a card's slots
-        #   a layer, on every card), lands promotions in `card_free` slots and sends one back for each; a mapped layer
-        #   feeds no tier, as before. Over a prompt's chunk each card computes the picks it holds (▶ `_rows_procedures`),
-        #   and an expert the chunk picks `card_line` times or more is worth its copy — ASSUMED from GLM's line on node03's
-        #   MI50s (8), as this model calibrates none. `card_duplex` and `card_duplex_line` as GLM's (▶ `expert_tier.duplex`)
-        self.CARD_EXCLUSIVE, self.CARD_FREE = bool(card_exclusive), int(card_free)
-        self.CARD_DUPLEX_LINE, self.CARD_DUPLEX, self.CARD_LINE = int(card_duplex_line), card_duplex, int(card_line)
-        if self.CARD_EXCLUSIVE and not self.CARD_GB:
-            raise Refused("an exclusive tier needs a card tier — card_experts_gb")
-        if self.CARD_EXCLUSIVE and experts_from == "mapped" and not self.EXPERTS_IN_RAM:
-            raise Refused("an exclusive tier deals the layers in RAM, and none is — experts_in_ram")
-        if self.CARD_EXCLUSIVE and self.P > 1 and self.CARD_SHARED is None:
-            self.CARD_SHARED = 0.0             # an exclusive group's slice is dealt at boot, before the speeds are timed
+        # ⭐ FROM THE DISK, THE TIER PROMOTED FROM THE CACHE (NN-217, as GLM's and Qwen's, NN-164): the slot a socket's cache
+        #   holds an expert in when the promotion is made — a part each over two sockets, stitched as from RAM; the card's
+        #   fixed share (`card_experts`) is copied from RAM at the load, and a cache holds none of it then
+        if experts_from == "disk" and self.NK:
+            raise Refused("a card's fixed share of the experts is copied from the experts in RAM, and from the disk they are a "
+                          "cache — experts_from 'ram', or card_experts_gb (a tier promoted from the cache)")
         # ⭐ A SEAT IS ITS OWN STATE, ITS OWN BUFFERS AND ITS OWN VIEW: its slot of every layer's window ring and of every
         #   source's compressed latents (▶ `_plan`, `ring`, `cache`), the buffers alive across a step's end or handed from one
         #   of a step's verbs to the next (▶ SEAT_FIXED),
         #   and the program's names bound to them in the view its steps run in (▶ `_seat_views`). A seat's position is a
         #   chain of steps (▶ `_chain_procedures`): a layer's experts handed to the CPU between two, so the card runs the
         #   other seat's step while the CPU computes. Held only where that is the overlap — every routed expert on the CPU
-        #   and one card — and where nothing else is one conversation's: the experts in RAM (or mapped), no mask, the
+        #   and one card — and where nothing else is one conversation's: the experts in RAM, no mask, the
         #   embedding on the card
         if self.SEATS > 1:
             why = [w for w, on in (("one card (no cards group)", self.P > 1),
                                    ("every routed expert on the CPU (card_experts 0)", bool(self.NK)),
                                    ("no card tier (card_experts_gb 0)", self.NC == 1 and bool(self.CARD_GB)),
-                                   ("an inclusive tier (card_exclusive false)", self.NC > 1 and self.CARD_EXCLUSIVE),
                                    ("the embedding on the card (embed_on 'card')", self.EMBED_CPU),
                                    ("no rank-1 mask", b.mask is not None)) if on]
             if why:
@@ -306,18 +303,8 @@ class DeepSeek4(Generates):
         #   its part of every expert, from a file of its own — the folder's `experts/`, the folder split in place (▶
         #   `experts_split.settle`), or `experts_dir` a directory a socket, its own memory's mount. `sockets` 1 in a
         #   config keeps one on a two-socket machine.
-        #   ⭐ OR MAPPED (⚖ 2026-11-09 *"yes, add the mapped path for deepseek and test it"*): each socket's share file mapped
-        #   over its slots, every layer — on PMem in App Direct the CPU reads an expert where it lies, no copy — where the
-        #   disk path's reads from it ran at a read's pace (`MEASURED` the DL380, 3.8 ms a part's read from PMem against 4.3
-        #   from the NVMe, measurements/2026-11-09_nn148_pmem_dl380.md); no card tier over it (a tier copies from RAM).
-        held = [w for w, on in (("every routed expert in RAM, read from the disk or mapped (experts_from 'ram', 'disk' or "
-                                 "'mapped')", experts_from not in ("ram", "disk", "mapped")),
-                                ("every layer mapped (experts_in_ram 0)", experts_from == "mapped" and bool(experts_in_ram)),
-                                ("no card tier over mapped layers (card_experts_gb 0)", experts_from == "mapped"
-                                 and bool(self.CARD_GB)),
-                                ("no cards group (tensor_parallel)", self.P > 1),
+        held = [w for w, on in (("no cards group (tensor_parallel)", self.P > 1),
                                 ("every routed expert on the CPU (card_experts 0)", bool(self.NK)),
-                                ("an inclusive tier (card_exclusive false)", bool(self.CARD_GB) and self.CARD_EXCLUSIVE),
                                 ("no pipeline stage a socket (socket None)", socket is not None)) if on]
         if sockets is None:
             sockets = 2 if not held and machine is not None and machine.e.devices(machine.cpu) >= 3 else 1
@@ -326,11 +313,9 @@ class DeepSeek4(Generates):
         if sockets > 1 and held:
             raise Refused("two sockets take %s" % ", ".join(held))
         self.SOCKETS = sockets
-        if isinstance(self.experts_dir, (list, tuple)) and (len(self.experts_dir) != sockets
-                                                            or experts_from not in ("disk", "mapped")):
-            raise Refused("experts_dir names a directory a socket — %d of them — for the experts from the disk or mapped "
-                          "over as many sockets; this boot reads them from %r over %d" % (len(self.experts_dir), experts_from,
-                                                                                         sockets))
+        if isinstance(self.experts_dir, (list, tuple)) and (len(self.experts_dir) != sockets or experts_from != "disk"):
+            raise Refused("experts_dir names a directory a socket — %d of them — for the experts from the disk over as many "
+                          "sockets; this boot reads them from %r over %d" % (len(self.experts_dir), experts_from, sockets))
         each = 512 * ((self.MINTER // 512) // sockets)
         if not each:
             raise Refused("an expert's inner width %d has no whole rotation block for each of %d sockets" % (self.MINTER, sockets))
@@ -518,23 +503,10 @@ class DeepSeek4(Generates):
         gr, dn = r("gate"), r("down")
         self.EPLAN = NL.SlotPlan(2 * self.MINTER * gr.row_bytes, 2 * self.MINTER * 2, dn.rows * dn.row_bytes, dn.rows * 2)
         self.E_D = gr.d
-        # the CPU's slots: a layer copied into RAM leaves out the cards' experts; a mapped layer is its file, every expert;
-        #   from the disk none is copied in, and the slots are the cache's
-        ram = run if self.EXPERTS_FROM == "ram" else run[:self.EXPERTS_IN_RAM] if self.EXPERTS_FROM == "mapped" else []
-        self.RAM_LAYERS = list(ram)
-        # an exclusive tier: each layer in RAM its even share of all but the landing slots on every card — the slice on all
-        #   of them — and not in RAM (▶ `_card_experts`)
-        self.CARD_PER, self.CARD_SLICE, self.RAM_PER = 0, 0, self.EXPERTS - self.NK
-        if self.CARD_EXCLUSIVE and ram:
-            each = max(0, int(self.CARD_GB * (1 << 30)) // self.EPLAN.slot_bytes - self.CARD_FREE) // len(ram)
-            if self.P > 1:
-                self.CARD_SLICE = min(each, int(round((self.CARD_SHARED or 0.0) * int(self.CARD_GB * (1 << 30))
-                                                      // self.EPLAN.slot_bytes / len(ram))))
-            self.CARD_PER = min((self.EXPERTS - self.TOPK - self.CARD_SLICE) // self.P, each - self.CARD_SLICE)
-            if self.CARD_PER < 1:
-                raise Refused("%.1f GB a card holds no share of the %d layers in RAM past the landing slots and the slice"
-                              % (self.CARD_GB, len(ram)))
-            self.RAM_PER = self.EXPERTS - self.CARD_SLICE - self.P * self.CARD_PER
+        # the CPU's slots: a layer copied into RAM leaves out the cards' experts; from the disk none is copied in, and the
+        #   slots are the cache's
+        ram = run if self.EXPERTS_FROM == "ram" else []
+        self.RAM_PER = self.EXPERTS - self.NK                # the CPU's experts of a layer in RAM, past the cards' share
         self.cpu_slots = sum(self.RAM_PER if l in ram else self.EXPERTS for l in run)
         # every expert on the cards leaves the CPU none, and a section's collection of no slot is refused at boot: one,
         #   which nothing reads
@@ -567,8 +539,8 @@ class DeepSeek4(Generates):
                        [NL.SlotPlan(2 * w * gr.row_bytes, 2 * w * 2, dn.rows * (dn.row_bytes * w // self.MINTER), dn.rows * 2)
                         for _, w in self.SPARTS])
         self.CPU_ARENAS = [p.slot_bytes * self.cpu_slots for p in self.SPLANS]
-        # `experts_lock`: the layers copied into RAM locked there, so the system cannot swap them out — a mapped layer is
-        #   its file's (▶ `experts_file.lock_check`)
+        # `experts_lock`: the layers copied into RAM locked there, so the system cannot swap them out (▶
+        #   `experts_file.lock_check`)
         experts_file.lock_check(self.EXPERTS_LOCK, "ram" if ram else self.EXPERTS_FROM,
                                 self.EPLAN.slot_bytes * self.RAM_PER * len(ram))
         # `experts_register`: the layers copied into RAM registered with the tiers' cards, a promotion copied straight from
@@ -597,6 +569,28 @@ class DeepSeek4(Generates):
             self.ARENAS = [sum(p.slot_bytes * n for _, p, n in cs) for cs in self.COLLECTIONS]
             self.collections, self.arena = self.COLLECTIONS[0], self.ARENAS[0]
             self.GATE_ROW, self.DOWN_ROW = gr.row_bytes, dn.row_bytes
+            # over two sockets too: each part read into its socket's cache, stitched whole on the card (MEASURED node03,
+            #   measurements/2026-11-28_deepseek_stream_sockets_node03.md: the rows 5 · 0 over two sockets from RAM and the disk)
+            if self.STREAM_ASKED and self.P == 1 and self.SEATS == 1:
+                # ⭐ THE RING AND THE SLICE (▶ glm5.py's): the ring two of the largest batch of whole experts; the slice one
+                #   slot of the slice's rows — their streams, the two sites' mixes, the hands, the rotated inputs, the
+                #   routed rows, the n-gram memory's rows and the experts' scratch over them all — held from one layer to
+                #   the next. A slot of its own, not the pool's buffers, whose large class takes the largest one's size
+                S, H, K = self.SLICE_ROWS, self.H, self.TOPK
+                hand, P = ((2 * H + 2 * K + 7) & ~7) + 8 * K, S * K
+                parts = [("srows", S * self.MULT * H * 4), ("amix", S * MIX_BYTES), ("bmix", S * MIX_BYTES), ("hands", S * hand),
+                         ("xrows", S * H * 2), ("rrows", S * H * 2),
+                         ("scratch", 2 * S * H + 18 * P + 8 * P * self.MINTER + 4 * P * H + 64)]
+                parts += [("erows%d" % l, S * self.ENG.width * 2) for l in run if self.ENG is not None and l in self.ENGRAM]
+                self.SLICE, at = {}, 0
+                for name, size in parts:
+                    self.SLICE[name] = (at, size)
+                    at = (at + size + 4095) // 4096 * 4096
+                self.T_STREAM = max(t for t, _, _ in self.COLLECTIONS[0]) + 1
+                self.T_SLICE = self.T_STREAM + 1
+                self.COLLECTIONS[0] += [(self.T_STREAM, self.EPLAN, 2 * expert_tier.STREAM_BATCH_MAX), (self.T_SLICE, NL.SlotPlan(at, 0, 0, 256), 1)]
+                self.ARENAS = [sum(p.slot_bytes * n for _, p, n in cs) for cs in self.COLLECTIONS]
+                self.collections, self.arena = self.COLLECTIONS[0], self.ARENAS[0]
         if self.NK:
             for k in range(self.P):
                 self.COLLECTIONS[k].append((self.T_CEXP, self.KPLANS[k], self.NK * len(run)))
@@ -625,35 +619,27 @@ class DeepSeek4(Generates):
     def workers(self):
         return [(self.m.silicon, d) for d in self.CARD_DEVS] + [(self.m.cpu, c["dev"]) for c in self.CPUS]
 
+    def _card_census(self, k):
+        """The pool buffers card `k`'s load asks for, in bytes (▶ census.py): `_card_buffers` run on a copy of this model,
+        given what the load has made by then — its maps of card buffers and seats, and the angles' slot."""
+        def run(twin):
+            twin.CB, twin.SEAT_AT, twin.ang_at = {}, {}, {k: 0}
+            twin._card_buffers(k)
+        return census.of(self, run)
+
     def device_params(self):
         """The card's section and the CPU worker's: {worker: text}."""
         kinds = "f" * self.LAYERS
         big = max(8 << 20, self.VOCAB * 2)
-        # a chunk's rows on card 0, a big buffer each: their streams, the hands, the experts' answers, the n-gram rows
         R = self.CHUNK
-        rows = [R * self.MULT * self.H * 4, R * self.HANDB, R * self.H * 2, R * self.H * 2, self.AWORK] + (
-            [R * self.ENG.width * 2 for l in self.run_layers if l in self.ENGRAM] if self.ENG is not None else []) if R else []
         out = {}
-        # a group's other cards: their rows' streams and work, the n-gram rows — the rest fit the smaller classes
-        other = [R * self.MULT * self.H * 4, self.AWORK] + (
-            [R * self.ENG.width * 2 for l in self.run_layers if l in self.ENGRAM] if self.ENG is not None else []) if R else []
-        # every card's indexer: each index source's scores, a float a latent of its source's cache, and the candidate
-        #   blocks' lists, a chunk's — a big buffer each where the smaller classes do not hold it (a long context's)
-        idx = [4 * (self.CACHE_ROWS[self.source(l)] + 1) for l in self.run_layers if l in self.INDEXERS and self.RATIO[l]]
-        if any(self.candidate_role(l) for l in self.run_layers):
-            idx.append(4 * (self.CAND_REACH + 1) * max(1, self.CHUNK))
-        rows, other = rows + idx, other + idx
-        # each other seat's candidate lists, on its one card (▶ `_card_buffers`); its small buffers take the 1 MB class
-        if any(self.candidate_role(l) for l in self.run_layers):
-            rows = rows + [4 * (self.CAND_REACH + 1) * max(1, self.CHUNK)] * (self.CARD_SEATS - 1)
-        # an exclusive tier over a chunk, on every card: `experts_rows`' scratch and the routed rows of the picks it holds
-        if self.CARD_EXCLUSIVE and R:
-            rows, other = rows + [self.RSCRATCH, R * self.H * 2], other + [self.RSCRATCH, R * self.H * 2]
         for k in range(self.P):
             ask = self.MASK_ASK.get(k, 0)
-            # ⛳ A BUFFER TAKES THE SMALLEST CLASS THAT HOLDS IT, AND AN EXHAUSTED CLASS REFUSES (▶ nn's `getnew`): each of these
-            #   counted in its own — 2 MB, 4 MB, or a big one — beside what the classes hold for the rest
-            mine = rows if k == 0 else other
+            # ⛳ A BUFFER TAKES THE SMALLEST CLASS THAT HOLDS IT, AND AN EXHAUSTED CLASS REFUSES (▶ nn's `getnew`): every
+            #   buffer card k's load asks for past 1 MB counted in its own — 2 MB, 4 MB, or a big one — beside what the
+            #   classes hold for the rest, counted by running the load's own `_card_buffers` (▶ census.py): a chunk's
+            #   rows, every index source's choices and scores, the candidate lists, a seat's own copies of each
+            mine = [n for n in self._card_census(k) if n > (1 << 20)]
             large = [n for n in mine if n > (4 << 20)]
             out[k] = self._section(max([big, ask] + large), self.ARENAS[k], self.COLLECTIONS[k], kinds,
                                    many=128 + 32 * (self.CARD_SEATS - 1), bigs=(4 if ask else 3) + len(large),
@@ -749,8 +735,12 @@ class DeepSeek4(Generates):
             if self.CARD_GB:
                 for l in self.run_layers:
                     loader.layer_width(l, self.T_CEXP, self.EXPERTS)
-                if self.CARD_EXCLUSIVE:
-                    self._card_experts(k, loader)
+                    if self.T_STREAM is not None:       # ...and the ring's, which every layer streams through
+                        loader.layer_width(l, self.T_STREAM, self.EXPERTS)
+            if k == 0 and self.T_SLICE is not None:     # the slice a prompt is read layer-major in, its one slot
+                loader.layer_width(0, self.T_SLICE, 1)
+                self.SLICE_AT = loader.reserve(self.T_SLICE)
+                loader.assign(0, self.T_SLICE, 0, self.SLICE_AT)
             if k == 0 and self.VIS:
                 self._vision_load(loader)
             if loader.handed() != 0:
@@ -780,10 +770,6 @@ class DeepSeek4(Generates):
                 m.node_array("TP_ROWS", 2)          # a chunk's first position and its rows (▶ `_tp_rows`)
             m.join_group(self.GROUP, self.P)
         m.act_as(CARD)
-        if self.CARD_EXCLUSIVE:
-            # a chunk's promotion line, bound before the programs are defined: a card's block reads its bindings then
-            m.must("(sys__add_bindings %d '%s %d)" % (m.env, expert_tier.THRESHOLD, self.CARD_LINE), "the promotion threshold",
-                   "sys__value_true")
         m.define_programs(self._procedures)
         if self.SEATS > 1:
             self._seat_views(0)
@@ -914,24 +900,6 @@ class DeepSeek4(Generates):
                     loader.write(at + into, piece.tobytes())
                 loader.assign(l, self.T_CEXP, x, at)
 
-    def _card_experts(self, k, loader):
-        """An exclusive tier's start on card `k`: every layer in RAM its slice — its first `CARD_SLICE` experts, on every
-        card of a group — and card k's share of the rest, the k-th `CARD_PER`, written whole into the card's slots; the
-        tier learns from there. `CARD_HELD` every card's together, which the CPU's memory leaves out (▶ `_load_experts`)."""
-        if k == 0:
-            self.CARD_HELD = {}
-        s, per = self.CARD_SLICE, self.CARD_PER
-        for l in self.RAM_LAYERS:
-            view = np.frombuffer(self.b.blob(l), dtype=np.uint8)
-            mine = list(range(s)) + list(range(s + k * per, s + (k + 1) * per))
-            for x in mine:
-                at = loader.reserve(self.T_CEXP)
-                for into, piece in self._expert_pieces(view, l, x, 0):
-                    loader.write(at + into, piece.tobytes())
-                loader.assign(l, self.T_CEXP, x, at)
-            self.CARD_HELD[l] = self.CARD_HELD.get(l, []) + (mine[s:] if k else mine)   # the slice named once
-            view = None
-
     def _expert_pieces(self, view, l, x, part):
         """Expert `x` of layer `l` as its slot's pieces (▶ `experts_file`)."""
         g, u, d = (self.b.record(l, EXPERT % (x, w)) for w in ("gate", "up", "down"))
@@ -983,81 +951,42 @@ class DeepSeek4(Generates):
         m.act_as(CARD)
 
     def _load_experts(self, progress):
-        """Every layer's routed experts into the CPU worker's slots: copied in from the mapped bundle, or — `"mapped"`, past
-        the first `experts_in_ram` layers — their file mapped over them; from the disk, none, the slots a cache."""
+        """Every layer's routed experts into the CPU worker's slots, copied in from the mapped bundle; from the disk, none,
+        the slots a cache."""
         m, b, p = self.m, self.b, self.EPLAN
-        if self.SOCKETS > 1 and self.EXPERTS_FROM == "disk":
-            self.SRC = {}
-            self._cache_experts(progress)
-            return
-        if self.SOCKETS > 1 and self.EXPERTS_FROM == "mapped":
-            self.SRC = {}
-            self._map_socket_experts(progress)
-            return
-        if self.SOCKETS > 1:
-            self._load_socket_experts(progress)
-            return
         if self.EXPERTS_FROM == "disk":
             self.SRC = {}
             self._cache_experts(progress)
             return
-        ram = self.run_layers if self.EXPERTS_FROM == "ram" else self.run_layers[:self.EXPERTS_IN_RAM]
-        mapped = [l for l in self.run_layers if l not in ram]
-        # ⭐ A LAYER MAPPED FROM THE PACK, where its experts lie as its slots do (NN-109: an expert one record, its gate and
-        #   up one) — a pack from before v0.18.1 does not lay them so, and is downloaded again
-        paths = {l: experts_file.in_slots(b, l, self.EXPERTS, self._expert_pieces, p.slot_bytes) for l in mapped}
-        old = [l for l in mapped if paths[l] is None]
-        if old:
-            raise Refused("the pack keeps layer %d's experts as packs did before v0.18.1, which this release does not map: "
-                          "download it again (silvann download %s)" % (old[0], os.path.basename(self.folder.path.rstrip(os.sep))))
+        if self.SOCKETS > 1:
+            self._load_socket_experts(progress)
+            return
         m.act_as(self.CPU)
         loader, at = m.loader(), {}
-        self.SRC = {}                     # a layer copied into RAM: its experts' addresses there, which a tier copies from
+        self.SRC = {}                     # every layer's experts' addresses in RAM, which a tier copies from
         for i, l in enumerate(self.run_layers):
-            view = np.frombuffer(b.blob(l), dtype=np.uint8) if l in ram else None
+            view = np.frombuffer(b.blob(l), dtype=np.uint8)
             loader.layer_width(l, 0, self.EXPERTS)
-            # an exclusive tier's: on a card, so not here — its source 0
-            held = set(getattr(self, "CARD_HELD", {}).get(l, ())) if self.CARD_EXCLUSIVE and l in ram else set()
-            # ⛳ nn NUMBERS A WORKER'S EXPERTS FROM ITS `first`: the CPU's, past the cards' NK, are expert x at x - NK. A mapped
-            #   layer's slots are its file's, every expert's one after another: the cards' ones are published past the end,
-            #   where no pick reaches
-            for x in range(self.NK if l in ram else 0, self.EXPERTS):
-                if x in held:
-                    continue
+            # ⛳ nn NUMBERS A WORKER'S EXPERTS FROM ITS `first`: the CPU's, past the cards' NK, are expert x at x - NK
+            for x in range(self.NK, self.EXPERTS):
                 at[(l, x)] = loader.reserve(0)
-                if view is not None:
-                    for into, piece in self._expert_pieces(view, l, x, 0):
-                        m.write_from(at[(l, x)] + into, piece.ctypes.data, piece.nbytes)
-                loader.assign(l, 0, x - self.NK if x >= self.NK else self.EXPERTS - self.NK + x, at[(l, x)])
-            if l in ram:
-                self.SRC[l] = [at.get((l, x), 0) for x in range(self.EXPERTS)] if not self.NK else None
-                # the layer's file let go once its experts are copied out — the loop's last slice of its map with it — so
-                #   its pages do not sit beside the experts in RAM until the load ends (▶ `Bundle.release`)
-                view = piece = None
-                b.release(l)
-            if progress and l in ram:
+                for into, piece in self._expert_pieces(view, l, x, 0):
+                    m.write_from(at[(l, x)] + into, piece.ctypes.data, piece.nbytes)
+                loader.assign(l, 0, x - self.NK, at[(l, x)])
+            self.SRC[l] = [at.get((l, x), 0) for x in range(self.EXPERTS)] if not self.NK else None
+            # the layer's file let go once its experts are copied out — the loop's last slice of its map with it — so its
+            #   pages do not sit beside the experts in RAM until the load ends (▶ `Bundle.release`)
+            view = piece = None
+            b.release(l)
+            if progress:
                 progress(i + 1, len(self.run_layers), "experts")
         if loader.handed() != 0:
             raise Refused("%d expert slots were reserved and never published" % loader.handed())
-        for l in mapped:
-            lo = at[(l, 0)]
-            if any(at[(l, x)] - lo != x * p.slot_bytes for x in range(self.EXPERTS)):
-                raise Refused("layer %d's slots were not handed out one after another, as its file is laid out" % l)
-            # ⛳ A LAYER'S SLOTS ARE A WHOLE NUMBER OF PAGES (384 × 17,714,176 bytes), so each layer starts on a page
-            m.map_file(lo, p.slot_bytes * self.EXPERTS, *paths[l])
-        held = [at[(l, x)] for l in ram for x in range(self.NK, self.EXPERTS) if (l, x) in at]
+        held = [at[(l, x)] for l in self.run_layers for x in range(self.NK, self.EXPERTS)]
         self.LOCKED_GB = experts_file.lock_experts(self.EXPERTS_LOCK, held, p.slot_bytes)
         self.REGISTERED_GB = experts_file.register_experts(m, self.EXPERTS_REGISTER, range(max(self.P, self.NC)), held, p.slot_bytes,
                                                            self.REGISTER_REQUIRED)
         m.act_as(CARD)
-
-    def _map_socket_experts(self, progress):
-        """Every layer's routed experts on each socket, its share's file mapped over its slots (▶ `experts_file.map_experts`):
-        a pick reads its expert where the file lies — PMem in App Direct the CPU's loads, a drive through the page cache."""
-        experts_file.map_experts(self.m, self.b, [(c["w"], c["part"], self.SOCKETS) for c in self.CPUS], self.SPLANS,
-                                 self.run_layers, self.EXPERTS, self.experts_dir, self._expert_pieces, list(range(self.LAYERS)),
-                                 progress=progress, shares=None if self.EXPERTS_ELSEWHERE else self.SHARES)
-        self.m.act_as(CARD)
 
     def _cache_experts(self, progress):
         """Every layer's routed experts as a cache in the CPU worker's memory, read from the pack where they lie (▶
@@ -1170,7 +1099,7 @@ class DeepSeek4(Generates):
                 m.buffer(R * H * 2, "rrows%d" % s)
             m.buffer(R * H * 2, "xrows")
             m.buffer(self.AWORK, "awork")
-            m.node_array("TOKS", R)
+            m.node_array("TOKS", max(R, self.SLICE_ROWS if self.T_SLICE is not None else 0))
             m.node_array("ROWS_N", 1)
         if self.CHUNK and self.P > 1:
             # a group's chunk on every card: the sums of its rows (▶ ai_deepseek_4's `..._rows__zzprivate_sum`) and the rows'
@@ -1190,10 +1119,6 @@ class DeepSeek4(Generates):
         if self.NK or self.CARD_GB:
             m.buffer(8 * self.TOPK * self.MINTER, n("kscratch"))
             cb["routed_k"] = m.buffer(H * 2, n("routed_k"))
-        if self.CARD_EXCLUSIVE and self.CHUNK:
-            # an exclusive tier over a chunk: `experts_rows`' scratch, and the routed rows of the picks this card holds
-            m.buffer(self.RSCRATCH, n("krscratch"))
-            m.buffer(self.CHUNK * H * 2, n("rrows_k"))
         for seat in range(self.CARD_SEATS):
             m.node_array(self.seat_name(n("picks"), seat), self.TOPK)
             if self.SEATS > 1:          # a seat's chain carries its position and how it ends (▶ `_chain_procedures`)
@@ -1384,9 +1309,8 @@ class DeepSeek4(Generates):
                 cells = [l, self.T_CEXP, p.at_up_lut - p.at_up_data, p.at_down_data - p.at_up_data, p.at_down_lut - p.at_up_data,
                          H, self.MINTER, self.EXPERTS, self.TOPK, self.E_D, 0, self.EXPERTS, 0, self.LIMIT]
                 m.table(n("exk%d" % l), [n("signs"), n("zero_h"), n("kscratch")] + cells)
-                # an exclusive tier over a prompt's chunk: the picks this card holds, its own scratch (▶ `_rows_procedures`)
-                if self.CARD_EXCLUSIVE and self.CHUNK:
-                    m.table(n("exkr%d" % l), [n("signs"), n("zero_h"), n("krscratch")] + cells)
+                if self.T_SLICE is not None:
+                    m.table(n("exs%d" % l), [n("signs"), n("zero_h"), self._slice_plane("scratch")] + cells)
                 if self.SOCKETS > 1 and all((l, s) in self.SRC for s in range(self.SOCKETS)):
                     if k == 0:                     # part s of expert x at x · sockets + s (▶ nn's SOURCES)
                         self._int_array("src%d" % l, [self.SRC[(l, s)][x] for x in range(self.EXPERTS) for s in range(self.SOCKETS)])
@@ -1396,9 +1320,6 @@ class DeepSeek4(Generates):
                         self._int_array("src%d" % l, self.SRC[l])
                     fed[l] = "src%d" % l
             self._FED[k] = fed
-            if self.CARD_EXCLUSIVE and k == 0:     # bound once: card 0's link measured (▶ `expert_tier.duplex`)
-                self.DUPLEX = expert_tier.duplex(m, CARD, p.slot_bytes, self.CARD_DUPLEX_LINE, self.CARD_DUPLEX)
-                m.act_as(k)
             self._tier(k)
         if k != 0:
             return
@@ -1417,18 +1338,30 @@ class DeepSeek4(Generates):
 
     def _tier(self, k):
         """Card `k`'s tier table (▶ `expert_tier.tier`), with the share of its slots a layer every card keeps in a group —
-        none until it is known (`_from_speeds`); an exclusive tier's, the slice dealt at boot, and its swaps' cells."""
+        none until it is known (`_from_speeds`)."""
         p, part = self.EPLAN, self.CARD_SHARED or 0.0
         shared = int(round(part * self.CARD_SLOTS / len(self.run_layers))) if self.P > 1 else 0
-        exclusive = dict(part_worker=self.CPU, part_type=0) if self.CARD_EXCLUSIVE else None
-        if self.CARD_EXCLUSIVE:
-            shared = self.CARD_SLICE
         # over two sockets, every expert in two parts of their own widths, each its socket's plan (NN-167, nn's PART_SHAPES)
         parts, plan0 = (self.SOCKETS, self.SPLANS[0]) if self.SOCKETS > 1 else (1, p)
         shapes = [(w, self.SPLANS[s]) for s, (_, w) in enumerate(self.SPARTS)] if self.SOCKETS > 1 else None
+        # from the disk the tier is fed from each socket's cache (nn's EXCLUSIVE 2: part s in worker CPU + s's), not sources
+        disk = self.EXPERTS_FROM == "disk"
         expert_tier.tier(self.m, self.sfx("tier_card", k), self.T_CEXP, self.EXPERTS, self.TOPK, self.H, self.MINTER, p, self.LAYERS,
-                         self._FED[k], parts, plan0, self.GATE_ROW, self.DOWN_ROW, self.CARD_LANDING or 1, exclusive,
-                         self.CARD_LANDING_LINE, ranks=self.P, shared=shared, part_shapes=shapes)
+                         None if disk else self._FED[k], parts, plan0, self.GATE_ROW, self.DOWN_ROW, self.CARD_LANDING or 1,
+                         self.CARD_LANDING_LINE, ranks=self.P, shared=shared, part_shapes=shapes,
+                         slots=dict(worker=self.CPU, type=0) if disk else None,
+                         stream=self.T_STREAM, stream_batch=expert_tier.STREAM_BATCH,
+                         # ⭐ A PROMPT STREAMED FROM THE DISK (NN-165): an expert a slice picks that the cache does not hold
+                         #   read into it from the layer's file, a batch ahead of its copy to the ring — over two sockets
+                         #   each part into its socket's cache from its own file, the stitch joining them on the card
+                         backings={l: [self.BACKING[(c["w"], l)] for c in self.CPUS] if self.SOCKETS > 1
+                                   else self.BACKING[(self.CPU, l)] for l in self.run_layers}
+                         if disk and self.T_STREAM is not None else None)
+
+    def _slice_plane(self, name):
+        """A part of the slice (▶ `_plan`'s SLICE) as a plane of its slot: a view the rows' verbs read and write."""
+        at, size = self.SLICE[name]
+        return "(nn__expert__plane 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
 
     def _from_speeds(self):
         """`card_shared` "auto" in a group and `card_landing` "auto": a CPU pick against a card expert and an expert's
@@ -1437,8 +1370,7 @@ class DeepSeek4(Generates):
         slice and a visit's landings from them, and every card's tier made again with them."""
         m, card = self.m, self._seat_card if self.NC > 1 else CARD
         l = next((l for l in self.run_layers if l in self._FED[0]), self.run_layers[0])
-        held = set(getattr(self, "CARD_HELD", {}).get(l, ())) if self.CARD_EXCLUSIVE else set()   # not in RAM
-        cpu_s, card_s = expert_tier.speeds(m, card, self.CPU, "picks", [x for x in range(self.EXPERTS) if x not in held][:self.TOPK],
+        cpu_s, card_s = expert_tier.speeds(m, card, self.CPU, "picks", list(range(self.TOPK)),
                                            "(ai_deepseek_4__experts c_hand picks ex%d_0 c_routed)" % l,
                                            self.EPLAN.slot_bytes / expert_tier.head_bytes(self.HPLAN))
         calibrated = (getattr(self, "CALIBRATION", None) or {}).get("copy_ms")
@@ -1698,26 +1630,18 @@ class DeepSeek4(Generates):
         tp = " GROUP tsums" if self.P > 1 else ""
         row = lambda buf, n: "(nn__vector__range %s (* t %d) %d)" % (buf, n, n)
         stream = row("srows", MH2)
-        # an exclusive tier: the chunk noted on the card's tier before the CPU copies the hands — its picks then marked
-        #   the cards' — the card's own picks computed while the CPU computes the rest, the two added, and the writes the
-        #   tier held let go once the CPU is done (▶ GLM's `moe_rows`)
-        ex = self.CARD_EXCLUSIVE
-        note = (lambda l: "(nn__expert_tier__note hands %s %d n %d %d %s) " % (expert_tier.BINDING, l, self.HANDB,
-                                                                            self.HANDB - 8 * self.TOPK, expert_tier.THRESHOLD))
         def rl(name, l, eng, mo):
             m.defun("(defun (%s%d first n) (let ((t 0)) %s"
                     "(ai_deepseek_4__attention_rows srows at%d first n amix bmix awork%s)"
-                    " (ai_deepseek_4__route_rows srows %s%d hands n amix bmix xrows awork) %s"
-                    "(let (%s) %s%s"
-                    " %s)%s"
-                    " (ai_deepseek_4__close_rows srows %s%d xrows rrows n bmix awork%s)%s"
+                    " (ai_deepseek_4__route_rows srows %s%d hands n amix bmix xrows awork) "
+                    "(let (%s) %s"
+                    " %s)"
+                    " (ai_deepseek_4__close_rows srows %s%d xrows rrows n bmix awork%s)"
                     " n))"
-                    % (name, l, eng, l, tp, mo, l, note(l) if ex else "", self._socket_starts("xr%d" % l, "expert_sums"),
-                       "(ai_deepseek_4__experts_rows hands exkr%d rrows_k n %s) " % (l, expert_tier.BINDING) if ex else "",
+                    % (name, l, eng, l, tp, mo, l, self._socket_starts("xr%d" % l, "expert_sums"),
                        " ".join("(while '(sys__eq (sys__result %s) (< 1 0)) '(< 0 1))" % a for a in self._answers("expert_sums")),
                        self._socket_gather("expert_sums", "rrows", "(* n %d)" % (2 * H), "(* n %d)" % H),
-                       " (nn__vector__add rrows rrows_k rrows (* n %d))" % H if ex else "",
-                       mo, l, tp, " (nn__expert_tier__written %s)" % expert_tier.BINDING if ex else ""))
+                       mo, l, tp))
         for l in self.run_layers:
             eng = ""
             if l in self.ENGRAM:
@@ -1735,6 +1659,44 @@ class DeepSeek4(Generates):
                     " (nn__vector__copy (nn__vector__range srows (* (- n 1) %d) %d) streams %d)"
                     " (nn__vector__copy (nn__vector__range bmix (* (- n 1) %d) %d) mixb %d) (type streams)))"
                     % (" ".join("(rlv%d first n)" % l for l in self.run_layers), MH2, MH2, MH2, MIXH, MIXH, MIXH))
+        if self.T_SLICE is not None:
+            # ⭐ A SLICE READ LAYER-MAJOR (▶ `_prefill_streamed`): chunk `c` of `k` (`w` rows, the last `last_n`) its own
+            #   rows of the slice's parts; the layer's routed experts over all the slice's rows on the card — the note gives
+            #   the tier every pick, none promoted (its line past any slice's picks), the rest streamed through its ring
+            v = self._slice_plane
+            part = lambda name, halves: "(nn__vector__range %s (* (* c w) %d) (* n %d))" % (v(name), halves, halves)
+            at_row = lambda name, halves: "(nn__vector__range %s (* (+ (* c w) t) %d) %d)" % (v(name), halves, halves)
+            HH, K = self.HANDB // 2, self.TOPK
+            line = (self.SLICE_ROWS * K + 1) + expert_tier.NOTE_STREAM
+            sp = " ".join("(nn__vector__widen e (nn__vector__range %s (+ (* t %d) %d) %d) %d)" % (v("srows"), MH2, 2 * j * H, 2 * H, H)
+                          for j in range(self.MULT))
+            m.defun("(defun (slice_embed all) (let ((t 0)) (while '(< t all) '(begin (embed_e (nth TOKS t)) %s"
+                    " (nn__vector__copy mix_in (nn__vector__range %s (* t %d) %d) %d) (set! t (+ t 1)))) all))"
+                    % (sp, v("bmix"), MIXH, MIXH, MIXH))
+            for l in self.run_layers:
+                eng = ""
+                if l in self.ENGRAM:
+                    W = self.ENG.width
+                    eng = ("(set! t 0) (while '(< t n) '(begin (nn__vector__copy %s eng%d %d) (ai_deepseek_4__engram %s en%d) "
+                           "(set! t (+ t 1)))) " % (at_row("erows%d" % l, W), l, W, at_row("srows", MH2), l))
+                m.defun("(defun (sl%d first k last_n w) (let ((c 0) (n w) (t 0) (all (+ (* (- k 1) w) last_n))) "
+                        "(while '(< c k) '(begin (set! n (if (eq? c (- k 1)) last_n w)) %s"
+                        "(ai_deepseek_4__attention_rows %s at%d (+ first (* c w)) n %s %s awork) "
+                        "(ai_deepseek_4__route_rows %s mo%d %s n %s %s %s awork) (set! c (+ c 1)))) "
+                        "(nn__expert_tier__note %s %s %d all %d %d %d) "
+                        "(ai_deepseek_4__experts_rows %s exs%d %s all %s) (set! c 0) "
+                        "(while '(< c k) '(begin (set! n (if (eq? c (- k 1)) last_n w)) "
+                        "(ai_deepseek_4__close_rows %s mo%d %s %s n %s awork) (set! c (+ c 1)))) all))"
+                        % (l, eng, part("srows", MH2), l, part("amix", MIXH), part("bmix", MIXH),
+                           part("srows", MH2), l, part("hands", HH), part("amix", MIXH), part("bmix", MIXH), part("xrows", H),
+                           v("hands"), expert_tier.BINDING, l, self.HANDB, self.HANDB - 8 * K, line,
+                           v("hands"), l, v("rrows"), expert_tier.BINDING,
+                           part("srows", MH2), l, part("xrows", H), part("rrows", H), part("bmix", MIXH)))
+            m.defun("(defun (rows_slice first k last_n w) (let ((all (+ (* (- k 1) w) last_n))) (slice_embed all) %s"
+                    " (nn__vector__copy (nn__vector__range %s (* (- all 1) %d) %d) streams %d)"
+                    " (nn__vector__copy (nn__vector__range %s (* (- all 1) %d) %d) mixb %d) (type streams)))"
+                    % (" ".join("(sl%d first k last_n w)" % l for l in self.run_layers),
+                       v("srows"), MH2, MH2, MH2, v("bmix"), MIXH, MIXH, MIXH))
         if self.P == 1:
             spread = " ".join("(nn__vector__widen e (nn__vector__range srows (+ (* t %d) %d) %d) %d)" % (MH2, 2 * j * H, 2 * H, H)
                               for j in range(self.MULT))
@@ -1784,15 +1746,8 @@ class DeepSeek4(Generates):
             out.append("(ai_deepseek_4__route_rows %s %s %s %s %s %s %s %s)"
                        % (n("srows"), n("mo%d" % l), n("hands"), rows, n("amix"), n("bmix"), n("xrows"), n("awork")))
             routed = n("zrows")
-            if self.CARD_EXCLUSIVE:
-                # an exclusive tier: the chunk noted on this card's tier, the picks only it holds computed as its routed rows
-                routed = n("rrows_k")
-                out.append("(nn__expert_tier__note %s %s %d %s %d %d %s) (ai_deepseek_4__experts_rows %s %s %s %s %s)"
-                           % (n("hands"), expert_tier.BINDING, l, rows, self.HANDB, self.HANDB - 8 * self.TOPK,
-                              expert_tier.THRESHOLD, n("hands"), n("exkr%d" % l), routed, rows, expert_tier.BINDING))
-            out.append("(ai_deepseek_4__close_rows %s %s %s %s %s %s %s GROUP %s)%s"
-                       % (n("srows"), n("mo%d" % l), n("xrows"), routed, rows, n("bmix"), n("awork"), n("tsums"),
-                          " (nn__expert_tier__written %s)" % expert_tier.BINDING if self.CARD_EXCLUSIVE else ""))
+            out.append("(ai_deepseek_4__close_rows %s %s %s %s %s %s %s GROUP %s)"
+                       % (n("srows"), n("mo%d" % l), n("xrows"), routed, rows, n("bmix"), n("awork"), n("tsums")))
         return "(let ((t 0)) %s (type %s))" % (" ".join(out), n("srows"))
 
     def _spread(self, k):
@@ -2011,6 +1966,8 @@ class DeepSeek4(Generates):
             for i, tok in enumerate(tokens):
                 out = self.step(tok, first + i, greedy, sample if i == len(tokens) - 1 else None)
             return out
+        if self.T_SLICE is not None and not pictures:
+            return self._prefill_streamed(tokens, first, greedy, sample)
         out, at = None, 0
         while at < len(tokens):
             # a chunk is `chunk` positions of text, or of a picture's span, never both
@@ -2023,7 +1980,20 @@ class DeepSeek4(Generates):
             at = end
         return out if greedy or sample else None
 
-    def _rows(self, part, pos, head, pictures=None):
+    def _prefill_streamed(self, tokens, first, greedy, sample):
+        """⭐ A PROMPT READ LAYER-MAJOR (NN-224 — ▶ glm5.py's): a slice of SLICE_CHUNKS chunks at a time, its tokens and its
+        n-gram memory's rows written for all of it, then `rows_slice` — every layer once over the slice, its experts on
+        the card (▶ `_rows_procedures`). The last slice's head after it."""
+        step, span, out = self.CHUNK, self.SLICE_ROWS, None
+        for s0 in range(0, len(tokens), span):
+            part = tokens[s0:s0 + span]
+            k = (len(part) + step - 1) // step
+            last = s0 + span >= len(tokens)
+            head = (sample or ("(head)" if greedy else "(head_logits)")) if last else None
+            out = self._rows(part, first + s0, head, slice_of=(k, len(part) - (k - 1) * step, step))
+        return out if greedy or sample else None
+
+    def _rows(self, part, pos, head, pictures=None, slice_of=None):
         """Positions `pos` .. of `part` as one chunk: the n-gram memory's rows of each written for the chunk, the tokens, the
         chunk's program, and `head` after it where it is not None. `pictures`, a row a position: the chunk is a picture's
         span — its rows written over the embeddings, each layer's picture site run, no n-gram memory — and its positions
@@ -2035,7 +2005,10 @@ class DeepSeek4(Generates):
         if self.ENG is not None and not pictures:
             rows = self.ENG.chunk_rows(self.history, pos, n)
             card = self.place(self.SEAT)[0]               # a conversation a card: the seat's card's rows (▶ ERWS_OF)
-            for (k, l), at in self.ERWS_OF.get(card, self.ERWS).items():
+            if slice_of is not None:                     # a slice's: into its slot (▶ `_plan`'s SLICE)
+                for l in rows:
+                    self.m.write(self.SLICE_AT + self.SLICE["erows%d" % l][0], _half(rows[l]))
+            for (k, l), at in ({} if slice_of is not None else self.ERWS_OF.get(card, self.ERWS)).items():
                 self.m.act_as(k if self.NC == 1 else card)
                 self.m.write(at, _half(rows[l]))
             self.m.act_as(CARD)
@@ -2050,6 +2023,10 @@ class DeepSeek4(Generates):
             block = np.repeat(np.asarray(pictures, dtype=np.float32)[:, None, :], self.MULT, axis=1)
             self.m.write(self.SROWS_AT, np.ascontiguousarray(block, dtype="<f4").tobytes())
             return self._run("(begin (rows_pictures %d %d) %s)" % (pos, n, head or "0"), "positions %d-%d" % (pos, pos + n - 1))
+        if slice_of is not None:                       # a streamed slice: `k` chunks of `w`, the last `last_n` long
+            k, last_n, w = slice_of
+            return self._run("(begin (rows_slice %d %d %d %d) %s)" % (pos, k, last_n, w, head or "0"),
+                             "positions %d-%d, streamed" % (pos, pos + n - 1))
         return self._run("(begin (rows_chunk %d %d) %s)" % (pos, n, head or "0"), "positions %d-%d" % (pos, pos + n - 1))
 
     # ── pictures: the vision tower on the card ─────────────────────────────────────────────────────────────────

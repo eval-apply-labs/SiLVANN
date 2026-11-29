@@ -21,10 +21,10 @@ a cache of rotated 512-wide latents, one kv head for 64 query heads (`nn__attent
 Past 2048 positions the DSA indexer chooses which of them a query attends, as the model's does.
 
 ⭐ THE ROUTED EXPERTS FROM RAM OR FROM THE DISK. With memory for them they are copied in at the load; without it
-(`experts_from="disk"`, or `"auto"` when they would not fit) each socket's share is written once as a file in its slots'
-own layout — `experts/partNofP.bin` beside the bundle, from the bundle, which stays as it was published — and that file is
-mapped over the slots. An expert is then read from the disk the first time a token picks it and stays for as long as the
-system keeps the file's pages, so the memory holds the experts in use and the disk the rest.
+(`experts_from="disk"`, or `"auto"` when they would not fit) each socket's slots are a cache: an expert a token picks and
+the cache does not hold is read into a slot from the pack — or from its socket's share, written once as a file in its slots'
+own layout, `experts/partNofP.bin` beside the bundle, which stays as it was published — the least recently used given up
+for it, so the memory holds the experts in use and the disk the rest.
 
 Every matrix is a TurboQuant record rotated along its input, so each gemv is handed its input rotated; the lossless
 ones (d = 16: the routers, the maps, the norms) take it as it is.
@@ -57,9 +57,9 @@ class Glm5(Generates):
     PROGRAM = ("glm5", "glm5_cpu", "sampling", "generate")    # the model folder's lisp/ files (▶ `ModelFolder.program`)
     SAMPLES_ON_CARD = True          # `head_sample` — ▶ `sampling`
 
-    def __init__(self, folder, machine, max_context=2048, layers=None, grid=True, fused=True, sockets=None, experts_int8=True,
+    def __init__(self, folder, machine, max_context=2048, layers=None, grid=True, fused=True, sockets=None, experts_int8=False,
                  experts_lock=False, experts_register="auto", experts_from="auto", experts_on="cpu", experts_dir=None, chunk=256, experts_ram_gb=None, card_experts_gb=0, card_hot=None,
-                 card_landing="auto", card_line=None, card_exclusive=False, card_free=16, card_duplex_line=1200, card_duplex=None, card_landing_line=3,
+                 card_landing="auto", card_line=None, card_landing_line=3,
                  lend_cache=True, picture_pixels=1 << 22, mtp=False, mtp_hidden="hn", tensor_parallel=1, card_shared="auto", card_visit_first=False,
                  stream=False, embed_on="auto", experts_ahead="auto", seats=1, cards=None,
                  ):
@@ -150,10 +150,9 @@ class Glm5(Generates):
             if not fused:
                 raise Refused("the experts on the card run in the fused layer — fused=True")
             if int(tensor_parallel or 1) > 1:
-                raise Refused("a tensor-parallel group's experts stay on the CPU, its cards a tier of them — experts_on 'cpu'")
-            if float(card_experts_gb or 0) or card_exclusive or card_hot or stream:
-                raise Refused("with the experts on the card there is no tier of them: no card_experts_gb, card_exclusive, "
-                              "card_hot or stream")
+                raise Refused("a tensor-parallel group's experts stay on the CPU, its cards a tier of them — experts_from 'auto', 'ram' or 'disk', not 'card'")
+            if float(card_experts_gb or 0) or card_hot or stream:
+                raise Refused("with the experts on the card there is no tier of them: no card_experts_gb, card_hot or stream")
             if mtp:
                 raise Refused("the MTP layer's draft check runs with the experts on the CPU — mtp 'no'")
             if embed_on == "cpu":
@@ -201,8 +200,6 @@ class Glm5(Generates):
         #   its tokens, read again when it comes back (▶ session's PARKS, as a ring's)
         self.PARKS = self.P == 1
         self.CARD_SHARED = None if card_shared in (None, "auto") else float(card_shared)
-        if card_exclusive and self.P > 1 and self.CARD_SHARED is None:
-            self.CARD_SHARED = 0.0             # an exclusive group's slice is dealt at boot, before the speeds are timed
         self.CARD_SPEEDS, self._TIER = None, {}
         # `card_visit_first`: the tier's picks marked and the sockets started before the card's experts are queued (▶
         #   glm5.lisp `tier_and_sockets`) — off, as it was slower on the MI50 box (NN-99 ④); a switch to measure it elsewhere
@@ -239,7 +236,10 @@ class Glm5(Generates):
         # a card's share of each width: all of it on one card
         self.KHC, self.QHC = self.KH // self.P, self.QH // self.P
         self.KWC, self.IC, self.MC = self.KHC * self.KD, self.INTER // self.P, self.MINTER // self.P
-        self.EXPERTS_INT8 = experts_int8   # the routed experts' products in integers on the CPU (nn's int8 gemvs)
+        # the routed experts' products in integers on the CPU (nn's int8 gemvs) — exact by default, as every model's (⚖
+        #   2026-11-27 *"keep int8 but make it default no"*): `MEASURED` node03's AVX2, the 35B's decode 8-12% faster in
+        #   integers (measurements/2026-11-27_experts_int8_avx2_node03.md)
+        self.EXPERTS_INT8 = experts_int8
         # ⭐ THE CARD'S TIER OF ROUTED EXPERTS (NN-48): `card_experts_gb` of whole experts on the card, which computes the
         #   picks it holds while the CPU computes the rest. An expert the CPU computed earns a slot by nn's qualifier — three
         #   calls, the older of its last two newer than the card's least recent resident's — and is stitched from the
@@ -252,25 +252,15 @@ class Glm5(Generates):
         # a prompt chunk's line — the rows past which an expert is worth its copy to the card — measured at boot and bound
         # as `nn__expert_major__vram_promotion_threshold_picks` (▶ `_calibrate_line`); `card_line` fixes it instead
         self.CARD_LINE = int(card_line) if card_line else None
-        # ⭐ AN EXCLUSIVE TIER (NN-48): each expert on the card OR in the sockets' memory, never both, so the card's share
-        #   is RAM given back. The card starts holding all but `card_free` of its slots — the landing slots a promotion
-        #   lands in — and each promotion sends one back, written into the RAM slots the promoted one gave up. Whether
-        #   the two copies run at once is bound in Lisp at boot (▶ `expert_tier.duplex`): `card_duplex` a ratio ×1000 to
-        #   bind instead of measuring, `card_duplex_line` the one below which they do.
-        self.CARD_EXCLUSIVE, self.CARD_FREE = bool(card_exclusive), int(card_free)
-        self.CARD_DUPLEX_LINE, self.CARD_DUPLEX = int(card_duplex_line), card_duplex
         self.CARD_LANDING_LINE = int(card_landing_line)    # ▶ `expert_tier.tier`: above this many hits a visit lands one
-        # ⭐ THE LATENT CACHE'S ROWS NO CONVERSATION HAS REACHED, LENT TO AN INCLUSIVE TIER (NN-93) — ▶ `_lend`. An exclusive
-        #   tier is lent none: what it gives back is RAM, sized at boot, and an expert withheld from it would have no RAM
-        #   slot to go to. `lend_cache` false keeps the tier to its own run
+        # ⭐ THE LATENT CACHE'S ROWS NO CONVERSATION HAS REACHED, LENT TO THE TIER (NN-93) — ▶ `_lend`. `lend_cache` false
+        #   keeps the tier to its own run
         self.LEND_ON = bool(lend_cache)
         # `stream`: a prompt read layer-major, its experts streamed onto the card through a ring (NN-115 ② ③, ▶ qwen3_5.py's,
         #   `_prefill_streamed`) — a slice SLICE_CHUNKS chunks of rows: eight with `true`, or as many as a number of rows
         #   needs, each expert then crossing once for that many positions
         self.STREAM_ON, self.STREAM_CH = bool(stream), max(1, min(chunk, max_context)) if fused else 0
         self.SLICE_CHUNKS = 8 if stream is True or not self.STREAM_CH else max(1, -(-int(stream) // self.STREAM_CH))
-        if self.CARD_EXCLUSIVE and not self.CARD_GB:
-            raise Refused("an exclusive tier needs a card tier — card_experts_gb")
         if self.CARD_GB and not fused:
             raise Refused("the card's tier of experts runs in the fused layer — fused=True")
         # ⭐ A RANK-1 MASK, where the folder's LoRA is one (▶ `nn_rank1_mask.py`, `nn_rank1_mask_from_lora.py`): `W' = W + r·vᵀ`
@@ -316,28 +306,34 @@ class Glm5(Generates):
         self.EXPERTS_REGISTER, self.REGISTERED_GB = experts_file.register_of(register, self.EXPERTS_FROM, self.CARD_GB,
                                                                              machine.silicon), 0.0
         self.REGISTER_REQUIRED = experts_register is True
-        if self.CARD_EXCLUSIVE and self.EXPERTS_FROM != "ram":
-            raise Refused("an exclusive tier moves experts between the card and the sockets' memory — experts_from 'ram', "
-                          "not %r" % self.EXPERTS_FROM)
         # an inclusive tier copies an expert from its place in a socket's memory: in RAM its slot from the load (`SRC`),
         #   from the disk the slot the socket's cache holds it in when the promotion is made (NN-164, nn's EXCLUSIVE 2: the
-        #   tier promotes a layer's most picked, the top of that cache) — one socket's, whole (▶ the tier's table below);
-        #   mapped it has none to copy from — `REASONED` from `SRC`
+        #   tier promotes a layer's most picked, the top of that cache) — one socket's, whole (▶ the tier's table below)
         if self.CARD_GB and self.EXPERTS_FROM not in ("ram", "disk"):
             raise Refused("a card's tier of experts is copied from the experts in RAM or their cache there — experts_from "
                           "'ram' or 'disk', not %r" % self.EXPERTS_FROM)
+        # ⛳ NO STREAM OVER A GROUP FROM THE DISK: each card streams its share of a layer on its own worker's thread, and
+        #   from the disk every card reads into, and gives up from, the one cache in RAM — whose index nn's loader keeps on
+        #   one thread — each pinning only its own batch. `MEASURED` node03, two MI50s, GLM D8E4 from the disk with 40 GB of
+        #   RAM, a 4 GB tier a card, stream 512: NNRE at the first slice's layer 23, a read refused with the other card's
+        #   in the same layer, the two threads in that cache together in every MoE layer (an instrumented module); without
+        #   the stream the group 4 · 0 (measurements/2026-11-29_two_cards_190_node03.md). So refused, and autotune keeps the
+        #   chunks there; one card from the disk, and a group with its experts in RAM (NN-115 ④), stream
+        if self.STREAM_ON and self.P > 1 and self.EXPERTS_FROM == "disk":
+            raise Refused("stream over a group of %d cards with the experts from the disk is refused: every card would read "
+                          "into one cache in RAM at once — the prompt is read a chunk at a time" % self.P)
         # ⭐ FROM THE DISK, THE EXPERTS ARE A CACHE IN EACH WORKER'S OWN MEMORY — read from the worker's file into a slot
         #   when a token picks one that is not there, straight from the drive (`O_DIRECT`), the layer's least recently used
         #   given up for it; and a prompt's, a batch at a time, the next batch read while one computes. ⚖ *"the engine
-        #   layer should be in charge of dealing with this … we just get the data directly from the disk"*. `"mapped"`
-        #   maps the file instead, the system's page cache the cache. ▶ nn's loader, ai_z__glm_5_3's experts verbs.
+        #   layer should be in charge of dealing with this … we just get the data directly from the disk"*. ▶ nn's loader,
+        #   ai_z__glm_5_3's experts verbs.
         self.SLOTS = None
         # ⛔ the unfused layer names each expert's planes itself (`x%d`), so every expert must be resident: from the disk
         #   they are a cache, admitted only by ai_z__glm_5_3's experts verbs, and a plane of one not there answers a refusal
         #   the next verb meets as a type fault (OPCT) at the first MoE layer
         if self.EXPERTS_FROM == "disk" and self.EPLAN is not None and not self.FUSED:
             raise Refused("the unfused layer reads every expert in place, and from the disk they are a cache — "
-                          "fused=True, or experts_from 'ram' or 'mapped'")
+                          "fused=True, or experts_from 'ram'")
         if self.EXPERTS_FROM == "disk" and self.EPLAN is not None:
             n_moe = sum(self.moe[l] for l in self.run_layers)
             budget = experts_file.cache_bytes(self.cpu_arena, experts_ram_gb)
@@ -390,11 +386,10 @@ class Glm5(Generates):
                                    ("no group (tensor_parallel 1)" if apart else "one card", self.P > 1),
                                    ("no draft (`mtp`)", self.MTP is not None),
                                    ("no card tier", self.CPLAN is not None and not apart),
-                                   ("an inclusive tier (card_exclusive false)", apart and self.CARD_EXCLUSIVE),
                                    ("no prompt streamed (stream)", apart and self.T_SLICE is not None),
                                    ("no experts read ahead", self.AHEAD is not None),
-                                   ("every expert in RAM (experts_from 'ram' or 'mapped', not 'disk': from the disk RAM "
-                                    "is a cache of the experts, which each conversation would keep its own way)",
+                                   ("every expert in RAM (experts_from 'ram', not 'disk': from the disk RAM is a cache "
+                                    "of the experts, which each conversation would keep its own way)",
                                     self.EXPERTS_FROM == "disk"),
                                    ("a seat a card (seats 1)", apart and self.CARD_SEATS > 1),
                                    ("the embedding on the card (embed_on 'card')", apart and self.EMBED_CPU),
@@ -554,8 +549,8 @@ class Glm5(Generates):
             #   the next — its rows' streams, hands, carries and routed rows, and the experts' scratch over all its rows
             #   — on every card of a group, each streaming its share of a layer's experts over its own link (NN-115 ④)
             if self.STREAM_ON:
-                if self.CARD_EXCLUSIVE or not self.STREAM_CH:
-                    raise Refused("stream takes an inclusive tier, the layers fused")
+                if not self.STREAM_CH:
+                    raise Refused("stream takes the layers fused")
                 self.T_STREAM, self.T_SLICE = self.T_CEXP + 1, self.T_CEXP + 2
                 self.collections.append((self.T_STREAM, self.CPLAN, 2 * expert_tier.STREAM_BATCH_MAX))
                 S = self.SLICE_CHUNKS * self.STREAM_CH
@@ -569,17 +564,6 @@ class Glm5(Generates):
                     at = (at + size + 4095) // 4096 * 4096
                 self.collections.append((self.T_SLICE, NL.SlotPlan(at, 0, 0, 256), 1))
                 self.arena += self.CPLAN.slot_bytes * 2 * expert_tier.STREAM_BATCH_MAX + self.collections[-1][1].slot_bytes
-            # exclusive: each MoE layer's even share of all but the landing slots held on the card, and not in RAM
-            self.CARD_PER, self.CARD_SLICE, self.RAM_PER = 0, 0, self.EXPERTS
-            if self.CARD_EXCLUSIVE:
-                # in a group every card its own share, none of them the same expert, and the slice — `card_shared` of a
-                #   card's slots a layer — on every card: what the cards hold together is RAM given back
-                each = max(0, self.CARD_SLOTS - self.CARD_FREE) // len(moe)
-                if self.P > 1:
-                    self.CARD_SLICE = min(each, int(round((self.CARD_SHARED or 0.0) * self.CARD_SLOTS / len(moe))))
-                self.CARD_PER = min((self.EXPERTS - self.TOPK - self.CARD_SLICE) // self.P, each - self.CARD_SLICE)
-                self.RAM_PER = self.EXPERTS - self.CARD_SLICE - self.P * self.CARD_PER
-                self.cpu_arena = self.EPLAN.slot_bytes * self.RAM_PER * len(moe) * self.PARTS
             self.arena += self.CPLAN.slot_bytes * self.CARD_SLOTS
             self.GATE_ROW, self.DOWN_ROW = g.row_bytes, dn.row_bytes
             if (self.EPLAN is not None and self.EPLAN.at_up_data != 0) or self.CPLAN.at_up_data != 0:
@@ -587,7 +571,7 @@ class Glm5(Generates):
         # ⭐ WHAT THE TIER MAY BE LENT (NN-93): each MLA layer's latents past those a conversation has written, a region a
         #   layer, `most` slots deep at the most
         self.LEND = None
-        if self.CPLAN is not None and not self.CARD_EXCLUSIVE and not self.ON_CARD and self.LEND_ON:
+        if self.CPLAN is not None and not self.ON_CARD and self.LEND_ON:
             attn, most = sum(1 for l in run if self.kinds[l] == "f"), self.C_BYTES // self.CPLAN.slot_bytes
             if attn and most:
                 self.LEND = dict(row=self.LAT * 2, regions=attn, most=most)
@@ -662,7 +646,7 @@ class Glm5(Generates):
             out[k] = card
         moe = sum(self.moe[l] for l in self.run_layers)
         for c in self.CPUS:
-            slots = self.SLOTS if self.SLOTS is not None else getattr(self, "RAM_PER", self.EXPERTS) * moe
+            slots = self.SLOTS if self.SLOTS is not None else self.EXPERTS * moe
             experts = [(0, self.EPLAN, slots)] if self.EPLAN else [(0, NL.SlotPlan(4096, 0, 0, 4096), 1)]
             cbig, cbigs = 1 << 20, 3
             if self.CH and self.EPLAN:
@@ -766,7 +750,7 @@ class Glm5(Generates):
                               self.QHC * (self.NOPE + self.VD), r.cols, r.d), "card %d: layer %d's latent expansion" % (card, l))
         self.state_at = self.state_of[0]
         if self.EPLAN is not None:
-            {"disk": self._cache_experts, "mapped": self._map_experts}.get(self.EXPERTS_FROM, self._load_experts)(progress)
+            (self._cache_experts if self.EXPERTS_FROM == "disk" else self._load_experts)(progress)
             for i, c in enumerate(self.CPUS):
                 m.act_as(c["w"])
                 self._cpu_buffers(i)
@@ -841,7 +825,7 @@ class Glm5(Generates):
                            % (self.plane(l, n, "data"), self.plane(l, n, "lut"), self.kv(l, "kvb"),
                               self.QHC * (self.NOPE + self.VD), r.cols, r.d), "card %d: layer %d's latent expansion" % (k, l))
             if k == self.NCARDS - 1:               # the experts once, with the first card loaded
-                {"mapped": self._map_experts}.get(self.EXPERTS_FROM, self._load_experts)(progress)
+                self._load_experts(progress)
             for i, c in enumerate(self.CPUS):      # the card's hand-off on every socket
                 m.act_as(c["w"])
                 self._cpu_buffers(i)
@@ -901,13 +885,12 @@ class Glm5(Generates):
         `experts_rows` stands for the CPUs, the sockets running theirs at once."""
         H, K = self.H, self.TOPK
         first = next(l for l in self.run_layers if self.moe[l])
-        held = set(self.CARD_HELD.get(first, ())) if self.CARD_EXCLUSIVE else set()
         self.CALIBRATION = expert_tier.calibrate(
             self.m, self._card_k, self.CPUS[0]["w"], self.KRS_AT, self.CPLAN.slot_bytes, self.at[self.cn(0, "hands")], self.HAND,
             2 * H, (2 * H + 2 * K + 7) & ~7, K, self.EXPERTS,
             lambda n: "(ai_z__glm_5_3__experts_rows %s exr%d_0 %s %d)" % (self.cn(0, "hands"), next(l for l in self.run_layers if self.moe[l]),
                                                                        self.cn(0, "rrows"), n),
-            self.CH, fixed=self.CARD_LINE, pool=[x for x in range(self.EXPERTS) if x not in held])
+            self.CH, fixed=self.CARD_LINE, pool=list(range(self.EXPERTS)))
         self.EXPERT_LINE = self.CALIBRATION["line"]
 
     def _int_array(self, name, values):
@@ -973,7 +956,7 @@ class Glm5(Generates):
         deep = max(0, min(L["depth"], min((e - s - need) // b for s, e in zip(L["starts"], L["ends"]))))
         live = deep * len(L["ends"])
         if live != L["live"]:
-            text = "(nn__expert__lent %d %d)" % (self.T_CEXP, live)
+            text = "(nn__expert__lent %d %d %s)" % (self.T_CEXP, live, expert_tier.BINDING)
             if self.NCARDS > 1 and card is None:     # a seat's thread: on its card's block, in its view (▶ `_run`)
                 got = self._card_must(text, "seat %d's tier's lent slots" % self.SEAT)
                 if got != live:
@@ -998,9 +981,7 @@ class Glm5(Generates):
     def _card_experts(self, loader, card=0):
         """Card `card`'s tier, stood at boot: each MoE layer's band of every expert — and, given a router log, its most
         picked ones written whole into the card's slots, an even share of them a layer; with the experts on the card
-        (`ON_CARD`), every one of them. `CARD_HELD` every card's together:
-        in a group each exclusive tier starts with the slice — the layer's `CARD_SLICE` most picked, or its first ones
-        without a log, on every card — and its own share of the rest, card k the k-th."""
+        (`ON_CARD`), every one of them."""
         m, b = self.m, self.b
         moe = [l for l in self.run_layers if self.moe[l]]
         for l in moe:
@@ -1010,34 +991,26 @@ class Glm5(Generates):
         if self.T_SLICE is not None:                    # the slice a prompt is read layer-major in, its one slot — every card's
             loader.layer_width(0, self.T_SLICE, 1)
             loader.assign(0, self.T_SLICE, 0, loader.reserve(self.T_SLICE))
-        if card == 0:
-            self.CARD_HELD = {}
-        if not self.CARD_HOT and not self.CARD_EXCLUSIVE and not self.ON_CARD:
+        if not self.CARD_HOT and not self.ON_CARD:
             return
         log = np.load(self.CARD_HOT) if self.CARD_HOT else None
         logged = [int(l) for l in log["layers"]] if log is not None else []
-        per = self.CARD_PER if self.CARD_EXCLUSIVE else self.CARD_SLOTS // len(moe)
-        s = self.CARD_SLICE if self.CARD_EXCLUSIVE else 0
+        per = self.CARD_SLOTS // len(moe)
         for l in moe:
             if self.ON_CARD:
                 hot = list(range(self.EXPERTS))          # every one of the layer's experts, each its own slot
-            elif log is None:
-                # exclusive, no router log: the slice and the card's share, until it learns
-                hot = list(range(s)) + list(range(s + card * per, s + (card + 1) * per))
             else:
                 if l not in logged:
                     raise Refused("the router log has no picks for layer %d" % l)
                 counts = np.bincount(log["picks"][:, logged.index(l), :].reshape(-1).astype(np.int64), minlength=self.EXPERTS)
                 order = [int(x) for x in np.argsort(-counts, kind="stable")]
-                # an exclusive group's cards dealt the most picked in turn past the slice, so none holds another's
-                hot = order[:s] + order[s:][card::self.P][:per] if self.CARD_EXCLUSIVE else order[:per]
+                hot = order[:per]
             view = experts_split.whole_view(self.folder, l, self.SHARES, hot)    # the pack's, from the shares if moved
             for x in hot:
                 at = loader.reserve(self.T_CEXP)
                 for into, piece in self._slot_pieces(view, l, x, 0, whole=True):
                     m.write_from(at + into, piece.ctypes.data, piece.nbytes)
                 loader.assign(l, self.T_CEXP, x, at)
-            self.CARD_HELD[l] = self.CARD_HELD.get(l, []) + (hot[s:] if card else hot)   # the slice named once
 
     def _load_experts(self, progress):
         """Every MoE layer's routed experts into the CPU workers' memory, each its part of every expert, straight from the
@@ -1057,11 +1030,7 @@ class Glm5(Generates):
                 m.act_as(c["w"])
                 loader, s = loaders[c["w"]], c["part"]
                 loader.layer_width(l, 0, self.EXPERTS)
-                held = set(self.CARD_HELD.get(l, ())) if self.CARD_EXCLUSIVE else set()
                 for x in range(self.EXPERTS):
-                    if x in held:                 # exclusive: on the card, so not here — its source 0
-                        self.SRC.setdefault((l, s), []).append(0)
-                        continue
                     at = loader.reserve(0)
                     for into, piece in pieces(view, l, x, s):
                         m.write_from(at + into, piece.ctypes.data, piece.nbytes)
@@ -1105,14 +1074,6 @@ class Glm5(Generates):
         mask follows — and the mask's cells for worker `w`'s share of layer `l` (▶ AI_Z__GLM_5_3__EXP__MASK)."""
         back = self._backing(w, l)
         return back if self.b.mask is None else (back or [0]) + self._masked(w, l, "moe")
-
-    def _map_experts(self, progress):
-        """Every MoE layer's routed experts from each socket's file, mapped over its slots (▶ `experts_file`)."""
-        moe = [l for l in self.run_layers if self.moe[l]]
-        experts_file.map_experts(self.m, self.b, [(c["w"], c["part"], self.PARTS) for c in self.CPUS], self.EPLAN, moe,
-                                 self.EXPERTS, self.experts_dir, self._slot_pieces,
-                                 [l for l in range(self.LAYERS) if self.moe[l]], progress=progress,
-                                 shares=None if self.EXPERTS_ELSEWHERE else self.SHARES)
 
     def _card_buffers(self):
         m, H, KW = self.m, self.H, self.KW
@@ -1258,10 +1219,6 @@ class Glm5(Generates):
             m.buffer(CH * H * 2, n("zrows"), _half(np.zeros(CH * H)))
             m.buffer(CH * H * 2, n("tsums"))
             m.buffer(self.WORK, n("rwork"))
-            if self.CPLAN is not None and self.CARD_EXCLUSIVE:
-                # an exclusive tier's share of a chunk's routed rows, and `experts_rows`' scratch (as card 0's)
-                m.buffer(2 * CH * H, n("rrows_k"))
-                m.buffer(self.KRSCRATCH, n("krscratch"))
 
     def _cpu_buffers(self, i):
         m, H, c = self.m, self.H, lambda name: self.cn(i, name)
@@ -1580,17 +1537,19 @@ class Glm5(Generates):
 
     def _tier(self, k):
         """Card `k`'s tier table (▶ `expert_tier.tier`), with the share of its slots a layer every card keeps in a group —
-        none until it is known (`_from_speeds`); an exclusive group's, the slice dealt at boot."""
+        none until it is known (`_from_speeds`)."""
         moe = sum(1 for l in self.run_layers if self.moe[l])
         part = self.CARD_SHARED or 0.0
         shared = int(round(part * self.CARD_SLOTS / moe)) if self.P > 1 and moe else 0
-        if self.CARD_EXCLUSIVE:
-            shared = self.CARD_SLICE
         t = self._TIER[k]
         expert_tier.tier(self.m, self.sfx("tier_card", k), self.T_CEXP, self.EXPERTS, self.TOPK, self.H, self.MINTER, self.CPLAN,
                          self.LAYERS, t["fed"], self.PARTS, self.EPLAN, self.GATE_ROW, self.DOWN_ROW, self.CARD_LANDING or 1,
-                         t["exclusive"], self.CARD_LANDING_LINE, ranks=self.P, shared=shared,
-                         stream=self.T_STREAM, stream_batch=expert_tier.STREAM_BATCH, slots=t.get("slots"))
+                         self.CARD_LANDING_LINE, ranks=self.P, shared=shared,
+                         stream=self.T_STREAM, stream_batch=expert_tier.STREAM_BATCH, slots=t.get("slots"),
+                         # ⭐ A PROMPT STREAMED FROM THE DISK (NN-165): an expert a slice picks that the cache does not hold
+                         #   read into it from the layer's file, a batch ahead of its copy to the ring
+                         backings={l: self.BACKING[(t["slots"]["worker"], l)] for l in self.run_layers if self.moe[l]}
+                         if t.get("slots") and self.T_STREAM is not None else None)
 
     def _slice_plane(self, name):
         """A part of the slice (▶ `_plan`'s SLICE) as a plane of its slot: a view the rows' words read and write."""
@@ -1603,9 +1562,8 @@ class Glm5(Generates):
         product on card 0 priced to a routed expert's bytes; the copy `_calibrate_line`'s, or `expert_tier.copy_seconds`
         where the line is fixed), the slice and a visit's landings from them, and every card's tier made again with them."""
         m, l, c, card = self.m, next(l for l in self.run_layers if self.moe[l]), self.CPUS[0], self._card_k
-        held = set(self.CARD_HELD.get(l, ())) if self.CARD_EXCLUSIVE else set()   # an exclusive tier's are not in RAM
         cpu_s, card_s = expert_tier.speeds(
-            m, card, c["w"], "picks", [x for x in range(self.EXPERTS) if x not in held][:self.TOPK],
+            m, card, c["w"], "picks", list(range(self.TOPK)),
             "(ai_z__glm_5_3__experts %s picks ex%d_%d %s)" % (self.cn(0, "hand"), l, 0, self.cn(0, "routed")),
             self.CPLAN.slot_bytes / expert_tier.head_bytes(self.HPLAN))
         calibrated = (getattr(self, "CALIBRATION", None) or {}).get("copy_ms")
@@ -1682,9 +1640,8 @@ class Glm5(Generates):
                          cp.at_down_data - cp.at_up_data, cp.at_down_lut - cp.at_up_data, H, self.MINTER,
                          self.EXPERTS, self.TOPK, self.E_D, 0, self.EXPERTS, 0, self.LIMIT, 0] + self._masked(k, l, "moe")
                 m.table(n("exk%d" % l), cells)
-                # a prompt chunk's, its own scratch: card 0's tier takes a chunk's picks — and in a group of exclusive tiers
-                #   every card's its own, each the experts only it holds
-                if self.CH and (k == 0 or self.CARD_EXCLUSIVE):
+                # a prompt chunk's, its own scratch: card 0's tier takes a chunk's picks
+                if self.CH and k == 0:
                     m.table(n("exkr%d" % l), [n("signs"), n("zero_h"), n("krscratch")] + cells[3:])
                 if self.T_SLICE is not None:                # a slice's: the experts' scratch over all its rows, the card's own
                     m.table(n("exks%d" % l), [n("signs"), n("zero_h"), self._slice_plane("scratch")] + cells[3:])
@@ -1702,23 +1659,15 @@ class Glm5(Generates):
         if self.CPLAN is not None and not self.ON_CARD:
             # ⭐ THE CARD'S TIER, ONE FOR THE CARD: how one of its experts is cut, where the sockets keep every expert's parts
             #   a layer at a time, and the binding `nn__expert_tier` the programs hand the verbs (▶ `expert_tier.bind`)
-            exclusive = None
-            if self.CARD_EXCLUSIVE:
-                if set(fed) != {l for l in self.run_layers if self.moe[l]}:
-                    raise Refused("an exclusive tier needs every MoE layer's sources")
-                if k == (1 if self.P > 1 else 0):  # bound once, by the first card tabled: card 0's link measured (▶ `expert_tier.duplex`)
-                    self.DUPLEX = expert_tier.duplex(m, CARD, self.CPLAN.slot_bytes, self.CARD_DUPLEX_LINE, self.CARD_DUPLEX)
-                    m.act_as(k)
-                exclusive = dict(part_worker=self.CPUS[0]["w"], part_type=0)
             # in a group every card a tier of its own, the picks shared out among them, and a slice of each layer's most picked
             #   every card keeps (NN-99 ③)
             slots = None
-            if self.EXPERTS_FROM == "disk" and not self.CARD_EXCLUSIVE:
+            if self.EXPERTS_FROM == "disk":
                 if self.PARTS != 1:
                     raise Refused("a card's tier of experts from the disk's cache copies each expert whole from one socket's "
                                   "memory — sockets 1, not %d parts of each over the sockets" % self.PARTS)
                 fed, slots = None, dict(worker=self.CPUS[0]["w"], type=0)
-            self._TIER[k] = dict(fed=fed, exclusive=exclusive, slots=slots)
+            self._TIER[k] = dict(fed=fed, slots=slots)
             self._tier(k)
             if k == 0:
                 self._tier_binding()
@@ -2036,16 +1985,9 @@ class Glm5(Generates):
                 continue
             routed = n("zrows")
             out.append("(ai_z__glm_5_3__route_rows %s %s %s %s %s %s)" % (n("srows"), n("mo%d" % l), n("hands"), n("carries"), rows, n("rwork")))
-            if self.CPLAN is not None and self.CARD_EXCLUSIVE:
-                routed = n("rrows_k")
-                out.append("(nn__expert_tier__note %s %s %d %s HAND HAND_PICKS_AT nn__expert_major__vram_promotion_threshold_picks) "
-                           "(ai_z__glm_5_3__experts_rows %s %s %s %s %s)"
-                           % (n("hands"), expert_tier.BINDING, l, rows, n("hands"), n("exkr%d" % l), routed, rows, expert_tier.BINDING))
             # its close waits for the group's sum, card 0's after the sockets: the CPUs are done — a held write goes
-            out.append("(ai_z__glm_5_3__close_rows %s %s %s %s %s %s%s)%s"
-                       % (n("srows"), n("mo%d" % l), routed, n("carries"), rows, n("rwork"), tp,
-                          " (nn__expert_tier__written %s)" % expert_tier.BINDING
-                          if self.CPLAN is not None and self.CARD_EXCLUSIVE else ""))
+            out.append("(ai_z__glm_5_3__close_rows %s %s %s %s %s %s%s)"
+                       % (n("srows"), n("mo%d" % l), routed, n("carries"), rows, n("rwork"), tp))
         return " ".join(out)
 
     def _mtp_procedures(self):
@@ -2897,7 +2839,7 @@ class Glm5(Generates):
 
 def socket_shares(folder, sockets, layers=None):
     """Where a boot over `sockets` sockets reads its routed experts as files, a socket's share each (▶ `experts_file`, as
-    `_cache_experts` and `_map_experts` hand it): the slot's plan, the routed layers the run holds and the model's, the
+    `_cache_experts` hands it): the slot's plan, the routed layers the run holds and the model's, the
     experts a layer, a part's pieces out of a layer's blob and their places in it — for `experts_split`, which
     writes the files ahead of a boot and puts the pack back together from them."""
     c, b = folder.config, folder.bundle

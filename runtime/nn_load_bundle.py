@@ -763,8 +763,9 @@ class Loader:
         return kind
 
     # ── ⭐⭐ THE TWO THINGS A CALLER ACTUALLY WANTS ───────────────────────────────────────────────
-    def load_expert(self, bundle, plan, type_id, layer, which, experts=256):
-        """One expert of one layer: four slices, one slot, one publication.
+    def load_expert(self, bundle, plan, type_id, layer, which, experts=256, slot=None):
+        """One expert of one layer: four slices, one slot, one publication — the layer's slot `which`, or `slot` where a
+        worker holds a range of the experts from another than the first.
 
         ⛳ THE WRITES HAPPEN BETWEEN `reserve` AND `assign` AND THAT ORDER IS THE PROTOCOL, not a
         convenience: until `assign` runs the slot is on the handed list, so a crash mid-write leaves
@@ -787,7 +788,7 @@ class Loader:
         self.write(at + plan.at_up_lut, gl)
         self.write(at + plan.at_down_data, dd)
         self.write(at + plan.at_down_lut, dl)
-        self.assign(layer, type_id, which, at)
+        self.assign(layer, type_id, which if slot is None else slot, at)
         return at
 
     def load_expert_part(self, bundle, plan, type_id, layer, which, part, parts, experts=256):

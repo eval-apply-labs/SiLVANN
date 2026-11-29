@@ -6,8 +6,8 @@ The README's short table, in full. A platform not listed here may well work; one
 
 **Linux with AMD Instinct MI50 (gfx906), ROCm 6** — `amd_rocm6_wave64`
 - a model on one card, and the 27B's layers over two and four (tensor parallelism)
-- DeepSeek-V4.1-Flash on one card with its experts on the CPU, checked against DeepSeek's own code; over both MI50s with
-  an exclusive tier; and on the CPU alone from the disk
+- DeepSeek-V4.1-Flash on one card with its experts on the CPU, checked against DeepSeek's own code; over both MI50s;
+  and on the CPU alone from the disk
 
 **Linux with an NVIDIA GeForce RTX 5060 Ti (sm_120), CUDA 12.9, driver 595**
 - every pack but GLM's checked against Hugging Face, the 35B's tier of experts included
@@ -17,6 +17,10 @@ The README's short table, in full. A platform not listed here may well work; one
   Hugging Face on one card, the 4B over two (tensor parallelism); the same tokens as ROCm 6's family on the same card,
   a 2,000-word prompt read as fast or 3 to 4 % faster and the answer 2 to 5 % slower: the 2B 167 tokens a second against
   176, read at 1,918 positions a second against 1,850
+- and on Debian 13, its own kernel's amdgpu (6.12), two 32 GB MI50s (v1.8.0's candidate): Qwen 3.6 35B-A3B `D8E4`
+  checked against Hugging Face on each card, 97 tokens a second; Inkling 2 Mini with its cache in tiers checked against
+  Hugging Face and against its cache in halves, 40.6 tokens a second after 2,000 positions and 33.1 after 20,000; the
+  server, given both cards, which have no peer access there, running it on one with its whole 1,048,576 positions
 
 **Linux with an AMD Instinct MI355X (gfx950), TheRock's ROCm 7.14** — `amd_rocm10` (rented)
 - nn's verbs and the family's doors on the card; Qwen 3.6 35B-A3B checked against Hugging Face; GLM 5.3 Flash whole on the
@@ -48,6 +52,8 @@ The README's short table, in full. A platform not listed here may well work; one
 
 **The CPU alone**
 - AVX2 on a Xeon E5-2680 v4, AVX-512 on a Xeon W-2123
+- `x86_base`, for a processor without AVX2 (SSE4.2 and POPCNT): nn's verbs, and Qwen 3.6 35B-A3B with its experts on it
+  beside an MI50 checked against Hugging Face, at 2.3 tokens a second — on the Xeon E5-2680 v4 told it has no AVX2
 - Arm: the DGX Spark's Grace (GB10, aarch64) — Qwen 3.5 4B and Qwen 3.6 35B-A3B checked against Hugging Face, and the 35B
   whole in the GB10's shared memory through its GPU (sm_121) at 59 tokens a second (rented)
 
@@ -82,6 +88,12 @@ take (rented)
 - nn's verbs and the family's doors on each; Qwen 3.6 35B-A3B checked against Hugging Face on both — on the V100 whole on
   its 32 GB at 46 tokens a second, Qwen 3.5 4B at 62
 
+**OpenCL 1.2 through Intel's OpenCL: a Rocket Lake's UHD P750 (Gen12, 32 units), Intel's compute runtime 26.40** —
+`intel_opencl1_igpu` (rented)
+- nn's verbs; Inkling 2 Mini `D8E4` checked against its oracle, with its experts on the CPU and on the GPU — at 4.4 and
+  3.4 tokens a second, where the PC's 8-core Xeon E-2388G alone runs it at 6.5; on Linux the GPU is used when asked for
+  (`SILVANN_IGPU_CPU=1`)
+
 **Windows with an NVIDIA card, natively** (an RTX 5070 Ti, a Ryzen 7 5800X)
 - built from source with CUDA 13.4, Ministral 3 14B `D4` on the card ([`users.md`](users.md#on-windows))
 - a GTX 1080 Ti through OpenCL 1.2 (the portable app, two Xeon E5-2620 v4; rented): Qwen 3.6 35B-A3B `D8E4`, its
@@ -110,21 +122,27 @@ take (rented)
   its prompt's GEMM tiles on their matrix cores; it has run on an MI355X and, in the container, on the MI50 (above), and
   none of the three was found to rent for a test
 - the AMD container image on a card other than the MI50 — an MI100 or later, a Radeon RX 9060 or 9070 — and an MI50
-  beside one of them in one container ([`docker/README.md`](../docker/README.md#the-images)); an MI50, MI60 or Radeon
-  VII on ROCm 7 under a kernel newer than 5.15
+  beside one of them in one container ([`docker/README.md`](../docker/README.md#the-images)); an MI60 or Radeon VII on
+  ROCm 7
 - a Radeon on Linux outside WSL2; RDNA4's matrix instructions (WMMA) are not used yet, the prompt's GEMM taking the plain
   tiles there. Any other Radeon goes to OpenCL 2.0 — RDNA3 too: built in wave64, an RX 7900 XTX answered wrongly (a
   shuffle reaches half its wave there); through OpenCL 2.0 the same card ran the 4B correctly
 
 **OpenCL on other devices**
-- the integrated GPUs `intel_opencl1_igpu` (Intel's before Gen9) and `intel_opencl2` (from Gen9) are for among them. On one, the model's memory is read where it is, not
-  copied to the GPU: checked only through PoCL, a CPU's OpenCL
+- Intel's GPUs other than the one above: `intel_opencl2` takes those whose OpenCL shares memory with the CPU finely
+  (fine-grained SVM — Gen9 to Gen11, by Intel's published versions), and every other Intel GPU goes on to
+  `intel_opencl1_igpu`: those before Gen9, and from Gen12 on, whose OpenCL shares it coarsely alone — an Arc too. On an
+  integrated GPU the model's memory is read where it is, not copied to the GPU
+- an integrated GPU computing a model's experts read from the disk, with a card's tier filled from their cache in RAM
+  (v1.8.0): run with the processor's own OpenCL (PoCL) standing in for the integrated GPU, beside an MI50 — Qwen 3.6
+  35B-A3B checked against Hugging Face — and on no integrated GPU yet
 - which card goes to OpenCL 1.2 and which to 2 is a best guess from the vendors' published versions — OpenCL 1.2: every
-  NVIDIA card CUDA does not take, Intel's iGPUs before Gen9, AMD's TeraScale and GCN 1; OpenCL 2: the rest. A card on
-  the wrong one is an issue to open, with its `clinfo`
+  NVIDIA card CUDA does not take, Intel's GPUs the 2.0 families see none of, AMD's TeraScale and GCN 1; OpenCL 2: the
+  rest. A card on the wrong one is an issue to open, with its `clinfo`
 
 **The CPU**
 - AVX-512 on processors other than Skylake (AMD's Zen 4 and 5, later Xeons)
+- `x86_base` on a processor that has no AVX2 (it has run on one told so, above)
 
 ## Not supported
 

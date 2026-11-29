@@ -1,10 +1,10 @@
-"""A MODEL'S ROUTED EXPERTS AS A FILE MAPPED OVER A CPU WORKER'S SLOTS — the RAM holds the ones in use, the disk the rest.
+"""A MODEL'S ROUTED EXPERTS READ FROM THE DISK INTO A CACHE OF A CPU WORKER'S SLOTS — the RAM holds the ones in use, the
+disk the rest.
 
 A CPU worker's experts live in one collection of equal slots. With memory for all of them they are copied in at the load;
-without it, each worker's share is written once as a file in its slots' own layout — from the bundle, which stays as it was
-published — and that file is mapped over the slots (nn's `nn_abi_map_file`). An expert is then read from the disk the first
-time a token picks it and stays for as long as the system keeps the file's pages: the page cache is the cache, and the
-file is what it caches.
+without it, the slots are a cache: an expert a token picks and the cache does not hold is read into a slot from where it
+lies in the pack — or, where the pack does not lay a worker's share as its slots do, from a file written once in their
+own layout, from the bundle, which stays as it was published — the least recently used given up for it (nn's loader).
 ```
   <dir>/partNofP.bin        every expert of every layer the model routes, part N of P, at its slot's offset
   <dir>/partNofP.bin.json   what it was written for — the bundle, the split, the slot's shape, the offsets — written
@@ -24,7 +24,7 @@ import os
 import numpy as np
 
 from .machine import EngineError
-from .model_folder import Refused
+from .model_folder import Refused, retired_value
 from .system import BINARY, WINDOWS, lock, lockable, memory, resident, spans, write_at
 
 
@@ -66,16 +66,52 @@ def free():
     return available()
 
 
+def own():
+    """What this process holds of its own now — its anonymous memory (Linux), its private bytes (Windows) — which a cache
+    of experts must leave room beside; 0 where neither can be read."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                    (n, ctypes.c_size_t) for n in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                                                   "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+                                                   "PagefileUsage", "PeakPagefileUsage", "PrivateUsage")]
+            k = ctypes.windll.kernel32
+            k.GetCurrentProcess.restype = wintypes.HANDLE
+            k.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+            c = Counters()
+            c.cb = ctypes.sizeof(Counters)
+            if k.K32GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(c), c.cb):
+                return int(c.PrivateUsage)
+        except Exception:                                   # noqa: BLE001 — a count it cannot read is 0, never a failed boot
+            pass
+    return 0
+
+
 def cache_bytes(total, ram_gb=None, beside=0):
     """How much of `total` bytes of experts a cache in memory holds: `ram_gb` when a config says so, else what the process
-    may hold less a quarter of it, at least 3 GB and at most 8, for everything else — and less `beside`, what the process
-    holds in RAM beside its experts by the config's word (an n-gram table, ▶ `ram_table`). `MEASURED` on node03, the 35B
-    under an 8 GB cap: with 2 GB kept the cgroup killed the process (5.7 GB of its own memory and 1.5 GB of mapped files at
-    the kill) — the card's pinned host memory cannot be given back, and the cap counts it."""
+    may hold less what everything else takes — a quarter of it, at least 3 GB and at most 8, or what the process holds of
+    its own already and 3 GB more, whichever is larger — and less `beside`, what the process holds in RAM beside its
+    experts by the config's word (an n-gram table, ▶ `ram_table`). `MEASURED` on node03, the 35B under an 8 GB cap: with
+    2 GB kept the cgroup killed the process (5.7 GB of its own memory and 1.5 GB of mapped files at the kill) — the card's
+    pinned host memory cannot be given back, and the cap counts it. `REASONED` for the process's own: the search's trials
+    held 3.1 to 4.6 GB of it before a boot (node03, the 35B from the disk, measurements/2026-11-26_v180_candidate.md),
+    more than a 10 or 16 GB PC's quarter keeps."""
     if ram_gb is not None:
         return min(total, int(float(ram_gb) * (1 << 30)))
     held = limit() - int(beside)
-    return max(0, min(total, held - min(8 << 30, max(3 << 30, held // 4))))
+    reserve = max(min(8 << 30, max(3 << 30, held // 4)), own() + (3 << 30))
+    return max(0, min(total, held - reserve))
 
 
 # what the experts in RAM leave beside them: the process's own memory and the system's spare
@@ -114,64 +150,28 @@ def in_ram(need, held=None, video=0, own_bytes=None):
 # ⛔ what a seated boot whose experts come from the disk is told — every family's seats (⚖ 2026-11-06 *"experts need to
 #   be in ram, otherwise we dont know which one to evict since multiple convs have a different list. so we have to refuse
 #   it, unless we rework the l2 setup to work independently with its own thread"*): from the disk RAM is a cache of the
-#   experts, and which it keeps is each conversation's own choice; "mapped" leaves the keeping to the kernel's page cache
-SEATED_FROM_DISK = ("several conversations at once take every expert in RAM — experts_from 'ram' or 'mapped', not "
-                    "'disk': from the disk RAM is a cache of the experts, and which it keeps is each conversation's own "
-                    "choice, which nothing yet keeps for several")
+#   experts, and which it keeps is each conversation's own choice
+SEATED_FROM_DISK = ("several conversations at once take every expert in RAM — experts_from 'ram', not 'disk': from the "
+                    "disk RAM is a cache of the experts, and which it keeps is each conversation's own choice, which "
+                    "nothing yet keeps for several")
 
 
 def choose(experts_from, need, video=0):
-    """`"ram"`, `"disk"` or `"mapped"` for `experts_from` as a config says it: `"auto"` is RAM where the experts fit in it
-    (`in_ram`), else the disk. `"disk"` is a cache of experts in memory, read from the file as they are wanted;
-    `"mapped"` maps the file and lets the system's page cache be the cache."""
-    if experts_from not in ("auto", "ram", "disk", "mapped"):
-        raise Refused("experts_from is 'auto', 'ram', 'disk' or 'mapped', not %r" % (experts_from,))
+    """`"ram"` or `"disk"` for `experts_from` as a config says it: `"auto"` is RAM where the experts fit in it (`in_ram`),
+    else the disk — a cache of experts in memory, read from the file as they are wanted."""
+    retired = retired_value("experts_from", experts_from)
+    if retired:
+        raise Refused(retired)
+    if experts_from not in ("auto", "ram", "disk"):
+        raise Refused("experts_from is 'auto', 'ram' or 'disk', not %r" % (experts_from,))
     if experts_from == "auto":
         return "ram" if in_ram(need, video=video) else "disk"
-    if experts_from == "mapped" and WINDOWS:
-        raise Refused("experts_from 'mapped' maps the file over memory the program holds, which the engine does not do on "
-                      "Windows: 'disk' reads the experts from it as they are wanted")
     return experts_from
 
 
 def of_part(value, part):
     """A part's own of a `directory` or a `plan` given one a part (a list), else the one value every part shares."""
     return value[part] if isinstance(value, (list, tuple)) else value
-
-
-def map_experts(m, bundle, workers, plan, layers, experts, directory, pieces, all_layers, expert_type=0,
-                progress=None, shares=None):
-    """Every layer's experts on each CPU worker, from its file, mapped over its slots.
-
-    workers      [(worker, part, parts)] — each maps its own file
-    plan         the slot's shape (an `NL.SlotPlan`), or one a part
-    layers       the routed layers this run holds; `all_layers` the model's, which name the file when they are the same
-    directory    where the files are, or one a part (▶ `of_part`)
-    pieces       pieces(view, layer, expert, part) -> [(offset in the slot, a uint8 array)], `view` the layer's blob
-    shares       the folder split in place (▶ `experts_split.Shares`): each part's share mapped where each layer lies
-    """
-    paths = ({part: shares.paths[part] for _, part, _ in workers} if shares is not None else
-             ensure(bundle, workers, plan, layers, experts, directory, pieces, all_layers, progress))
-    whole = plan
-    for w, part, parts in workers:
-        plan = of_part(whole, part)
-        m.act_as(w)
-        loader, at = m.loader(), {}
-        for l in layers:
-            loader.layer_width(l, expert_type, experts)
-            for x in range(experts):
-                at[(l, x)] = loader.reserve(expert_type)
-                loader.assign(l, expert_type, x, at[(l, x)])
-        if loader.handed() != 0:
-            raise Refused("%d expert slots were reserved and never published" % loader.handed())
-        lo = min(at.values())
-        if any(at[(l, x)] - lo != off for l, x, off in layout(layers, experts, plan.slot_bytes)):
-            raise Refused("the slots were not handed out one after another, as the file is laid out")
-        if shares is not None:
-            for l in layers:
-                m.map_file(at[(l, 0)], plan.slot_bytes * experts, paths[part], shares.at(part, l))
-        else:
-            m.map_file(lo, plan.slot_bytes * experts * len(layers), paths[part], 0)
 
 
 def layout(layers, experts, slot_bytes):
@@ -295,24 +295,6 @@ def _in_place(bundle, workers, layers, experts, pieces, slot_bytes):
     return found
 
 
-def in_slots(bundle, layer, experts, pieces, slot_bytes):
-    """Where a layer's experts lie in the pack exactly as its slots do — (its file, the first expert's offset) — when an
-    expert is one run of the slot's whole size from a page, the next at the next slot (a pack one record an expert, its
-    gate and up one: NN-109): the pack then maps over the slots as a written file would, nothing written beside it —
-    DeepSeek's mapped layers, 6.3 GB a layer written before (`MEASURED` node03 2026-10-23,
-    measurements/2026-10-23_nn109_one_run_glm_deepseek_node03.md). Else None."""
-    lie = _in_place(bundle, [(0, 0, 1)], [layer], experts, pieces, slot_bytes)
-    if lie is None:
-        return None
-    path, runs = lie[0][layer]
-    if len(runs) != 1:
-        return None
-    at, n, into, step = runs[0]
-    if into != 0 or n != slot_bytes or step != slot_bytes or at % PAGE or at + experts * slot_bytes > os.path.getsize(path):
-        return None
-    return path, at
-
-
 def _runs(slices, slot_bytes, file_bytes, experts):
     """An expert's slices as few reads as the pack allows: two that step alike and lie apart in the file as in the slot,
     the gap between them the slot's padding (at most `GAP`), are one run; and a run that starts on a page and ends
@@ -386,7 +368,7 @@ def lock_check(on, where, total):
     if not on:
         return
     if where != "ram":
-        said = {"card": "on the card", "disk": "read from the disk", "mapped": "mapped from the pack or their files"}.get(where, repr(where))
+        said = {"card": "on the card", "disk": "read from the disk"}.get(where, repr(where))
         raise Refused("experts_lock locks the experts the CPU holds in RAM (experts_from 'ram'), and here they are %s" % said)
     most = lockable()
     if most == 0:

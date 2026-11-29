@@ -261,9 +261,9 @@ static __device__ inline bool nn__expert__type_slot_of(uint64_t type, uint64_t a
  * that runs per eviction.
  * ⛳ AND THE WRITES ARE PLAIN: each worker's index, LRU and free lists are its own, written by its own
  * computations a verb at a time — the loader's threads move bytes and never the index — and the one writer
- * from another worker is an exclusive tier's commit, made acting as that worker (`expert_lru_node_array.md`
- * §⑤ⓓ). That is the invariant the whole index is written under: by the shape of the computation, not by a
- * lock. */
+ * from another worker is a lent tier's give-back, handing its card's experts down into the cache that feeds
+ * it between positions, made acting as that worker (`nn__expert_tier__zzpackage_hand_down`). That is the
+ * invariant the whole index is written under: by the shape of the computation, not by a lock. */
 
 /* One word of one row, written back. ⛳ Read-modify-write of the whole node, because that is the only door
  * `node_array` has — and the row is six words, so the cost is the same either way. */
@@ -816,6 +816,32 @@ static __device__ inline bool nn__expert__zzprivate_push_front(uint64_t layer, u
         && nn__expert__zzprivate_lru_set(layer, type, &ends);
 }
 
+/* Put one at the back — its band's oldest, the next its slot goes to. ⛔ THE CALLER MUST HAVE UNLINKED IT FIRST, as for
+ * `push_front`. */
+static __device__ inline bool nn__expert__zzprivate_push_back(uint64_t layer, uint64_t type,
+                                                              uint64_t expert) {
+    sys__heap_node me, ends;
+    if (!nn__expert__slot(layer, type, expert, &me))        return false;
+    if (!nn__expert__zzprivate_lru_row(layer, type, &ends)) return false;
+
+    const uint64_t was = ends.args[NN__EXPERT__LRU_OLDEST];
+    me.args[NN__EXPERT__SLOT_PREV] = was;
+    me.args[NN__EXPERT__SLOT_NEXT] = NN__EXPERT__NONE;
+    if (was != NN__EXPERT__NONE) {
+        sys__heap_node o;
+        if (!nn__expert__slot(layer, type, NN__EXPERT__UNLINK(was), &o)) return false;
+        o.args[NN__EXPERT__SLOT_NEXT] = NN__EXPERT__LINK(expert);
+        if (!nn__expert__zzprivate_slot_set(layer, type, NN__EXPERT__UNLINK(was), &o)) return false;
+    } else {
+        /* An empty chain gains its RECENT end here as well. */
+        ends.args[NN__EXPERT__LRU_RECENT] = NN__EXPERT__LINK(expert);
+    }
+    ends.args[NN__EXPERT__LRU_OLDEST] = NN__EXPERT__LINK(expert);
+    ++ends.args[NN__EXPERT__LRU_COUNT];
+    return nn__expert__zzprivate_slot_set(layer, type, expert, &me)
+        && nn__expert__zzprivate_lru_set(layer, type, &ends);
+}
+
 /* How many of a (layer, type) band's experts are resident: its chain's length. */
 static __device__ inline uint64_t nn__expert__layer_resident(uint64_t layer, uint64_t type) {
     sys__heap_node row;
@@ -861,6 +887,15 @@ static __device__ inline bool nn__expert__admit(uint64_t layer, uint64_t expert,
 /* ⛔ TOUCHING AN EXPERT THAT IS NOT RESIDENT IS A REFUSAL, NOT A PROMOTION. The chain orders what is IN
  * VRAM; an absent expert has nothing to be recent about, and letting it in would put a slot with a zero
  * address at the head — which the evictor would then hand out as its best candidate. */
+/* ⭐ AN EXPERT MADE ITS BAND'S OLDEST, THE NEXT ITS SLOT GOES TO (NN-218: a one-way tier's promoted expert, the card's now,
+ *   which RAM need not keep — it is still there until a read needs the room). A no-op on one not resident. */
+static __device__ inline bool nn__expert__age(uint64_t layer, uint64_t type, uint64_t expert) {
+    sys__heap_node me;
+    if (!nn__expert__slot(layer, type, expert, &me)) return false;
+    if (me.args[NN__EXPERT__SLOT_AT] == 0ull) return true;
+    return nn__expert__zzprivate_unlink(layer, type, expert) && nn__expert__zzprivate_push_back(layer, type, expert);
+}
+
 static __device__ inline bool nn__expert__touch(uint64_t layer, uint64_t type, uint64_t expert) {
     sys__heap_node me;
     if (!nn__expert__slot(layer, type, expert, &me)) return false;
@@ -951,28 +986,6 @@ static __device__ inline bool nn__expert__evict(uint64_t layer, uint64_t type, u
      * ⛔ AND THE TYPE IS *NOT* CLEARED, which is what lets a second evict be refused by the `SLOT_AT == 0`
      * test above rather than by a scan of the free list — ▶ `nn__expert__type_give`, which trusts it. */
     return nn__expert__type_give(held, slot);
-}
-
-/* ⭐ A SLOT HANDED FROM ONE EXPERT TO ANOTHER, never through the free list — the exclusive tier's RAM side, where the
- * expert leaving for the card gives its slot to the one arriving from it (`nn__expert_tier__commit`). `from` (of layer
- * `lf`) must be resident and `to` (of `lt`) not; afterwards `to` holds the slot and is its band's most recent, `from`
- * holds none. ⛔ THE SAME ORDER AS `evict`'s, FOR THE SAME REASON: `from` lets go first, `to` takes it second, so a
- * failure between them leaves a slot nobody names — a leak — and never one slot named twice. */
-static __device__ inline bool nn__expert__hand_over(uint64_t lf, uint64_t from, uint64_t lt, uint64_t to, uint64_t type) {
-    sys__heap_node a, b;
-    if (!nn__expert__slot(lf, type, from, &a) || a.args[NN__EXPERT__SLOT_AT] == 0ull) return false;
-    if (!nn__expert__slot(lt, type, to, &b) || b.args[NN__EXPERT__SLOT_AT] != 0ull) return false;
-    const uint64_t at = a.args[NN__EXPERT__SLOT_AT], held = a.args[NN__EXPERT__SLOT_TYPE];
-    if (!nn__expert__zzprivate_unlink(lf, type, from)) return false;
-    if (!nn__expert__slot(lf, type, from, &a)) return false;
-    a.args[NN__EXPERT__SLOT_AT] = 0ull;
-    if (!nn__expert__zzprivate_slot_set(lf, type, from, &a)) return false;
-    if (!nn__expert__zzprivate_unlink(lt, type, to)) return false;
-    if (!nn__expert__slot(lt, type, to, &b)) return false;
-    b.args[NN__EXPERT__SLOT_AT] = at;
-    b.args[NN__EXPERT__SLOT_TYPE] = held;
-    if (!nn__expert__zzprivate_slot_set(lt, type, to, &b)) return false;
-    return nn__expert__zzprivate_push_front(lt, type, to);
 }
 
 /* ── FETCH — a request and its settling, for a caller that wants the expert now ─────────────────────── */
@@ -1330,7 +1343,7 @@ static __device__ inline bool nn__expert__lend(uint64_t type, uint64_t regions, 
     return ok;
 }
 
-static __device__ inline bool nn__expert__lent(uint64_t type, uint64_t live) {
+static __device__ inline bool nn__expert__lent(sys__silicon_family__id family, uint64_t type, uint64_t live, uint64_t binding) {
     const uint64_t rec = nn__expert__zzprivate_lent(type);
     const uint64_t regions = nn__expert__zzprivate_lent_word(rec, NN__EXPERT__LENT_REGIONS);
     const uint64_t depth = nn__expert__zzprivate_lent_word(rec, NN__EXPERT__LENT_DEPTH);
@@ -1350,8 +1363,17 @@ static __device__ inline bool nn__expert__lent(uint64_t type, uint64_t live) {
     bool ok = true;
     for (uint64_t l = 0ull; l < layers; ++l)
         if (nn__expert__layer_experts(l, type) != 0ull) ok = nn__expert__settle(l, type) && ok;
-    /* ② every expert held in a slot to be withheld evicted — its slot back on the free list, taken off it below */
+    /* ② every expert held in a slot to be withheld evicted — its slot back on the free list, taken off it below — and,
+     *   a one-way tier's (`binding` its tier), first copied into the cache that feeds it (▶ `…_hand_down`) */
+    uint8_t* stage = 0;
+    uint64_t stage_bytes = 0ull;
     for (uint64_t l = 0ull; l < layers; ++l) {
+        nn__expert_tier t;
+        const bool tiered = binding != 0ull && nn__expert_tier__of(binding, l, &t) && t.exclusive == 2u && t.parts == 1u;
+        if (tiered && stage == 0) {
+            stage_bytes = t.down_lut + 2ull * t.hidden;
+            stage = (uint8_t*)malloc((size_t)stage_bytes);
+        }
         const uint64_t n = nn__expert__layer_experts(l, type);
         for (uint64_t x = 0ull; x < n; ++x) {
             sys__heap_node me;
@@ -1359,9 +1381,12 @@ static __device__ inline bool nn__expert__lent(uint64_t type, uint64_t live) {
             if (!nn__expert__slot(l, type, x, &me) || me.args[NN__EXPERT__SLOT_AT] == 0ull
              || me.args[NN__EXPERT__SLOT_TYPE] != type) continue;
             if (!nn__expert__type_slot_of(type, me.args[NN__EXPERT__SLOT_AT], &slot) || slot < own + live) continue;
+            if (tiered) (void)nn__expert_tier__zzpackage_hand_down(family, &t, l, x, me.args[NN__EXPERT__SLOT_AT], stage, stage_bytes);
             ok = nn__expert__evict(l, type, x) && ok;
+            nn__expert_tier__zzpackage_given_back(l, x);          /* a one-way tier's mark of it cleared */
         }
     }
+    free(stage);
     /* ③ the withheld slots off the free list, the rest of it in its order */
     uint64_t prev = NN__EXPERT__TYPE_FREE_NONE, cur = nn__expert__type_free(type);
     while (cur != NN__EXPERT__TYPE_FREE_NONE) {

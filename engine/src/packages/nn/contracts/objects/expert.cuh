@@ -297,11 +297,7 @@ typedef struct nn__expert__backing {
 #define NN__EXPERT__COUNT_WAIT_NS         3u   /* time a layer waited on its reads, in ns      */
 #define NN__EXPERT__COUNT_WAITS           4u   /* ...and how many times it had to              */
 #define NN__EXPERT__COUNT_PROMOTED        5u   /* promotions queued — an expert gathered into a card's slot */
-#define NN__EXPERT__COUNT_DEMOTED         6u   /* an exclusive tier's experts sent from a card back to RAM         */
-#define NN__EXPERT__COUNT_WRITE_FAILED    7u   /* ...and a write of one into its RAM slot that failed — must stay 0 */
-#define NN__EXPERT__COUNT_CHANNEL_WAIT_NS  8u   /* time promotions waited for an evacuation channel to come free, ns */
-#define NN__EXPERT__COUNT_WRITTEN_WAIT_NS  9u   /* time CPUs waited for an expert's write into RAM, ns            */
-#define NN__EXPERT__COUNT_CHANNEL_FULL    10u   /* promotions refused because every channel was held             */
+/* 6 – 10 count nothing: numbers kept so that every count after keeps its own, which programs and tests ask by number */
 #define NN__EXPERT__COUNT_LAND_NS         11u   /* time from a promotion's read queued to its expert landing, ns  */
 #define NN__EXPERT__COUNT_LANDED          12u   /* ...over how many landed                                        */
 #define NN__EXPERT__COUNT_PICKED_ARRIVING 13u   /* a token's picks whose expert was still on its way to the card  */
@@ -311,15 +307,20 @@ typedef struct nn__expert__backing {
 #define NN__EXPERT__COUNT_BUSIEST         (NN__EXPERT__COUNT_CARD_HITS + NN__EXPERT_TIER__RANKS_MAX)
                                                 /* a group's visits: the most picks one card computed, summed      */
 #define NN__EXPERT__COUNT_GROUP_VISITS    (NN__EXPERT__COUNT_BUSIEST + 1u)   /* ...over how many visits       */
-#define NN__EXPERT__COUNT_SLICE_CHANGED   (NN__EXPERT__COUNT_GROUP_VISITS + 1u)
-                                                /* an exclusive group's slice: experts that joined it, card 0's count */
-#define NN__EXPERT__COUNT_IN_PLACE        (NN__EXPERT__COUNT_SLICE_CHANGED + 1u)
+/* GROUP_VISITS + 1 counts nothing, its number kept as 6 – 10 are */
+#define NN__EXPERT__COUNT_IN_PLACE        (NN__EXPERT__COUNT_GROUP_VISITS + 2u)
                                                 /* promotions copied straight from registered RAM, none staged     */
 #define NN__EXPERT__COUNT_READ_BUSY_NS   (NN__EXPERT__COUNT_IN_PLACE + 1u)
                                                 /* time a file read was on its way, any of them, ns — the disk's time  */
 #define NN__EXPERT__COUNT_READS_DONE     (NN__EXPERT__COUNT_READ_BUSY_NS + 1u)
                                                 /* ...over how many reads landed: an expert's read costs the quotient */
-#define NN__EXPERT__COUNTS               (NN__EXPERT__COUNT_READS_DONE + 1u)
+#define NN__EXPERT__COUNT_AHEAD_ON_CARD  (NN__EXPERT__COUNT_READS_DONE + 1u)
+                                                /* a one-way tier's: guesses read ahead of an expert its card holds    */
+#define NN__EXPERT__COUNT_READ_BACK_DROPPED (NN__EXPERT__COUNT_AHEAD_ON_CARD + 1u)
+                                                /* ...and read-backs dropped, the worker's reads kept for its picks */
+#define NN__EXPERT__COUNT_HANDED_DOWN   (NN__EXPERT__COUNT_READ_BACK_DROPPED + 1u)
+                                                /* ...and experts a lent tier's give-back copied from its card into RAM */
+#define NN__EXPERT__COUNTS               (NN__EXPERT__COUNT_HANDED_DOWN + 1u)
 
 /* ⭐ AN EXPERT PROMOTED FROM RAM TO A CARD (NN-48). Its bytes are in memory already, so a promotion is a GATHER: a few runs
  * copied into the card's slot in the slot's own layout — through a staging buffer of pinned memory and one write on the
@@ -360,25 +361,21 @@ typedef struct nn__expert__gather { nn__expert__run run[NN__EXPERT__GATHER_RUNS]
 #define NN__EXPERT_TIER__DOWN_ROW   14u
 #define NN__EXPERT_TIER__LANDING    15u
 #define NN__EXPERT_TIER__LENGTH     16u
-/* ⭐ optional, an EXCLUSIVE tier (NN-48) — an expert lives on the card or in the CPUs' memory, never both, so a model can be
- * bigger than the RAM. A promotion lands in a FREE card slot (a recycled one); the card's least recently used expert of
- * the band then goes OUTGOING — its bytes read off the card into an evacuation channel while it is still computed there —
- * and at its commit (a layer's visit or a chunk's note, the CPUs idle: the promoted expert's layer's next, or the
- * COMMIT_VISITS-th since, its copies waited for if late) it leaves the card, its slot back to FREE, and takes the RAM
- * slots the promoted expert gave up; the channel is written into them, and a CPU reaching it first waits.
- *   EXCLUSIVE     1, or absent / 0 for an inclusive tier — or 2, an inclusive tier with no SOURCES: a promotion copies
- *                 its expert from the slot PART_WORKER's PART_TYPE collection holds it in when it is made (NN-164: a disk
- *                 tier's RAM cache, whose slots move as it reads; the experts a tier promotes are its layer's most picked,
- *                 the top of that cache's ladder, so held there — one where none holds it is not promoted). One part.
+/* ⭐ optional, WHAT FEEDS THE TIER:
+ *   EXCLUSIVE     absent or 0, an inclusive tier: a promotion gathers its expert from SOURCES, and the CPUs keep every
+ *                 expert — or 2, a tier fed from a disk's cache, with no SOURCES: a promotion copies its expert from the
+ *                 slot PART_WORKER's PART_TYPE collection holds it in when it is made (NN-164: the cache's slots move as
+ *                 it reads; the experts a tier promotes are its layer's most picked, the top of that cache's ladder, so
+ *                 held there — one where none holds it is not promoted; a part a worker over parts, NN-217). One way
+ *                 (NN-218): what the card holds the cache's next victim, what it lets go read back from the disk — RAM
+ *                 and the card hold distinct experts. Any other value is not a tier's.
  *   PART_WORKER   the worker that holds part 0 of every expert; part p is that worker plus p
  *   PART_TYPE     the CPUs' collection of expert parts */
 #define NN__EXPERT_TIER__EXCLUSIVE   16u
 #define NN__EXPERT_TIER__PART_WORKER 17u
 #define NN__EXPERT_TIER__PART_TYPE   18u
-/*   DUPLEX        1 where a copy to the card and one back run at once at full speed (measured at boot, bound in Lisp as
- *                 `nn__expert_tier_duplex`): a promotion's gather and its evacuation are launched together. 0: the gather
- *                 first, the evacuation once it has landed. */
-#define NN__EXPERT_TIER__DUPLEX      19u
+/*   SPARE         0: a cell no tier reads, kept so that the cells after keep their places */
+#define NN__EXPERT_TIER__SPARE       19u
 #define NN__EXPERT_TIER__LENGTH_EXCLUSIVE 20u
 /*   LANDING_LINE  the hits of a visit above which it starts one promotion, at or below it `LANDING` — ⚖ 2026-10-06: *"1 if
  *                 the hits are more than 3/8 … two if it is below that (the compute on cpu masks the loading)"*: with few
@@ -392,12 +389,7 @@ typedef struct nn__expert__gather { nn__expert__run run[NN__EXPERT__GATHER_RUNS]
  * Every card visits its own tier, then the cards trade what each holds (a wait for the group, ▶ `nn__expert_tier__share`)
  * and every card makes the same assignment from it: a pick one card holds is that card's, a pick several hold the one of
  * them with the fewest so far, a pick none holds the CPUs' — and the card with the fewest is the one that may promote it.
- * Each card computes its own; every pick a card computes is marked held for the CPUs.
- * A group's tiers may be EXCLUSIVE: every expert outside the slice on one card or in RAM, each card's promotions swaps of
- * its own (a share of the evacuation channels each), its swaps committed before it trades. Over a prompt's chunk every
- * card says which of the layer's experts it holds and computes the picks it holds — a pick of the slice the card its
- * number modulo the group names; a pick another card computes is numbered `2 · experts` past itself, which neither this
- * card's experts nor the CPUs compute (▶ `nn__routed__rows`), and a chunk's promotions go to the CPUs until their commit. */
+ * Each card computes its own; every pick a card computes is marked held for the CPUs. */
 #define NN__EXPERT_TIER__RANKS        21u
 #define NN__EXPERT_TIER__LENGTH_GROUP 22u
 /*   SHARED      the experts of a layer every card keeps (NN-99 ③, ⚖ *"we can keep 10% of the l1 cache into the top shared
@@ -408,16 +400,7 @@ typedef struct nn__expert__gather { nn__expert__run run[NN__EXPERT__GATHER_RUNS]
  *               the picks' node array has a cell past them: 1 there on the card that adds it, 0 on the others. An expert
  *               that leaves the slice stays the card's with the fewest picks so far: the others no longer touch theirs,
  *               so it ages out of them (⚖ *"when we demote an expert from the shared l1 it becomes property of the card
- *               with the least amount of picks"*). Absent or 0: no slice.
- *               ⭐ AN EXCLUSIVE GROUP'S SLICE (NN-106, ⚖ 2026-10-22 *"the download phase takes X from A and E from D, and
- *               the upload sends X to b c d and E to a ... all clean and aligned"*): its experts are on every card and in
- *               no RAM slot, so a card never promotes one, never sends one back, and the slice changes only by a swap
- *               between the cards. At a choice every card says which of the layer's experts it holds outside any swap,
- *               and every card makes the same change from it: X, held by card a alone, joins; S leaves and stays on d,
- *               the card with the fewest picks so far; where d is not a, d gives a its least picked expert E for the
- *               room. X is read off a and E off d into pinned stages, written into a free slot of each card that takes
- *               them, and every card switches at the layer's next visit — no RAM slot changes hands. Its choices come
- *               a layer's own number of visits apart, so the layers change on different visits. */
+ *               with the least amount of picks"*). Absent or 0: no slice. */
 #define NN__EXPERT_TIER__SHARED       22u
 #define NN__EXPERT_TIER__LENGTH_SHARED 23u
 /* ⭐ A PROMPT STREAMED THROUGH A RING (NN-115 ②) — ⚖ 2026-10-23 *"stream the layers in one by one and let it do the matmul
@@ -428,19 +411,20 @@ typedef struct nn__expert__gather { nn__expert__run run[NN__EXPERT__GATHER_RUNS]
 #define NN__EXPERT_TIER__STREAM        23u
 #define NN__EXPERT_TIER__STREAM_BATCH  24u
 #define NN__EXPERT_TIER__LENGTH_STREAM 25u
-/* ⭐ A DISK TIER'S FILE, FOR A STREAMED PROMPT (NN-165): with EXCLUSIVE 2, a node array on the model's layers, each that
- *   layer's backing on PART_WORKER (▶ `nn__expert__backing`, as a program holds it) or 0. A streamed chunk picks far more
- *   of a layer's experts than the cache holds, and each layer keeps only its share of the cache's slots — so an expert
- *   the cache does not hold is read into it from the file, as PART_WORKER, a batch ahead of its copy to the ring
- *   (▶ routed__impl's `stream_one`). Absent or 0: a streamed chunk finds only what the cache holds, and faults where it
- *   does not hold an expert. */
+/* ⭐ A DISK TIER'S FILE, FOR A STREAMED PROMPT (NN-165): with EXCLUSIVE 2, a node array of PARTS entries a layer of the
+ *   model's, part p of layer l at l · PARTS + p — that part's backing on worker PART_WORKER + p (▶ `nn__expert__backing`,
+ *   as a program holds it) or 0. A streamed chunk picks far more of a layer's experts than the cache holds, and each
+ *   layer keeps only its share of the cache's slots — so an expert the cache does not hold is read into it from the
+ *   file, each part into its own socket's cache as that part's worker, a batch ahead of its copy to the ring (▶
+ *   routed__impl's `stream_one`), where the stitch joins the parts. Absent or 0: a streamed chunk finds only what the
+ *   cache holds, and faults where it does not hold an expert. */
 #define NN__EXPERT_TIER__BACKINGS        25u
 #define NN__EXPERT_TIER__LENGTH_BACKINGS 26u
 /* ⭐ PARTS OF UNEQUAL WIDTHS (NN-167): a node array of 4 · PARTS integers — part p's inner width, and its slot's up-scales,
  *   down and down-scales offsets (as P_UP_LUT, P_DOWN, P_DOWN_LUT) — where an expert's inner width is not split evenly:
  *   DeepSeek's 2,304 over two sockets in whole 512-wide rotation blocks, 1,024 and 1,280. The widths sum to INTER, each
  *   cuts a down row on a byte, and the parts' slots each their own plan. Absent or 0: `INTER / PARTS` each, the slots one
- *   plan (P_UP_LUT …). An inclusive tier's alone: an exclusive tier's swap writes its parts back by the even split. */
+ *   plan (P_UP_LUT …). */
 #define NN__EXPERT_TIER__PART_SHAPES        26u
 #define NN__EXPERT_TIER__LENGTH_PART_SHAPES 27u
 /* ...and a note's line with this bit: streamed as with 0, the experts picked `line` times or more promoted into the tier
@@ -448,16 +432,13 @@ typedef struct nn__expert__gather { nn__expert__run run[NN__EXPERT__GATHER_RUNS]
  *   once either way. */
 #define NN__EXPERT_TIER__NOTE_STREAM   (1ull << 62)
 #define NN__EXPERT_TIER__SLICE_EVERY  64u    /* a layer's visits between two choices of its slice */
-#define NN__EXPERT_TIER__SLICE_PAIRS   2u    /* an exclusive group's slice: the changes at one choice at most */
-#define NN__EXPERT_TIER__STAGES        8u    /* ...the pinned stages its changes' experts wait in between the cards */
-#define NN__EXPERT_TIER__STAGE_JOBS   64u    /* ...and the copies into and out of them, queued or in flight */
 #define NN__EXPERT_TIER__RANKS_MAX     8u    /* a tensor-parallel group's cards at most (▶ nn's partials) */
 #define NN__EXPERT_TIER__PATIENCE     60u    /* seconds a card waits for the others' share: a card that never comes is an error */
 /* A tier as one layer reads it: `sources` that layer's addresses, or 0. */
 typedef struct nn__expert_tier {
     uint64_t sources, layer, type, experts, top_k, hidden, inter, up_lut, down, down_lut;
     uint64_t parts, p_up_lut, p_down, p_down_lut, gate_row, down_row, landing;
-    uint64_t exclusive, part_worker, part_type, duplex, layers;   /* `layers`: the sources' node array on the layers */
+    uint64_t exclusive, part_worker, part_type;                   /* what feeds it (▶ EXCLUSIVE) */
     uint64_t landing_line;
     uint64_t ranks;                                               /* the cards of its group, 1 alone (▶ RANKS) */
     uint64_t shared;                                              /* a layer's experts on every card (▶ SHARED) */
@@ -465,10 +446,6 @@ typedef struct nn__expert_tier {
     uint64_t backings;                                            /* a disk tier's files on the layers, 0 none (▶ BACKINGS) */
     uint64_t part_shapes;                                         /* parts of unequal widths, 0 even (▶ PART_SHAPES) */
 } nn__expert_tier;
-#define NN__EXPERT_TIER__CHANNELS  64u   /* evacuation channels over every card, each a chunk of its card's pad's down way */
-#define NN__EXPERT_TIER__OUTGOING  64u   /* swaps in flight, over every layer */
-#define NN__EXPERT_TIER__COMMIT_VISITS 4u   /* a swap's worker's visits, at any layer, before it commits — at its own layer's
-                                             * next if that comes first (▶ `nn__expert_tier__commit`) */
 /* What a request found: the expert in memory, its read on the way, or no way to have it. */
 #define NN__EXPERT__RESIDENT   0
 #define NN__EXPERT__ARRIVING   1
