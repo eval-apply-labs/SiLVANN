@@ -219,6 +219,14 @@ def _pad_mb(model):
     return -(-(expert_tier.PAD_UP + expert_tier.PAD_DOWN) * expert_tier.pad_bytes(plan.slot_bytes) // 2**20)
 
 
+def _placement(options):
+    """A setup's placement, for what it holds beside its pool (▶ `_Prober._beside`): its options but the tier's size,
+    and whether it has a tier."""
+    options = options or {}
+    tier = float(options.get("card_experts_gb") or 0) > 0
+    return tuple(sorted((k, repr(v)) for k, v in options.items() if k != "card_experts_gb")) + (("tier", tier),)
+
+
 class _Prober:
     def __init__(self, folder, arch, silicon, log, margin_mb=VRAM_MARGIN_MB):
         self.folder, self.arch, self.silicon, self.log = folder, arch, silicon, log
@@ -226,8 +234,10 @@ class _Prober:
         self.tried = 0
         self.video_tokens = None
         self.answer = None
-        # Windows' cards (▶ `_past`): what a boot that fits holds of its cards beyond the pools asked of them, and
-        #   the least Windows budgets this process on a card it boots on; None until a boot has shown them
+        # Windows' cards (▶ `_past`): what each boot that fits held of its cards beyond the pools asked of them —
+        #   (its placement, its context, the bytes) — the least of them, and the least Windows budgets this process on a
+        #   card it boots on; None until a boot has shown them
+        self.shown = []
         self.beside = None
         self.budget = None
         # what the last setup whose worker this machine has none of said — a CPU worker on a processor no CPU family takes —
@@ -256,8 +266,13 @@ class _Prober:
                        tuple(igpu) if igpu else None)
         asked = _pools(params, model.workers(), machine)
         pools = [bytes_ for bytes_, _ in asked]
-        if pools and self.beside is not None and self.budget and max(pools) + self.beside > self.budget:
-            return False                                # past Windows' budget before it is booted (▶ `_past`)
+        beside = self._beside(max_context, options)
+        if pools and beside is not None and self.budget and max(pools) + beside > self.budget:
+            # past Windows' budget before it is booted (▶ `_past`)
+            self.log("[autotune] Windows budgets this process %.0f MB of a card, and this setup asks %.0f MB of it with "
+                     "the %.0f MB a boot of it holds beside its pool: taken as the card's refusal, not booted"
+                     % (self.budget / 2**20, max(pools) / 2**20, beside / 2**20))
+            return False
         self.tried += 1
         before = _spilled()
         try:
@@ -265,7 +280,7 @@ class _Prober:
                 machine.boot(params[0], workers=model.workers(), worker_params=params)
             else:
                 machine.boot(params)
-            why = self._past(before, asked, pinned(model))
+            why = self._past(before, asked, pinned(model), max_context, options)
             if why:
                 self.log("[autotune] Windows keeps part of this setup off the card (%s): taken as the card's refusal" % why)
                 return False
@@ -288,11 +303,28 @@ class _Prober:
         finally:
             machine.shutdown()
 
-    def _past(self, before, asked, own=0):
+    def _beside(self, max_context, options):
+        """What a boot of these options at `max_context` holds of its cards beside the pools asked of them, as the boots
+        that fit have shown it: the most a boot of the same placement held at a context no longer, else the least any
+        boot held (the smallest setup's, which `calibrate` boots first); None before any boot.
+        ⭐ WHAT LIES BESIDE THE POOL IS THE SETUP'S, NOT THE MACHINE'S. The pool asked is the experts' cache (`POOL`); the
+        weights and a conversation's state the pool does not hold are beside it, so it grows with the context and
+        changes with the placement — a tier lent the cache's unreached rows holds its keys and values in the pool. Not
+        the tier's size, which is the pool's. `MEASURED` on the xesktop (RTX PRO 6000, Windows, nvidia_cuda12, 1.9.1),
+        Inkling 2 Mini with about 15 GB of the card left to it: with no tier, 1,371 MB beside the pool at 4,096
+        positions and 12,863 MB at 698,368; its least tier lent the cache's rows boots at 4,096 with 1,371 MB beside,
+        and the 12,863 MB, held as the machine's for the whole search, refused it before it booted: no tier
+        (measurements/2026-11-29_windows_lent_tier_xesktop.md)."""
+        key = _placement(options)
+        same = [b for k, c, b in self.shown if k == key and c <= max_context]
+        return max(same) if same else self.beside
+
+    def _past(self, before, asked, own=0, max_context=0, options=None):
         """Why the boot just made holds more than its cards keep, as Windows counts it, or None — None on another
         system, where a card refuses what it cannot hold. `before` is what `_spilled` said before the boot, `asked`
         each card's (bytes asked of it, its family) (▶ `_pools`), `own` what the boot page-locks for its cards itself
-        (▶ `pinned`), which no spill is.
+        (▶ `pinned`), which no spill is; `max_context` and `options` the setup booted, for what it holds beside its
+        pool (▶ `_beside`).
         ⭐ ON WINDOWS A CARD DOES NOT REFUSE WHAT IT CANNOT HOLD. Short of the card's whole size the request is taken,
         and what does not fit is kept in the PC's RAM and brought to the card and back at every use: as "shared GPU
         memory" where the driver gives it so, and where NVIDIA's OpenCL keeps it itself in no counter at all. So a
@@ -305,8 +337,8 @@ class _Prober:
           · RAM given it as shared GPU memory (`SPILL_MB`);
           · a card's memory in use past Windows' budget for the process, which the system moves to RAM as another
             program wants the card;
-          · less of a card in use beside the pool than a boot that fits holds there (`beside`, the most a boot has
-            shown; `calibrate` boots the smallest setup first for it): the difference is in RAM already.
+          · less of a card in use beside the pool than a boot of the setup that fits holds there (▶ `_beside`): the
+            difference is in RAM already.
         And a setup whose pool and `beside` are past the budget is not booted at all (▶ `boots`)."""
         held = _settled()
         if held is None:
@@ -325,10 +357,12 @@ class _Prober:
         if not pools or len(on_cards) < len(pools):
             return None
         beside = min(d - p for p, (d, _) in zip(sorted(pools, reverse=True), on_cards))
-        if self.beside is not None and beside < self.beside - (SPILL_MB << 20):
-            return ("%.0f MB of a card in use beside the pool asked of it, where a setup that fits holds %.0f MB: the "
-                    "rest is in the PC's RAM" % (beside / 2**20, self.beside / 2**20))
-        self.beside = max(self.beside or 0, beside)
+        fits = self._beside(max_context, options)
+        if fits is not None and beside < fits - (SPILL_MB << 20):
+            return ("%.0f MB of a card in use beside the pool asked of it, where a boot of this setup that fits holds "
+                    "%.0f MB: the rest is in the PC's RAM" % (beside / 2**20, fits / 2**20))
+        self.shown.append((_placement(options), max_context, beside))
+        self.beside = min(self.beside, beside) if self.beside is not None else beside
         known = [budgets[a][1] for _, a in on_cards if budgets.get(a, (0, 0))[1]]
         self.budget = min(known) if known else None
         return None
@@ -926,6 +960,12 @@ def _streams(p, options):
     return True
 
 
+def _streamed(p, ctx, options):
+    """Whether the model streams its prompt with these options, which name `stream`: Inkling's takes one without a tier
+    and streams only through a card's tier (its `STREAM`); the others refuse a stream they would not run."""
+    return getattr(p.model(ctx, options), "STREAM", True) is not False
+
+
 def _setup(p, ctx, options, takes, grow=False):
     """The fastest setup the card boots with, as (options, context, why); None when none does. `ctx` is the context —
     or, with `grow`, the most it may be: the context then takes what the card holds beside the model up to it, and a
@@ -1087,6 +1127,10 @@ def _setup(p, ctx, options, takes, grow=False):
             lent = dict(cpu, card_experts_gb=least)
             return (lent, most, "the experts on the CPU from %s (%s), a tier of %g GB of its own lent the cache's rows a "
                     "conversation has not reached%s" % (where, gb, least, chunked) + computing)
+        if streamed and not _streamed(p, got, cpu):
+            # a model that streams its prompt through the card's tier only (Inkling's) has none to stream through here
+            del cpu["stream"]
+            chunked = chunked[:-len(streamed)]
         return cpu, got, "the experts on the CPU from %s (%s), no tier: the context has the card%s" % (where, gb, chunked) + computing
     # the context whole: the largest tier the card boots with beside it, the margin held, in steps of STEP_GB
     #   — none under the least the model takes (a slot a MoE layer, its `TIER_LEAST`), which it refuses
