@@ -575,7 +575,11 @@ class DeepSeek4(Generates):
             # ⭐ OVER A GROUP OF CARDS TOO (⚖ 2026-11-30 *"ideally we should see this prefill tensor parallelism ported"*):
             #   every card its ring and its slice, its tier streaming the picks the group's tiers share out to it (nn's
             #   RANKS, as GLM's group streams, NN-115 ④), the group's sums added a chunk at a time (▶ `_tp_slice`)
-            if self.STREAM_ASKED and self.SEATS == 1:
+            # ⭐ AND A CONVERSATION A CARD (`seat_cards`, NN-231 — ⚖ 2026-11-30 *"go ahead with 231 for 1.10.1"*): each seat's
+            #   card the whole model and its own ring and slice, as one card's — every card's section card 0's (▶
+            #   `device_params`), its slots reserved by `_load_seat_cards`; two seats on one card read their prompts a chunk at
+            #   a time, their card's room one slice's
+            if self.STREAM_ASKED and self.CARD_SEATS == 1:
                 # ⭐ THE RING AND THE SLICE (▶ glm5.py's): the ring two of the largest batch of whole experts; the slice one
                 #   slot of the slice's rows — their streams, the two sites' mixes, the hands, the rotated inputs, the
                 #   routed rows, the n-gram memory's rows and the experts' scratch over them all — held from one layer to
@@ -599,8 +603,8 @@ class DeepSeek4(Generates):
                                             (self.T_SLICE, NL.SlotPlan(at, 0, 0, 256), 1)]
                 self.ARENAS = [sum(p.slot_bytes * n for _, p, n in cs) for cs in self.COLLECTIONS]
                 self.collections, self.arena = self.COLLECTIONS[0], self.ARENAS[0]
-        # whether the prompt streams as asked — not yet a conversation a card or two on one (NN-231): autotune offers
-        #   `stream` only where it does, so its words say what runs (▶ autotune's `_streamed`)
+        # whether the prompt streams as asked — not two seats on one card: autotune offers `stream` only where it does, so
+        #   its words say what runs (▶ autotune's `_streams_beside_a_tier`)
         self.STREAM = self.T_STREAM is not None
         if self.NK:
             for k in range(self.P):
@@ -850,6 +854,12 @@ class DeepSeek4(Generates):
             if self.CARD_GB:                        # the card's tier: its band of every layer
                 for l in self.run_layers:
                     loader.layer_width(l, self.T_CEXP, self.EXPERTS)
+                    if self.T_STREAM is not None:   # ...and its ring's, which a slice's layer streams through
+                        loader.layer_width(l, self.T_STREAM, self.EXPERTS)
+            if self.T_SLICE is not None:            # the slice its conversation's prompt is read layer-major in
+                loader.layer_width(0, self.T_SLICE, 1)
+                self.SLICE_ATS[card] = loader.reserve(self.T_SLICE)
+                loader.assign(0, self.T_SLICE, 0, self.SLICE_ATS[card])
             l0 = self.run_layers[0]
             loader.layer_width(l0, self.T_ANG, 1)
             self.ang_at[0] = loader.reserve(self.T_ANG)
@@ -881,6 +891,7 @@ class DeepSeek4(Generates):
                 m.act_as(card)
             self._seat_views(card)
         self.ring_at, self.cache_at = dict(self.ring_seats[0]), dict(self.cache_seats[0])
+        self.SLICE_AT = self.SLICE_ATS.get(0)
         self.head_data = self.head_lut = self.emb_data = self.emb_lut = None
         if not self.CARD_GB:
             self._load_experts(progress)
@@ -2093,7 +2104,7 @@ class DeepSeek4(Generates):
             rows = self.ENG.chunk_rows(self.history, pos, n)
             card = self.place(self.SEAT)[0]               # a conversation a card: the seat's card's rows (▶ ERWS_OF)
             if slice_of is not None:                     # a slice's: into its slot, on every card of a group (▶ `_plan`'s SLICE)
-                for k in range(self.P):
+                for k in (range(self.P) if self.NC == 1 else [card]):       # a conversation a card's: its card's
                     self.m.act_as(k)
                     for l in rows:
                         self.m.write(self.SLICE_ATS[k] + self.SLICE["erows%d" % l][0], _half(rows[l]))
