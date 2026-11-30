@@ -24,7 +24,7 @@ import threading
 
 import numpy as np
 
-from . import expert_tier, experts_file, ram_table
+from . import expert_tier, experts_file, progress, ram_table
 from .generate import STOPS_MOST, Generates
 from .machine import OPENCL_FAMILIES
 from .model_folder import NL, Refused
@@ -1194,6 +1194,7 @@ class Qwen4Exp(Generates):
                                                    % (first + a, k, len(part) - (k - 1) * self.CHUNK, self.CHUNK,
                                                       self._end(greedy, last))),
                                 view=self.view_of(self.SEAT))[1]
+            progress.read(a + len(part))
         return out
 
     def _prompt_rows(self, tokens, first, greedy, card):
@@ -1213,6 +1214,7 @@ class Qwen4Exp(Generates):
             out = self.m.run_in(card, self._inline("(begin %s (prompt_rows %d %d %d) (ends %d))"
                                                    % (given, first + a, len(part), on, self._end(greedy, last))),
                                 view=self.view_of(self.SEAT))[1]
+            progress.read(a + len(part))
         return out
 
     def _run(self, text, what):

@@ -20,7 +20,7 @@ import pickle
 
 import numpy as np
 
-from . import experts_file, expert_tier, sampling
+from . import experts_file, expert_tier, progress, sampling
 from .generate import GENERATE_MOST, STOPS_MOST, Generates
 from .machine import CPU_FAMILIES, OPENCL1_FAMILIES, OPENCL_FAMILIES
 from .model_folder import NL, Refused
@@ -76,6 +76,7 @@ SLICE_ROWS_MAX = 16384                 # the package's SLICE_ROWS_MAX: a slice's
 # a slice's parts (▶ `_plan`'s SLICE) that stand for WORK_ROWS's buffers, chunk by chunk
 SLICE_OF_ROWS = dict(stream_rows="stream", states_rows="states", pass_states_rows="pass_states",
                      messages_rows="messages", hands="hands", residual_rows="residual", answer_rows="answer")
+SLICE_PARTS = ("stream", "loop_start", "states", "pass_states", "hands", "routed")   # the slice's parts the program reads whole
 
 
 class Inkling2(Generates):
@@ -229,7 +230,11 @@ class Inkling2(Generates):
         if stream and machine.silicon in OPENCL_FAMILIES:
             raise Refused("stream is refused through OpenCL (%s): its slices gain the prompt little or nothing there and "
                           "part from a position at a time" % machine.silicon)
-        self.STREAM = bool(stream) and bool(self.ROWS) and self.CARD_GB > 0 and P == 1
+        # ⭐ OVER A GROUP OF CARDS TOO (⚖ 2026-11-30 *"the setup is the same as the single card one as they were already
+        #   split per card"*): a group holds its experts on its cards, each its share, so a slice reads them where they
+        #   are — no tier, no ring — and every card holds the slice and runs every application once over it
+        #   (▶ inkling2_tp.lisp `rows_slice`)
+        self.STREAM = bool(stream) and bool(self.ROWS) and (self.CARD_GB > 0 or P > 1)
         self.SLICE_CHUNKS = (8 if stream is True else max(1, -(-int(stream) // self.ROWS))) if self.STREAM else 1
         self.SLICE_ROWS = self.ROWS * self.SLICE_CHUNKS if self.STREAM else 0
         if self.SLICE_ROWS > SLICE_ROWS_MAX:
@@ -453,8 +458,12 @@ class Inkling2(Generates):
         #   attention's answers, the experts' sums — and nn's rows routine's scratch over all the slice's picks
         self.T_STREAM = self.T_SLICE = self.SLICE = self.SLICE_PLAN = None
         if self.STREAM:
-            self.T_STREAM = (self.T_KV if self.T_KV is not None else self.T_EXPERTS) + 1
-            self.T_SLICE = self.T_STREAM + 1
+            if self.CARDS == 1:                    # one card streams its experts through the tier's ring
+                self.T_STREAM = (self.T_KV if self.T_KV is not None else self.T_EXPERTS) + 1
+                self.T_SLICE = self.T_STREAM + 1
+            else:                                  # a group's experts are its cards': the slice alone, card 0's head after it
+                self.T_SLICE = self.T_EXPERTS + 1
+                self.T_GLOBAL = {"head": self.T_SLICE + 1}
             S = self.SLICE_ROWS
             sp = S * self.TOPK
             parts = [("stream", S * H * 2), ("loop_start", S * H * 2), ("states", S * STATES_ROWS * H * 2),
@@ -466,7 +475,8 @@ class Inkling2(Generates):
                 self.SLICE[name] = (at, size)
                 at = (at + size + 4095) // 4096 * 4096
             self.SLICE_PLAN = NL.SlotPlan(at, 0, 0, 256)
-            self.arena += 2 * expert_tier.STREAM_BATCH_MAX * self.EPLAN.slot_bytes + self.SLICE_PLAN.slot_bytes
+            self.arena += ((2 * expert_tier.STREAM_BATCH_MAX * self.EPLAN.slot_bytes if self.T_STREAM is not None else 0)
+                           + self.SLICE_PLAN.slot_bytes)
 
     def layer_of(self, a):
         """The layer application `a` is of: the layers before the loop, the loop's a pass after another, the rest."""
@@ -556,11 +566,11 @@ class Inkling2(Generates):
             types += ("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:%d\n"
                       % (self.T_KV, p.up_bytes, self.T_KV, p.down_bytes, self.T_KV, len(self.KV_APPS)))
             n_types += 1
-        if self.T_STREAM is not None:              # the ring a prompt streams through, and the slice's one slot
-            for t, p, n in ((self.T_STREAM, self.EPLAN, 2 * expert_tier.STREAM_BATCH_MAX), (self.T_SLICE, self.SLICE_PLAN, 1)):
+        for t, p, n in ((self.T_STREAM, self.EPLAN, 2 * expert_tier.STREAM_BATCH_MAX), (self.T_SLICE, self.SLICE_PLAN, 1)):
+            if t is not None:                      # the ring a prompt streams through, and the slice's one slot
                 types += ("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:%d\n"
                           % (t, p.up_bytes, t, p.down_bytes, t, n))
-            n_types += 2
+                n_types += 1
         common = ("nn__cartridge_sink__tokens:1\nnn__cartridge_sink__bytes_per_token_layer:64\n"
                   "nn__cartridge_tq4__tokens:1\nnn__cartridge_tq4__bytes_per_token_layer:64\n"
                   "nn__cartridge_tq6__tokens:1\nnn__cartridge_tq6__bytes_per_token_layer:64\n"
@@ -705,6 +715,9 @@ class Inkling2(Generates):
                     data, lut, p = self.GLOBAL[key]
                     loader.layer_width(0, t, 1)
                     loader.load_bytes(p, t, 0, data, lut)
+            if self.T_SLICE is not None:           # the slice a prompt is read layer-major in, its one slot on every card
+                loader.layer_width(0, self.T_SLICE, 1)
+                loader.assign(0, self.T_SLICE, 0, loader.reserve(self.T_SLICE))
             if loader.handed() != 0:
                 raise Refused("card %d: %d slots were reserved and never published" % (k, loader.handed()))
             self._buffers(k)                       # the buffers first: the tables name them
@@ -845,9 +858,9 @@ class Inkling2(Generates):
         m.table(nm("WORK_ROWS"), [nm(b) for b in WORK_ROWS_BUFFERS] + shape)      # the chunk's work, laid as WORK
         if self.T_SLICE is not None:               # a slice's chunk's work: its rows of the slice, the rest WORK_ROWS's
             for c in range(self.SLICE_CHUNKS):
-                m.table("WORK_SLICE_%d" % c, [self._slice_plane(SLICE_OF_ROWS[b], c) if b in SLICE_OF_ROWS else b
-                                              for b in WORK_ROWS_BUFFERS] + shape)
-            m.array("WORK_SLICE", ["WORK_SLICE_%d" % c for c in range(self.SLICE_CHUNKS)])
+                m.table(nm("work_slice_%d" % c), [self._slice_plane(SLICE_OF_ROWS[b], c) if b in SLICE_OF_ROWS else nm(b)
+                                                  for b in WORK_ROWS_BUFFERS] + shape)
+            m.array(nm("WORK_SLICE"), [nm("work_slice_%d" % c) for c in range(self.SLICE_CHUNKS)])
 
     def _slice_plane(self, name, chunk=None):
         """A part of the slice (▶ `_plan`'s SLICE) as a plane of its slot — the whole part, or chunk `chunk`'s ROWS rows of it."""
@@ -895,6 +908,12 @@ class Inkling2(Generates):
                                 held=(first, self.EC) if self.CARDS > 1 else None)
         if self.CARDS > 1:
             m.array(nm("EXPERTS_CARD"), [nm("exk%d" % l) for l in layers])
+        if self.CARDS > 1 and self.T_SLICE is not None:   # a slice's: the card's experts, the scratch over all its rows
+            for l in layers:
+                self._experts_table(nm("exs%d" % l), l, nm("signs"), nm("zeros"), self._slice_plane("scratch"), self.T_EXPERTS,
+                                    held=(first, self.EC))
+            m.array(nm("EXPERTS_SLICE"), [nm("exs%d" % l) for l in layers])
+            m.bind_values({nm(name.upper() + "_S"): self._slice_plane(name) for name in SLICE_PARTS})
 
     def _cpu_experts(self, progress):
         """The CPU worker: every layer's experts in its memory, or a cache of them read from their file; the
@@ -981,9 +1000,8 @@ class Inkling2(Generates):
             HEAD_BITS=self.HEAD_BITS, EMBED_ON_CPU=bool(self.EMBED_CPU), STATES_ROWS=STATES_ROWS,
             STATES_HALVES=STATES_ROWS * H, HAND_ROW_BYTES=self.HAND_ROW, CARD_TIER=self.CARD_TIER,
             HAND_PICKS_AT=(2 * (H + 16) + 7) & ~7, STREAM=self.T_SLICE is not None, NOTE_STREAM=expert_tier.NOTE_STREAM)
-        if self.T_SLICE is not None:               # the slice's parts the program reads whole (▶ inkling2.lisp `rows_slice`)
-            values.update(**{name.upper() + "_S": self._slice_plane(name)
-                             for name in ("stream", "loop_start", "states", "pass_states", "hands", "routed")})
+        if self.T_SLICE is not None and self.CARDS == 1:   # the slice's parts the program reads whole (▶ inkling2.lisp
+            values.update(**{name.upper() + "_S": self._slice_plane(name) for name in SLICE_PARTS})   # `rows_slice`)
         self.m.bind_values(values)
         if self.EMBED_CPU:
             self.m.node_array("EMB_TOK", 1)       # the token whose row the CPU decodes
@@ -1008,6 +1026,10 @@ class Inkling2(Generates):
         names = ("stream", "loop_start", "states", "pass_states", "ones", "hand", "picks", "routed", "WORK", "LAYER_TABLES",
                  "APPLICATION_TABLES", "EXPERTS_CARD", "stream_rows", "loop_start_rows", "states_rows", "pass_states_rows",
                  "hands", "routed_rows", "WORK_ROWS")
+        if self.T_SLICE is not None:               # a slice: each card's parts of it, its chunks' work, its experts tables
+            names += tuple(name.upper() + "_S" for name in SLICE_PARTS) + ("WORK_SLICE", "EXPERTS_SLICE")
+            m.node_array("TP_SLICE", 4)            # the slice's chunks, its last chunk's rows, a chunk's rows, all its rows
+            m.node_array("TP_C", P)                # the chunk a card's picture is at
         for of in names:
             m.array(of.upper() + "_OF", [self._named(of, k) for k in range(P)])
 
@@ -1194,6 +1216,7 @@ class Inkling2(Generates):
             last = at + len(chunk) == len(tokens)
             got = self._run("(begin (rows %d %d) %s)" % (first + at, len(chunk), end if last else "(type stream)"),
                             "positions %d to %d" % (first + at, first + at + len(chunk) - 1))
+            progress.read(at + len(chunk))
         return got if greedy or sample else None
 
     def _prefill_streamed(self, tokens, first, end, answers):
@@ -1213,6 +1236,7 @@ class Inkling2(Generates):
             last = s0 + span >= len(tokens)
             got = self._run("(begin (rows_slice %d %d %d %d) %s)" % (first + s0, k, last_n, w, end if last else "(type stream)"),
                             "the slice from %d" % (first + s0))
+            progress.read(s0 + len(part))
         return got if answers else None
 
     def logits(self):

@@ -28,7 +28,7 @@ import uuid
 
 import numpy as np
 
-from . import sampling
+from . import progress, sampling
 from .model_folder import Refused
 
 GENERATE_CALL = 8            # the tokens of an answer one `generate` makes, where the model generates on the card
@@ -175,7 +175,7 @@ class Runtime:
         self.stats["switches"] += 1
 
     # ── turns ───────────────────────────────────────────────────────────────────────────────────────────────
-    def turn(self, c, new_tokens, max_new, sampler=None, stop=(), on_token=None, images=()):
+    def turn(self, c, new_tokens, max_new, sampler=None, stop=(), on_token=None, images=(), on_read=None):
         """Start a turn: `new_tokens` into the conversation, then up to `max_new` tokens of answer. Answers an object
         whose `.wait()` gives the answer's tokens. `images`: the pictures in `new_tokens`, each (where its pads begin
         in `new_tokens`, a `vision.Image`). ⛔ Raises `Busy` while another turn has the card."""
@@ -183,6 +183,7 @@ class Runtime:
             if self._running is not None and not self._running.done.is_set():
                 raise Busy("a turn is on the card")
             t = _Turn(c, list(new_tokens), max_new, sampler, set(stop), on_token)
+            t.on_read = on_read
             t.images = list(images)
             t.process(getattr(self.model, "m", None))
             self._running = t
@@ -249,8 +250,13 @@ class Runtime:
                     pos, after = positions(pending, [(im["at"] - c.length, im["grid"]) for im in shown], v.pads, v.merge,
                                            start=c.length - c.lag)
                     extra["positions"] = pos
-            out = m.prefill(pending, c.length, greedy=greedy, sample=sampling.head(t.sampler, last) if card else None,
-                            **extra)
+            # ⭐ THE PROMPT READ, SAID AS IT GOES (NN-232, ▶ progress.py): `on_read(done, total, seconds)` as each chunk or
+            #   slice of it is done
+            told, began = t.on_read, time.perf_counter()
+            tell = None if told is None else (lambda done: told(done, len(pending), time.perf_counter() - began))
+            with progress.reading(tell):
+                out = m.prefill(pending, c.length, greedy=greedy,
+                                sample=sampling.head(t.sampler, last) if card else None, **extra)
             c.length += len(pending)
             if mrope:
                 c.lag = c.length - after
@@ -385,7 +391,7 @@ class SeatedRuntime(Runtime):
             if k is not None and k not in self.running:
                 self.held[k] = None
 
-    def turn(self, c, new_tokens, max_new, sampler=None, stop=(), on_token=None, images=()):
+    def turn(self, c, new_tokens, max_new, sampler=None, stop=(), on_token=None, images=(), on_read=None):
         """A turn on a seat (▶ the class); answers its object, whose `.wait()` gives the answer. ⛔ `Busy` where every seat
         is answering, or where `c` runs under another LoRA than the one the answering seats run under."""
         with self._lock:
@@ -412,6 +418,7 @@ class SeatedRuntime(Runtime):
                 empty = [j for j in free if self.held[j] is None]
                 k = empty[0] if empty else min(free, key=lambda j: self.used[j])
             t = _Turn(c, list(new_tokens), max_new, sampler, set(stop), on_token)
+            t.on_read = on_read
             t.images, t.seat, t.phase = list(images), k, "new"
             t.process(getattr(self.model, "m", None))
             self.running[k] = t
@@ -599,6 +606,7 @@ class _Turn:
     def __init__(self, cartridge, new_tokens, max_new, sampler, stop, on_token):
         self.cartridge, self.new_tokens, self.max_new = cartridge, new_tokens, max_new
         self.sampler, self.stop, self.on_token = sampler, stop, on_token
+        self.on_read = None                    # `on_read(done, total, seconds)` as its prompt is read (▶ progress.py)
         self.done, self.result, self.error, self.cancelled = threading.Event(), None, None, False
         self.images, self.answer, self.killed = [], [], False
         self.machine, self.pid = None, 0

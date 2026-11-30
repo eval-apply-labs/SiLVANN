@@ -2377,9 +2377,9 @@ def _tool_session(cid):
 
 class _Answer:
     """One message's answer in the making: the model's stretches of answer, the calls between them run and answered,
-    streamed as text/event-stream — `event: token` {"token_id", "text", "used"} a token, `event: tool` {"form",
-    "answer", "text", "used"} a call, then `event: done` {"used", "context"}, `event: ask` {"question", "choices"} (and done) or
-    `event: error`. `used` is the conversation's tokens so far, `context` the most it takes."""
+    streamed as text/event-stream — `event: progress` {"stage": "reading", "done", "total", "rate", "text"} as the prompt
+    is read, `event: token` {"token_id", "text", "used"} a token, `event: tool` {"form", "answer", "text", "used"} a call,
+    then `event: done` {"used", "context"}, `event: ask` {"question", "choices"} (and done) or `event: error`. `used` is the conversation's tokens so far, `context` the most it takes."""
 
     def __init__(self, cid, c, budget, user):
         self.cid, self.c, self.budget, self.user = cid, c, budget, user
@@ -2426,7 +2426,7 @@ class _Answer:
         while True:
             try:
                 t = S.runtime.turn(self.c, new, room if self.budget is None else min(self.budget, room), sampler=_sampler(), stop=self.stop,
-                                   on_token=self._on_token, images=images)
+                                   on_token=self._on_token, images=images, on_read=self._on_read)
                 break
             except Busy:
                 if not retry:
@@ -2434,6 +2434,13 @@ class _Answer:
                 time.sleep(0.2)
         S.turns[self.cid], S.busy_cart = t, self.cid
         return t
+
+    def _on_read(self, done, total, seconds):
+        """The prompt's `done` positions of `total` read in `seconds` (NN-232, ▶ progress.py): said where the answer's rate
+        is, as a picture's progress is — "reading: done/total rate tok/s" — until its first token."""
+        rate = done / seconds if seconds > 0 else 0.0
+        self._emit("progress", {"stage": "reading", "done": done, "total": total, "rate": round(rate, 1),
+                                "text": "reading: %d/%d %.0f tok/s" % (done, total, rate)})
 
     def _on_token(self, tok):
         self.answer.append(tok)

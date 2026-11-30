@@ -27,7 +27,7 @@ import threading
 
 import numpy as np
 
-from . import experts_file, expert_tier, sampling
+from . import experts_file, expert_tier, progress, sampling
 from .autotune import card_memory
 from .vision import video_ram
 from .generate import GENERATE_MOST, STOPS_MOST, Generates
@@ -2327,6 +2327,7 @@ class Qwen35(Generates):
             else:
                 self._run("(begin (set! ROWPOS %s) %s (rows %d %d) (set! ROWPOS (< 1 0)) (type xs))"
                           % (flag, start, first + at, len(chunk)), "the rows from %d" % (first + at))
+            progress.read(at + len(chunk))
             last = len(chunk) - 1
             if self.MTP is not None and given:
                 self._mtp_hid = -1                     # a picture's prompt: the MTP layer is given none of it
@@ -2365,6 +2366,7 @@ class Qwen35(Generates):
                 self._run("(embed_slice %d %d %d)" % (c * step, len(chunk), step), "the slice's embeddings")
             last_n = len(part) - (k - 1) * step
             self._run("(rows_slice %d %d %d %d)" % (first + s0, k, last_n, step), "the slice from %d" % (first + s0))
+            progress.read(s0 + len(part))
             last = len(part) - 1
         head = sample or ("(head)" if greedy else "(head_logits)")
         return self._run("(begin (nn__vector__add (nn__vector__range XS_S %d %d) zero_h x %d) %s)"

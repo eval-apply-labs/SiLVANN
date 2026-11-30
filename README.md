@@ -1,6 +1,6 @@
 # SiLVANN
 
-> **Public beta, v1.9.4.** The normal path has been tested on a reasonable sample of cards, but a bug-free experience is
+> **Public beta, v1.10.0.** The normal path has been tested on a reasonable sample of cards, but a bug-free experience is
 > not expected yet. It is shared for enthusiasts with patience, who can follow a guide and do some troubleshooting. The
 > cards it has run on — NVIDIA's from a GTX 1080 Ti to a B200, AMD's MI50, MI355X and RDNA4 Radeons, and Windows natively
 > on one PC — are in [`docs/platforms.md`](docs/platforms.md); less common setups may not behave as expected, and a

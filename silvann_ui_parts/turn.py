@@ -141,6 +141,7 @@ class Turn(Part):
                 if kind == "token":
                     if first_token_at is None:
                         first_token_at = time.monotonic()
+                        self.chat.speed_label.text = "…"      # the prompt's reading said until here (▶ on_tool_event)
                     n_tokens += 1
                     answer["content"] += payload.get("text", "")
                     if "used" in payload:
@@ -215,7 +216,7 @@ class Turn(Part):
             if payload.get("made"):                        # what the call made among the conversation's files: its chips
                 answer["made"] = answer.get("made", []) + [m for m in payload["made"] if m not in answer.get("made", [])]
             self.chat.mark_live()
-        elif kind == "progress":                          # a picture model's, as the picture is made: said beside the box
+        elif kind == "progress":                          # the prompt as it is read, a picture as it is made: said beside the box
             self.chat.speed_label.text = payload.get("text", "")
         elif kind == "ask":
             record["ask"] = payload

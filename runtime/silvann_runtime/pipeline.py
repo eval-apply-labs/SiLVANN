@@ -34,6 +34,7 @@ import time
 
 import numpy as np
 
+from . import progress
 from .model_folder import Refused
 
 DEFAULT_PORT = 8766
@@ -328,6 +329,7 @@ class Pipeline:
             last = at + len(part) >= len(tokens)
             self.clock.rows(len(part), time.perf_counter() - t0, last)
             got = self._round(b"ROWS", first + at, len(part), xs, self._head(greedy, sample) if last else "")
+            progress.read(at + len(part))
         return got
 
     def logits(self):

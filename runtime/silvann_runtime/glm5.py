@@ -37,7 +37,7 @@ import threading
 
 import numpy as np
 
-from . import experts_file, experts_split, expert_tier, sampling
+from . import experts_file, experts_split, expert_tier, progress, sampling
 from .vision import video_ram
 from .generate import GENERATE_MOST, STOPS_MOST, Generates
 from .autotune import card_memory
@@ -2645,6 +2645,7 @@ class Glm5(Generates):
             mine = {i - at: r for i, r in pictures.items() if at <= i < at + len(chunk)}
             out = self.forward_rows(first + at, tokens=chunk, head=at + self.CH >= len(tokens), greedy=greedy, sample=sample,
                                     rows=mine)
+            progress.read(at + len(chunk))
             if self.MTP is not None:
                 # ⭐ THE MTP LAYER GIVEN THE CHUNK'S HISTORY: each row's head state from its streams, the layer at the row
                 #   before with the row's token — a position at a time, the layer's cache written, no draft read. With
@@ -2745,6 +2746,7 @@ class Glm5(Generates):
                 self._embedding("(embed_slice %d %d)" % (c * step, len(chunk)), "the slice's embeddings")
             last_n = len(part) - (k - 1) * step
             m.grid("(begin (rows_slice %d %d %d %d) (type SROWS_S))" % (first + s0, k, last_n, step))
+            progress.read(s0 + len(part))
             last = len(part) - 1
         at = last * M * H
         m.must("(begin %s (type streams))" % " ".join("(nn__vector__add (nn__vector__range SROWS_S %d %d) zero_h %s %d)" % (

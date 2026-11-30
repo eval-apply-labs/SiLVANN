@@ -27,7 +27,7 @@ import pickle
 
 import numpy as np
 
-from . import sampling
+from . import progress, sampling
 from .machine import OPENCL1_FAMILIES
 from .generate import STOPS_MOST, Generates
 from .model_folder import NL, Refused
@@ -414,6 +414,7 @@ class Ministral3(Generates):
             self._prompt(chunk)
             self._run("(begin (embed_rows %d) (rows %d %d) (type xs))" % (len(chunk), first + at, len(chunk)),
                       "the rows from %d" % (first + at))
+            progress.read(at + len(chunk))
             last = len(chunk) - 1
         head = sample or ("(head)" if greedy else "(head_logits)")
         got = self.m.must("(begin (nn__vector__add (nn__vector__range xs %d %d) zero_h x %d) %s)"

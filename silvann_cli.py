@@ -104,18 +104,19 @@ class Chat:
                         self.line()
                         print("%s[%d: %s]%s" % (RED, r.status_code, _detail(r), RESET))
                         return None
-                    event = None
+                    event, said = None, False         # said: a progress line is shown, which a token clears
                     for line in r.iter_lines():
                         if line.startswith("event:"):
                             event = line[6:].strip()
                         elif line.startswith("data:"):
                             d = json.loads(line[5:])
-                            if event == "progress":            # a picture model's, as its picture is made
+                            if event == "progress":            # the prompt as it is read, a picture as it is made
                                 sys.stdout.write("\r%s[%s]%s\033[K" % (DIM, d.get("text", ""), RESET))
                                 sys.stdout.flush()
-                                self.fresh = False
+                                self.fresh, said = False, True
                             elif event == "token":
-                                if PICTURE.search(d.get("text", "")):
+                                if said or PICTURE.search(d.get("text", "")):
+                                    said = False
                                     sys.stdout.write("\r\033[K")
                                     self.fresh = True
                                 self.write(PICTURE.sub(lambda m: self.picture(m.group(1)), d.get("text", "")))

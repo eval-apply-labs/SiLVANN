@@ -212,5 +212,135 @@
               (sys__node_array__set TP_A (sys__worker) (+ (nth TP_A (sys__worker)) 1))))
     (type stream)))
 
+;; ── a prompt read layer-major over the group (`stream`, ⚖ 2026-11-30 *"the setup is the same as the single card one as
+;;    they were already split per card"*): a slice of chunks held on every card — each card's STREAM_S, HANDS_S,
+;;    ROUTED_S … its own (▶ inkling2.py `_card_experts`) — and every application once over it, as one card's
+;;    `rows_slice` (▶ inkling2.lisp): every chunk's verb before the experts, with the group; then the card's share of the
+;;    layer's experts once over all the slice's rows — the card's own experts, no tier — the cards' sums added over the
+;;    slice at once; then every chunk's verb after them. Card 0 embeds the slice (▶ inkling2.py `_prefill_streamed`),
+;;    every card's streams the group's reduce of them, as `rows`'s are a chunk's. Every card calls the group's reduces in
+;;    the same order, card 0 here and the others in `tp_slice_card`.
+(if STREAM
+    (begin
+      (defun (slice_layer_group layer_number application with_messages first k last_n w)
+        (let ((c 0) (n w) (all (+ (* (- k 1) w) last_n)))
+          (while '(< c k)
+                 '(begin (set! n (if (eq? c (- k 1)) last_n w))
+                         (ai_thinkingmachines__inkling_2__before_experts_rows (nth LAYER_TABLES layer_number)
+                                                                              (nth APPLICATION_TABLES application)
+                                                                              (nth WORK_SLICE c) with_messages (+ first (* c w)) n
+                                                                              GROUP)
+                         (set! c (+ c 1))))
+          (ai_thinkingmachines__inkling_2__experts_rows HANDS_S all (nth EXPERTS_SLICE layer_number) ROUTED_S)
+          (nn__partials__reduce GROUP ROUTED_S ROUTED_S (* all HIDDEN))
+          (set! c 0)
+          (while '(< c k)
+                 '(begin (set! n (if (eq? c (- k 1)) last_n w))
+                         (ai_thinkingmachines__inkling_2__after_experts_rows (nth LAYER_TABLES layer_number)
+                                                                             (nth APPLICATION_TABLES application)
+                                                                             (nth WORK_SLICE c) (part_rows ROUTED_S c n HIDDEN w) n)
+                         (set! c (+ c 1))))
+          (type STREAM_S)))
+      (defun (run_slice_group from to application with_messages first k last_n w)
+        (let ((layer_number from))
+          (while '(< layer_number to)
+                 '(begin (slice_layer_group layer_number (+ application (- layer_number from)) with_messages first k last_n w)
+                         (set! layer_number (+ layer_number 1))))
+          (type STREAM_S)))
+      ;; a second or third pass over the slice — what the pass before leaves each row, then the loop's start again
+      (defun (pass_slice_group application first k last_n w)
+        (let ((row 0) (all (+ (* (- k 1) w) last_n)))
+          (while '(< row all)
+                 '(begin (nn__vector__copy (part STATES_S (+ (* row STATES_ROWS) 2) HIDDEN) (part PASS_STATES_S (* row 2) HIDDEN)
+                                           HIDDEN)
+                         (nn__rmsnorm__apply (part STREAM_S row HIDDEN) ones (part PASS_STATES_S (+ (* row 2) 1) HIDDEN)
+                                             HIDDEN EPSILON)
+                         (set! row (+ row 1))))
+          (nn__vector__copy LOOP_START_S STREAM_S (* all HIDDEN))
+          (run_slice_group LOOP_FROM LOOP_TO application 1 first k last_n w)))
+      (defun (rows_slice first k last_n w)
+        (let ((card 1) (all (+ (* (- k 1) w) last_n)))
+          (sys__node_array__set TP_POS 0 first)
+          (sys__node_array__set TP_SLICE 0 k)
+          (sys__node_array__set TP_SLICE 1 last_n)
+          (sys__node_array__set TP_SLICE 2 w)
+          (sys__node_array__set TP_SLICE 3 all)
+          (while '(< card CARDS) '(begin (sys__node_array__set TP_ASKED card (sys__scheduler__add card tp_names tp_slice_card))
+                                         (set! card (+ card 1))))
+          (nn__partials__reduce GROUP STREAM_S STREAM_S (* all HIDDEN))
+          (run_slice_group 0 LOOP_FROM 0 0 first k last_n w)
+          (nn__vector__copy STREAM_S LOOP_START_S (* all HIDDEN))
+          (run_slice_group LOOP_FROM LOOP_TO LOOP_FROM 0 first k last_n w)
+          (pass_slice_group (+ LOOP_FROM (- LOOP_TO LOOP_FROM)) first k last_n w)
+          (pass_slice_group (+ LOOP_FROM (* 2 (- LOOP_TO LOOP_FROM))) first k last_n w)
+          (run_slice_group LOOP_TO LAYERS (+ LOOP_FROM (* 3 (- LOOP_TO LOOP_FROM))) 0 first k last_n w)
+          (nn__vector__copy (part STREAM_S (- all 1) HIDDEN) stream HIDDEN)
+          (nn__vector__copy (part STATES_S (- all 1) STATES_HALVES) states STATES_HALVES)
+          (set! card 1)
+          (while '(< card CARDS) '(begin (sys__wait_for_result (nth TP_ASKED card)) (set! card (+ card 1))))
+          (type STREAM_S))))
+    (< 0 1))
+
+;; every other card: zeros where card 0 has the slice's embeddings, the group's reduce of them its streams, then every
+;; application over the slice in turn — TP_SLICE its chunks, its last chunk's rows, a chunk's rows and all its rows; a
+;; pass's end each row's, as `pass_slice_group`
+(picture tp_slice_card
+  (begin
+    (nn__vector__zero (nth STREAM_S_OF (sys__worker)) (* (nth TP_SLICE 3) HIDDEN))
+    (nn__partials__reduce GROUP (nth STREAM_S_OF (sys__worker)) (nth STREAM_S_OF (sys__worker)) (* (nth TP_SLICE 3) HIDDEN))
+    (sys__node_array__set TP_A (sys__worker) 0)
+    (while '(< (nth TP_A (sys__worker)) APPLICATIONS)
+           '(begin
+              (if (eq? (nth TP_STEP (nth TP_A (sys__worker))) 1)
+                  (nn__vector__copy (nth STREAM_S_OF (sys__worker)) (nth LOOP_START_S_OF (sys__worker)) (* (nth TP_SLICE 3) HIDDEN))
+                  (if (eq? (nth TP_STEP (nth TP_A (sys__worker))) 2)
+                      (begin
+                        (sys__node_array__set TP_R (sys__worker) 0)
+                        (while '(< (nth TP_R (sys__worker)) (nth TP_SLICE 3))
+                               '(begin
+                                  (nn__vector__copy (nn__vector__range (nth STATES_S_OF (sys__worker))
+                                                                       (* (+ (* (nth TP_R (sys__worker)) STATES_ROWS) 2) HIDDEN) HIDDEN)
+                                                    (nn__vector__range (nth PASS_STATES_S_OF (sys__worker))
+                                                                       (* (* (nth TP_R (sys__worker)) 2) HIDDEN) HIDDEN)
+                                                    HIDDEN)
+                                  (nn__rmsnorm__apply (nn__vector__range (nth STREAM_S_OF (sys__worker)) (* (nth TP_R (sys__worker)) HIDDEN) HIDDEN)
+                                                      (nth ONES_OF (sys__worker))
+                                                      (nn__vector__range (nth PASS_STATES_S_OF (sys__worker))
+                                                                         (* (+ (* (nth TP_R (sys__worker)) 2) 1) HIDDEN) HIDDEN)
+                                                      HIDDEN EPSILON)
+                                  (sys__node_array__set TP_R (sys__worker) (+ (nth TP_R (sys__worker)) 1))))
+                        (nn__vector__copy (nth LOOP_START_S_OF (sys__worker)) (nth STREAM_S_OF (sys__worker)) (* (nth TP_SLICE 3) HIDDEN)))
+                      0))
+              (sys__node_array__set TP_C (sys__worker) 0)
+              (while '(< (nth TP_C (sys__worker)) (nth TP_SLICE 0))
+                     '(begin
+                        (ai_thinkingmachines__inkling_2__before_experts_rows
+                          (nth (nth LAYER_TABLES_OF (sys__worker)) (nth TP_LAYER (nth TP_A (sys__worker))))
+                          (nth (nth APPLICATION_TABLES_OF (sys__worker)) (nth TP_A (sys__worker)))
+                          (nth (nth WORK_SLICE_OF (sys__worker)) (nth TP_C (sys__worker)))
+                          (nth TP_MESSAGES (nth TP_A (sys__worker)))
+                          (+ (nth TP_POS 0) (* (nth TP_C (sys__worker)) (nth TP_SLICE 2)))
+                          (if (eq? (nth TP_C (sys__worker)) (- (nth TP_SLICE 0) 1)) (nth TP_SLICE 1) (nth TP_SLICE 2))
+                          GROUP)
+                        (sys__node_array__set TP_C (sys__worker) (+ (nth TP_C (sys__worker)) 1))))
+              (ai_thinkingmachines__inkling_2__experts_rows
+                (nth HANDS_S_OF (sys__worker)) (nth TP_SLICE 3)
+                (nth (nth EXPERTS_SLICE_OF (sys__worker)) (nth TP_LAYER (nth TP_A (sys__worker)))) (nth ROUTED_S_OF (sys__worker)))
+              (nn__partials__reduce GROUP (nth ROUTED_S_OF (sys__worker)) (nth ROUTED_S_OF (sys__worker)) (* (nth TP_SLICE 3) HIDDEN))
+              (sys__node_array__set TP_C (sys__worker) 0)
+              (while '(< (nth TP_C (sys__worker)) (nth TP_SLICE 0))
+                     '(begin
+                        (ai_thinkingmachines__inkling_2__after_experts_rows
+                          (nth (nth LAYER_TABLES_OF (sys__worker)) (nth TP_LAYER (nth TP_A (sys__worker))))
+                          (nth (nth APPLICATION_TABLES_OF (sys__worker)) (nth TP_A (sys__worker)))
+                          (nth (nth WORK_SLICE_OF (sys__worker)) (nth TP_C (sys__worker)))
+                          (nn__vector__range (nth ROUTED_S_OF (sys__worker)) (* (* (nth TP_C (sys__worker)) (nth TP_SLICE 2)) HIDDEN)
+                                             (* (if (eq? (nth TP_C (sys__worker)) (- (nth TP_SLICE 0) 1)) (nth TP_SLICE 1) (nth TP_SLICE 2))
+                                                HIDDEN))
+                          (if (eq? (nth TP_C (sys__worker)) (- (nth TP_SLICE 0) 1)) (nth TP_SLICE 1) (nth TP_SLICE 2)))
+                        (sys__node_array__set TP_C (sys__worker) (+ (nth TP_C (sys__worker)) 1))))
+              (sys__node_array__set TP_A (sys__worker) (+ (nth TP_A (sys__worker)) 1))))
+    (type stream)))
+
 ;; what a card's picture sees: the bindings as they stand
 (view tp_names)

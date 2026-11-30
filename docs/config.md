@@ -254,8 +254,9 @@ The server refuses it at boot when:
 - for Inkling 2 Mini: more than two cards — a card's heads' columns of the output must be whole blocks of 512 —, its
   experts named anywhere but on the cards, or `embed_on: "cpu"`.
 
-Pictures are not read under tensor parallelism yet: the model boots, and a message's picture is refused. A GLM group
-reads a prompt as rows, a chunk at a time, as one card does. A conversation's state is not saved, so a conversation
+Pictures are not read under tensor parallelism yet: the model boots, and a message's picture is refused. A group reads a
+prompt as its one card does: GLM's, Inkling 2 Mini's and DeepSeek's a layer at a time over a slice on every card where
+the boot chooses `stream`, each card streaming its share of the layer's experts; a Qwen MoE group's a chunk at a time. A conversation's state is not saved, so a conversation
 brought back reads its tokens again.
 
 **Its program:** a Qwen model's folder needs `qwen3_5_tp.lisp` in its program, Inkling 2 Mini's `inkling2_tp.lisp`;
@@ -287,7 +288,7 @@ four.
 | `experts_from` | `"auto"`, `"card"`, `"ram"`, `"disk"` | As the Qwen models'. Over two cards (`num_cards`) the experts are the cards', half on each. |
 | `card_experts_gb` | a number | As the Qwen models': with the experts on the CPU, the card's tier of them; chosen at boot when the config does not say. |
 | `prompt_rows` | `256` by default, `0` … `256` | A prompt's positions read a chunk at a time, every layer over the chunk at once; `0` reads a prompt a position at a time. |
-| `stream` | chosen at boot — `4096` where the experts are on the CPU and the card holds a tier, else `false`; or a number of positions, at most 16,384; refused through OpenCL, where its slices gain the prompt little and part from a position at a time | As GLM's: a prompt read a layer at a time over that many of its positions, each expert streamed onto the card once a slice and computed there, the loop's passes over the slice. After 100,000 positions with its experts in 16 GB of RAM: on an RTX 5060 Ti 219.3 positions a second against 107.3, on an Instinct MI50 74.6 against 64.6. |
+| `stream` | chosen at boot — `4096` where the experts are on the CPU and the card holds a tier, or over two cards, else `false`; or a number of positions, at most 16,384; refused through OpenCL, where its slices gain the prompt little and part from a position at a time | As GLM's: a prompt read a layer at a time over that many of its positions, each expert streamed onto the card once a slice and computed there, the loop's passes over the slice. After 100,000 positions with its experts in 16 GB of RAM: on an RTX 5060 Ti 219.3 positions a second against 107.3, on an Instinct MI50 74.6 against 64.6. Over two cards each card its slice and its share of the experts: after 20,000 positions on two MI50 32 GB, 170.0 positions a second against 140.0 a chunk at a time. |
 | `embed_on` | `"auto"` by default, `"card"` or `"cpu"` | As the Qwen models'; `"cpu"` is one card's. |
 | `experts_int8` | `false` by default, or `true` | With the experts on the CPU, a position's experts multiplied in integers. |
 
@@ -364,7 +365,7 @@ takes its own measures at boot, none of them a config's.
 | `embed_on` | `"auto"` by default, `"card"` or `"cpu"` | As the Qwen models': the CPU worker decodes a token's row of the embedding, and the card copies it across. `"cpu"` is one card's. |
 | `card_experts_gb` | chosen at boot; gigabytes | A tier of the experts used most on the card, promoted from RAM as they are picked, which the card computes while the CPU computes the rest. Chosen at boot where every expert is in RAM — the largest the card holds beside the context — and where they are read from the disk, promoted from the cache each socket keeps, which then keeps none of the experts the card holds; `0` none. Over two sockets an expert's copy is put together from both sockets' parts; with `multi_user` `"yes"` over several cards each card keeps its own. |
 | `chunk` | positions, default 128 | How many positions of a prompt go through a layer at once. |
-| `stream` | chosen at boot — `4096` where the card holds a tier, else `false`; or a number of positions, at most 4,096 | As GLM's: a prompt read a layer at a time over that many of its positions, each expert streamed onto the card once a slice and computed there — over one CPU socket or two, each socket's part read into its own cache and joined on the card. The slice takes about 1.4 GB of the card at 4,096. After 100,000 positions on a 16 GB card with 62 GB of RAM, 46.4 positions a second against 7.1 on the CPU; on two Gold 6252 with their PMem in App Direct, 38.1 against 27.0. |
+| `stream` | chosen at boot — `4096` where the card holds a tier, else `false`; or a number of positions, at most 4,096 | As GLM's: a prompt read a layer at a time over that many of its positions, each expert streamed onto the card once a slice and computed there — over one CPU socket or two, each socket's part read into its own cache and joined on the card. The slice takes about 1.4 GB of the card at 4,096. After 100,000 positions on a 16 GB card with 62 GB of RAM, 46.4 positions a second against 7.1 on the CPU; on two Gold 6252 with their PMem in App Direct, 38.1 against 27.0. Over two cards (`cards`) each card its slice and its share of the layer's experts: after 20,000 positions on two MI50 32 GB, the experts from an NVMe RAID0, 47.5 positions a second against 25.8 a chunk at a time. |
 | `picture_pixels` | default `4194304` | Room on the card for its vision tower: its planes and the scratch of the largest picture, about 620 MB. A picture is at most 1,024 tokens (about 1.8 megapixels, a token a 3 × 3 block of 14-pixel patches) whatever the value; a smaller one makes room for fewer, and a picture is then made smaller to fit. `0` keeps none, and a message's picture is refused. |
 
 It reads pictures, not videos. Its options for measuring, whose defaults are the ones to run with:

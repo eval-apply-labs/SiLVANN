@@ -966,6 +966,16 @@ def _streamed(p, ctx, options):
     return getattr(p.model(ctx, options), "STREAM", True) is not False
 
 
+def _streams_beside_a_tier(p, options):
+    """Whether the model streams its prompt beside a card's tier with these options — not DeepSeek's conversation a card
+    (NN-231), which reads its prompt a chunk at a time with `stream` named; Inkling's only with a tier, so one is given. A
+    model that refuses the tier given is asked nothing more: its `stream` is offered as before."""
+    try:
+        return _streamed(p, MIN_CONTEXT, dict(options, stream=STREAM_ROWS, card_experts_gb=TIER_MAX_GB))
+    except Refused:
+        return True
+
+
 def _setup(p, ctx, options, takes, grow=False):
     """The fastest setup the card boots with, as (options, context, why); None when none does. `ctx` is the context —
     or, with `grow`, the most it may be: the context then takes what the card holds beside the model up to it, and a
@@ -1026,9 +1036,18 @@ def _setup(p, ctx, options, takes, grow=False):
     #   expert a card's share — keeps them on the cards, its context what they hold beside them
     if "experts_on" in takes and "experts_on" not in options and not _takes_cpu(p, options) and _takes_card(p, options):
         placed = dict(options, experts_on="card")
+        # the prompt read layer-major on every card of the group, where the model reads it so (Inkling's, ▶ inkling2_tp.lisp
+        #   `rows_slice`): STREAM_ROWS a slice, the context sized beside it — the chunks' where it leaves no room for one
+        streamed = ""
+        if "stream" in takes and "stream" not in options and _streams(p, placed) \
+                and _streamed(p, MIN_CONTEXT, dict(placed, stream=STREAM_ROWS)):
+            placed["stream"], streamed = STREAM_ROWS, ", the prompt read layer-major on every card %d rows a slice" % STREAM_ROWS
         got = sized(placed)
+        if got is None and streamed:
+            del placed["stream"]
+            streamed, got = "", sized(placed)
         return None if got is None else (placed, got, "the experts on the cards, a share each: the CPU takes none of them "
-                                                      "over a group")
+                                                      "over a group" + streamed)
     cpu = dict(options, experts_on="cpu") if "experts_on" in takes else dict(options)
     need = p.model(MIN_CONTEXT, dict(cpu, experts_from="ram")).cpu_arena
     held = experts_file.limit()
@@ -1104,7 +1123,8 @@ def _setup(p, ctx, options, takes, grow=False):
         got = sized(cpu)
         return None if got is None else (cpu, got, why + computing)
     streamed = ""
-    if "stream" in takes and "stream" not in options and cpu.get("experts_on", "cpu") == "cpu" and _streams(p, cpu):
+    if "stream" in takes and "stream" not in options and cpu.get("experts_on", "cpu") == "cpu" and _streams(p, cpu) \
+            and _streams_beside_a_tier(p, cpu):
         cpu["stream"], streamed = STREAM_ROWS, ", the prompt's experts streamed onto the card %d rows a slice" % STREAM_ROWS
     chunked = ""
     if from_disk and "experts_on" not in takes and "chunk" in takes and "chunk" not in options and "card_experts" not in takes \
