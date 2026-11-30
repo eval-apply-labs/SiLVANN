@@ -1,6 +1,6 @@
 # SiLVANN
 
-> **Public beta, v1.9.2.** The normal path has been tested on a reasonable sample of cards, but a bug-free experience is
+> **Public beta, v1.9.3.** The normal path has been tested on a reasonable sample of cards, but a bug-free experience is
 > not expected yet. It is shared for enthusiasts with patience, who can follow a guide and do some troubleshooting. The
 > cards it has run on — NVIDIA's from a GTX 1080 Ti to a B200, AMD's MI50, MI355X and RDNA4 Radeons, and Windows natively
 > on one PC — are in [`docs/platforms.md`](docs/platforms.md); less common setups may not behave as expected, and a
@@ -51,10 +51,10 @@ measured on, how fast it reads a prompt and answers after one:
 |---|---|---|---|---|---|---|---|---|
 | [a phone](docs/android.md) | 5.4 GB | 8 Arm cores | — | [Qwen 3.5 2B](docs/models.md#qwen-35-2b) `D4` | Android (Termux), experimental | 15.2-15.9 positions/s | 8.02-9.60 tokens/s after 163 | — |
 | [none](docs/results.md#no-graphics-card) | 8 GB | 4 cores | — | [Qwen 3.5 4B](docs/models.md#qwen-35-4b) `D8` | the CPU alone | 10.4 positions/s | 3.46 tokens/s after 32k | 32,768 |
-| [8 GB](docs/results.md#an-8-gb-card) | 16 GB | 4 cores | — | [Inkling 2 Mini](docs/models.md#inkling-2-mini) `D8E4` | the experts in RAM, a tier on the card | 198.3 positions/s | 19.36 tokens/s after 100k | 264,192 |
-| [16 GB](docs/results.md#a-16-gb-card) | 16 GB | 4 cores | — | [Inkling 2 Mini](docs/models.md#inkling-2-mini) `D8E4` | on the card | 162.1 positions/s | 17.50 tokens/s after 95k | 95,232 |
-| [16 GB](docs/results.md#a-16-gb-card) | 16 GB | 4 cores | NVMe, 5.7 GB/s | [Qwen 3.8 Flash-Next](docs/models.md#qwen-38-flash-next) `D8E4` | the experts from the disk | 42.6 positions/s | 7.89 tokens/s after 100k | 196,608 |
-| [16 GB](docs/results.md#a-16-gb-card) | 58 GB | 28 cores | NVMe, 3.6 GB/s | [Qwen 3.8 Flash-Next](docs/models.md#qwen-38-flash-next) `D8E4` | the experts from the disk, a 50 GB cache | 31.8 positions/s | 12.15 tokens/s after 100k | 205,824 |
+| [8 GB](docs/results.md#an-8-gb-card) | 16 GB | 4 cores | — | [Inkling 2 Mini](docs/models.md#inkling-2-mini) `D8E4` | the experts in RAM, a tier lent the cache, the prompt streamed onto the card | 198.4 positions/s | 19.16 tokens/s after 100k | 264,192 |
+| [16 GB](docs/results.md#a-16-gb-card) | 16 GB | 4 cores | — | [Inkling 2 Mini](docs/models.md#inkling-2-mini) `D8E4` | the experts in RAM, a tier lent the cache, the prompt streamed onto the card | 219.4 positions/s | 33.34 tokens/s after 100k | 745,472 |
+| [16 GB](docs/results.md#a-16-gb-card) | 16 GB | 4 cores | NVMe, 5.7 GB/s | [Qwen 3.8 Flash-Next](docs/models.md#qwen-38-flash-next) `D8E4` | the experts from the disk, the prompt streamed onto the card | 87.8 positions/s | 8.18 tokens/s after 100k | 175,104 |
+| [16 GB](docs/results.md#a-16-gb-card) | 58 GB | 28 cores | NVMe, 3.6 GB/s | [Qwen 3.8 Flash-Next](docs/models.md#qwen-38-flash-next) `D8E4` | the experts from the disk, a 50 GB cache, the prompt streamed onto the card | 68.3 positions/s | 11.81 tokens/s after 100k | 143,360 |
 | [16 GB](docs/results.md#a-16-gb-card) | 32 GB | 4 cores | NVMe, 5.7 GB/s | [GLM 5.3 Flash](docs/models.md#glm-53-flash) `D8E4` | the experts from the disk, a tier lent the cache, the prompt streamed onto the card | 102.6 positions/s | 2.94 tokens/s after 100k | 302,080 |
 | [32 GB](docs/results.md#a-24-or-32-gb-card) | 160 GB | 28 cores | — | [GLM 5.3 Flash](docs/models.md#glm-53-flash) `D8E4` | every expert in RAM, a tier on the card, `experts_int8` | 72.1 positions/s | 9.86 tokens/s after 100k | 1,048,576 |
 | [16 GB](docs/results.md#a-16-gb-card) | 62 GB | 4 cores | NVMe, 5.7 GB/s | [DeepSeek-V4.1-Flash](docs/models.md#deepseek-v41-flash) `D8E4` | the experts from the disk, a tier on the card, the prompt streamed onto the card | 46.4 positions/s | 3.69 tokens/s after 100k | 1,048,576 |

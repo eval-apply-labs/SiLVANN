@@ -38,6 +38,8 @@ CARD = 0                  # the card whose block runs the host's programs: anoth
 ARCHITECTURES = ("qwen4_exp_text",)
 QSA_ALL = 2048            # positions at which QSA chooses every block — the indexer's budget, its unfinished block aside
 CARD_FROM = 128           # a prompt's chunk from which its experts are the card's (▶ `prompt_on`)
+# a slice's buffers that are parts of its slot on one card (▶ `_plan`): its rows' and the experts' scratch over them
+SLICE_PARTS = ("sfR", "ngrR", "hands", "m2R", "mr2R", "inj2R", "sdowR", "routedR", "krscratch")
 
 
 def _half(a):
@@ -451,6 +453,21 @@ class Qwen4Exp(Generates):
             self.BUFS.update(zero_h=H * 2)
         if self.CARD_GB:                           # a position's: the card's experts' scratch, as Qwen 3.5's, its routed sum
             self.BUFS.update(kscratch=2 * (self.TOPK * 2 * I + 2 * self.TOPK * I), routed_k=H * 2)
+        # ⭐ THE SLICE ONE SLOT OF ITS OWN (▶ deepseek4.py's, inkling2.py's): a slice's rows — their streams, n-gram rows,
+        #   hands, what a chunk keeps from its router to its close, the routed and shared rows — and the experts' scratch
+        #   over all its picks, parts of one slot of an expert type of its own, outside the pools. As pool buffers they
+        #   took the five classes' boundaries from the context's own buffers, which then rounded up: at 164,864 positions
+        #   the pool 10.0 GB without a slice, 10.9 GB with 2,048 rows, 12.1 GB with 4,096; at 82,944 the 4,096 rows'
+        #   scratch in the n-gram state's 1.6 GB class with its two spares (`MEASURED` the Precision 2026-11-29, the plan
+        #   unbooted: measurements/2026-11-29_flash_next_slice_slot_precision.md ②). One card: a group's keep them as buffers.
+        self.T_SLICE = self.SLICE = self.SLICE_PLAN = self.SLICE_AT = None
+        if self.STREAM_ON and self.SLICE_CHUNKS > 1 and self.CARDS == 1:
+            self.T_SLICE, self.SLICE, at = self.T_STREAM + 1, {}, 0
+            for name in SLICE_PARTS:
+                size = self.BUFS.pop(name)
+                self.SLICE[name] = (at, size)
+                at = (at + size + 4095) // 4096 * 4096
+            self.SLICE_PLAN = NL.SlotPlan(at, 0, 0, 256)
         self.S_BYTES, self.W_BYTES = self.VH * self.LD * self.LD * 4, self.CONV_CH * 3 * 2
         self.KV_BYTES = self.max_context * self.KVH * self.AD * 2
         self.GVN_BYTES = self.max_context * S * 2
@@ -547,6 +564,12 @@ class Qwen4Exp(Generates):
                           % (t, e.up_bytes, t, e.down_bytes, t, n))
                 n_types += 1
             tier_bytes = (self.TIER_SLOTS + self.RING_SLOTS) * e.slot_bytes
+        if self.T_SLICE is not None:               # the slice's one slot (▶ `_plan`)
+            p = self.SLICE_PLAN
+            types += ("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:1\n"
+                      % (self.T_SLICE, p.up_bytes, self.T_SLICE, p.down_bytes, self.T_SLICE))
+            n_types += 1
+            tier_bytes += p.slot_bytes
         n_d = sum(1 for k in self.kinds.values() if k == "d")
         common = ("nn__cartridge_sink__tokens:1\nnn__cartridge_sink__bytes_per_token_layer:64\n"
                   "nn__cartridge_tq4__tokens:1\nnn__cartridge_tq4__bytes_per_token_layer:64\n"
@@ -661,6 +684,10 @@ class Qwen4Exp(Generates):
                 loader.layer_width(l, self.T_CEXP, self.EXPERTS)
                 if self.T_STREAM is not None:
                     loader.layer_width(l, self.T_STREAM, self.EXPERTS)
+        if self.T_SLICE is not None:               # the slice a prompt is read layer-major in, its one slot
+            loader.layer_width(0, self.T_SLICE, 1)
+            self.SLICE_AT = loader.reserve(self.T_SLICE)
+            loader.assign(0, self.T_SLICE, 0, self.SLICE_AT)
         if loader.handed() != 0:
             raise Refused("%d slots were reserved and never published" % loader.handed())
 
@@ -698,6 +725,9 @@ class Qwen4Exp(Generates):
         m.write(self.AT["EMBEDDING"], self.emb_data)
         m.write(self.AT["EMBEDDING"] + self.EMB_DATA_BYTES, self.emb_lut)
         self._buffers()
+        if self.T_SLICE is not None:               # the slice's parts, the names the program reads them by (▶ `_plan`)
+            m.bind_values({name: "(nn__expert__plane 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
+                           for name, (at, size) in self.SLICE.items()})
         self._tables()
         self._answer_buffers()                     # `generate`'s OUT and STOP (▶ generate.py)
         if self.TIER_ON:
@@ -1136,6 +1166,10 @@ class Qwen4Exp(Generates):
                 return self._prompt_slices(tokens, first, greedy, card)
             return self._prompt_rows(tokens, first, greedy, card)
 
+    def _ngram_rows_at(self, card):
+        """Where card `card`'s prompt n-gram rows lie: the slice's part of its slot, else the buffer."""
+        return self.SLICE_AT + self.SLICE["ngrR"][0] if self.SLICE_AT is not None else self.AT_OF[card]["ngrR"]
+
     def _prompt_slices(self, tokens, first, greedy, card):
         """⭐ `prefill`'s slices (`stream`, NN-225) on card `card`, which the caller holds: SLICE_CHUNKS chunks at a time
         through every layer at once (the program's `rows_slice`) — the host's part of a slice first, as a chunk's: its
@@ -1147,7 +1181,7 @@ class Qwen4Exp(Generates):
         for a in range(0, len(tokens), span):
             part = tokens[a:a + span]
             seen = back + part
-            self.m.write(self.AT_OF[card]["ngrR"], _half(self.ng.rows(self.ng.chunk_ids(seen, 2, len(part)))))
+            self.m.write(self._ngram_rows_at(card), _half(self.ng.rows(self.ng.chunk_ids(seen, 2, len(part)))))
             back = seen[-2:]
             self.m.write(prev2, np.array(back, dtype="<i4").tobytes())
             for c0 in range(0, len(part), self.CHUNK):
@@ -1170,7 +1204,7 @@ class Qwen4Exp(Generates):
         for a in range(0, len(tokens), self.CHUNK):
             part = tokens[a:a + self.CHUNK]
             seen = back + part
-            self.m.write(self.AT_OF[card]["ngrR"], _half(self.ng.rows(self.ng.chunk_ids(seen, 2, len(part)))))
+            self.m.write(self._ngram_rows_at(card), _half(self.ng.rows(self.ng.chunk_ids(seen, 2, len(part)))))
             back = seen[-2:]
             self.m.write(prev2, np.array(back, dtype="<i4").tobytes())
             last = a + len(part) == len(tokens)
