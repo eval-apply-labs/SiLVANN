@@ -2378,7 +2378,7 @@ def _tool_session(cid):
 class _Answer:
     """One message's answer in the making: the model's stretches of answer, the calls between them run and answered,
     streamed as text/event-stream — `event: token` {"token_id", "text", "used"} a token, `event: tool` {"form",
-    "answer", "text"} a call, then `event: done` {"used", "context"}, `event: ask` {"question", "choices"} (and done) or
+    "answer", "text", "used"} a call, then `event: done` {"used", "context"}, `event: ask` {"question", "choices"} (and done) or
     `event: error`. `used` is the conversation's tokens so far, `context` the most it takes."""
 
     def __init__(self, cid, c, budget, user):
@@ -2403,6 +2403,10 @@ class _Answer:
 
     def _show(self, kind, text, **payload):
         self.text += text
+        if kind == "tool" and getattr(self, "c", None) is not None:
+            # the context's meter moves with a call and its answer as with a token (⚖ 11-30 *"the things read by the tool
+            #   dont appear in the context progress bar"*): through a chain of calls no token is shown until the last
+            payload.setdefault("used", len(self.c.tokens))
         self._emit(kind, dict(payload, text=text))
 
     async def stream(self):

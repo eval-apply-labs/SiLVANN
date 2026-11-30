@@ -47,8 +47,14 @@ from . import tools_config as _tools_config
 from .composer import LOWERED, SURFACE, ComposerError, Text, read, to_text
 from .system import WINDOWS
 
-ANSWER_MAX = 16384               # the most characters an answer carries back; the rest is said to be cut
-READ_LINES = 200                 # the lines `read` answers when it is not told how many
+ANSWER_MAX = 24576               # the most characters an answer carries back; the rest is said to be cut — above
+                                 #   `read`'s READ_CHARS and its note: `read` keeps its answer, written back, under it
+READ_CHARS = 20000               # the most characters of a file `read` answers (⚖ 11-30 "put the default read at
+                                 #   20k chars"), whole lines and where to read on
+RUN_KEEP = 8192                  # the most of a command's output `bash` and `powershell` answer
+FETCH_LINE = 400                 # a kept page's lines broken at a space before this many characters, so `read` reads
+                                 #   on in it a line at a time
+FETCH_FIRST = 2000               # the most of a kept page `fetch` answers: its first lines
 RUN_SECONDS = 60                 # a command's time unless `bash` is told another, at most RUN_SECONDS_MAX
 RUN_SECONDS_MAX = 600
 RUN_BYTES = 1 << 20              # a command printing more is stopped there
@@ -539,6 +545,62 @@ class _Words(html.parser.HTMLParser):
     def handle_data(self, data):
         if not self.skipping:
             self.parts.append(data)
+
+
+def _lines_from(lines, path, start, count):
+    """`lines` from line `start`, whole, `count` of them at most and READ_CHARS characters at most — a line longer
+    than that cut there — then where to read on: `(read path n)` for a file (`path`), the lines' count with none."""
+    first = start - 1
+    part, size = [], 0
+    for line in lines[first:]:
+        if count is not None and len(part) >= count:
+            break
+        if part and size + len(line) + 1 > READ_CHARS:
+            break
+        part.append(line)
+        size += len(line) + 1
+    cut = ""
+    if part and len(part[-1]) > READ_CHARS:            # one line longer than an answer: its start, and the line said
+        cut = "\n[line %d is %d characters: its first %d answered]" % (first + len(part), len(part[-1]), READ_CHARS)
+        part[-1] = part[-1][:READ_CHARS]
+    while part and len(to_text(Text("\n".join(part)))) > ANSWER_MAX - 256:   # written back, its escapes counted
+        part.pop()
+    more = len(lines) - first - len(part)
+    if more <= 0:
+        return "\n".join(part) + cut
+    if path is None:
+        return "\n".join(part) + cut + "\n[… %d more lines not answered]" % more
+    return "\n".join(part) + cut + "\n[… %d more lines: (read %s %d)]" % (more, to_text(Text(path)), first + len(part) + 1)
+
+
+def _broken(text):
+    """`text` with every line past FETCH_LINE characters broken at its last space before them — or at them, where there
+    is none — so a kept page reads on a line at a time."""
+    out = []
+    for line in text.split("\n"):
+        while len(line) > FETCH_LINE:
+            at = line.rfind(" ", 0, FETCH_LINE)
+            at = at if at > FETCH_LINE // 2 else FETCH_LINE
+            out.append(line[:at].rstrip())
+            line = line[at:].lstrip()
+        out.append(line)
+    return "\n".join(out)
+
+
+def _page_name(url):
+    """A kept page's file name: its host and path in letters, digits and `_`, and a digest of the whole address, so
+    two addresses are two files and the same one fetched again replaces its own."""
+    import hashlib
+    parts = urllib.parse.urlsplit(url)
+    stem = re.sub(r"[^A-Za-z0-9]+", "_", (parts.hostname or "") + parts.path).strip("_")[:80] or "page"
+    return "%s_%s.txt" % (stem, hashlib.sha1(url.encode("utf-8")).hexdigest()[:8])
+
+
+def _page_title(page):
+    """The page's <title>, its spaces collapsed; "" where it has none."""
+    import html as _html
+    m = re.search(r"<title[^>]*>(.*?)</title\s*>", page[:200000], re.I | re.S)
+    return " ".join(_html.unescape(m.group(1)).split())[:160] if m else ""
 
 
 def _page_text(page):
@@ -1279,18 +1341,15 @@ def _commands(session):
         session.classifier.check("read", p)
         return [Text(n + "/" if os.path.isdir(os.path.join(p, n)) else n) for n in sorted(os.listdir(p))] or None
 
-    def read_(path, start=1, count=READ_LINES):
+    def read_(path, start=1, count=None):
         p = session.path(path)
         if not os.path.isfile(p):
             raise Fault("%s is not a file" % path)
-        _num(start, count)
+        _num(start, *(() if count is None else (count,)))
         session.classifier.check("read", p)
         with open(p, "r", encoding="utf-8", errors="replace") as f:
             lines = f.read().split("\n")
-        part = lines[max(0, start - 1):max(0, start - 1) + count]
-        more = len(lines) - (start - 1) - len(part)
-        return Text("\n".join(part) + ("\n[… %d more lines: (read %s %d)]" % (more, to_text(Text(path)), start + count)
-                                       if more > 0 else ""))
+        return Text(_lines_from(lines, path, max(1, start), count))
 
     def write_(path, text, how=None):
         p = session.path(path)
@@ -1330,7 +1389,7 @@ def _commands(session):
             raise Fault("(bash …) cannot run here: %s" % c.why)
         out, code, said = _run(argv, session.cwd, max(1, min(seconds, RUN_SECONDS_MAX)), env=env)
         text, note = out.decode("utf-8", errors="replace"), said or ("" if code == 0 else "\n[exit %d]" % code)
-        keep = ANSWER_MAX // 2 - len(note) - 64       # cut here, not by the answer's cap: the note is kept, and a text
+        keep = RUN_KEEP - len(note) - 64             # cut here, not by the answer's cap: the note is kept, and a text
         if len(text) > keep:                           # written back may grow by its escapes
             text = text[:keep] + "\n[… %d more characters]" % (len(text) - keep)
         return Text(text + note)
@@ -1364,8 +1423,43 @@ def _commands(session):
         except OSError as ex:                          # urllib's errors are OSErrors: said, the session lives on
             raise Fault("%s: %s" % (url, ex))
         kind, charset = headers.get_content_type(), headers.get_content_charset() or "utf-8"
-        text = body.decode(charset, errors="replace")
-        return Text(_page_text(text) if kind in ("text/html", "application/xhtml+xml") else text)
+        page = body.decode(charset, errors="replace")
+        markup = kind in ("text/html", "application/xhtml+xml")
+        text = _broken(_page_text(page) if markup else page)
+        made = session.classifier.made
+        if made is None:                               # no conversation's folder to keep it in: its first lines alone
+            return Text(_lines_from(text.split("\n"), None, 1, None))
+        # ⭐ THE PAGE KEPT AS A FILE AMONG THE CONVERSATION'S, NOT ANSWERED WHOLE (⚖ 11-30 *"the tool for fetching downloads
+        #   the whole page and puts it in the chat while it should probably download it as a text file … otherwise it
+        #   could hang the session"*): its text in attached/web/, the user's to download, and the answer where it is, how
+        #   long and its first lines — `read` reads on in it, the page not fetched again. No ask for the write: the fetch
+        #   was asked, and the file is its own; a file the user sent is never written over (▶ space.Made.refuses)
+        p = os.path.join(made.folder, "web", _page_name(url))
+        why = made.refuses(p)
+        if why:
+            raise Fault(why)
+        data = text.encode("utf-8")
+        full = session.room(len(data), p) if session.room is not None else None
+        if full:
+            raise Fault(full)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(data)
+        made.add(p)
+        lines = text.split("\n")
+        title = _page_title(page) if markup else ""
+        first, shown = [], 0
+        for line in lines:
+            if first and shown + len(line) + 1 > FETCH_FIRST:
+                break
+            first.append(line)
+            shown += len(line) + 1
+        more = len(lines) - len(first)
+        return Text("%s — kept as %s, among this conversation's files: %d lines, %d characters%s.\n%s%s"
+                    % (url, p, len(lines), len(text), (", titled %s" % to_text(Text(title))) if title else "",
+                       "\n".join(first),
+                       "\n[… %d more lines: (read %s %d) reads on, the page not fetched again]"
+                       % (more, to_text(Text(p)), len(first) + 1) if more > 0 else ""))
 
     def pwd():
         return Text(session.cwd)
@@ -1777,9 +1871,9 @@ def _commands(session):
                 "them."),
         Command("ls", ls, "a folder's names, a folder's ending in /: (ls \"docs\")", "(ls) the working folder's; "
                 "(ls \"path\") another's, relative to the working folder or absolute.", "read"),
-        Command("read", read_, "a file's lines: (read \"path\" [first-line] [count])", "(read \"path\") the first %d "
-                "lines; (read \"path\" 140 20) twenty from line 140. A file longer says how to read on." % READ_LINES,
-                "read"),
+        Command("read", read_, "a file's lines: (read \"path\" [first-line] [count])", "(read \"path\") its first lines, "
+                "%d characters at most; (read \"path\" 140) from line 140; (read \"path\" 140 20) twenty from line 140. A "
+                "file longer says how to read on." % READ_CHARS, "read"),
         Command("write", write_, "a file written: (write \"path\" \"text\" ['append])",
                 "(write \"path\" \"text\") makes or replaces the file; with 'append it adds to the end. Folders it needs "
                 "are made.%s" % (
@@ -1796,9 +1890,10 @@ def _commands(session):
                 "it printed, its errors too, and [exit N] when it fails; it is stopped after %d seconds, or (powershell "
                 "\"command\" 300) after 300 (at most %d). Nothing is typed into it." % (RUN_SECONDS, RUN_SECONDS_MAX),
                 "run"),
-        Command("fetch", fetch, "a web page's text: (fetch \"https://…\")", "(fetch \"url\") reads an http or https "
-                "address and answers its text — a page's words without its markup."
-                " Read on in a long page with Lisp: (substring (fetch \"…\") 16000 32000). It names itself to the site "
+        Command("fetch", fetch, "a web page's text, kept as a file: (fetch \"https://…\")", "(fetch \"url\") reads an "
+                "http or https address and keeps its text — a page's words without its markup — as a file among this "
+                "conversation's files, the user's to download; it answers where, how long, and its first lines. Read on in "
+                "it with (read \"path\" line), not by fetching the page again. It names itself to the site "
                 "as %s and keeps to the site's robots.txt: a page the site asks robots not to read is said, not read."
                 % ROBOT_NAME, "net"),
         Command("pwd", pwd, "the working folder", "(pwd) the folder relative paths start from."),
