@@ -151,6 +151,13 @@ def opencl_own_memory():
     return out
 
 
+def _same_card(device, card):
+    """Whether OpenCL's device `device` (▶ `opencl_own_memory`) is the roster's `card`: its name starts with the card's, or
+    is the card's before its flags — the roster names a Turing card without tensor cores `sm_75:tc-` (▶ the silicon
+    families' nvidia_tensor_cores.cuh), where OpenCL's name for it is its compute capability, `sm_75`."""
+    return device.startswith(card) or card.startswith(device + ":")
+
+
 def own_memory(machine):
     """Whether the cards an OpenCL family drives for `machine` have memory of their own — every one of them, by the names
     the roster gave them (a device's name starts with its card's), or with SILVANN_OPENCL1_TAKE the devices it names. False
@@ -160,7 +167,7 @@ def own_memory(machine):
     names = [c["card"] for c in machine.e.cards() if c.get("silicon_family") == machine.silicon]
     take = os.environ.get("SILVANN_OPENCL1_TAKE") if machine.silicon in OPENCL1_FAMILIES else None
     devices = opencl_own_memory()
-    mine = [own for name, own in devices.items() if any(name.startswith(n) for n in names) or (take and name.startswith(take))]
+    mine = [own for name, own in devices.items() if any(_same_card(name, n) for n in names) or (take and name.startswith(take))]
     return bool(mine) and all(mine)
 
 
@@ -168,7 +175,7 @@ def _family_integrated(e, family, own):
     """Whether every device OpenCL `family` drives is an integrated GPU — its memory the host's — by `own`
     (`opencl_own_memory`) and the names the roster gave its cards; False where OpenCL cannot say."""
     names = [c["card"] for c in e.cards() if c.get("silicon_family") == family]
-    mine = [o for seen, o in own.items() if any(seen.startswith(n) for n in names)]
+    mine = [o for seen, o in own.items() if any(_same_card(seen, n) for n in names)]
     return bool(mine) and not any(mine)
 
 
@@ -715,7 +722,7 @@ class Machine:
         own = opencl_own_memory()
         for family, names in beside:
             for device, name in enumerate(names):
-                if any(seen.startswith(name) and not mine for seen, mine in own.items()):
+                if any(_same_card(seen, name) and not mine for seen, mine in own.items()):
                     return (family, device)
         return None
 
