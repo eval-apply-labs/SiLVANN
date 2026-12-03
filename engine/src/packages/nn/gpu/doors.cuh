@@ -77,6 +77,7 @@
 #define nn__softmax__zzabi_launch__RUNS                   NN__GPU__ZZPRIVATE_WIDE,     nn__softmax__zzabi_body,                  1u, 256u, (o, x, n, over)
 #define nn__sigmoid__zzabi_launch__RUNS                   NN__GPU__ZZPRIVATE_WIDE,     nn__sigmoid__zzabi_body,                  NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, n, over)
 #define nn__vector__zzabi_launch_scale_at__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_scale_at,          NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, a, which, n, over)
+#define nn__vector__zzabi_launch_scale_rows__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_scale_rows,        NN__GPU__ZZPRIVATE_EACH(rows * n), 256u, (o, x, a, n, rows, over)
 #define nn__matrix__zzabi_launch_transpose__RUNS          NN__GPU__ZZPRIVATE_PLAIN,    nn__matrix__zzabi_body_transpose,         1u, 1u, (d, s, rows, cols)
 #define nn__matrix__zzabi_launch_matvec_transposed__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn__matrix__zzabi_body_matvec_transposed, NN__GPU__ZZPRIVATE_EACH(cols), 256u, (out, W, x, rows, cols, over)
 #define nn__argmax__zzabi_launch__RUNS                    NN__GPU__ZZPRIVATE_AS_INT,   nn__argmax__zzabi_body,                   1u, 256u, (out, stamp, x, n)
@@ -173,6 +174,7 @@
 #define nn__hyper__zzabi_launch_logits_fp32__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_logits_fp32,        NN__GPU__ZZPRIVATE_UP_TO(NN__HYPER__MIX(mult), NN__KERNELS__BLOCKS_MAX), 256u, (lg, streams, fn, hidden, mult, norm_eps)
 #define nn__hyper__zzabi_launch_pre_fp32__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_pre_fp32,           NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, mix, streams, base, scale, hidden, mult, iters, eps)
 #define nn__hyper__zzabi_launch_post_fp32__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_post_fp32,          NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, streams, y, mix, hidden, mult)
+#define nn__hyper__zzabi_launch_post_fp32_rows__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_post_fp32_rows,     NN__GPU__ZZPRIVATE_EACH(rows * hidden), 256u, (out, streams, y, post, post_row, comb, comb_row, hidden, mult, rows)
 #define nn__rmsnorm__zzabi_launch_fp32__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn__rmsnorm__zzabi_body_fp32,             1u, 256u, (o, x, w, n, eps, over)
 #define nn__rmsnorm__zzabi_launch_fp32_rows__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__rmsnorm__zzabi_body_fp32_rows,        NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (o, x, w, n, rows, period, eps, over)
 #define nn__gated__zzabi_launch_rank__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn__gated__zzabi_body_rank,               NN__GPU__ZZPRIVATE_EACH(rank), 256u, (rot, act, a, sign, rank, scale, over)
@@ -220,6 +222,9 @@
 #define nn__attention__zzabi_launch_residual_mix_rows__RUNS NN__GPU__ZZPRIVATE_BY_ROW, nn__attention__zzprivate_residual_mix_by_row, 1u, 1u, (res, p, v, q_heads, kv_heads, head_dim, first, rows)
 #define nn__attention__zzabi_launch_weights_tq_rows__RUNS NN__GPU__ZZPRIVATE_BY_ROW,  nn__attention__zzprivate_weights_tq_by_row, 1u, 1u, (p, res, q, codes, scales, q_heads, kv_heads, head_dim, length, d, rows)
 #define nn__attention__zzabi_launch_residual_mix_tq_rows__RUNS NN__GPU__ZZPRIVATE_BY_ROW, nn__attention__zzprivate_residual_mix_tq_by_row, 1u, 1u, (res, p, codes, scales, q_heads, kv_heads, head_dim, length, d, rows)
+#define nn__rmsnorm__zzabi_launch_rotate_gemv_groups__RUNS      NN__GPU__ZZPRIVATE_BY_ROW, nn__rmsnorm__zzprivate_rotate_gemv_groups_by_two,      1u, 1u, (out, rot, o, x, w, sign, g, n, eps, over)
+#define nn__rmsnorm__zzabi_launch_pair_rotate_gemv_groups__RUNS NN__GPU__ZZPRIVATE_BY_ROW, nn__rmsnorm__zzprivate_pair_rotate_gemv_groups_by_two, 1u, 1u, (out, rot, o, x, y, w, sign, g, n, eps, over)
+#define nn__hadamard__zzabi_launch_rotate_gemv_groups__RUNS     NN__GPU__ZZPRIVATE_BY_ROW, nn__hadamard__zzprivate_rotate_gemv_groups_by_two,     1u, 1u, (out, rot, x, sign, g, n, over)
 
 /* ── EVERY ROW BECOMES A KERNEL AND A DOOR ─────────────────────────────────────────────────────────────── */
 /* ⛳ A SERIAL BODY RUNS ON ONE LANE OF ONE BLOCK, so PLAIN sends every other lane home first; a WIDE body
@@ -505,6 +510,36 @@ static void nn__vector__zzprivate_gate_tanh_rank_by_three(uint16_t* o, uint16_t*
     doors->hadamard_blocks(rotated, rank, sign, width, width, 0u, over);
     doors->turboquant_gemv(products, codes, codes_room, scales, scales_room, d == 16u ? rank : rotated, d, 2u * n, width, over);
     doors->vector_gate_tanh(o, x, y, products, products + n, n, over);
+}
+
+/* ── ⭐ A GEMV WHOSE INPUT IS NORMED AND ROTATED FIRST — THE FAMILY'S TWO DOORS, ONE AFTER THE OTHER (NN-247) ───────────
+ * nn's definition of `rmsnorm_rotate_gemv_groups`: `rmsnorm_rotate(rot, o, x, w, sign, n, eps)`, then
+ * `turboquant_gemv_groups(out, g, rot, n)`; of `rmsnorm_pair_rotate_gemv_groups`: `rmsnorm_pair_rotate(rot, o, x, y, w, sign,
+ * n, eps)`, then the groups over the pair's `2n`; of `hadamard_rotate_gemv_groups`: `hadamard_rotate(rot, x, sign, n)`, then
+ * the groups over `rot`. What every model's quantised projection does after its norm — the rotated row written by one
+ * launch and read back by every block of the next. A family with no kernel of its own runs, through these, those two
+ * launches and their bits; one that has answers the door in one launch with the same bits — `out`, `rot` and `o` each the
+ * two doors' — and writes `rot` and `o` as the first door does, for a reader after (the experts' hand reads `rot`). */
+static void nn__rmsnorm__zzprivate_rotate_gemv_groups_by_two(uint16_t* out, uint16_t* rot, uint16_t* o, const uint16_t* x,
+                                                             const uint16_t* w, const uint16_t* sign, nn__turboquant__groups g,
+                                                             uint64_t n, float eps, unsigned int* over) {
+    const nn__doors* doors = nn__attention__zzprivate_own();
+    doors->rmsnorm_rotate(rot, o, x, w, sign, n, eps, over);
+    doors->turboquant_gemv_groups(out, g, rot, n, over);
+}
+static void nn__rmsnorm__zzprivate_pair_rotate_gemv_groups_by_two(uint16_t* out, uint16_t* rot, uint16_t* o, const uint16_t* x,
+                                                                  const uint16_t* y, const uint16_t* w, const uint16_t* sign,
+                                                                  nn__turboquant__groups g, uint64_t n, float eps,
+                                                                  unsigned int* over) {
+    const nn__doors* doors = nn__attention__zzprivate_own();
+    doors->rmsnorm_pair_rotate(rot, o, x, y, w, sign, n, eps, over);
+    doors->turboquant_gemv_groups(out, g, rot, 2u * n, over);
+}
+static void nn__hadamard__zzprivate_rotate_gemv_groups_by_two(uint16_t* out, uint16_t* rot, const uint16_t* x, const uint16_t* sign,
+                                                              nn__turboquant__groups g, uint64_t n, unsigned int* over) {
+    const nn__doors* doors = nn__attention__zzprivate_own();
+    doors->hadamard_rotate(rot, x, sign, n, over);
+    doors->turboquant_gemv_groups(out, g, rot, n, over);
 }
 
 extern "C" {

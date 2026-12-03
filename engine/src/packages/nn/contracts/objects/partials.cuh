@@ -13,12 +13,14 @@
  *   halves; each rank's `out` ends holding the residual (rank 0's, where it names one) plus every rank's partial.
  *   Up the tree: a rank whose place is a multiple of `fan^(k+1)` adds the partials of the `fan - 1` ranks `fan^k` apart
  *   above it onto its own, in rank order, until rank 0 adds the last onto the residual into its `out`. Down the same
- *   tree: each rank copies the sum from the rank it sent its partial to. Every read is of another card's memory, in
- *   place; every wait is the reading card's queue waiting on the writer's mark — the host waits only for the other
- *   rank's thread to have QUEUED its part (a generation each call), never for a card.
- * ⛳ BETWEEN TWO CALLS a rank's `part` and `out` are read by the others, so it writes neither of them except through its
- *   next partial: its next `part` is queued after its copy of the sum, which every reader of its previous one has
- *   waited for. */
+ *   tree: each rank writes the sum into the `out` of every rank that sent it a partial. A card writes another card's
+ *   memory and never reads it — a sending rank its partial into a landing on the rank above, on that rank's card — and
+ *   every wait is the queue that needs a write waiting on the writer's mark: the host waits only for the other rank's
+ *   thread to have QUEUED its part, or published its landings (a generation each call), never for a card.
+ * ⛳ BETWEEN TWO CALLS a rank's `out` is written by the rank above it, from when the rank has queued its partial to the
+ *   mark its queue waits for in the same call: it reads no `out` of an earlier call in work it queues after its next
+ *   partial. A landing is written for a call only after the queue that wrote into it has waited for the mark recorded
+ *   after the last call's sum. */
 #define NN__PARTIALS__GROUPS_MAX 8u
 #define NN__PARTIALS__RANKS_MAX  8u
 #define NN__PARTIALS__FAN_MAX    7u    /* the root adds its residual, its own and `fan - 1` others: 8 parts at most */

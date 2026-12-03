@@ -533,8 +533,8 @@ def _boot(args):
         apart = getattr(arch, "CONVERSATION_A_CARD_OPTION", "cards")          # a conversation a card's option (▶ with_cards)
         n = int(options.get("tensor_parallel") or len(options.get("cards") or options.get(apart) or ()) or 1)
         if n > 1:
-            seated = getattr(arch, "CARDS_ARE_SEATS", False) or (apart in options and getattr(arch, "CONVERSATION_A_CARD",
-                                                                                              False))
+            seated = not options.get("tensor_parallel") and (       # a group of Flash-Next's cards seats one (▶ qwen4_exp)
+                getattr(arch, "CARDS_ARE_SEATS", False) or (apart in options and getattr(arch, "CONVERSATION_A_CARD", False)))
             why = ("a conversation on each of %d cards; %s" if seated else "every layer over %d cards; %s") % (n, why)
         S.why = why
         print("[silvann_server] the setup: %s" % why, flush=True)
@@ -623,6 +623,10 @@ def _boot(args):
           % (folder.name, S.model.folder.architecture, time.time() - t0, S.model.max_context, cfg.get("lora"),
              "; the tier holds experts in the cache's unwritten rows, %.1f GB, given back 8K positions at a time as a "
              "conversation grows" % lent[1] if lent else ""), flush=True)
+    if getattr(S.model, "EXPERTS_FROM", None) == "disk":       # the experts' cache in RAM and why its size, for a report
+        said = experts_file.cache_said(getattr(S.model, "SLOTS", None))
+        if said:
+            print("[silvann_server] %s" % said, flush=True)
 
 
 def _tools_file(cfg):

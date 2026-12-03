@@ -33,15 +33,18 @@
  *   9070s, the R9700). Their matrix instructions are WMMA, not the MI cards' MFMA, so the prompt's GEMM takes the plain
  *   tiles there; their dot instructions are the family's (▶ amd_rocm_base/nn.cuh). `MEASURED` an RX 9070 XT (gfx1201) on
  *   ROCm 7.2 under WSL2, measurements/2026-11-10_amd_radeon_wave64.md; gfx1200 is built and has not run.
- * ⛔ NOT RDNA3 (`gfx1100`, `gfx1101`): built in wave64 there, a shuffle reaches only its own half of the wave's 64 lanes, and
- *   the family's answers are wrong — `MEASURED` an RX 7900 XTX, ROCm 7.2: nn's verbs and the door bench far off nn's
- *   host body, the 4B's answer nonsense; the shuffles made whole by `v_permlane64` still left them wrong (the same record).
- *   RDNA3 runs OpenCL 2.0's (NN-172).
+ * ⭐ AND RDNA3 (`gfx1100` – `gfx1102`, the RX 7000s), IN WAVE64 TOO: there a shuffle reaches only its own half of the
+ *   wave's 64 lanes, and the family's shuffles take the other half through `v_permlane64` (▶ amd_rocm_base/nn.cuh). Its
+ *   matrix instructions are RDNA3's own WMMA, not used: the prompt's GEMM takes the plain tiles there. `MEASURED` an RX 7800
+ *   XT (gfx1101) on ROCm 7.2 under WSL2, measurements/2026-12-02_rdna3_wave64.md; gfx1100 and gfx1102 are built and have
+ *   not run this way (an RX 7900 XTX ran the family before its shuffles were whole: measurements/2026-11-10_amd_radeon_
+ *   wave64.md).
  *
  * ⭐ THE LIST IS ALSO WHAT THE FAMILY IS BUILT FOR. `scripts/build_silicon_families.sh` reads its targets from the row
- *   below. ⛳ A CARD NOT NAMED HERE IS NOT TAKEN: AMD code is built for exact targets — an RDNA3 or RDNA2 card goes to
- *   OpenCL 2.0. */
-#define AMD_ROCM10__TARGETS(X)  X(gfx906) X(gfx908) X(gfx90a) X(gfx942) X(gfx950) X(gfx1200) X(gfx1201)
+ *   below. ⛳ A CARD NOT NAMED HERE IS NOT TAKEN: AMD code is built for exact targets — an RDNA2 card goes to OpenCL
+ *   2.0. */
+#define AMD_ROCM10__TARGETS(X)  X(gfx906) X(gfx908) X(gfx90a) X(gfx942) X(gfx950) X(gfx1100) X(gfx1101) X(gfx1102) X(gfx1200) \
+                                X(gfx1201)
 
 /* ⛳ A WINDOWS BUILD HAS A ROW OF ITS OWN, WITHOUT `gfx906` (⚖ 2026-11-23 *"go with the linux-only list for now, and the
  *   next release will need to work on adding that card on windows through hip, even if it is untested"*). Every Windows

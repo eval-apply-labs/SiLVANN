@@ -183,4 +183,45 @@ static void nvidia_cuda12__override_index_select_rows(uint32_t* index, uint64_t 
                         NN__SILICON__LANES_MAX, args, sizes, 9u);
 }
 
+/* ⭐ THE CHOSEN ROWS GATHERED, A WARP A POSITION — nn's `index_gather_rows` (a sparse attention's keys and values, Flash-Next's
+ *   and GLM 5.3 Flash's): row `u`'s `counts[u]` positions at `index + u·index_row`, each `row` halves of `src`, into
+ *   `out + u·out_row` one after another, and nothing past a row's count written. nn's body walks every half of every row's
+ *   `most` slots with a divide and a remainder each; here a warp takes one slot, returns at once past its row's count, and
+ *   moves the position's halves 16 bytes a lane — a copy, so the bytes are nn's. */
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_INDEX_BOUNDS void nvidia_cuda12__zzprivate_index_gather_rows(uint16_t* out, uint64_t out_row,
+                                                                                         const uint16_t* src, const uint32_t* index,
+                                                                                         uint64_t index_row, const uint32_t* counts,
+                                                                                         uint64_t most, uint64_t row, uint64_t rows) {
+    const uint32_t WARP = NVIDIA_CUDA12__ZZPACKAGE_WARP;
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % WARP, warp = (uint32_t)nn__silicon__lane() / WARP;
+    const uint64_t warps = nn__silicon__lanes() / WARP, items = rows * most, wide = row / 8u;
+    for (uint64_t x = (uint64_t)nn__silicon__block() * warps + warp; x < items; x += (uint64_t)nn__silicon__blocks() * warps) {
+        const uint64_t u = x / most, i = x - u * most;
+        if (i >= (uint64_t)counts[u]) continue;                              /* the same for every lane of the warp */
+        const uint4* from = (const uint4*)(const void*)(src + (uint64_t)index[u * index_row + i] * row);
+        uint4* to = (uint4*)(void*)(out + u * out_row + i * row);
+        for (uint64_t c = lane; c < wide; c += WARP) to[c] = from[c];
+    }
+}
+/* Rows of a multiple of 8 halves, and every row's start on 16 bytes; anything else is nn's. */
+static bool nvidia_cuda12__zzprivate_index_gather_fit(const uint16_t* out, uint64_t out_row, const uint16_t* src, uint64_t row) {
+    return row != 0u && row % 8u == 0u && out_row % 8u == 0u && ((uint64_t)(uintptr_t)out) % 16u == 0u
+        && ((uint64_t)(uintptr_t)src) % 16u == 0u;
+}
+static void nvidia_cuda12__override_index_gather_rows(uint16_t* out, uint64_t out_row, const uint16_t* src, const uint32_t* index,
+                                                      uint64_t index_row, const uint32_t* counts, uint64_t most, uint64_t row,
+                                                      uint64_t rows) {
+    if (rows == 0u || most == 0u || !nvidia_cuda12__zzprivate_index_gather_fit(out, out_row, src, row)) {
+        nn__index__zzabi_launch_gather_rows(out, out_row, src, index, index_row, counts, most, row, rows);
+        return;
+    }
+    const uint64_t W = NVIDIA_CUDA12__ZZPRIVATE_INDEX_WARPS, want = (rows * most + W - 1u) / W;
+    const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+    void* args[] = { &out, &out_row, &src, &index, &index_row, &counts, &most, &row, &rows };
+    const size_t sizes[] = { sizeof out, sizeof out_row, sizeof src, sizeof index, sizeof index_row, sizeof counts, sizeof most,
+                             sizeof row, sizeof rows };
+    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_index_gather_rows, "nvidia_cuda12__zzprivate_index_gather_rows", blocks,
+                        (uint32_t)(W * NVIDIA_CUDA12__ZZPACKAGE_WARP), args, sizes, 9u);
+}
+
 #endif /* SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_OVERRIDES_INDEX_CUH */

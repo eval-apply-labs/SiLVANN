@@ -25,9 +25,9 @@ import threading
 import numpy as np
 
 from . import expert_tier, experts_file, progress, ram_table
-from .generate import STOPS_MOST, Generates
+from .generate import GENERATE_MOST, STOPS_MOST, Generates
 from .machine import OPENCL_FAMILIES
-from .model_folder import NL, Refused
+from .model_folder import NL, NoRoom, Refused
 from .ngram_qwen4 import NGram
 
 import nn_compressor as NC        # noqa: E402  (python/ on the path, as model_folder puts it)
@@ -35,6 +35,10 @@ import nn_unpack_model as NU      # noqa: E402
 
 GU, DN = NL.GATE_UP, NL.DOWN
 CARD = 0                  # the card whose block runs the host's programs: another card's sections are handed it
+# ⭐ THE CPU WORKER'S SPARE BUFFERS A CLASS (the Precision, 12-02): 6 since NN-141, its largest class Flash-Next's 192 MB prompt scratch —
+#   1.15 GB of spares beside the one it needs, held through every decode. One: `MEASURED` the Precision 12-02 (measurements/
+#   2026-12-02_cpu_pool_spares_precision.md), Flash-Next's HF, rows and 100k prompt and Inkling's rows and decode on it
+CPU_SPARES = 1
 ARCHITECTURES = ("qwen4_exp_text",)
 QSA_ALL = 2048            # positions at which QSA chooses every block — the indexer's budget, its unfinished block aside
 CARD_FROM = 128           # a prompt's chunk from which its experts are the card's (▶ `prompt_on`)
@@ -48,6 +52,50 @@ def _half(a):
 
 def _f32(a):
     return np.asarray(a, dtype="<f4").tobytes()
+
+
+class _PromptNgrams:
+    """⭐ A PROMPT'S N-GRAM ROWS READ A PART AHEAD, AND ONCE FOR A GROUP: part `a`'s rows (its `span` positions, the two
+    tokens before it included in `seen`), as halves for its `ngrR` — the next part's read on a thread of its own while the
+    cards compute this one, and every card of a group (▶ `_in_group`) given the rows the first to ask read. `MEASURED`
+    node03 2026-12-01 (measurements/2026-12-01_flash_next_idle_node03.md): read between the slices of a 20k prompt from the
+    disk, the cards idle 4 × ~1 s, each card of a group reading the same rows. `takers` cards take each part: it is let go
+    once they have."""
+
+    def __init__(self, ng, span, takers):
+        from concurrent.futures import ThreadPoolExecutor
+        self.ng, self.span, self.takers = ng, span, takers
+        self.pool = ThreadPoolExecutor(max_workers=1)    # not the table's own pool, which `rows` waits on
+        self.lock = threading.Lock()
+        self.parts = {}                                  # a: [seen, its rows' future, the cards that took it]
+
+    def _read(self, seen):
+        return _half(self.ng.rows(self.ng.chunk_ids(seen, 2, len(seen) - 2)))
+
+    def _ask(self, a, seen):
+        with self.lock:
+            part = self.parts.get(a)
+            if part is None:
+                part = self.parts[a] = [seen, self.pool.submit(self._read, seen), 0]
+            return part
+
+    def rows(self, a, seen, after):
+        """Part `a`'s rows over `seen`; `after` the next part's `seen`, read now (None at the last). A card whose tokens
+        before the part are not those the first asked with reads its own."""
+        part = self._ask(a, seen)
+        if after is not None:
+            self._ask(a + self.span, after)
+        if part[0] != seen:
+            return self._read(seen)
+        out = part[1].result()
+        with self.lock:
+            part[2] += 1
+            if part[2] >= self.takers:
+                self.parts.pop(a, None)
+        return out
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
 
 
 SITES = ("attn_hyper_connection", "mlp_hyper_connection")
@@ -86,6 +134,10 @@ for _k, _name, _w in CELLS:
 TABLE_CELLS = _n
 
 
+# ⭐ THE ROWS PAST THE INDEXER'S WINDOW A CHUNK'S ATTENTION TAKES AT ONCE (NN-234, ▶ ai_qwen_4's `attention_rows`): their
+#   keys and values gathered, 4.2 MB a row — the card's room for this many beside the chunk's
+SPARSE_ROWS = 16
+
 class Qwen4Exp(Generates):
     PROGRAM = ("qwen4_exp", "qwen4_exp_cpu", "generate")   # the pack's lisp/ files (▶ `ModelFolder.program`)
     BINDINGS = 1024
@@ -106,7 +158,7 @@ class Qwen4Exp(Generates):
     def __init__(self, folder, machine, max_context=2048, experts_from="auto", experts_dir=None, experts_ram_gb=None,
                  experts_ahead="auto", chunk=512, experts_int8=False, sockets=1, verbs=True, rows_from=8, seats=1,
                  cards=None, prompt_on="auto", card_from=CARD_FROM, card_experts_gb=0, card_landing=1, layers=None,
-                 ngram_from="auto", stream=False):
+                 ngram_from="auto", stream=False, tensor_parallel=1, lend_cache=True):
         if folder.architecture not in ARCHITECTURES:
             raise Refused("%s is a %r model, not one of %s" % (folder.path, folder.architecture, ARCHITECTURES))
         if max_context > QSA_ALL and not verbs:
@@ -127,6 +179,9 @@ class Qwen4Exp(Generates):
         self.IH, self.ID = c["indexer_n_heads"], c["indexer_head_dim"]
         self.RATIO, self.BUDGET = c["indexer_compress_ratio"], c["indexer_budget"]
         self.PICK = (self.BUDGET // self.RATIO) * self.RATIO + self.RATIO - 1
+        # ⭐ THE ROWS PAST THE INDEXER'S WINDOW AT ONCE (NN-234, ▶ ai_qwen_4's `attention_rows`): its scratch holds this many
+        #   chosen rows' scores, positions, keys and values — a row's keys and values PICK of each (4.2 MB here)
+        self.SPARSE_ROWS = SPARSE_ROWS
         self.ATTENDED = min(self.max_context, self.PICK)          # the most positions a query attends
         self.EXPERTS, self.TOPK, self.INTER = c["num_experts"], c["num_experts_per_tok"], c["moe_intermediate_size"]
         if c.get("shared_expert_intermediate_size", self.INTER) != self.INTER:
@@ -181,6 +236,48 @@ class Qwen4Exp(Generates):
         #   its buffers, tables and values are bound under the program's own names and frozen in the view its sections run
         #   in (`names_s<seat>`), each card's bound over the one after's and card 0's last (▶ `load`). Seats are numbered across
         #   the cards, a card's `seats` after the one before's: card c's seat s is seat c·seats + s.
+        # ⭐ ONE CONVERSATION OVER A GROUP OF CARDS (`tensor_parallel`, the boot's num_cards with multi_user "no", ⚖ 2026-11-30
+        #   *"flash next should be done"*): every card the whole dense model on the same tokens, each a seat of the one
+        #   conversation, its steps from a thread of its own (▶ `_in_group`); the routed experts shared out among the
+        #   cards' tiers (nn's RANKS), card 0 alone asking the CPU for the picks no card holds, and each layer's routed sums
+        #   the group's sum (▶ qwen4_exp.lisp, GROUPED). A second card doubles the tier's room for the conversation, not its
+        #   context: every card holds the whole of it.
+        if not isinstance(tensor_parallel, int) or isinstance(tensor_parallel, bool) or tensor_parallel < 1:
+            raise Refused("tensor_parallel is a count of cards, 1 or more, not %r" % (tensor_parallel,))
+        self.GROUPED = tensor_parallel > 1
+        # a group's state is on every card, which a write back to card 0's does not reach: a conversation put away is its
+        #   tokens, read again when it comes back (▶ session's PARKS, as GLM's and Inkling's groups')
+        self.PARKS = not self.GROUPED
+        if self.GROUPED:
+            if cards is not None and len(cards) != tensor_parallel:
+                raise Refused("tensor_parallel %d and cards %r say two things: one of them" % (tensor_parallel, cards))
+            if seats != 1:
+                raise Refused("a group of cards seats one conversation: seats 1")
+            if verbs is not True:
+                raise Refused("a group of cards reads its rows with ai_qwen_4's verbs: verbs true")
+            cards = list(range(tensor_parallel)) if cards is None else cards
+        # ⭐ THE HEADS SPLIT OVER THE GROUP (NN-233, ⚖ 2026-12-01 *"go ahead with the plan"*): each card its share of the
+        #   attention's query heads and of the DeltaNet's key and value heads — those heads' rows of each projection in, the
+        #   same columns of the projection out — so a card's mixer is a partial sum the group adds before the streams take
+        #   it (▶ qwen4_exp.lisp, GROUPED). The indexer, the n-gram site and the streams stay whole on every card. More cards
+        #   than key-value heads hold a copy each of the one their query heads read — KV_REP cards a head — as qwen3_5's
+        #   group does. From here on the head counts are a card's; FULL keeps the model's.
+        self.FULL = dict(KH=self.KH, VH=self.VH, QH=self.QH, KVH=self.KVH)
+        self.KV_REP = 1
+        if self.GROUPED:
+            P = tensor_parallel
+            kv_cut = self.KVH % P and P % self.KVH
+            if any(n % P for n in (self.KH, self.VH, self.QH)) or kv_cut:
+                raise Refused("%d cards do not split the heads evenly (%d and %d DeltaNet key and value heads, %d query "
+                              "and %d key-value heads)" % (P, self.KH, self.VH, self.QH, self.KVH))
+            # a card's mixer output is rotated in 512-blocks before its projection out, as the whole one's: whole blocks
+            if (self.QH // P * self.AD) % 512 or (self.VH // P * self.LD) % 512:
+                raise Refused("%d cards leave a card's heads outside whole 512-blocks (%d attention and %d DeltaNet "
+                              "columns)" % (P, self.QH // P * self.AD, self.VH // P * self.LD))
+            self.KV_REP = max(1, P // self.KVH)
+            self.KH, self.VH, self.QH, self.KVH = self.KH // P, self.VH // P, self.QH // P, max(1, self.KVH // P)
+            self.KEY, self.VAL = self.KH * self.LD, self.VH * self.LD
+            self.CONV_CH = 2 * self.KEY + self.VAL
         cards = [0] if cards is None else list(cards)
         if not cards or len(set(cards)) != len(cards) \
                 or not all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in cards):
@@ -198,7 +295,8 @@ class Qwen4Exp(Generates):
         #   runs, so a card's prompts — and its `generate`s, whose answer buffers are the card's — take its lock; a seat's
         #   steps between them need none
         self._card_locks = [threading.Lock() for _ in range(self.CARDS)]
-        self.SEATS, self.SEAT = self.CARDS * seats, 0
+        self.VIEWS = self.CARDS * seats            # the seats' views: a card's seats each — a group's card one of its own
+        self.SEATS, self.SEAT = (1 if self.GROUPED else self.VIEWS), 0
         # where the routed experts are held: RAM or the disk (▶ experts_file.choose)
         self.EPLAN = NL.expert_plan(b, 0, self.EXPERTS)
         self.EXPERTS_FROM = experts_file.choose(experts_from, self.EXPERTS * self.LAYERS * self.EPLAN.slot_bytes)
@@ -261,6 +359,9 @@ class Qwen4Exp(Generates):
         if not isinstance(card_landing, int) or isinstance(card_landing, bool) or card_landing < 1:
             raise Refused("card_landing is the most promotions a visit starts, 1 or more, not %r" % (card_landing,))
         self.CARD_GB, self.CARD_LANDING = float(card_experts_gb), card_landing
+        # ⭐ THE FULL LAYERS' ROWS NO CONVERSATION HAS REACHED, LENT TO THE TIER (NN-250, as Inkling's and Qwen's — ▶ `_lend`):
+        #   `lend_cache` false keeps the tier to its own slots
+        self.LEND_ON = bool(lend_cache)
         #   Two cards keep a tier each, a seat a card (▶ qwen4_exp.lisp's tiered cards).
         if self.CARD_GB and (seats > 1 or sockets > 1 or not verbs):
             raise Refused("a card's tier of experts is its one seat's: a seat a card, one CPU worker and the verbs")
@@ -315,7 +416,7 @@ class Qwen4Exp(Generates):
                                                       self.ng.bytes if ngram_from == "ram" else 0)
                              // self.EPLAN.slot_bytes)
             if self.SLOTS < 4 * self.TOPK:
-                raise Refused("%d experts is too few for a cache of them" % self.SLOTS)
+                raise NoRoom("%d experts is too few for a cache of them" % self.SLOTS)
         # the CPU's experts' memory — every expert in RAM, or the cache of them — as the boot's setup reads it before a load
         #   (▶ autotune's `_setup`: where the experts live, from what this process may hold); the load sets it again by its
         #   sockets' plan
@@ -354,12 +455,45 @@ class Qwen4Exp(Generates):
         n += list(ATTENTION) if self.kinds[l] == "f" else list(DELTANET)
         return n + (list(NGRAM) if l in self.PLE else [])
 
+    # ── a group's heads: how card `s` cuts a matrix (▶ __init__'s THE HEADS SPLIT, qwen3_5's `_cut`) ───────────────────
+    def _cut(self, n, s):
+        """Card `s`'s part of the matrix `n`: None for whole (one card, a norm, the indexer, the gates, the n-gram site,
+        the MoE), ("rows", runs) or ("cols", (first, end)). Every cut is whole rows, or whole 512-blocks of a row — the
+        blocks its input is rotated in — so no part pads. The DeltaNet's projection in and its convolution are its query,
+        key and value channels one after another: a card's three runs of them."""
+        if not self.GROUPED or n not in DELTANET + ATTENTION[:4] or n == DELTANET[7]:
+            return None
+        F, LD, AD = self.FULL, self.LD, self.AD
+        kp, vp, qp, kvp = self.KH, self.VH, self.QH, self.KVH
+        chans = [(s * kp * LD, kp * LD), (F["KH"] * LD + s * kp * LD, kp * LD), (2 * F["KH"] * LD + s * vp * LD, vp * LD)]
+        kv = s // self.KV_REP * kvp * AD
+        return {DELTANET[0]: ("rows", chans),                                  # in_proj_qkv
+                DELTANET[1]: ("rows", [(s * vp * LD, vp * LD)]),               # in_proj_z
+                DELTANET[2]: ("rows", [(s * vp, vp)]),                         # in_proj_a
+                DELTANET[3]: ("rows", [(s * vp, vp)]),                         # in_proj_b
+                DELTANET[4]: ("rows", chans),                                  # conv1d
+                DELTANET[5]: ("cols", (s * vp, (s + 1) * vp)),                 # A_log
+                DELTANET[6]: ("cols", (s * vp, (s + 1) * vp)),                 # dt_bias
+                DELTANET[8]: ("cols", (s * vp * LD, (s + 1) * vp * LD)),       # out_proj
+                ATTENTION[0]: ("rows", [(s * qp * 2 * AD, qp * 2 * AD)]),      # q_proj: a head's query and gate rows
+                ATTENTION[1]: ("rows", [(kv, kvp * AD)]),                      # k_proj
+                ATTENTION[2]: ("rows", [(kv, kvp * AD)]),                      # v_proj
+                ATTENTION[3]: ("cols", (s * qp * AD, (s + 1) * qp * AD))}[n]   # o_proj
+
+    def _part(self, l, n, s):
+        """Card `s`'s bytes of layer `l`'s matrix `n` (data, scales), or None when it holds it whole."""
+        c = self._cut(n, s)
+        return None if c is None else NL.dense_part(self.b, n, l, **{c[0]: c[1]})
+
     def _plan(self):
         b = self.b
         self.ALL = sorted({n for l in self.run_layers for n in self.names_of(l)})
         self.TYPE = {n: i for i, n in enumerate(self.ALL)}
         first = {n: next(l for l in self.run_layers if n in self.names_of(l)) for n in self.ALL}
-        self.PLAN = {n: NL.dense_plan(b, n, first[n]) for n in self.ALL}
+        self.PLAN = {}
+        for n in self.ALL:                        # a cut matrix's slot as card 0's part — every card's part its size
+            got = self._part(first[n], n, 0)
+            self.PLAN[n] = NL.dense_plan(b, n, first[n]) if got is None else NL.SlotPlan(len(got[0]), 0, 0, len(got[1]))
         self.COUNT = {n: sum(1 for l in self.run_layers if n in self.names_of(l)) for n in self.ALL}
         for n in self.ALL:                        # a matrix's width one for every layer: the program reads one `mv`
             ds = {b.record(l, n).d for l in self.run_layers if n in self.names_of(l)}
@@ -369,6 +503,7 @@ class Qwen4Exp(Generates):
         def plan_of(rec, gain=0.0):
             data = np.asarray(rec["vbr_data"]).tobytes()
             lut = np.asarray(rec["vbr_lut"]).astype("<f2").tobytes()
+            rec.pop("vbr_data", None), rec.pop("vbr_lut", None)     # one copy held, not two (▶ the embedding's below)
             if gain:                                  # 1 + w where the code is the weight (d = 16), as the loader does
                 if rec["d"] != 16:
                     raise Refused("a norm packed at d=%d" % rec["d"])
@@ -391,6 +526,11 @@ class Qwen4Exp(Generates):
         emb = self.global_["model.language_model.embed_tokens.weight"]
         self.emb_data = np.asarray(emb["vbr_data"]).tobytes()
         self.emb_lut = np.asarray(emb["vbr_lut"]).astype("<f2").tobytes()
+        # ⭐ ONE COPY OF THE HEAD AND THE EMBEDDING (the Precision, 12-02): the records' arrays dropped once copied, so the plan holds
+        #   0.6 + 0.6 GB less until the load — what the experts' cache is sized beside (`experts_file.cache_bytes`, the
+        #   process's own memory at the plan). `MEASURED` the Precision, Flash-Next planned unbooted: 3.0 GB, 1.2 of them
+        #   these duplicates (tracemalloc)
+        emb.pop("vbr_data", None), emb.pop("vbr_lut", None)
         self.EMB_ROW_BYTES, self.EMB_BITS, self.EMB_DATA_BYTES = int(emb["row_bytes"]), int(emb["d"]), len(self.emb_data)
         self.TABLE_BYTES = (len(self.emb_data) + len(self.emb_lut) + 255) // 256 * 256
         self.arena = (sum(self.PLAN[n].slot_bytes * self.COUNT[n] for n in self.ALL)
@@ -426,6 +566,7 @@ class Qwen4Exp(Generates):
         carve = lambda *halves: sum((2 * n + 255) // 256 * 256 for n in halves)
         QW, KVW, VH, VAL, M, R = self.QH * self.AD, self.KVH * self.AD, self.VH, self.VAL, self.HC, self.R
         IW, IQ, PICK, BLOCKS = self.IH * self.ID + self.ID, self.IH * self.ID, self.PICK, self.max_context // self.RATIO
+        SP = min(self.SPARSE_ROWS, C)
         self.BUFS["q4s"] = max(carve(S, S, R, R, R, S, M),
                                carve(H, 2 * QW, KVW, KVW, QW, QW, QW, QW, QW, 2 * QW,
                                      IW, IQ, self.ID, self.RATIO * self.ID, 2 * self.ROT, 2 * BLOCKS, 2 * PICK, 2,
@@ -440,8 +581,8 @@ class Qwen4Exp(Generates):
                                      C * VAL, C * VAL),
                                carve(4 * C, 4 * C, C * H, C * 2 * QW, C * KVW, C * QW, C * QW, C * QW, C * QW,
                                      C * IW, C * IQ, C * IQ, (C // self.RATIO + 1) * self.RATIO * self.ID,
-                                     (C // self.RATIO + 1) * self.ID, (C // self.RATIO + 1) * 2 * self.ROT, 2 * BLOCKS,
-                                     2 * PICK, 2, PICK * KVW, PICK * KVW),
+                                     (C // self.RATIO + 1) * self.ID, (C // self.RATIO + 1) * 2 * self.ROT, SP * 2 * BLOCKS,
+                                     SP * 2 * PICK, 2 * SP, SP * PICK * KVW, SP * PICK * KVW),
                                carve(4 * C, C * I, C * I, C * I, C * I, C * H, C, C))
         self.MIX_ROW = 2 * M + M * M
         self.BUFS.update(scoresR=C * self.QH * self.ATTENDED * 4, mixR=C * self.MIX_ROW * 4, mR=C * H * 2, yR=C * H * 2,
@@ -492,6 +633,22 @@ class Qwen4Exp(Generates):
                 self.BUFS[self.seat_name(name, seat)] = self.BUFS[name]
             for name, n in own:
                 self.STATE[self.seat_name(name, seat)] = n
+        # ⭐ WITH A TIER, THE FULL LAYERS' KEYS AND VALUES IN THE CARD'S ARENA (NN-250, as Inkling's NN-93): a collection of
+        #   their own, a slot a full layer — its keys in the slot's up half, its values in its down — so the rows past a
+        #   conversation's length, which nothing reads (a position writes row `pos` and reads `pos + 1` rows; a prompt's
+        #   chunk its own and those before), are memory nn's `nn__expert__lend` may give the tier: `most` slots a region
+        #   at the most, two regions a full layer. One card, one seat: the tier's own case (▶ `card_experts_gb`)
+        self.TIER_LEAST = len(self.run_layers) * self.EPLAN.slot_bytes      # the least tier it takes: a slot a layer
+        self.T_KV, self.KVPLAN, self.KV_LAYERS, self.KV_AT, self.LEND = None, None, [], {}, None
+        full = [l for l in self.run_layers if self.kinds[l] == "f"]
+        if self.CARD_GB and self.LEND_ON and self.CARDS == 1 and self.CARD_SEATS == 1 and full:
+            self.T_KV = max(t for t in (self.T_CEXP, self.T_STREAM, self.T_SLICE) if t is not None) + 1
+            self.KVPLAN, self.KV_LAYERS = NL.SlotPlan(self.KV_BYTES, 0, 0, self.KV_BYTES), full
+            for l in full:
+                del self.STATE["kc%d" % l], self.STATE["vc%d" % l]
+            most = self.KV_BYTES // self.EPLAN.slot_bytes
+            if most:
+                self.LEND = dict(row=self.KVH * self.AD * 2, regions=2 * len(full), most=most)
 
     POOLS = ("partials", "resid", "attn_out", "main", "logits")
 
@@ -564,12 +721,20 @@ class Qwen4Exp(Generates):
                           % (t, e.up_bytes, t, e.down_bytes, t, n))
                 n_types += 1
             tier_bytes = (self.TIER_SLOTS + self.RING_SLOTS) * e.slot_bytes
+            if self.LEND:                          # the links for the slots the tier may be lent (▶ nn's `__lendable`)
+                types += "nn__expert__type%d__lendable:%d\n" % (self.T_CEXP, self.LEND["regions"] * self.LEND["most"])
         if self.T_SLICE is not None:               # the slice's one slot (▶ `_plan`)
             p = self.SLICE_PLAN
             types += ("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:1\n"
                       % (self.T_SLICE, p.up_bytes, self.T_SLICE, p.down_bytes, self.T_SLICE))
             n_types += 1
             tier_bytes += p.slot_bytes
+        if self.T_KV is not None:                  # the full layers' keys and values, a slot a full layer (▶ `_plan`)
+            p = self.KVPLAN
+            types += ("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:%d\n"
+                      % (self.T_KV, p.up_bytes, self.T_KV, p.down_bytes, self.T_KV, len(self.KV_LAYERS)))
+            n_types += 1
+            tier_bytes += len(self.KV_LAYERS) * p.slot_bytes
         n_d = sum(1 for k in self.kinds.values() if k == "d")
         common = ("nn__cartridge_sink__tokens:1\nnn__cartridge_sink__bytes_per_token_layer:64\n"
                   "nn__cartridge_tq4__tokens:1\nnn__cartridge_tq4__bytes_per_token_layer:64\n"
@@ -607,7 +772,7 @@ class Qwen4Exp(Generates):
         cpu_asks += [2 * (H + 16), H * 2] * (self.CARD_SEATS - 1)     # a seat's own hand and routed sum past the first
         cpu_asks += [2 * (H + 16), H * 2, self.CHUNK * self.HAND_ROW, self.CHUNK * H * 2] * (self.CARDS - 1)   # a card's own
         cpu_classes = self.CLASSES[:-1] + [max(self.CLASSES[-1], (max(cpu_asks) + 255) // 256 * 256)]
-        cpu = (self._pools(cpu_classes, cpu_asks, 6, max(cpu_asks))
+        cpu = (self._pools(cpu_classes, cpu_asks, CPU_SPARES, max(cpu_asks))
                + "nn__expert_cache_l1__size_mb:%d\n" % ((self.cpu_arena + (256 << 20)) >> 20) + common
                + "nn__expert__types:1\nnn__expert__type0__up_bytes:%d\nnn__expert__type0__down_bytes:%d\n"
                  "nn__expert__type0__slots:%d\n" % (p.up_bytes, p.down_bytes, slots))
@@ -626,9 +791,11 @@ class Qwen4Exp(Generates):
     # ── the load ────────────────────────────────────────────────────────────────────────────────────────────────────
     def load(self, progress=None):
         m = self.m
+        if self.GROUPED:                           # refused before a weight is read where two cards cannot reach each other
+            m.join_group(0, self.CARDS)
         for k in reversed(range(self.CARDS)):
             m.act_as(k)
-            self._dense(progress if k == 0 else None)
+            self._dense(k, progress if k == 0 else None)
         self.GLOBAL = {k: v[2] for k, v in self.GLOBAL.items()}       # their bytes the engine's now
         self._cpu_experts(progress)
         self._bindings()
@@ -654,6 +821,10 @@ class Qwen4Exp(Generates):
                 if seat:
                     self._seat_names(seat, False)
         self.AT = self.AT_OF[CARD]
+        if self.GROUPED:
+            m.join_group(0, self.CARDS)
+            m.act_as(CARD)
+        self._lend()
         self.emb_data = self.emb_lut = None
         self.b.release()                            # every layer's file let go (▶ `Bundle.release`): its pages are
                                                     # the experts' bytes again, copied out of it at the load
@@ -665,14 +836,19 @@ class Qwen4Exp(Generates):
         if self.NGRAM_FROM == "cache":
             self.ng.warm(progress)
 
-    def _dense(self, progress):
-        """The acting card's whole dense model: every layer's matrices and the head's and mixer's."""
+    def _dense(self, k, progress):
+        """Card `k`'s dense model, it acting: every layer's matrices — a group's card its part of the heads' — and the
+        head's and mixer's."""
         m, b = self.m, self.b
         loader = m.loader()
         for i, l in enumerate(self.run_layers):
             for n in self.names_of(l):
                 loader.layer_width(l, self.TYPE[n], 1)
-                loader.load_dense(b, self.PLAN[n], self.TYPE[n], n, l)
+                got = self._part(l, n, k)
+                if got is None:
+                    loader.load_dense(b, self.PLAN[n], self.TYPE[n], n, l)
+                else:
+                    loader.load_bytes(self.PLAN[n], self.TYPE[n], l, got[0], got[1])
             if progress:
                 progress(i + 1, len(self.run_layers))
         for k, t in self.T_GLOBAL.items():
@@ -688,6 +864,12 @@ class Qwen4Exp(Generates):
             loader.layer_width(0, self.T_SLICE, 1)
             self.SLICE_AT = loader.reserve(self.T_SLICE)
             loader.assign(0, self.T_SLICE, 0, self.SLICE_AT)
+        if self.T_KV is not None:                  # the full layers' keys and values, a slot a full layer (▶ `_plan`)
+            loader.layer_width(0, self.T_KV, len(self.KV_LAYERS))
+            for i, l in enumerate(self.KV_LAYERS):
+                at = loader.reserve(self.T_KV)
+                loader.assign(0, self.T_KV, i, at)
+                self.KV_AT[l] = at
         if loader.handed() != 0:
             raise Refused("%d slots were reserved and never published" % loader.handed())
 
@@ -737,7 +919,8 @@ class Qwen4Exp(Generates):
         m.act_as(k)
         hp = self.GLOBAL["head"]
         plane = lambda at, n: "(nn__expert__plane 0 %d 0 %d %d)" % (self.T_GLOBAL["head"], at, n)
-        m.bind_values(dict(CARD=k, HEAD_CODES=plane(hp.at_up_data, hp.up_data), HEAD_SCALES=plane(hp.at_down_lut, hp.down_lut)))
+        m.bind_values(dict(CARD=k, ASKS_CPU=k == 0, HEAD_CODES=plane(hp.at_up_data, hp.up_data),
+                           HEAD_SCALES=plane(hp.at_down_lut, hp.down_lut)))     # a group's CPU asked by card 0 alone
         self.AT_OF[k] = self.AT
         m.act_as(CARD)
 
@@ -760,6 +943,7 @@ class Qwen4Exp(Generates):
         disk = self.EXPERTS_FROM == "disk"
         expert_tier.tier(m, "tier_card", self.T_CEXP, self.EXPERTS, self.TOPK, self.H, self.INTER, e, self.LAYERS,
                          None if disk else {l: "src%d" % l for l in self.run_layers}, landing=self.CARD_LANDING,
+                         ranks=self.CARDS if self.GROUPED else 1,     # a group's tiers share a layer's picks out
                          stream=self.T_STREAM, slots=dict(worker=self.CPU, type=0) if disk else None,
                          # ⭐ A PROMPT ON THE CARD FROM THE DISK (NN-165): an expert a chunk picks that the cache does not
                          #   hold read into it from the layer's file, a batch ahead of its copy to the ring
@@ -791,6 +975,14 @@ class Qwen4Exp(Generates):
             self.AT[name] = m.buffer(n, name, self.EOS2 if prev2 else None)
             if not prev2:
                 m.zero(self.AT[name], n)
+        kv = {}
+        for i, l in enumerate(self.KV_LAYERS):     # with a tier, the arena's (▶ `_plan`): bound by their names as planes
+            p = self.KVPLAN
+            self.AT["kc%d" % l], self.AT["vc%d" % l] = self.KV_AT[l] + p.at_up_data, self.KV_AT[l] + p.at_down_data
+            kv["kc%d" % l] = "(nn__expert__plane 0 %d %d %d %d)" % (self.T_KV, i, p.at_up_data, p.up_data)
+            kv["vc%d" % l] = "(nn__expert__plane 0 %d %d %d %d)" % (self.T_KV, i, p.at_down_data, p.up_data)   # the down half its kv bytes
+        if kv:
+            m.bind_values(kv)
         for l in self.PLE:                         # the n-gram gate's two norms folded as DeepSeek's runtime folds its q and k
             dec = lambda n: NU.decode_record(*self._layer_record(l, n)).astype(np.float64)
             self.AT["weng%d" % l] = m.buffer(S * 2, "weng%d" % l,
@@ -846,17 +1038,19 @@ class Qwen4Exp(Generates):
         shape = [self.H, self.HC, self.R, self.KH, self.VH, self.LD, self.QH, self.KVH, self.AD, self.ROT, self.INTER,
                  self.EXPERTS, self.HAND_ROW]
         qsa = [self.THETA, self.IH, self.ID, self.RATIO, self.BUDGET]
-        m.table("Q4", ["signs", "ones", "q4s", "cs", "scores", "mix"] + shape + [1] + qsa + [repr(float(self.EPS))])
-        m.table("Q4R", ["signs", "ones", "q4r", "csR", "scoresR", "mixR"] + shape + [self.CHUNK] + qsa + [repr(float(self.EPS))])
+        rows_qsa = qsa + [min(self.SPARSE_ROWS, self.CHUNK)]            # the rows past the window at once (▶ SPARSE_ROWS)
+        m.table("Q4", ["signs", "ones", "q4s", "cs", "scores", "mix"] + shape + [1] + qsa + [1] + [repr(float(self.EPS))])
+        m.table("Q4R", ["signs", "ones", "q4r", "csR", "scoresR", "mixR"] + shape + [self.CHUNK] + rows_qsa
+                + [repr(float(self.EPS))])
         if self.STREAM_ON:                               # a slice's chunk c's shape: its own angles (▶ `rows_slice`)
             for c in range(1, self.SLICE_CHUNKS):
-                m.table("Q4R%d" % c, ["signs", "ones", "q4r", "csR%d" % c, "scoresR", "mixR"] + shape + [self.CHUNK] + qsa
+                m.table("Q4R%d" % c, ["signs", "ones", "q4r", "csR%d" % c, "scoresR", "mixR"] + shape + [self.CHUNK] + rows_qsa
                         + [repr(float(self.EPS))])
             m.array("Q4RS", ["Q4R"] + ["Q4R%d" % c for c in range(1, self.SLICE_CHUNKS)])
             m.array("CSRS", ["csR"] + ["csR%d" % c for c in range(1, self.SLICE_CHUNKS)])
         for seat in range(1, self.CARD_SEATS):           # a seat's own position shape: its angles
             m.table(self.seat_name("Q4", seat), ["signs", "ones", "q4s", self.seat_name("cs", seat), "scores", "mix"] + shape
-                    + [1] + qsa + [repr(float(self.EPS))])
+                    + [1] + qsa + [1] + [repr(float(self.EPS))])
         m.array("LT", ["lt%d" % l for l in self.run_layers])
         m.array("ATTN", [self.kinds[l] == "f" for l in self.run_layers])
         m.array("NGRAM_AT", [l in self.PLE for l in self.run_layers])
@@ -993,6 +1187,7 @@ class Qwen4Exp(Generates):
                       RUN=len(self.run_layers), CONV_K=self.CONV_K, DIL=self.DIL, HIDDEN_BYTES=2 * H,
                       HAND_BYTES=2 * (H + 16), CPU=self.CPU, CARDS=self.CARDS, SOCKETS=self.SOCKETS, ACT_BYTES=self.ACT_BYTES,
                       VERBS=self.VERBS, SEATS=self.CARD_SEATS, PROMPT_CARD=self.PROMPT_CARD, CARD_TIER=self.CARD_GB > 0,
+                      GROUPED=self.GROUPED, GROUP=0,
                       STREAM=self.STREAM_ON,
                       STOPS=STOPS_MOST,
                       NOTE_STREAM=expert_tier.NOTE_STREAM,
@@ -1038,9 +1233,10 @@ class Qwen4Exp(Generates):
 
     def _own_state(self):
         """(name, bytes) of a conversation's state, a card's seat 0's names (a seat's are `seat_name` of them)."""
-        return [(name, n) for name, n in self.STATE.items()
-                if not name.startswith(("weng", "wtap"))
-                and not any(name.endswith("_s%d" % k) for k in range(1, self.CARD_SEATS))]
+        return ([(name, n) for name, n in self.STATE.items()
+                 if not name.startswith(("weng", "wtap"))
+                 and not any(name.endswith("_s%d" % k) for k in range(1, self.CARD_SEATS))]
+                + [(k % l, self.KV_BYTES) for l in self.KV_LAYERS for k in ("kc%d", "vc%d")])
 
     def seat_state_regions(self, length, seat):
         """`state_regions` of seat `seat`'s conversation: its own buffers, on its card."""
@@ -1101,8 +1297,8 @@ class Qwen4Exp(Generates):
     @contextlib.contextmanager
     def on_seat(self, seat):
         """What runs inside runs on seat `seat`'s conversation — its reset, its prompt, its steps — and on seat 0 after."""
-        if not 0 <= seat < self.SEATS:
-            raise Refused("seat %r of %d" % (seat, self.SEATS))
+        if not 0 <= seat < self.VIEWS:
+            raise Refused("seat %r of %d" % (seat, self.VIEWS))
         was, self.SEAT = self.SEAT, seat
         try:
             yield self
@@ -1111,11 +1307,114 @@ class Qwen4Exp(Generates):
 
     # ── a position ──────────────────────────────────────────────────────────────────────────────────────────────────
     def reset(self):
-        """A new conversation on the seat `on_seat` chose: every state buffer zeroed, the tokens before position 0 the
-        hash's end of text."""
-        for name, n in self._own_state():
-            self.m.zero(self._at(name), n)
-        self.m.write(self._at("prev2"), self.EOS2)
+        """A new conversation on the seat `on_seat` chose — a group's on every card: every state buffer zeroed, the tokens
+        before position 0 the hash's end of text."""
+        lent = set(k % l for l in self.KV_LAYERS for k in ("kc%d", "vc%d")) if self.LEND else set()
+
+        def one():
+            for name, n in self._own_state():
+                if name not in lent:               # lent rows are the tier's; a position reads only rows written before it
+                    self.m.zero(self._at(name), n)
+            self.m.write(self._at("prev2"), self.EOS2)
+        self._in_group(one)
+        self._lend_room(0, exact=True)
+
+    def state_write(self, length, blobs):
+        """A conversation's state, as `state_regions` lays it out, written back — its rows withheld from the tier first."""
+        self._lend_room(length, exact=True)
+        for (at, _), blob in zip([r for r in self.state_regions(length) if r[1]], blobs):
+            self.m.write(at, blob)
+
+    # ── the full layers' unreached rows lent to the tier (NN-250, as Inkling's and Qwen's NN-93) ───────────────────
+    # ⚖ 2026-10-17: *"progressively shrink the l1 cache as the context grows, maybe in chunks of 8k tokens"*. The rows past
+    # a conversation's length are memory nothing reads: the tier holds experts there, slots numbered from each region's
+    # end, and gives back LEND_CHUNK rows' worth before a conversation reaches them — `_lend_room` before every write,
+    # and when a conversation comes onto the card (`reset`, `state_write`) the slots its length leaves are lent again.
+    LEND_CHUNK = 8192
+
+    def _lend(self):
+        """The tier lent every full layer's keys' and values' tail — the regions' ends on the slots' alignment, each `depth`
+        slots deep — then all of them live, the cache holding nothing yet."""
+        L, b = self.LEND, self.EPLAN.slot_bytes
+        if L is None:
+            return
+        starts = [self.AT[k % l] for l in self.KV_LAYERS for k in ("kc%d", "vc%d")]
+        ends = [(s + self.max_context * L["row"]) // 4096 * 4096 for s in starts]
+        depth = min((e - (s + 4095) // 4096 * 4096) // b for s, e in zip(starts, ends))
+        if depth <= 0:
+            self.LEND = None
+            return
+        m = self.m
+        was = m.worker
+        m.act_as(CARD)
+        m.node_array("lend_ends", len(ends))
+        for at in range(0, len(ends), 100):
+            m.must("(begin %s (< 0 1))" % " ".join("(sys__node_array__set lend_ends %d %d)" % (i, v)
+                                                     for i, v in enumerate(ends[at:at + 100], at)),
+                   "the array lend_ends", "sys__value_true")
+        m.must("(nn__expert__lend %d %d lend_ends)" % (self.T_CEXP, depth), "the cache's rows lent to the tier")
+        m.act_as(was)
+        self.LENT_GB = depth * len(ends) * b / 2 ** 30
+        L.update(starts=starts, ends=ends, depth=depth, live=0, until=-1)
+        self._lend_room(0, exact=True)
+
+    def _lend_room(self, n, exact=False):
+        """The cache's first `n` positions free to be written: the lent slots in their rows withheld — the rows rounded up
+        to LEND_CHUNK, so the tier gives way a chunk at a time. `exact`: set for a conversation of `n` positions coming
+        onto the card, the slots past its rows lent again."""
+        L = self.LEND
+        if L is None or "starts" not in L or (not exact and n <= L["until"]):
+            return
+        rows = -(-max(0, n) // self.LEND_CHUNK) * self.LEND_CHUNK
+        b, need = self.EPLAN.slot_bytes, rows * L["row"]
+        deep = max(0, min(L["depth"], min((e - s - need) // b for s, e in zip(L["starts"], L["ends"]))))
+        live = deep * len(L["ends"])
+        if live != L["live"]:
+            was = self.m.worker
+            self.m.act_as(CARD)
+            got = self.m.must("(nn__expert__lent %d %d %s)" % (self.T_CEXP, live, expert_tier.BINDING), "the tier's lent slots")
+            self.m.act_as(was)
+            if got != live:
+                raise Refused("the tier holds %d lent slots, not %d" % (got, live))
+            L["live"] = live
+        free = min(e - deep * b - s for s, e in zip(L["starts"], L["ends"]))
+        L["until"] = min(self.max_context, free // L["row"])
+
+    def lent(self):
+        """The cache's rows lent to the tier now: (slots live, GB), or None where the tier is lent none."""
+        L = self.LEND
+        return None if L is None or "live" not in L else (L["live"], L["live"] * self.EPLAN.slot_bytes / 2 ** 30)
+
+    def generate(self, token, pos, n, stop=(), sampler=None, lag=0):
+        """`Generates.generate`, the rows its tokens write withheld from the tier first."""
+        self._lend_room(pos + min(n, GENERATE_MOST) + 2)
+        return Generates.generate(self, token, pos, n, stop, sampler, lag)
+
+    def _in_group(self, fn):
+        """⭐ A GROUP'S SEATS IN STEP (`tensor_parallel`): `fn()` on card 0's seat here and on every other card's from a thread
+        of its own, at once — the same tokens, so the group's reduces meet — and card 0's answer. Elsewhere, or on a card
+        past the first, `fn()` alone."""
+        if not self.GROUPED or self.SEAT != 0:
+            return fn()
+        failed = []
+
+        def other(k):
+            try:
+                with self.on_seat(k):
+                    fn()
+            except BaseException as ex:            # noqa: BLE001 — said by card 0's thread, after every card's
+                failed.append(ex)
+        threads = [threading.Thread(target=other, args=(k,), daemon=True) for k in range(1, self.CARDS)]
+        for t in threads:
+            t.start()
+        try:
+            out = fn()
+        finally:
+            for t in threads:
+                t.join()
+        if failed:
+            raise failed[0]
+        return out
 
     @staticmethod
     def _end(greedy, head):
@@ -1131,11 +1430,14 @@ class Qwen4Exp(Generates):
             raise Refused("position %d is past the context of %d" % (pos, self.max_context))
         if sample is not None:
             raise Refused("this program's head is the greedy one or the logits: no sampler on the card yet")
-        card, e = self.place(self.SEAT)[0], self._end(greedy, head)
-        # ⭐ A CHAIN OF STEPS (▶ qwen4_exp.lisp's chain), the last answering; the experts over two sockets a position whole
-        text = ("(chain_position %d %d %d)" % (token, pos, e) if self.SOCKETS == 1
+        self._lend_room(pos + 1)
+        e = self._end(greedy, head)
+        # ⭐ A CHAIN OF STEPS (▶ qwen4_exp.lisp's chain), the last answering; the experts over two sockets a position whole,
+        #   and a group's (its one conversation needs no other seat's steps between its own)
+        text = ("(chain_position %d %d %d)" % (token, pos, e) if self.SOCKETS == 1 and not self.GROUPED
                 else "(begin (position %d %d) (ends %d))" % (token, pos, e))
-        return self.m.run_in(card, self._inline(text), view=self.view_of(self.SEAT))[1]
+        return self._in_group(lambda: self.m.run_in(self.place(self.SEAT)[0], self._inline(text),
+                                                    view=self.view_of(self.SEAT))[1])
 
     def _inline(self, text):
         """A seat's program run inline (NN-159): it keeps its card's scratch between its verbs, so with seats no slice gives
@@ -1155,6 +1457,7 @@ class Qwen4Exp(Generates):
             raise Refused("positions %d .. %d pass the context of %d" % (first, first + len(tokens) - 1, self.max_context))
         if sample is not None:
             raise Refused("this program's head is the greedy one or the logits: no sampler on the card yet")
+        self._lend_room(first + len(tokens))
         out = None
         if not rows or self.SOCKETS > 1 or len(tokens) < self.ROWS_FROM:
             for i, t in enumerate(tokens):
@@ -1170,10 +1473,24 @@ class Qwen4Exp(Generates):
         """Where card `card`'s prompt n-gram rows lie: the slice's part of its slot, else the buffer."""
         return self.SLICE_AT + self.SLICE["ngrR"][0] if self.SLICE_AT is not None else self.AT_OF[card]["ngrR"]
 
+    def _ngrams_ahead(self, span):
+        """A prompt's n-gram rows read `span` positions ahead (▶ `_PromptNgrams`), taken by every card `_in_group` runs it
+        on."""
+        return _PromptNgrams(self.ng, span, self.CARDS if self.GROUPED and self.SEAT == 0 else 1)
+
     def _prompt_slices(self, tokens, first, greedy, card):
+        """`_slices` on card `card`'s seat — a group's on every card at once (▶ `_in_group`)."""
+        ahead = self._ngrams_ahead(self.CHUNK * self.SLICE_CHUNKS)
+        try:
+            return self._in_group(lambda: self._slices(tokens, first, greedy, self.place(self.SEAT)[0], ahead))
+        finally:
+            ahead.close()
+
+    def _slices(self, tokens, first, greedy, card, ahead):
         """⭐ `prefill`'s slices (`stream`, NN-225) on card `card`, which the caller holds: SLICE_CHUNKS chunks at a time
         through every layer at once (the program's `rows_slice`) — the host's part of a slice first, as a chunk's: its
-        n-gram rows into `ngrR`, its tokens into `toks`, a chunk's a program."""
+        n-gram rows into `ngrR` (`ahead`'s, the next slice's read while this one is computed), its tokens into `toks`, a
+        chunk's a program."""
         out = None
         prev2 = self._at("prev2")
         back = [int(t) for t in np.frombuffer(self.m.read(prev2, 8), dtype="<i4")]
@@ -1181,7 +1498,8 @@ class Qwen4Exp(Generates):
         for a in range(0, len(tokens), span):
             part = tokens[a:a + span]
             seen = back + part
-            self.m.write(self._ngram_rows_at(card), _half(self.ng.rows(self.ng.chunk_ids(seen, 2, len(part)))))
+            after = seen[-2:] + tokens[a + span:a + 2 * span] if a + span < len(tokens) else None
+            self.m.write(self._ngram_rows_at(card), ahead.rows(a, seen, after))
             back = seen[-2:]
             self.m.write(prev2, np.array(back, dtype="<i4").tobytes())
             for c0 in range(0, len(part), self.CHUNK):
@@ -1198,14 +1516,23 @@ class Qwen4Exp(Generates):
         return out
 
     def _prompt_rows(self, tokens, first, greedy, card):
-        """`prefill`'s chunks on card `card`, which the caller holds."""
+        """`_rows` on card `card`'s seat — a group's on every card at once (▶ `_in_group`)."""
+        ahead = self._ngrams_ahead(self.CHUNK)
+        try:
+            return self._in_group(lambda: self._rows(tokens, first, greedy, self.place(self.SEAT)[0], ahead))
+        finally:
+            ahead.close()
+
+    def _rows(self, tokens, first, greedy, card, ahead):
+        """`prefill`'s chunks on card `card`, which the caller holds — their n-gram rows `ahead`'s."""
         out = None
         prev2 = self._at("prev2")
         back = [int(t) for t in np.frombuffer(self.m.read(prev2, 8), dtype="<i4")]
         for a in range(0, len(tokens), self.CHUNK):
             part = tokens[a:a + self.CHUNK]
             seen = back + part
-            self.m.write(self._ngram_rows_at(card), _half(self.ng.rows(self.ng.chunk_ids(seen, 2, len(part)))))
+            after = seen[-2:] + tokens[a + self.CHUNK:a + 2 * self.CHUNK] if a + self.CHUNK < len(tokens) else None
+            self.m.write(self._ngram_rows_at(card), ahead.rows(a, seen, after))
             back = seen[-2:]
             self.m.write(prev2, np.array(back, dtype="<i4").tobytes())
             last = a + len(part) == len(tokens)
@@ -1222,7 +1549,8 @@ class Qwen4Exp(Generates):
         worker takes each layer's experts — its answer."""
         card = self.place(self.SEAT)[0]
         with self._card_locks[card]:
-            return self.m.run_in(card, self._inline(text), view=self.view_of(self.SEAT))[1]
+            return self._in_group(lambda: self.m.run_in(self.place(self.SEAT)[0], self._inline(text),
+                                                        view=self.view_of(self.SEAT))[1])
 
     def logits(self, seat=None):
         """The logits a head left on seat `seat`'s card — the seat `on_seat` chose's by default."""

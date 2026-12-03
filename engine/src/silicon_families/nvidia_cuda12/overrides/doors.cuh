@@ -47,7 +47,9 @@ static inline void nvidia_cuda12__override_doors(nn__doors* doors) {
     doors->expert_rows          = nvidia_cuda12__override_expert_rows;
     doors->expert_rows_sum      = nvidia_cuda12__override_expert_rows_sum;
     doors->expert_groups        = nvidia_cuda12__override_expert_groups;
+    doors->expert_rows_reduce   = nvidia_cuda12__override_expert_rows_reduce;
     doors->unfold_rows          = nvidia_cuda12__override_unfold_rows;
+    doors->convolution_steps    = nvidia_cuda12__override_convolution_steps;
     doors->vector_top_k         = nvidia_cuda12__override_vector_top_k;
     doors->vector_top_k_scored  = nvidia_cuda12__override_vector_top_k_scored;
     doors->vector_top_k_biased  = nvidia_cuda12__override_vector_top_k_biased;
@@ -63,9 +65,12 @@ static inline void nvidia_cuda12__override_doors(nn__doors* doors) {
     doors->index_scores_rows             = nvidia_cuda12__override_index_scores_rows;
     doors->index_select                  = nvidia_cuda12__override_index_select;
     doors->index_select_rows             = nvidia_cuda12__override_index_select_rows;
+    doors->index_gather_rows             = nvidia_cuda12__override_index_gather_rows;
     doors->attention_scores_grouped      = nvidia_cuda12__override_attention_scores_grouped;
     doors->attention_scores_grouped_rows = nvidia_cuda12__override_attention_scores_grouped_rows;
     doors->attention_mix_rows            = nvidia_cuda12__override_attention_mix_rows;
+    doors->attention_window_scores       = nvidia_cuda12__override_attention_window_scores;
+    doors->attention_window_mix          = nvidia_cuda12__override_attention_window_mix;
     doors->attention_absorb              = nvidia_cuda12__override_attention_absorb;
     doors->attention_absorb_rows         = nvidia_cuda12__override_attention_absorb_rows;
     doors->attention_expand              = nvidia_cuda12__override_attention_expand;

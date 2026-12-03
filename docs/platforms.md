@@ -25,6 +25,9 @@ The README's short table, in full. A platform not listed here may well work; one
 **Linux with an AMD Instinct MI355X (gfx950), TheRock's ROCm 7.14** — `amd_rocm10` (rented)
 - nn's verbs and the family's doors on the card; Qwen 3.6 35B-A3B checked against Hugging Face; GLM 5.3 Flash whole on the
   card, 66-69 tokens a second, its prompt 304-307 positions a second with the matrix cores against 127 without
+- 1.13.0: the window's scores on the matrix cores too, the door bench and nn's verbs on the card; Inkling 2 Mini's
+  20,000-token prompt read at 583-584 positions a second with the matrix cores against 364-365 without, 69 tokens a second
+  after it; Qwen 3.6 35B-A3B's 16,000-token prompt 814-815 against 532, 122-126 tokens a second after it
 
 **Linux with an NVIDIA H100 (sm_90) and a B200 (sm_100), CUDA 12.8, driver 595** (rented)
 - the family's doors and nn's verbs on each card; the 35B, the 122B and the 27B checked against Hugging Face on the H100
@@ -47,6 +50,11 @@ The README's short table, in full. A platform not listed here may well work; one
 **Linux with an NVIDIA GeForce GTX 1660 (sm_75, Turing)** (rented)
 - nn's verbs and the family's doors; Qwen 3.5 4B `D4` checked against Hugging Face, 12.2-12.4 tokens a second
 
+**Linux with an NVIDIA Tesla V100 (sm_70, Volta), CUDA 12.9** (rented)
+- nn's verbs and the family's doors; Qwen 3.6 35B-A3B `D8E4` checked against Hugging Face, its experts on the CPU; Qwen
+  3.5 4B `D8` read a 2,000-word prompt at 864-875 positions a second and answered at 64 tokens a second (through OpenCL
+  1.2 on the same card: 229 and 50)
+
 **Linux inside WSL2 with an RTX 3060 (sm_86) and an RTX 4050 (sm_89), laptops' GPUs** (rented)
 - nn's verbs and the family's doors on each; Qwen 3.5 4B `D4` checked against Hugging Face
 
@@ -65,13 +73,21 @@ The README's short table, in full. A platform not listed here may well work; one
 - nn's verbs and the family's doors on the card, the card found inside WSL2 with nothing set; Qwen 3.5 4B `D4` checked
   against Hugging Face, 118-120 tokens a second after a 2,000-word prompt, read at 1,859-1,876 positions a second
   (through OpenCL 2.0 on the same card: 72 and 525)
+- 1.13.0: the prompt's 4-bit expert products and the window's scores on its matrix cores (WMMA), the door bench and nn's
+  verbs on the card — a 256-row chunk through a 4-bit expert's matrix 2.1-2.2× faster than on its dot products, the
+  window's scores 1.3×
 
 **Linux inside WSL2 with an AMD Radeon RX 9060 XT (gfx1200), ROCm 7.2** — `amd_rocm10`, in wave64 (rented)
 - nn's verbs and the family's doors on the card, found with nothing set; Qwen 3.5 4B `D4` checked against Hugging Face,
   77-79 tokens a second after a 2,000-word prompt, read at 1,208-1,210 positions a second (through OpenCL 2.0 on the
   same card: 52 and 340)
 
-**Linux inside WSL2 with an AMD Radeon RX 7900 XTX (gfx1100), ROCm 7.2** — OpenCL 2.0 (rented)
+**Linux inside WSL2 with an AMD Radeon RX 7800 XT (gfx1101), ROCm 7.2** — `amd_rocm10`, in wave64 (rented)
+- nn's verbs and the family's doors on the card; Qwen 3.5 4B `D4` checked against Hugging Face, 110-112 tokens a second
+  after a 2,000-word prompt, read at 1,464-1,468 positions a second (through OpenCL 2.0 on the same card: 57 and 389-390)
+
+**Linux inside WSL2 with an AMD Radeon RX 7900 XTX (gfx1100), ROCm 7.2** — OpenCL 2.0 (rented, before 1.13 took RDNA3 to
+`amd_rocm10`)
 - Qwen 3.5 4B `D4` and Qwen 3.6 35B `D8E4` whole on the card checked against Hugging Face: the 35B 20 tokens a second after
   a 2,000-word prompt, read at 270 positions a second
 
@@ -83,8 +99,8 @@ The README's short table, in full. A platform not listed here may well work; one
 **OpenCL 1.2 through NVIDIA's OpenCL, on the RTX 5060 Ti**
 - the 27B checked against Hugging Face, at 1.6 tokens a second (the family is for integrated GPUs)
 
-**OpenCL 1.2 through NVIDIA's OpenCL: a GTX 1080 Ti (Pascal) and a Tesla V100 (Volta)** — the cards CUDA's family does not
-take (rented)
+**OpenCL 1.2 through NVIDIA's OpenCL: a GTX 1080 Ti (Pascal) and a Tesla V100 (Volta)** — the cards CUDA's family did not
+take before 1.11 (rented)
 - nn's verbs and the family's doors on each; Qwen 3.6 35B-A3B checked against Hugging Face on both — on the V100 whole on
   its 32 GB at 46 tokens a second, Qwen 3.5 4B at 62
 
@@ -114,8 +130,9 @@ take (rented)
 
 **NVIDIA**
 - DeepSeek-V4.1-Flash on an NVIDIA card
-- the B300 (sm_103), which the CUDA family is built for — every other generation it is built for, sm_75 to sm_121, has
-  run (above); Kepler and Maxwell, which go to OpenCL 1.2 as Pascal and Volta do
+- the B300 (sm_103), which the CUDA family is built for — every other generation it is built for, sm_70 to sm_121, has
+  run (above); Kepler and Maxwell, which go to OpenCL 1.2 as Pascal does
+- a Volta card on Windows: the libraries are built for it from 1.11.0 by the CUDA that runs it on Linux (12.9)
 
 **AMD**
 - the MI100, the MI200s and the MI300s — gfx908, gfx90a, gfx942 — which `amd_rocm10` is built for with ROCm 7 or later,
@@ -124,9 +141,10 @@ take (rented)
 - the AMD container image on a card other than the MI50 — an MI100 or later, a Radeon RX 9060 or 9070 — and an MI50
   beside one of them in one container ([`docker/README.md`](../docker/README.md#the-images)); an MI60 or Radeon VII on
   ROCm 7
-- a Radeon on Linux outside WSL2; RDNA4's matrix instructions (WMMA) are not used yet, the prompt's GEMM taking the plain
-  tiles there. Any other Radeon goes to OpenCL 2.0 — RDNA3 too: built in wave64, an RX 7900 XTX answered wrongly (a
-  shuffle reaches half its wave there); through OpenCL 2.0 the same card ran the 4B correctly
+- a Radeon on Linux outside WSL2; RDNA4's matrix instructions (WMMA) on the RX 9060 (gfx1200), which have run on the RX
+  9070 XT's gfx1201 alone; RDNA3 through `amd_rocm10` on the RX 7900s (gfx1100) and RX 7600s (gfx1102), which it is built
+  for and which have not run it — the RX 7800 XT's gfx1101 has; on Windows RDNA3 stays on OpenCL 2.0. Any Radeon before
+  RDNA3 goes to OpenCL 2.0
 
 **OpenCL on other devices**
 - Intel's GPUs other than the one above: `intel_opencl2` takes those whose OpenCL shares memory with the CPU finely

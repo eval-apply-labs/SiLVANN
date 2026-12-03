@@ -28,6 +28,11 @@ class Refused(Exception):
     pass
 
 
+class NoRoom(Refused):
+    """A setup this machine has no room for — a cache of experts its RAM leaves too small — not a wrong one: autotune's
+    search tries the next setup (▶ autotune.py `boots`), where a wrong option is said at once."""
+
+
 # ⭐ THE WORDS A PUBLISHED PROGRAM CAN NAME THAT THIS ENGINE DOES NOT HAVE, each with the word that does its work. A pack's
 #   lisp/ travels with the pack, so a pack downloaded for an older release keeps that release's program; one that names
 #   such a word is refused at the boot with how to fetch the pack's own again, where it would otherwise stop at its

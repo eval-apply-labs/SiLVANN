@@ -232,8 +232,8 @@ static uint64_t nn__routed__zzprivate_stream_one(sys__engine__ctx* ctx, const nn
     if (nn__routed__zzprivate_slot(r, e) != 0ull) return 0u;
     nn__expert__gather g;
     if (!nn__expert_tier__stitch(tier, r->first + e, &g)) {
-        uint64_t held[2u * NN__ROUTED__BATCH_MAX];                   /* the pins in the tier's numbers, the cache's */
-        const unsigned nh = npinned < 2u * NN__ROUTED__BATCH_MAX ? npinned : 2u * NN__ROUTED__BATCH_MAX;
+        uint64_t held[3u * NN__ROUTED__BATCH_MAX];                   /* the pins in the tier's numbers, the cache's */
+        const unsigned nh = npinned < 3u * NN__ROUTED__BATCH_MAX ? npinned : 3u * NN__ROUTED__BATCH_MAX;
         for (unsigned i = 0u; i < nh; ++i) held[i] = r->first + pinned[i];
         if (!nn__routed__zzprivate_stream_read(tier, r->first + e, held, nh, true) || !nn__expert_tier__stitch(tier, r->first + e, &g))
             return NN__ROUTED__FAULT_EXPERT;
@@ -628,20 +628,23 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
     /* ② batch by batch: each expert's gate-and-up over its rows, twelve experts a launch; the activations and rotations
      *   over the batch's picks; each expert's down weighted into its picks' sums. A tier computes four experts a batch,
      *   its first one alone, so the card begins after one copy has landed and a batch runs while the next ones land.
-     * ⭐ STREAMED (NN-115 ② ③, the tier's ring): the experts the tier does not hold promoted into the ring a batch ahead.
-     *   A batch's kernels are queued first; then, once the card has computed the batch before (a compute mark of the
-     *   card's pad, `sys__pad__mark_compute`: its queued kernels read those slots, and the host is ahead of them), the next
-     *   batch is promoted into that one's slots. So the card always has a batch queued, the next one's copies land while
-     *   it computes, and the ring holds two batches. */
+     * ⭐ STREAMED (NN-115 ② ③, the tier's ring): the experts the tier does not hold promoted into the ring ahead of the
+     *   card. A batch's kernels are queued first; then, once the card has computed the batch before (a compute mark of the
+     *   card's pad, `sys__pad__mark_compute`: its queued kernels read those slots, and the host is ahead of them), a later
+     *   batch is promoted into that one's slots — from RAM, where the ring holds three batches, the batch after the next,
+     *   so each batch's copies have two batches' compute to land in; else the next. `MEASURED` node03 2026-12-01, Flash-Next's
+     *   20k prompt over two MI50s with the pad's eight up chunks: a layer's wait for its batches 51 against 60 ms one ahead
+     *   (measurements/2026-12-01_stream_pad_node03.md). */
     const bool stream = holds && tier->stream != 0u;
     const uint64_t ring = stream ? tier->stream : 0u;
     const uint64_t batch = r->backing.file != 0ull ? r->batch : stream ? tier->stream_batch : holds ? 4u : used;
     sys__pad* pad = stream ? sys__pad__of(ctx->family, ctx->device) : 0;
     if (stream && pad == 0) fault = NN__ROUTED__FAULT_SHAPE;
     unsigned turn = 0u;                                              /* the batches computed, for the compute marks */
-    uint64_t pinned[2u * NN__ROUTED__BATCH_MAX];
+    uint64_t pinned[3u * NN__ROUTED__BATCH_MAX];
     /* ⭐ FROM THE DISK (NN-165): the first two batches' reads queued at once, each later batch's a batch ahead of its copy */
     const bool disk = stream && tier->exclusive == 2u && tier->backings != 0ull;
+    const bool two = stream && !disk && 3u * batch <= nn__expert__type_slots(ring - 1u);   /* two batches ahead */
     if (disk) {                                                     /* the layer's reads left from before: settled first */
         sys__os__lock_take(&nn__routed__zzprivate_disk_lock);
         nn__routed__zzprivate_settle_parts(tier);
@@ -655,6 +658,12 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
     if (stream && used > 0u && P > 0u && fault == 0u) {             /* the first batch: one expert, the card starts on it */
         pinned[0] = order[0];
         fault = nn__routed__zzprivate_stream_one(ctx, r, tier, order[0], pinned, 1u);
+    }
+    if (two && used > 1u && P > 0u && fault == 0u) {                 /* two ahead: the second batch on its way behind it */
+        const uint64_t n1 = 1u + batch < used ? 1u + batch : used;
+        unsigned np = 0u;
+        for (uint64_t o = 0u; o < n1; ++o) pinned[np++] = order[o];
+        for (uint64_t o = 1u; o < n1 && fault == 0u; ++o) fault = nn__routed__zzprivate_stream_one(ctx, r, tier, order[o], pinned, np);
     }
     for (uint64_t b0 = 0u, b_end = holds ? 1u : batch; b0 < used && fault == 0u && P > 0u; b0 = b_end, b_end = b0 + batch) {
         const uint64_t b1 = b_end < used ? b_end : used;
@@ -705,7 +714,16 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, 
                                    (const uint16_t*)(uintptr_t)wj_at, picked[e], D, H, I);
         }
         if (stream && fault == 0u && !sys__pad__mark_compute(pad, turn & 1u)) fault = NN__PRIMITIVES__FAULT_NO_DEVICE;
-        if (stream && fault == 0u && b1 < used) {
+        if (two && fault == 0u && b1 + batch < used) {
+            /* the batch after the next, into the slots of the one before this — computed once its mark is reached — this one
+             *   and the next kept */
+            const uint64_t n1 = b1 + batch, n2 = n1 + batch < used ? n1 + batch : used;
+            if (turn > 0u && !sys__pad__compute_reached(pad, (turn - 1u) & 1u)) fault = NN__PRIMITIVES__FAULT_NO_DEVICE;
+            unsigned np = 0u;
+            for (uint64_t o = b0; o < n2; ++o) pinned[np++] = order[o];
+            for (uint64_t o = n1; o < n2 && fault == 0u; ++o) fault = nn__routed__zzprivate_stream_one(ctx, r, tier, order[o], pinned, np);
+        }
+        if (stream && !two && fault == 0u && b1 < used) {
             /* the next batch, into the slots of the one before this — computed once its mark is reached — this one kept */
             const uint64_t n1 = b1 + batch < used ? b1 + batch : used;
             if (turn > 0u && !sys__pad__compute_reached(pad, (turn - 1u) & 1u)) fault = NN__PRIMITIVES__FAULT_NO_DEVICE;

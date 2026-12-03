@@ -15,6 +15,7 @@
 #include "hyper.cuh"
 #include "index.cuh"
 #include "kda.cuh"
+#include "convolution.cuh"
 
 /* Into nn's table, once, when the family is first asked for it. */
 static inline void amd_rocm_base__override_doors(nn__doors* doors) {
@@ -75,8 +76,16 @@ static inline void amd_rocm_base__override_doors(nn__doors* doors) {
     doors->index_scores              = amd_rocm_base__override_index_scores;
     doors->index_scores_rows         = amd_rocm_base__override_index_scores_rows;
     doors->index_select_rows         = amd_rocm_base__override_index_select_rows;
+    doors->convolution_steps         = amd_rocm_base__override_convolution_steps;
+    doors->index_gather_rows         = amd_rocm_base__override_index_gather_rows;
     doors->attention_scores_grouped_rows = amd_rocm_base__override_attention_scores_grouped_rows;
     doors->attention_mix_rows        = amd_rocm_base__override_attention_mix_rows;
+    doors->attention_window_scores   = amd_rocm_base__override_attention_window_scores;
+    doors->attention_window_mix      = amd_rocm_base__override_attention_window_mix;
+    doors->attention_weights_rows    = amd_rocm_base__override_attention_weights_rows;
+    doors->attention_residual_mix_rows = amd_rocm_base__override_attention_residual_mix_rows;
+    doors->attention_weights_tq_rows = amd_rocm_base__override_attention_weights_tq_rows;
+    doors->attention_residual_mix_tq_rows = amd_rocm_base__override_attention_residual_mix_tq_rows;
     doors->attention_states          = amd_rocm_base__override_attention_states;
 }
 

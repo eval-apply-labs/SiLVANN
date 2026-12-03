@@ -193,6 +193,159 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_ATT_BOUNDS void nvidia_cuda12__zzpriv
                                                                                                   uint64_t first, uint64_t rows, unsigned int* over) {
     nvidia_cuda12__zzprivate_mix(o, 0, p, v, q_heads, kv_heads, head_dim, first, rows, over, 1u, false);
 }
+/* ⭐ A DECODED POSITION'S MIX, ITS VALUES STAGED — `attention_mix` and `attention_residual_mix` at one query a head: each
+ *   output, a query head's column, is one chain over the positions in order, the multiply-add nn's lane makes — 3,072 such
+ *   chains for Inkling 2, too few lanes to hide a load each behind. So a block takes a kv head's `C` columns: all its lanes
+ *   copy the values (sixteen bytes a copy) and the group's weights of the stages ahead into shared memory, `cp.async`, three
+ *   stages of 128 positions on their way while the group's chains — a lane each, `G · C` of them — add the one that has
+ *   landed. A chain is never split, so each output is the one-warp kernel's to the bit; what changes is that the card's
+ *   memory always has a block's next stages to fetch. The block waits once a stage, every lane — named in the rule's
+ *   STAGING. */
+#define NVIDIA_CUDA12__ZZPRIVATE_ONE_S 128u           /* positions a stage */
+#define NVIDIA_CUDA12__ZZPRIVATE_ONE_NB 4u            /* stages in shared memory: one added, three on their way */
+#define NVIDIA_CUDA12__ZZPRIVATE_ONE_LANES 256u       /* lanes a block */
+#define NVIDIA_CUDA12__ZZPRIVATE_ONE_G 8u             /* the most queries a kv head this kernel takes */
+#define NVIDIA_CUDA12__ZZPRIVATE_ONE_C 32u            /* the most columns a block */
+#define NVIDIA_CUDA12__ZZPRIVATE_ONE_BOUNDS __launch_bounds__(256)
+/* Four bytes into shared memory without a register — a weight, whose rows are not on sixteen bytes. */
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_copy4(void* shared, const void* global, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t at = (uint32_t)__cvta_generic_to_shared(shared);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(at), "l"(global), "r"(valid ? 4u : 0u) : "memory");
+#else
+    *(uint32_t*)shared = valid ? *(const uint32_t*)global : 0u;
+#endif
+}
+/* Until at most `NB − 2` of this lane's groups of copies are on their way: the oldest of the stages ahead has landed. */
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_one_landed(void) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+#endif
+}
+/* Stage `s`'s copies into buffer `s % NB`: positions `s · S ..` of the `C` columns, and the group's weights there. */
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_one_stage(uint4* vs, float* ws, const uint16_t* vg, const float* pg,
+                                                                          uint64_t row, uint64_t length, uint64_t s, uint32_t G,
+                                                                          uint32_t c8_shift, uint32_t tid, uint32_t lanes) {
+    const uint32_t S = NVIDIA_CUDA12__ZZPRIVATE_ONE_S, C8 = 1u << c8_shift;
+    const uint64_t t0 = s * S;
+    uint4* vb = vs + (s % NVIDIA_CUDA12__ZZPRIVATE_ONE_NB) * (S * NVIDIA_CUDA12__ZZPRIVATE_ONE_C / 8u);
+    float* wb = ws + (s % NVIDIA_CUDA12__ZZPRIVATE_ONE_NB) * (NVIDIA_CUDA12__ZZPRIVATE_ONE_G * S);
+    for (uint32_t k = tid; k < S * C8; k += lanes) {
+        const uint64_t t = t0 + (k >> c8_shift);
+        const bool in = t < length;
+        nvidia_cuda12__zzpackage_copy16(vb + k, in ? (const void*)(vg + t * row + (k & (C8 - 1u)) * 8u) : (const void*)vg, in);
+    }
+    for (uint32_t k = tid; k < G * S; k += lanes) {
+        const uint64_t t = t0 + k % S;
+        const bool in = t < length;
+        nvidia_cuda12__zzprivate_copy4(wb + k, in ? (const void*)(pg + (uint64_t)(k / S) * length + t) : (const void*)pg, in);
+    }
+}
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_ONE_BOUNDS void nvidia_cuda12__zzprivate_mix_one_stages(uint16_t* o, float* res, const float* p,
+                                                                                                  const uint16_t* v, uint64_t q_heads,
+                                                                                                  uint64_t kv_heads, uint64_t head_dim,
+                                                                                                  uint64_t length, uint32_t C,
+                                                                                                  unsigned int* over) {
+    __shared__ uint4 vs[NVIDIA_CUDA12__ZZPRIVATE_ONE_NB * NVIDIA_CUDA12__ZZPRIVATE_ONE_S * NVIDIA_CUDA12__ZZPRIVATE_ONE_C / 8u];
+    __shared__ float ws[NVIDIA_CUDA12__ZZPRIVATE_ONE_NB * NVIDIA_CUDA12__ZZPRIVATE_ONE_G * NVIDIA_CUDA12__ZZPRIVATE_ONE_S];
+    const uint32_t S = NVIDIA_CUDA12__ZZPRIVATE_ONE_S, NB = NVIDIA_CUDA12__ZZPRIVATE_ONE_NB;
+    const uint32_t tid = (uint32_t)nn__silicon__lane(), G = (uint32_t)(q_heads / kv_heads), C8 = C / 8u;
+    const uint32_t tiles = (uint32_t)(head_dim / C), b = (uint32_t)nn__silicon__block();
+    const uint64_t g = b / tiles, c0 = (uint64_t)(b % tiles) * C, row = kv_heads * head_dim;
+    const uint64_t stages = (length + S - 1u) / S;
+    const uint16_t* vg = v + g * head_dim + c0;
+    const float* pg = p + g * G * length;
+    const bool chain = tid < G * C;
+    const uint32_t hq = chain ? tid / C : 0u, c = chain ? tid % C : 0u;
+    const uint32_t c8_shift = C8 == 4u ? 2u : C8 == 2u ? 1u : 0u;
+    /* the copies are the lanes' past the chains' whole warps — a chain's lane only adds — or every lane's where none is left */
+    const uint32_t first = (G * C + NVIDIA_CUDA12__ZZPACKAGE_WARP - 1u) / NVIDIA_CUDA12__ZZPACKAGE_WARP * NVIDIA_CUDA12__ZZPACKAGE_WARP;
+    const uint32_t lanes = NVIDIA_CUDA12__ZZPRIVATE_ONE_LANES;
+    const bool copies = first < lanes ? tid >= first : true;
+    const uint32_t cid = first < lanes ? tid - first : tid, cn = first < lanes ? lanes - first : lanes;
+    float sum = 0.0f;
+    for (uint64_t s = 0u; s + 1u < NB; ++s) {               /* the first stages on their way; a group each, empty or not */
+        if (s < stages && copies) nvidia_cuda12__zzprivate_one_stage(vs, ws, vg, pg, row, length, s, G, c8_shift, cid, cn);
+        nvidia_cuda12__zzpackage_copies_issued();
+    }
+    for (uint64_t s = 0u; s < stages; ++s) {
+        nvidia_cuda12__zzprivate_one_landed();              /* this lane's copies of stage s have landed */
+        __syncthreads();                                    /* ...every lane's; and stage s − 1 is added, its buffer free */
+        if (s + NB - 1u < stages && copies) nvidia_cuda12__zzprivate_one_stage(vs, ws, vg, pg, row, length, s + NB - 1u, G, c8_shift, cid, cn);
+        nvidia_cuda12__zzpackage_copies_issued();
+        if (chain) {
+            const uint64_t t0 = s * S;
+            const uint32_t n = length - t0 < S ? (uint32_t)(length - t0) : S;
+            const uint16_t* vh = (const uint16_t*)(const void*)(vs + (s % NB) * (S * NVIDIA_CUDA12__ZZPRIVATE_ONE_C / 8u));
+            const float* wq = ws + (s % NB) * (NVIDIA_CUDA12__ZZPRIVATE_ONE_G * S) + hq * S;
+            if (n == S) {                                   /* a whole stage: the next eight positions' operands read while
+                                                             * these eight are added, in order */
+                float4 wa0 = *(const float4*)(wq), wa1 = *(const float4*)(wq + 4);
+                uint16_t va[8];
+#pragma unroll
+                for (uint32_t u = 0u; u < 8u; ++u) va[u] = vh[u * C + c];
+#pragma unroll 4
+                for (uint32_t t = 0u; t < S; t += 8u) {
+                    const uint32_t tn = t + 8u < S ? t + 8u : t;
+                    const float4 wb0 = *(const float4*)(wq + tn), wb1 = *(const float4*)(wq + tn + 4);
+                    uint16_t vb[8];
+#pragma unroll
+                    for (uint32_t u = 0u; u < 8u; ++u) vb[u] = vh[(tn + u) * C + c];
+                    sum += wa0.x * nn__silicon__half_to_float(va[0]);
+                    sum += wa0.y * nn__silicon__half_to_float(va[1]);
+                    sum += wa0.z * nn__silicon__half_to_float(va[2]);
+                    sum += wa0.w * nn__silicon__half_to_float(va[3]);
+                    sum += wa1.x * nn__silicon__half_to_float(va[4]);
+                    sum += wa1.y * nn__silicon__half_to_float(va[5]);
+                    sum += wa1.z * nn__silicon__half_to_float(va[6]);
+                    sum += wa1.w * nn__silicon__half_to_float(va[7]);
+                    wa0 = wb0; wa1 = wb1;
+#pragma unroll
+                    for (uint32_t u = 0u; u < 8u; ++u) va[u] = vb[u];
+                }
+            } else {
+                for (uint32_t t = 0u; t < n; ++t) sum += wq[t] * nn__silicon__half_to_float(vh[t * C + c]);
+            }
+        }
+    }
+    if (chain) {
+        const uint64_t at = g * G + hq, e = c0 + c;
+        if (res) res[at * NN__ATTENTION__RESIDUAL_FLOATS(head_dim) + 2u + e] = sum;
+        else     o[at * head_dim + e] = nn__kernels__zzabi_to_half(sum, over);
+    }
+}
+/* The columns a block for this card: the most of 32, 16 and 8 whose chains leave at least half the block's lanes to the
+ *   copies, halved while the card would have fewer blocks than half its units; 0 where this kernel does not take the shape
+ *   — more than 8 queries a kv head, columns not a whole number of 8, values or weights unaligned — and the one-warp kernels
+ *   answer. `MEASURED` (BENCH_DECODE_MIX_ONLY, the RTX 5060 Ti's 36 units): Inkling 2's 3 queries a kv head 32 columns
+ *   (4,096 positions 27.6 µs against 16's 33.5), the 27B's 6 and the 35B's 8 16 (the 35B's 31.7 against 32's 51.2). */
+static inline uint32_t nvidia_cuda12__zzprivate_mix_one_columns(const void* v, const float* p, uint64_t q_heads, uint64_t kv_heads,
+                                                                 uint64_t head_dim, uint64_t length) {
+    if (length == 0u || kv_heads == 0u || q_heads % kv_heads != 0u || q_heads / kv_heads > NVIDIA_CUDA12__ZZPRIVATE_ONE_G
+     || head_dim % 8u != 0u || length > 0xFFFFFFFFull || kv_heads * head_dim / 8u > NN__KERNELS__BLOCKS_MAX
+     || ((uint64_t)(uintptr_t)v) % 16u != 0u || ((uint64_t)(uintptr_t)p) % 4u != 0u) return 0u;
+    static int sms[64];
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) return 0u;
+    if (sms[d] == 0 && cudaDeviceGetAttribute(&sms[d], cudaDevAttrMultiProcessorCount, d) != cudaSuccess) return 0u;
+    const uint64_t G = q_heads / kv_heads;
+    uint32_t C = NVIDIA_CUDA12__ZZPRIVATE_ONE_C;
+    while (C > 8u && (head_dim % C != 0u || G * C > NVIDIA_CUDA12__ZZPRIVATE_ONE_LANES / 2u)) C /= 2u;
+    while (C > 8u && 2u * kv_heads * (head_dim / C) < (uint64_t)sms[d]) C /= 2u;
+    return C;
+}
+static inline void nvidia_cuda12__zzprivate_launch_mix_one(uint16_t* o, float* res, const float* p, const uint16_t* v, uint64_t q_heads,
+                                                           uint64_t kv_heads, uint64_t head_dim, uint64_t length, uint32_t C,
+                                                           unsigned int* over) {
+    const uint64_t want = kv_heads * (head_dim / C);
+    const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+    void* args[] = { &o, &res, &p, &v, &q_heads, &kv_heads, &head_dim, &length, &C, &over };
+    const size_t sizes[] = { sizeof o, sizeof res, sizeof p, sizeof v, sizeof q_heads, sizeof kv_heads, sizeof head_dim, sizeof length,
+                             sizeof C, sizeof over };
+    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_mix_one_stages, "nvidia_cuda12__zzprivate_mix_one_stages", blocks,
+                        NVIDIA_CUDA12__ZZPRIVATE_ONE_LANES, args, sizes, 10u);
+}
+
 /* ⭐ AND A RESIDUAL'S SECOND PASS — `attention_residual_mix`'s `acc`, the weights times the values in fp32 and nothing rounded,
  *   one query a warp, as the one-row mix above. */
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_ATT_BOUNDS void nvidia_cuda12__zzprivate_residual_mix(float* res, const float* p, const uint16_t* v,
@@ -271,6 +424,10 @@ static void nvidia_cuda12__override_attention_causal_mix(uint16_t* o, const floa
         nn__attention__zzabi_launch_causal_mix(o, p, v, q_heads, kv_heads, head_dim, first, rows, over);
         return;
     }
+    if (rows == 1u) {                                       /* a decoded position: its values staged (▶ `mix_one_stages`) */
+        const uint32_t C = nvidia_cuda12__zzprivate_mix_one_columns(v, p, q_heads, kv_heads, head_dim, first + 1u);
+        if (C != 0u) { nvidia_cuda12__zzprivate_launch_mix_one(o, 0, p, v, q_heads, kv_heads, head_dim, first + 1u, C, over); return; }
+    }
     const uint64_t Q = rows == 1u && q_heads / kv_heads < NVIDIA_CUDA12__ZZPRIVATE_MIX_Q ? 1u : NVIDIA_CUDA12__ZZPRIVATE_MIX_Q;
     const uint64_t items = kv_heads * ((rows * (q_heads / kv_heads) + Q - 1u) / Q) * (head_dim / NVIDIA_CUDA12__ZZPACKAGE_WARP);
     const uint64_t want = (items + NVIDIA_CUDA12__ZZPRIVATE_ATT_WARPS - 1u) / NVIDIA_CUDA12__ZZPRIVATE_ATT_WARPS;
@@ -334,6 +491,8 @@ static void nvidia_cuda12__override_attention_residual_mix(float* res, const flo
         nn__attention__zzabi_launch_residual_mix(res, p, v, q_heads, kv_heads, head_dim, length);
         return;
     }
+    const uint32_t C = nvidia_cuda12__zzprivate_mix_one_columns(v, p, q_heads, kv_heads, head_dim, length);
+    if (C != 0u) { nvidia_cuda12__zzprivate_launch_mix_one(0, res, p, v, q_heads, kv_heads, head_dim, length, C, 0); return; }
     const uint64_t items = kv_heads * (q_heads / kv_heads) * (head_dim / NVIDIA_CUDA12__ZZPACKAGE_WARP);
     const uint64_t want = (items + NVIDIA_CUDA12__ZZPRIVATE_ATT_WARPS - 1u) / NVIDIA_CUDA12__ZZPRIVATE_ATT_WARPS;
     const uint32_t blocks = want < 65535u ? (uint32_t)want : 65535u;
@@ -1870,6 +2029,299 @@ static void nvidia_cuda12__override_attention_states(uint16_t* o, const uint16_t
     const size_t sizes[] = { sizeof o, sizeof q, sizeof states, sizeof current, sizeof queries, sizeof width, sizeof rows,
                              sizeof with_current, sizeof cuts, sizeof eps, sizeof over };
     nn__silicon__launch(kernel, "nvidia_cuda12__zzprivate_attention_states", blocks, (uint32_t)W, args, sizes, 11u);
+}
+
+/* ⭐⭐ A CHUNK'S ATTENTION OVER ITS WINDOWS, IN TILES — nn's `attention_window_scores` and `attention_window_mix` (Inkling 2's
+ *   prompt as rows: a sliding layer's chunk, each row over the keys up to itself, one key row further on a row; a full
+ *   layer's rows over the cache from its start while its hot window holds it). Row `u`'s keys are the cache's rows from
+ *   `u·kr` (`kr` the doors' `k_row` in key rows), `len0 + u·step` of them, so a chunk's rows read the union of their
+ *   windows: the scores are a GEMM per kv head over that union, the mix one walk of it.
+ * THE SCORES: a block a tile of 64 query vectors (a chunk row's query heads of the kv head) by 64 key rows, a lane 4 by 4 of
+ *   them, its four of each side by side in shared memory and read 16 bytes at a time; the queries and keys staged in shared memory 64 of a head's elements at a time, each converted to a float once
+ *   — the value nn's `dot2` converts — and each score's dot one chain over the head's elements in order, as nn's `dots`
+ *   makes it. The bias's states and the table rows the tile's scores reach are staged beside them (a table row a distance:
+ *   a window moving at most one key row a row reaches at most 128 in a tile), its dot one chain over the rank. A tile no
+ *   row's window reaches is not run; inside one a key outside its row's window is not written. Each score is nn's:
+ *   `dot · scale + bias · bias_scale` written as nn's body writes it.
+ * THE MIX: a block `mb` query vectors by 64 of a head's columns, a lane a column of `mb / 4` of them; the union's values
+ *   and the vectors' weights staged 32 keys at a time, each sum one chain over its row's window in order from its first
+ *   key — a key outside the window skipped, never added as a nought, which could turn a −0 into a +0 — rounded to a half
+ *   once. So the doors' outputs are nn's generic bodies' to the bit on this card. The softmax between them stays nn's. */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIN_T 64u            /* query vectors and key rows a scores tile */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIN_E 64u            /* a head's elements staged at a time */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIN_RANK 16u         /* the bias's rank, at most */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIN_KEYS 64u         /* keys a mix stage: a lane's key in it is its column */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIN_MB 16u           /* query vectors a mix block */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIN_LANES 128u       /* a mix block's lanes: 16 vectors */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIN_VS 4u            /* query vectors a mix lane, two columns of each */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIN_BOUNDS __launch_bounds__(256)
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_WIN_BOUNDS void nvidia_cuda12__zzprivate_window_scores_tile(
+        float* p, uint64_t p_row, const uint16_t* q, const uint16_t* k, uint64_t kr, const uint16_t* bq, const uint16_t* table,
+        uint64_t last, uint64_t len0, uint64_t step, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t rank,
+        uint64_t rows, uint64_t mtiles, uint64_t ctiles) {
+    const uint32_t T = NVIDIA_CUDA12__ZZPRIVATE_WIN_T, E = NVIDIA_CUDA12__ZZPRIVATE_WIN_E, R = NVIDIA_CUDA12__ZZPRIVATE_WIN_RANK;
+    __shared__ __align__(16) float qs[NVIDIA_CUDA12__ZZPRIVATE_WIN_E][NVIDIA_CUDA12__ZZPRIVATE_WIN_T + 4u];
+    __shared__ __align__(16) float ks[NVIDIA_CUDA12__ZZPRIVATE_WIN_E][NVIDIA_CUDA12__ZZPRIVATE_WIN_T + 4u];
+    __shared__ __align__(16) float bs[NVIDIA_CUDA12__ZZPRIVATE_WIN_T][NVIDIA_CUDA12__ZZPRIVATE_WIN_RANK];
+    __shared__ __align__(16) float ts[2u * NVIDIA_CUDA12__ZZPRIVATE_WIN_T][NVIDIA_CUDA12__ZZPRIVATE_WIN_RANK];
+    const uint32_t lane = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes(), tx = lane % 16u, ty = lane / 16u;
+    const uint64_t group = q_heads / kv_heads, M = rows * group, row = kv_heads * head_dim, q_row = q_heads * head_dim;
+    const uint64_t bq_row = q_heads * rank, keys = (rows - 1ull) * kr + len0 + (rows - 1ull) * step, d = kr + step;
+    const float scale = 1.0f / nn__silicon__sqrtf((float)head_dim), bias_scale = 1.0f / nn__silicon__sqrtf((float)rank);
+    for (uint64_t b = nn__silicon__block(); b < kv_heads * mtiles * ctiles; b += nn__silicon__blocks()) {
+        const uint64_t g = b / (mtiles * ctiles), rest = b - g * (mtiles * ctiles), mt = rest / ctiles, ct = rest - mt * ctiles;
+        const uint64_t m0 = mt * T, c0 = ct * T, m_end = m0 + T < M ? m0 + T : M;
+        const uint64_t u_lo = m0 / group, u_hi = (m_end - 1ull) / group;
+        const uint64_t lo = u_lo * kr, hi = u_hi * kr + len0 + u_hi * step;
+        if (c0 >= hi || c0 + T <= lo) continue;                              /* the same for the whole block */
+        /* the table's rows the tile reaches: from the furthest, at the tile's last row and first key */
+        const int64_t t_first = (int64_t)last + 1 - (int64_t)len0 + (int64_t)c0 - (int64_t)(u_hi * d);
+        __syncthreads();                                              /* the last tile's reads done */
+        for (uint32_t i = lane; i < T * R; i += lanes) {
+            const uint32_t mi = i / R, r = i - mi * R;
+            const uint64_t m = m0 + mi;
+            float val = 0.0f;
+            if (m < M && r < rank) {
+                const uint64_t u = (uint32_t)m / (uint32_t)group, h = g * group + (m - u * group);
+                val = nn__silicon__half_to_float(bq[u * bq_row + h * rank + r]);
+            }
+            bs[mi][r] = val;
+        }
+        for (uint32_t i = lane; i < 2u * T * R; i += lanes) {
+            const uint32_t ti = i / R, r = i - ti * R;
+            const int64_t tr = t_first + (int64_t)ti;
+            ts[ti][r] = (tr >= 0 && (uint64_t)tr <= last && r < rank) ? nn__silicon__half_to_float(table[(uint64_t)tr * rank + r]) : 0.0f;
+        }
+        float dot[4][4];
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i)
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) dot[i][j] = 0.0f;
+        for (uint64_t e0 = 0ull; e0 < head_dim; e0 += E) {
+            const uint32_t width = head_dim - e0 < E ? (uint32_t)(head_dim - e0) : E;
+            __syncthreads();                                          /* the last slice's reads done */
+            for (uint32_t i = lane; i < T * E / 2u; i += lanes) {             /* two halves a lane: 4-byte reads */
+                const uint32_t mi = i / (E / 2u), e = 2u * (i - mi * (E / 2u));
+                const uint64_t m = m0 + mi;
+                uint32_t two = 0u;
+                if (m < M && e < width) {
+                    const uint64_t u = (uint32_t)m / (uint32_t)group, h = g * group + (m - u * group);
+                    two = *(const uint32_t*)(const void*)(q + u * q_row + h * head_dim + e0 + e);
+                }
+                qs[e][mi] = nn__silicon__half_to_float((uint16_t)(two & 0xFFFFu));
+                qs[e + 1u][mi] = nn__silicon__half_to_float((uint16_t)(two >> 16));
+            }
+            for (uint32_t i = lane; i < T * E / 2u; i += lanes) {
+                const uint32_t ci = i / (E / 2u), e = 2u * (i - ci * (E / 2u));
+                const uint64_t c = c0 + ci;
+                const uint32_t two = (c < keys && e < width) ? *(const uint32_t*)(const void*)(k + c * row + g * head_dim + e0 + e) : 0u;
+                ks[e][ci] = nn__silicon__half_to_float((uint16_t)(two & 0xFFFFu));
+                ks[e + 1u][ci] = nn__silicon__half_to_float((uint16_t)(two >> 16));
+            }
+            __syncthreads();                                          /* the slice staged */
+            for (uint32_t e = 0u; e < width; ++e) {
+                const float4 q4 = *(const float4*)(const void*)&qs[e][ty * 4u], k4 = *(const float4*)(const void*)&ks[e][tx * 4u];
+                const float qv[4] = { q4.x, q4.y, q4.z, q4.w }, kv[4] = { k4.x, k4.y, k4.z, k4.w };
+#pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i)
+#pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) dot[i][j] = dot[i][j] + qv[i] * kv[j];
+            }
+        }
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint64_t m = m0 + ty * 4u + i;
+            if (m >= M) continue;
+            const uint64_t u = (uint32_t)m / (uint32_t)group, h = g * group + (m - u * group), length = len0 + u * step, base = u * kr;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint64_t c = c0 + tx * 4u + j;
+                if (c < base || c >= base + length) continue;
+                const uint32_t ti = (uint32_t)((int64_t)last + 1 - (int64_t)len0 + (int64_t)c - (int64_t)(u * d) - t_first);
+                float bias = 0.0f;
+                for (uint32_t r = 0u; r < rank; r += 4u) {                   /* the rank's staged rows padded with noughts past it */
+                    const float4 b4 = *(const float4*)(const void*)&bs[ty * 4u + i][r], t4 = *(const float4*)(const void*)&ts[ti][r];
+                    bias = bias + b4.x * t4.x;
+                    if (r + 1u < rank) bias = bias + b4.y * t4.y;
+                    if (r + 2u < rank) bias = bias + b4.z * t4.z;
+                    if (r + 3u < rank) bias = bias + b4.w * t4.w;
+                }
+                p[u * p_row + h * length + (c - base)] = __fmaf_rn(dot[i][j], scale, __fmul_rn(bias, bias_scale));
+            }
+        }
+    }
+}
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_WIN_BOUNDS void nvidia_cuda12__zzprivate_window_mix_stages(
+        uint16_t* o, uint64_t o_row, const float* p, uint64_t p_row, const uint16_t* v, uint64_t kr, uint64_t len0, uint64_t step,
+        uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t rows, uint64_t mtiles, unsigned int* over) {
+    const uint32_t K = NVIDIA_CUDA12__ZZPRIVATE_WIN_KEYS, VS = NVIDIA_CUDA12__ZZPRIVATE_WIN_VS;
+    __shared__ float vs[NVIDIA_CUDA12__ZZPRIVATE_WIN_KEYS][64];
+    __shared__ float ps[NVIDIA_CUDA12__ZZPRIVATE_WIN_KEYS][NVIDIA_CUDA12__ZZPRIVATE_WIN_MB + 4u];
+    const uint32_t lane = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
+    const uint32_t cp = lane % 32u, vg = lane / 32u, mb = (lanes / 32u) * VS, runs = 512u / lanes, slots = mb * K / lanes;
+    const uint64_t group = q_heads / kv_heads, M = rows * group, row = kv_heads * head_dim, halves = head_dim / 64ull;
+    for (uint64_t b = nn__silicon__block(); b < kv_heads * halves * mtiles; b += nn__silicon__blocks()) {
+        const uint64_t g = b / (halves * mtiles), rest = b - g * (halves * mtiles), ch = rest / mtiles, mt = rest - ch * mtiles;
+        const uint64_t m0 = mt * mb, m_end = m0 + mb < M ? m0 + mb : M;
+        const uint64_t u_lo = m0 / group, u_hi = (m_end - 1ull) / group;
+        const uint64_t lo = u_lo * kr, hi = u_hi * kr + len0 + u_hi * step;
+        const uint16_t* vg_at = v + g * head_dim + ch * 64u;
+        /* the vectors a lane sums — `vg·VS + j` of the block's, two columns each — and their windows */
+        float acc[NVIDIA_CUDA12__ZZPRIVATE_WIN_VS][2];
+        uint64_t first[NVIDIA_CUDA12__ZZPRIVATE_WIN_VS], end[NVIDIA_CUDA12__ZZPRIVATE_WIN_VS];
+#pragma unroll
+        for (uint32_t j = 0u; j < VS; ++j) {
+            const uint64_t m = m0 + vg * VS + j, u = m < M ? m / group : 0ull;
+            acc[j][0] = 0.0f;
+            acc[j][1] = 0.0f;
+            first[j] = m < M ? u * kr : 0ull;
+            end[j] = m < M ? u * kr + len0 + u * step : 0ull;
+        }
+        /* the weights a lane stages: slot `r` the block's vector `lane / K + r·(lanes / K)` at the stage's key `lane % K` */
+        const float* pv[8];
+        uint64_t pf[8], pe[8];
+#pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            const uint64_t m = m0 + lane / K + r * (lanes / K);
+            const bool mine = r < slots && m < M;
+            const uint64_t u = mine ? m / group : 0ull, h = g * group + (m - u * group), length = len0 + u * step;
+            pf[r] = mine ? u * kr : 0ull;
+            pe[r] = mine ? u * kr + length : 0ull;
+            pv[r] = mine ? p + u * p_row + h * length : p;
+        }
+        /* the next stage, read into registers while this one is summed */
+        uint4 vr[4];
+        float pr[8];
+        uint64_t c0 = lo;
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint32_t at = lane + lanes * r, ki = at / 8u, q8 = at - ki * 8u;
+            const uint64_t c = c0 + ki;
+            vr[r] = r < runs && c < hi ? *(const uint4*)(const void*)(vg_at + c * row + q8 * 8u) : make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            const uint64_t c = c0 + lane % K;
+            pr[r] = c >= pf[r] && c < pe[r] ? pv[r][c - pf[r]] : 0.0f;
+        }
+        for (; c0 < hi; c0 += K) {
+            __syncthreads();                                                 /* the last stage's reads done */
+#pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                if (r >= runs) break;
+                const uint32_t at = lane + lanes * r, ki = at / 8u, q8 = at - ki * 8u;
+                const uint32_t w[4] = { vr[r].x, vr[r].y, vr[r].z, vr[r].w };
+#pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    vs[ki][q8 * 8u + 2u * i] = nn__silicon__half_to_float((uint16_t)(w[i] & 0xFFFFu));
+                    vs[ki][q8 * 8u + 2u * i + 1u] = nn__silicon__half_to_float((uint16_t)(w[i] >> 16));
+                }
+            }
+#pragma unroll
+            for (uint32_t r = 0u; r < 8u; ++r) if (r < slots) ps[lane % K][lane / K + r * (lanes / K)] = pr[r];
+            __syncthreads();                                                 /* the stage staged */
+            const uint64_t c1 = c0 + K;
+            if (c1 < hi) {
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint32_t at = lane + lanes * r, ki = at / 8u, q8 = at - ki * 8u;
+                    const uint64_t c = c1 + ki;
+                    vr[r] = r < runs && c < hi ? *(const uint4*)(const void*)(vg_at + c * row + q8 * 8u) : make_uint4(0u, 0u, 0u, 0u);
+                }
+#pragma unroll
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    const uint64_t c = c1 + lane % K;
+                    pr[r] = c >= pf[r] && c < pe[r] ? pv[r][c - pf[r]] : 0.0f;
+                }
+            }
+            /* each vector's keys in this stage, `a[j] … z[j]`; those inside every one of the lane's, `all_a … all_z` */
+            uint32_t a[NVIDIA_CUDA12__ZZPRIVATE_WIN_VS], z[NVIDIA_CUDA12__ZZPRIVATE_WIN_VS], all_a = 0u, all_z = K;
+#pragma unroll
+            for (uint32_t j = 0u; j < VS; ++j) {
+                a[j] = first[j] > c0 ? (first[j] - c0 < K ? (uint32_t)(first[j] - c0) : K) : 0u;
+                z[j] = end[j] > c0 ? (end[j] - c0 < K ? (uint32_t)(end[j] - c0) : K) : 0u;
+                all_a = a[j] > all_a ? a[j] : all_a;
+                all_z = z[j] < all_z ? z[j] : all_z;
+            }
+            for (uint32_t ki = 0u; ki < K; ++ki) {                           /* the same for every lane of the warp */
+                const float2 vv = *(const float2*)(const void*)&vs[ki][2u * cp];
+                const float4 pp = *(const float4*)(const void*)&ps[ki][vg * VS];
+                const float w4[4] = { pp.x, pp.y, pp.z, pp.w };
+                if (ki >= all_a && ki < all_z) {
+#pragma unroll
+                    for (uint32_t j = 0u; j < VS; ++j) {
+                        acc[j][0] = acc[j][0] + w4[j] * vv.x;
+                        acc[j][1] = acc[j][1] + w4[j] * vv.y;
+                    }
+                } else {
+#pragma unroll
+                    for (uint32_t j = 0u; j < VS; ++j) {
+                        if (ki < a[j] || ki >= z[j]) continue;
+                        acc[j][0] = acc[j][0] + w4[j] * vv.x;
+                        acc[j][1] = acc[j][1] + w4[j] * vv.y;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < VS; ++j) {
+            const uint64_t m = m0 + vg * VS + j;
+            if (m >= M) continue;
+            const uint64_t u = m / group, h = g * group + (m - u * group);
+            uint16_t* at = o + u * o_row + h * head_dim + ch * 64u + 2u * cp;
+            at[0] = nn__kernels__zzabi_to_half(acc[j][0], over);
+            at[1] = nn__kernels__zzabi_to_half(acc[j][1], over);
+        }
+    }
+}
+/* The scores: heads of an even number of halves, at most 128, the queries and keys on 4 bytes, a bias's rank of at most 16, a window that moves at most one key row a row, the
+ *   keys a whole number of key rows apart; anything else is nn's. */
+static void nvidia_cuda12__override_attention_window_scores(float* p, uint64_t p_row, const uint16_t* q, const uint16_t* k, uint64_t k_row,
+                                                            const uint16_t* bq, const uint16_t* table, uint64_t last, uint64_t len0,
+                                                            uint64_t step, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
+                                                            uint64_t rank, uint64_t rows) {
+    const uint64_t row = kv_heads * head_dim, T = NVIDIA_CUDA12__ZZPRIVATE_WIN_T;
+    if (rows == 0u || kv_heads == 0u || head_dim == 0u || q_heads % kv_heads != 0u || head_dim > 2u * NVIDIA_CUDA12__ZZPRIVATE_WIN_E
+     || rank == 0u || rank > NVIDIA_CUDA12__ZZPRIVATE_WIN_RANK || k_row % row != 0u || k_row / row + step > 1u || len0 == 0u
+     || rows * q_heads > 0x7FFFFFFFull || head_dim % 2u != 0u || ((uint64_t)(uintptr_t)q) % 4u != 0u || ((uint64_t)(uintptr_t)k) % 4u != 0u) {
+        nn__attention__zzabi_launch_window_scores(p, p_row, q, k, k_row, bq, table, last, len0, step, q_heads, kv_heads, head_dim, rank, rows);
+        return;
+    }
+    uint64_t kr = k_row / row;
+    uint64_t mtiles = (rows * (q_heads / kv_heads) + T - 1u) / T, ctiles = ((rows - 1u) * kr + len0 + (rows - 1u) * step + T - 1u) / T;
+    const uint64_t want = kv_heads * mtiles * ctiles;
+    const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+    void* args[] = { &p, &p_row, &q, &k, &kr, &bq, &table, &last, &len0, &step, &q_heads, &kv_heads, &head_dim, &rank, &rows, &mtiles, &ctiles };
+    const size_t sizes[] = { sizeof p, sizeof p_row, sizeof q, sizeof k, sizeof kr, sizeof bq, sizeof table, sizeof last, sizeof len0,
+                             sizeof step, sizeof q_heads, sizeof kv_heads, sizeof head_dim, sizeof rank, sizeof rows, sizeof mtiles,
+                             sizeof ctiles };
+    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_window_scores_tile, "nvidia_cuda12__zzprivate_window_scores_tile", blocks,
+                        256u, args, sizes, 17u);
+}
+/* The mix: heads of a whole number of 64 halves, the values a whole number of key rows apart; anything else is nn's. A block
+ *   16 query vectors where that still gives the card a few blocks for each of its units, else 8. */
+static void nvidia_cuda12__override_attention_window_mix(uint16_t* o, uint64_t o_row, const float* p, uint64_t p_row, const uint16_t* v,
+                                                         uint64_t v_row, uint64_t len0, uint64_t step, uint64_t q_heads, uint64_t kv_heads,
+                                                         uint64_t head_dim, uint64_t rows, unsigned int* over) {
+    const uint64_t row = kv_heads * head_dim;
+    if (rows == 0u || kv_heads == 0u || head_dim == 0u || head_dim % 64u != 0u || q_heads % kv_heads != 0u || v_row % row != 0u
+     || len0 == 0u || rows * q_heads > 0x7FFFFFFFull || ((uint64_t)(uintptr_t)v) % 16u != 0u) {
+        nn__attention__zzabi_launch_window_mix(o, o_row, p, p_row, v, v_row, len0, step, q_heads, kv_heads, head_dim, rows, over);
+        return;
+    }
+    uint64_t kr = v_row / row, M = rows * (q_heads / kv_heads);
+    /* 16 vectors a block of 128 lanes — `MEASURED` (the 5060 Ti, the door bench): faster than 32 a block of 256 at every
+     *   case, Inkling's sliding layer's 502 µs against 625, its full layer's 2,089 against 2,149 */
+    const uint32_t lanes = NVIDIA_CUDA12__ZZPRIVATE_WIN_LANES;
+    const uint64_t mb = (lanes / 32u) * NVIDIA_CUDA12__ZZPRIVATE_WIN_VS;
+    uint64_t mtiles = (M + mb - 1u) / mb;
+    const uint64_t want = kv_heads * (head_dim / 64u) * mtiles;
+    const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+    void* args[] = { &o, &o_row, &p, &p_row, &v, &kr, &len0, &step, &q_heads, &kv_heads, &head_dim, &rows, &mtiles, &over };
+    const size_t sizes[] = { sizeof o, sizeof o_row, sizeof p, sizeof p_row, sizeof v, sizeof kr, sizeof len0, sizeof step, sizeof q_heads,
+                             sizeof kv_heads, sizeof head_dim, sizeof rows, sizeof mtiles, sizeof over };
+    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_window_mix_stages, "nvidia_cuda12__zzprivate_window_mix_stages", blocks,
+                        lanes, args, sizes, 14u);
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_OVERRIDES_ATTENTION_CUH */

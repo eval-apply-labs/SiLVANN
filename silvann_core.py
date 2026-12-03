@@ -71,6 +71,13 @@ from silvann_runtime import space as _space                         # noqa: E402
 DATA = Path(os.environ.get("SILVANN_DATA") or ROOT)
 MODELS = DATA / "models"
 TOKEN_FILE = DATA / ".huggingface_token"
+# ⭐ DOWNLOADS OVER PLAIN HTTP, NOT XET, WHERE THIS FILE IS (the UI's "use Xet" box unticked): Hugging Face's client reads
+#   HF_HUB_DISABLE_XET once, as it is first imported, and nothing here imports it before a download — so it is set now. ⚖
+#   2026-12-02, a user's downloads at ~100 kbps: Xet's chunk cache on disk is slow on some machines (an antivirus that scans
+#   it); node03 fetched the same 0.93 GB file at 19 MB/s either way. A value in the environment stays.
+NO_XET_FILE = DATA / ".huggingface_no_xet"
+if NO_XET_FILE.exists():
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 DEFAULT_CONFIG = {"max_context": "auto", "max_tokens_per_video": 8192, "num_cards": "auto", "multi_user": "no", "card": "auto",
                   "vram_margin_mb": 50, "lora": None, "thinking": True,
                   "sampler": "generation", "options": {},

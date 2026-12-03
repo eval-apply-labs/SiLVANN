@@ -24,23 +24,23 @@ static __device__ inline void amd_rocm_base__zzprivate_hyper_weights(float* mix,
     float top = -NN__KERNELS__INFINITY, sum = 0.0f;
 #pragma unroll
     for (uint32_t jj = 0u; jj < MULT; ++jj) {
-        const float x = __shfl(c, (int)(i * MULT + jj));
+        const float x = AMD_ROCM_BASE__ZZPACKAGE_SHFL(c, (int)(i * MULT + jj));
         if (x > top) top = x;
     }
     c = nn__silicon__expf(c - top);
 #pragma unroll
-    for (uint32_t jj = 0u; jj < MULT; ++jj) sum += __shfl(c, (int)(i * MULT + jj));
+    for (uint32_t jj = 0u; jj < MULT; ++jj) sum += AMD_ROCM_BASE__ZZPACKAGE_SHFL(c, (int)(i * MULT + jj));
     c = c / sum + eps;
     for (uint64_t it = 0u; it < iters; ++it) {              /* the columns, then — past the first — rows and columns */
         if (it != 0u) {
             float row = 0.0f;
 #pragma unroll
-            for (uint32_t jj = 0u; jj < MULT; ++jj) row += __shfl(c, (int)(i * MULT + jj));
+            for (uint32_t jj = 0u; jj < MULT; ++jj) row += AMD_ROCM_BASE__ZZPACKAGE_SHFL(c, (int)(i * MULT + jj));
             c /= row + eps;
         }
         float col = 0.0f;
 #pragma unroll
-        for (uint32_t ii = 0u; ii < MULT; ++ii) col += __shfl(c, (int)(ii * MULT + j));
+        for (uint32_t ii = 0u; ii < MULT; ++ii) col += AMD_ROCM_BASE__ZZPACKAGE_SHFL(c, (int)(ii * MULT + j));
         c /= col + eps;
     }
     if (lane < MULT * MULT) mix[k] = c;

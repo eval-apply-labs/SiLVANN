@@ -6,7 +6,7 @@ import shutil
 from nicegui import ui
 
 from .downloads import DOWNLOADS, human_bytes, save_token, saved_token, token_owner
-from .local import MODELS_DIR, list_models
+from .local import MODELS_DIR, list_models, NO_XET_FILE
 from .part import Part
 
 
@@ -26,6 +26,10 @@ class ModelsPanel(Part):
                                      ).props("dense").classes("w-80")
             token_save = ui.button("save").props("dense outline")
             token_forget = ui.button("forget").props("dense flat")
+            self.xet_box = ui.checkbox("use Xet", value=not NO_XET_FILE.exists(), on_change=self.use_xet
+                                       ).props("dense").tooltip(
+                "Hugging Face's Xet transfer, on by default. Untick it for plain HTTP downloads where Xet is slow "
+                "on this machine (its cache on disk, an antivirus scanning it); the next download takes it.")
         self.token_lbl = ui.label(self.token_state()).classes("text-xs opacity-70 max-w-2xl whitespace-normal")
 
         token_save.on_click(self.save_hf_token)
@@ -103,6 +107,20 @@ class ModelsPanel(Part):
         self.token_lbl.set_text(self.token_state() + (f" — signed in as {who}" if who else
                                                       " — not checked: Hugging Face did not answer"))
         self.safe_notify("token saved", type="positive")
+
+    def use_xet(self, e):
+        """The box beside the token: ticked, downloads over Xet (Hugging Face's default); unticked, NO_XET_FILE is there and
+        silvann_core.py's downloads go over plain HTTP."""
+        try:
+            if e.value:
+                NO_XET_FILE.unlink(missing_ok=True)
+            else:
+                NO_XET_FILE.parent.mkdir(parents=True, exist_ok=True)
+                NO_XET_FILE.write_text("downloads over plain HTTP, not Xet (the UI's \"use Xet\" box)\n")
+        except OSError as ex:
+            self.safe_notify(f"not saved: {ex}", type="negative")
+            return
+        self.safe_notify("downloads over Xet" if e.value else "downloads over plain HTTP", type="info")
 
     def forget_hf_token(self):
         save_token("")

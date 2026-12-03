@@ -32,7 +32,7 @@ from .autotune import card_memory
 from .vision import video_ram
 from .generate import GENERATE_MOST, STOPS_MOST, Generates
 from .machine import CPU_FAMILIES, EngineError, OPENCL1_FAMILIES
-from .model_folder import NL, Refused
+from .model_folder import NL, NoRoom, Refused
 
 GU, DN = NL.GATE_UP, NL.DOWN
 CARD, CPU = 0, 1                  # the workers: the card, and — with the experts there — the CPU
@@ -410,7 +410,7 @@ class Qwen35(Generates):
             total = self.EXPERTS * len(self.run_layers)
             self.SLOTS = min(total, experts_file.cache_bytes(self.cpu_arena, experts_ram_gb) // self.EPLAN.slot_bytes)
             if self.SLOTS < 4 * self.TOPK:
-                raise Refused("%d experts is too few for a cache of them" % self.SLOTS)
+                raise NoRoom("%d experts is too few for a cache of them" % self.SLOTS)
             self.cpu_arena = self.SLOTS * self.EPLAN.slot_bytes
         # ⭐ THE NEXT LAYER'S EXPERTS READ AHEAD (NN-138), as glm5.py's: from the disk, each layer's router also runs the next
         #   layer's on its input — its likeliest picks, `GUESS` of them the likeliest first — and the CPU worker reads the first

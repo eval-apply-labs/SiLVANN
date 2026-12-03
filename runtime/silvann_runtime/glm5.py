@@ -42,7 +42,7 @@ from .vision import video_ram
 from .generate import GENERATE_MOST, STOPS_MOST, Generates
 from .autotune import card_memory
 from .machine import CPU_FAMILIES, EngineError, OPENCL1_FAMILIES, own_memory
-from .model_folder import NL, Refused
+from .model_folder import NL, NoRoom, Refused
 
 ARCHITECTURES = ("glm5_next_text",)
 CARD, CPU = 0, 1
@@ -337,7 +337,7 @@ class Glm5(Generates):
             per = max(0, budget) // self.PARTS // self.EPLAN.slot_bytes
             self.SLOTS = min(self.EXPERTS * n_moe, per)
             if self.SLOTS < 3 * 16 + self.TOPK:
-                raise Refused("%d experts a worker is too few for a cache of them — a prompt reads two batches of 16 at once"
+                raise NoRoom("%d experts a worker is too few for a cache of them — a prompt reads two batches of 16 at once"
                               % self.SLOTS)
         # ⭐ THE NEXT LAYER'S EXPERTS READ AHEAD (NN-138): from the disk, each MoE layer's router also runs the next MoE
         #   layer's router on its input — that layer's likeliest picks, `GUESS` of them the likeliest first — and each socket

@@ -10,8 +10,8 @@
  * ⚖ *"opencl 1.2 will go in the backlog alongside vulkan"* · 2026-11-09 *"old_nvidia does its own thing and does not
  * stomp against the intel old igpu"*: an NVIDIA card through NVIDIA's OpenCL, whose OpenCL C is 1.2 whatever the card —
  * built from `khronos_opencl1_base`. `nvidia_cuda12` takes NVIDIA's cards first, the roster's preference, so a card is
- * this family's when CUDA does not build for it (Kepler to Volta here: CUDA 13 builds none, and the CUDA family is sm_75
- * on), when it is a Turing card without tensor cores (`sm_75:tc-`, a GTX 16xx — ▶ `../nvidia_tensor_cores.cuh`), when
+ * this family's when CUDA does not build for it (Kepler to Pascal: CUDA 13 builds none, and the CUDA family is sm_70 on —
+ * Volta where its nvcc builds it, CUDA 12.9's), when it is a Turing card without tensor cores (`sm_75:tc-`, a GTX 16xx — ▶ `../nvidia_tensor_cores.cuh`), when
  * CUDA will not open, or when it is asked for by name.
  *
  * ⛳ AN OPENCL BINARY IS NOT BUILT FOR ITS CARDS: the kernels travel as OpenCL C and the runtime compiles

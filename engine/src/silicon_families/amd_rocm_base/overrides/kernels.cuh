@@ -13,6 +13,49 @@
 #define AMD_ROCM_BASE__ZZPRIVATE_ROWS      4u        /* rows a block, one a wave */
 #define AMD_ROCM_BASE__ZZPRIVATE_BOUNDS    __launch_bounds__(256)
 
+/* ⭐ THE MATRIX CORES OF THE CARD A PASS COMPILES FOR — the MI cards' MFMA (gfx908 on) and the Radeons' WMMA (RDNA4:
+ *   gfx1200, gfx1201, in the wave64 this family is built in), one 16 × 16 × 16 product of halves summed in floats: a lane
+ *   holds four halves of A's row `l % 16`, four of B's column `l % 16` at the same columns `4 (l / 16) ..`, and four of D's
+ *   rows `4 (l / 16) ..` at column `l % 16` — AMD's layout for MFMA's 16 × 16 × 16 (▶ expert.cuh's tile); `MEASURED` on
+ *   the MI355X (gfx950, 2026-12-02): every window case and tile within the bench's bound of nn's host body. WMMA on gfx12
+ *   in wave64 takes A and B so too, and gives D's rows by `matrix_rows` below (its middle two blocks swapped). 0 where the
+ *   card has none (the MI50, and every other target): the kernels keep their `dot2`. */
+#if defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__)
+#define AMD_ROCM_BASE__ZZPACKAGE_MATRIX 1
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+#define AMD_ROCM_BASE__ZZPACKAGE_MATRIX 2
+#else
+#define AMD_ROCM_BASE__ZZPACKAGE_MATRIX 0
+#endif
+#if AMD_ROCM_BASE__ZZPACKAGE_MATRIX
+typedef _Float16 amd_rocm_base__matrix_half4 __attribute__((ext_vector_type(4)));
+typedef float amd_rocm_base__matrix_float4 __attribute__((ext_vector_type(4)));
+static __device__ inline amd_rocm_base__matrix_float4 amd_rocm_base__zzpackage_matrix(amd_rocm_base__matrix_half4 a, amd_rocm_base__matrix_half4 b,
+                                                                                       amd_rocm_base__matrix_float4 c) {
+#if AMD_ROCM_BASE__ZZPACKAGE_MATRIX == 1
+    return __builtin_amdgcn_mfma_f32_16x16x16f16(a, b, c, 0, 0, 0);
+#else
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w64_gfx12(a, b, c);
+#endif
+}
+/* ⭐ THE RESULT'S ROWS A LANE HOLDS — its four floats are rows `4 · matrix_rows(l / 16) ..` at column `l % 16`. A's and B's
+ *   operands are the same on both instructions (A's row and B's column `l % 16`, a lane group and a register one k), but
+ *   WMMA on gfx12 in wave64 swaps the result's middle two row blocks: lanes 16 – 31 hold rows 8 – 11 and lanes 32 – 47
+ *   rows 4 – 7 (`MEASURED` the RX 9070 XT, gfx1201, ROCm 7.2.0, 2026-12-02: one-hot operands through the builtin, every lane
+ *   and register's place; MFMA's are `l / 16` itself). */
+static __device__ inline uint32_t amd_rocm_base__zzpackage_matrix_rows(uint32_t group) {
+#if AMD_ROCM_BASE__ZZPACKAGE_MATRIX == 2
+    return group == 1u ? 2u : group == 2u ? 1u : group;
+#else
+    return group;
+#endif
+}
+/* Two staged words — four halves — as a matrix operand. */
+static __device__ inline amd_rocm_base__matrix_half4 amd_rocm_base__zzpackage_matrix_halves(uint32_t lo, uint32_t hi) {
+    return __builtin_bit_cast(amd_rocm_base__matrix_half4, make_uint2(lo, hi));
+}
+#endif
+
 /* The levels of four codes — 16 bits of a row, low nibble first — packed as four int8. */
 static __device__ inline uint32_t amd_rocm_base__zzpackage_levels4(const uint32_t* lev, uint32_t codes) {
     const uint32_t spread = (codes & 0xFu) | ((codes & 0xF0u) << 4) | ((codes & 0xF00u) << 8) | ((codes & 0xF000u) << 12);
@@ -39,6 +82,19 @@ static __device__ inline float amd_rocm_base__zzpackage_dot2(uint32_t a, uint32_
     return nn__silicon__dot2(a, b, c);                         /* the family's — ▶ ../nn.cuh */
 }
 
+/* The device's compute units, kept per thread as `amd_rocm_base__zzpackage_resident`'s blocks are. */
+static inline uint32_t amd_rocm_base__zzpackage_compute_units(void) {
+    static thread_local int seen_device = -1;
+    static thread_local uint32_t seen_units = 1u;
+    int device = 0, units = 0;
+    (void)hipGetDevice(&device);
+    if (device != seen_device) {
+        if (hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess || units < 1) units = 1;
+        seen_device = device; seen_units = (uint32_t)units;
+    }
+    return seen_units;
+}
+
 /* ⭐ THE BLOCKS THE CARD HOLDS AT ONCE for `kernel` — its occupancy times the device's compute units. A row kernel
  *   loads its lanes' `x` once a wave before its first row, so a grid larger than the card holds pays that load again
  *   for every wave that follows, for a row or two each. `MEASURED` (test/src_gemv_27b_bench.cpp, MI50): the 27B's
@@ -58,6 +114,20 @@ static inline uint32_t amd_rocm_base__zzpackage_resident(const void* kernel, uin
     const uint32_t blocks = (uint32_t)per * (uint32_t)units;
     if (used < 32u) memo[used++] = seen{kernel, device, room, blocks};
     return blocks;
+}
+
+/* ⭐ A KERNEL WRITTEN FOR ONE ROW, OVER `rows` ROWS IN ONE LAUNCH — the grid's second dimension a row: row `r`'s blocks see
+ *   `blockIdx.y` r, and the first dimension as `nn__silicon__block` and `nn__silicon__blocks` (▶ ../nn.cuh), so each row's
+ *   blocks do what the one-row launch's `blocks` do, the same work to the same lanes. A launch refused is said and
+ *   remembered as `nn__silicon__launch`'s is. */
+static inline void amd_rocm_base__zzpackage_launch_rows(const void* kernel, const char* name, uint32_t blocks, uint32_t rows,
+                                                        uint32_t threads, void** args) {
+    if (blocks == 0u || rows == 0u) return;
+    const hipError_t e = hipLaunchKernel(kernel, dim3(blocks, rows), dim3(threads), args, 0, 0);
+    if (e != hipSuccess) {
+        fprintf(stderr, AMD_ROCM_BASE__NAME ": %s did not launch (%u by %u blocks of %u): %s\n", name, blocks, rows, threads, hipGetErrorString(e));
+        amd_rocm_base__zzpackage_launch_refused();
+    }
 }
 
 /* ⭐ A FLOAT AS THE HALF AN OUTPUT HOLDS — nn's `zzabi_to_half`, the same bits and the same fault word, without its
@@ -90,7 +160,7 @@ static __device__ inline float amd_rocm_base__zzpackage_xor(float v, uint32_t m)
     else if (m == 4u)  r = __builtin_amdgcn_mov_dpp(__builtin_amdgcn_mov_dpp(b, 0x141, 0xF, 0xF, false), 0x1B, 0xF, 0xF, false);
     else if (m == 8u)  r = __builtin_amdgcn_mov_dpp(b, 0x128, 0xF, 0xF, false);       /* row_ror:8 */
     else if (m == 16u) r = __builtin_amdgcn_ds_swizzle(b, 0x401F);                    /* xor 16 inside 32 lanes */
-    else               return __shfl_xor(v, (int)m);
+    else               return AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(v, (int)m);
     return __builtin_bit_cast(float, r);
 }
 
@@ -124,8 +194,8 @@ static __device__ inline float amd_rocm_base__zzpackage_squares128(const uint16_
     const float a = nn__silicon__half_to_float(x[lane]), b = nn__silicon__half_to_float(x[lane + AMD_ROCM_BASE__ZZPRIVATE_WAVE]);
     float lo = a * a, hi = b * b;
     for (uint32_t m = 1u; m < AMD_ROCM_BASE__ZZPRIVATE_WAVE; m <<= 1) {
-        lo = lo + __shfl_xor(lo, (int)m);
-        hi = hi + __shfl_xor(hi, (int)m);
+        lo = lo + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(lo, (int)m);
+        hi = hi + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(hi, (int)m);
     }
     return lo + hi;
 }

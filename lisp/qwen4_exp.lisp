@@ -601,6 +601,155 @@
 (picture c_close (sys__scheduler__compute_inline '(chain_close)))
 
 
+;; ── ⭐ ONE CONVERSATION OVER A GROUP OF CARDS (GROUPED, ▶ qwen4_exp.py `tensor_parallel`, ⚖ 2026-11-30 *"flash next should
+;;    be done"*): every card the whole dense model on the same tokens — its own states, caches and streams, the same to the
+;;    bit, each card a seat of the one conversation, its steps from a thread of its own — and the routed experts shared
+;;    out among the cards: each card's tier its share of a layer's picks (nn's RANKS: the group's tiers trade what each
+;;    holds at the visit, and every card makes the same assignment), card 0 alone asking the CPU for the picks no card
+;;    holds (ASKS_CPU), and each layer's routed sums the group's sum, so every card's stream goes on the same. A position
+;;    runs `position`'s loop, not the chain, whose steps let another seat's run between them: a group seats one
+;;    conversation. These come after every definition they replace. ────────────────────────────────────────────────────────
+(if GROUPED
+    (begin
+      ;; ⭐ THE HEADS SPLIT (NN-233, ▶ qwen4_exp.py's `_cut`): a card's mixer is its heads' share of the projection out — a
+      ;;    partial sum, the group's sum before the streams take it, in a step, a chunk's rows and a slice's
+      (defun (front_deltanet t i pos)
+        (begin (ai_qwen_4__gated_pre sf t C_AN m inj Q4)
+               (ai_qwen_4__deltanet m t (nth S32S i) (nth CWINS i) y Q4)
+               (nn__partials__reduce GROUP y y HIDDEN)
+               (ai_qwen_4__inject_rows sf y inj 1 Q4)
+               (ai_qwen_4__gated_pre sf t C_MN m2 inj2 Q4)
+               (ai_qwen_4__route m2 mr2 t lg picks hand TOPK Q4)))
+      (defun (front_attention t i pos)
+        (begin (ai_qwen_4__gated_pre sf t C_AN m inj Q4)
+               (ai_qwen_4__attention m t (nth KCS i) (nth VCS i) (nth IKS i) (nth IPS i) pos y Q4)
+               (nn__partials__reduce GROUP y y HIDDEN)
+               (ai_qwen_4__inject_rows sf y inj 1 Q4)
+               (ai_qwen_4__gated_pre sf t C_MN m2 inj2 Q4)
+               (ai_qwen_4__route m2 mr2 t lg picks hand TOPK Q4)))
+      (if CARD_TIER
+          (defun (close t i)
+            (begin (ai_qwen_3__experts hand picks (nth EXPERTS_TIER i) routed_k nn__expert_tier 1)
+                   (sys__node_array__set HERE 0 i)
+                   (let ((expert_sum (if ASKS_CPU (sys__scheduler__add CPU names xq_ready) 0)))
+                     (ai_qwen_3__experts hand picks (nth EXPERTS_TIER i) routed_k nn__expert_tier)
+                     (shared t m2 mr2 sdow)
+                     (if ASKS_CPU
+                         (nn__buffer__copy (sys__wait_for_result expert_sum) routed HIDDEN_BYTES)
+                         (nn__vector__zero routed HIDDEN)))
+                   (nn__vector__add routed routed_k routed HIDDEN)
+                   (nn__partials__reduce GROUP routed routed HIDDEN)
+                   (nn__vector__add routed sdow y2 HIDDEN)
+                   (inject y2 inj2)))
+          (defun (close t i)
+            (begin (sys__node_array__set HERE 0 i)
+                   (let ((expert_sum (if ASKS_CPU (sys__scheduler__add CPU names xq) 0)))
+                     (shared t m2 mr2 sdow)
+                     (if ASKS_CPU
+                         (nn__buffer__copy (sys__wait_for_result expert_sum) routed HIDDEN_BYTES)
+                         (nn__vector__zero routed HIDDEN)))
+                   (nn__partials__reduce GROUP routed routed HIDDEN)
+                   (nn__vector__add routed sdow y2 HIDDEN)
+                   (inject y2 inj2))))
+      ;; a chunk the CPU's: card 0 asks it, every card the group's sum of its answer
+      (defun (rows_layer i first n)
+        (let ((t (nth LT i)) (r 0))
+          (if (nth NGRAM_AT i)
+              (while '(< r n)
+                     '(begin (row_in r)
+                             (nn__vector__copy (in_row ngrR r HIDDEN) ngr HIDDEN)
+                             (ngram t (nth GVNS i) (+ first r))
+                             (row_out r)
+                             (set! r (+ r 1))))
+              (type sf))
+          (ai_qwen_4__gated_pre_rows sfR t C_AN mR injR n Q4R)
+          (if (nth ATTN i)
+              (ai_qwen_4__attention_rows mR t (nth KCS i) (nth VCS i) (nth IKS i) (nth IPS i) first n yR Q4R)
+              (ai_qwen_4__deltanet_rows mR t (nth S32S i) (nth CWINS i) yR n Q4R))
+          (nn__partials__reduce GROUP yR yR (* n HIDDEN))
+          (ai_qwen_4__inject_rows sfR yR injR n Q4R)
+          (ai_qwen_4__gated_pre_rows sfR t C_MN m2R inj2R n Q4R)
+          (ai_qwen_4__route_rows m2R mr2R t lgR hands n Q4R)
+          (nn__vector__top_k_rows lgR NE TOPK n hands HAND_PICKS_AT HAND_W_AT HAND_ROW)
+          (sys__node_array__set HERE 0 i)
+          (sys__node_array__set HERE 1 n)
+          (let ((expert_sums (if ASKS_CPU (sys__scheduler__add CPU names xr) 0)))
+            (ai_qwen_4__shared_rows m2R mr2R t sdowR n Q4R)
+            (if ASKS_CPU
+                (nn__buffer__copy (sys__wait_for_result expert_sums) routedR (* n HIDDEN_BYTES))
+                (nn__vector__zero routedR (* n HIDDEN))))
+          (nn__partials__reduce GROUP routedR routedR (* n HIDDEN))
+          (nn__vector__add routedR sdowR yR (* n HIDDEN))
+          (ai_qwen_4__inject_rows sfR yR inj2R n Q4R)))
+      ;; a chunk the cards': each its share of every pick through its ring, the group's sum
+      (if PROMPT_CARD
+          (defun (rows_layer_card i first n)
+            (let ((t (nth LT i)) (r 0))
+              (if (nth NGRAM_AT i)
+                  (while '(< r n)
+                         '(begin (row_in r)
+                                 (nn__vector__copy (in_row ngrR r HIDDEN) ngr HIDDEN)
+                                 (ngram t (nth GVNS i) (+ first r))
+                                 (row_out r)
+                                 (set! r (+ r 1))))
+                  (type sf))
+              (ai_qwen_4__gated_pre_rows sfR t C_AN mR injR n Q4R)
+              (if (nth ATTN i)
+                  (ai_qwen_4__attention_rows mR t (nth KCS i) (nth VCS i) (nth IKS i) (nth IPS i) first n yR Q4R)
+                  (ai_qwen_4__deltanet_rows mR t (nth S32S i) (nth CWINS i) yR n Q4R))
+              (nn__partials__reduce GROUP yR yR (* n HIDDEN))
+              (ai_qwen_4__inject_rows sfR yR injR n Q4R)
+              (ai_qwen_4__gated_pre_rows sfR t C_MN m2R inj2R n Q4R)
+              (ai_qwen_4__route_rows m2R mr2R t lgR hands n Q4R)
+              (nn__vector__top_k_rows lgR NE TOPK n hands HAND_PICKS_AT HAND_W_AT HAND_ROW)
+              (nn__expert_tier__note hands nn__expert_tier i n HAND_ROW HAND_PICKS_AT
+                                     (+ nn__expert_major__vram_promotion_threshold_picks NOTE_STREAM))
+              (ai_qwen_3__experts_rows hands (nth EXPERTS_CARD_ROWS i) routedR n nn__expert_tier)
+              (nn__partials__reduce GROUP routedR routedR (* n HIDDEN))
+              (ai_qwen_4__shared_rows m2R mr2R t sdowR n Q4R)
+              (nn__vector__add routedR sdowR yR (* n HIDDEN))
+              (ai_qwen_4__inject_rows sfR yR inj2R n Q4R)))
+          (< 0 1))
+      ;; a slice the cards': each its share of the layer's picks over all the slice's rows, the group's sum
+      (if STREAM
+          (defun (slice_front i c first n w)
+            (let ((t (nth LT i)) (shape (nth Q4RS c)) (r 0) (base (* c w)) (start (+ first (* c w))))
+              (if (nth NGRAM_AT i)
+                  (while '(< r n)
+                         '(begin (row_in (+ base r))
+                                 (nn__vector__copy (in_row ngrR (+ base r) HIDDEN) ngr HIDDEN)
+                                 (ngram t (nth GVNS i) (+ start r))
+                                 (row_out (+ base r))
+                                 (set! r (+ r 1))))
+                  (type sf))
+              (ai_qwen_4__gated_pre_rows (part_rows sfR c n (* 2 SW) w) t C_AN mR injR n shape)
+              (if (nth ATTN i)
+                  (ai_qwen_4__attention_rows mR t (nth KCS i) (nth VCS i) (nth IKS i) (nth IPS i) start n yR shape)
+                  (ai_qwen_4__deltanet_rows mR t (nth S32S i) (nth CWINS i) yR n shape))
+              (nn__partials__reduce GROUP yR yR (* n HIDDEN))
+              (ai_qwen_4__inject_rows (part_rows sfR c n (* 2 SW) w) yR injR n shape)
+              (ai_qwen_4__gated_pre_rows (part_rows sfR c n (* 2 SW) w) t C_MN (part_rows m2R c n HIDDEN w)
+                                         (part_rows inj2R c n 8 w) n shape)
+              (ai_qwen_4__route_rows (part_rows m2R c n HIDDEN w) (part_rows mr2R c n HIDDEN w) t lgR
+                                     (part_rows hands c n HAND_HALVES w) n shape)
+              (nn__vector__top_k_rows lgR NE TOPK n (part_rows hands c n HAND_HALVES w) HAND_PICKS_AT HAND_W_AT
+                                      HAND_ROW)))
+          (< 0 1))
+      (if STREAM
+          (defun (slice_layer i first k last_n w)
+            (let ((c 0) (all (+ (* (- k 1) w) last_n)))
+              (while '(< c k) '(begin (slice_front i c first (if (eq? c (- k 1)) last_n w) w) (set! c (+ c 1))))
+              (nn__expert_tier__note hands nn__expert_tier i all HAND_ROW HAND_PICKS_AT
+                                     (+ nn__expert_major__vram_promotion_threshold_picks NOTE_STREAM))
+              (ai_qwen_3__experts_rows hands (nth EXPERTS_CARD_ROWS i) routedR all nn__expert_tier)
+              (nn__partials__reduce GROUP routedR routedR (* all HIDDEN))
+              (set! c 0)
+              (while '(< c k) '(begin (slice_close i c (if (eq? c (- k 1)) last_n w) w) (set! c (+ c 1))))
+              (type sf)))
+          (< 0 1)))
+    (< 0 1))
+
+
 ;; ── each layer's front, chosen when the file loads ──────────────────────────────────────────────────────────────────
 ;; By the layer's mixer (ATTN), the n-gram site (NGRAM_AT) and the read-ahead (AHEAD_NEXT): the procedure itself into
 ;; PLAIN_FRONTS, and into FRONTS the one a token's layer calls — `front_ahead` where the next layer's experts are read

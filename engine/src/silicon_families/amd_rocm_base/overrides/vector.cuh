@@ -39,7 +39,7 @@ static __device__ inline void amd_rocm_base__zzprivate_top_k_wave(uint64_t* valu
 #pragma unroll
         for (uint32_t j = 0u; j < HELD; ++j) best = key[j] > best ? key[j] : best;
         for (uint32_t off = 1u; off < W; off <<= 1) {
-            const uint32_t other = (uint32_t)__shfl_xor((int)best, (int)off);
+            const uint32_t other = (uint32_t)AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR((int)best, (int)off);
             best = other > best ? other : best;
         }
 #pragma unroll
@@ -52,7 +52,7 @@ static __device__ inline void amd_rocm_base__zzprivate_top_k_wave(uint64_t* valu
     }
     const float e = nn__silicon__expf(mine_v - v0);
     float sum = 0.0f;
-    for (uint32_t r = 0u; r < (uint32_t)k; ++r) sum += __shfl(e, (int)r);
+    for (uint32_t r = 0u; r < (uint32_t)k; ++r) sum += AMD_ROCM_BASE__ZZPACKAGE_SHFL(e, (int)r);
     if (lane < k) {
         values[lane * stride] = mine_i;
         unsigned int unreported = 0u;                                    /* nn's top_k raises no overflow either */
@@ -106,8 +106,8 @@ static __device__ inline void amd_rocm_base__zzprivate_top_k_scored_wave(uint64_
 #pragma unroll
         for (uint32_t j = 0u; j < HELD; ++j) best = key[j] > best ? key[j] : best;
         for (uint32_t off = 1u; off < W; off <<= 1) {
-            const uint32_t lo = (uint32_t)__shfl_xor((int)(uint32_t)best, (int)off);
-            const uint32_t hi = (uint32_t)__shfl_xor((int)(uint32_t)(best >> 32), (int)off);
+            const uint32_t lo = (uint32_t)AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR((int)(uint32_t)best, (int)off);
+            const uint32_t hi = (uint32_t)AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR((int)(uint32_t)(best >> 32), (int)off);
             const uint64_t other = ((uint64_t)hi << 32) | lo;
             best = other > best ? other : best;
         }
@@ -117,7 +117,7 @@ static __device__ inline void amd_rocm_base__zzprivate_top_k_scored_wave(uint64_
     }
     const float mine_s = lane < k && mine_i < n ? amd_rocm_base__zzprivate_score(nn__silicon__half_to_float(x[mine_i]), score) : 0.0f;
     float sum = 0.0f;
-    for (uint32_t r = 0u; r < (uint32_t)k; ++r) sum += __shfl(mine_s, (int)r);
+    for (uint32_t r = 0u; r < (uint32_t)k; ++r) sum += AMD_ROCM_BASE__ZZPACKAGE_SHFL(mine_s, (int)r);
     if (lane < k) {
         values[lane * stride] = mine_i;
         unsigned int unreported = 0u;                                    /* nn's scored router raises no overflow either */

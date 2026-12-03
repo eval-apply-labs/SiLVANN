@@ -26,7 +26,7 @@
 static __device__ inline int32_t amd_rocm_base__zzprivate_dot4(uint32_t a, uint32_t b, int32_t c) {
 #if defined(__gfx906__) || defined(__gfx908__)
     return __builtin_amdgcn_sdot4((int)a, (int)b, c, false);
-#elif defined(__gfx1200__) || defined(__gfx1201__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_sudot4(true, (int)a, true, (int)b, c, false);
 #else
     for (uint32_t i = 0u; i < 4u; ++i)
@@ -106,7 +106,7 @@ static __device__ inline void amd_rocm_base__zzprivate_int8_rows4(uint16_t* out,
                 part += (float)acc * s[k];
             }
         }
-        for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; off > 0u; off >>= 1) part += __shfl_xor(part, (int)off);
+        for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; off > 0u; off >>= 1) part += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(part, (int)off);
         if (lane == 0u) {
             const float scale = nn__silicon__half_to_float(
                                     (uint16_t)((uint32_t)luts[r * 2ull] | ((uint32_t)luts[r * 2ull + 1ull] << 8)));
@@ -264,7 +264,7 @@ static __device__ inline void amd_rocm_base__zzprivate_part4x2(amd_rocm_base__gl
             part[j] += amd_rocm_base__zzprivate_block4<HELD>(cur[j][k], xs, lane + k * AMD_ROCM_BASE__ZZPRIVATE_WAVE, low, high);
     if (split) {
         const float own = amd_rocm_base__zzprivate_block4<HELD>(cur[0][L], xs, last, low, high);
-        const float other = __shfl_xor(own, 32);
+        const float other = AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(own, 32);
         const bool lower = real && (lane & 32u) == 0u;
         part[0] += lower ? own : 0.0f;
         part[1] += lower ? other : 0.0f;
@@ -367,8 +367,8 @@ static __device__ inline float amd_rocm_base__zzprivate_xor(float v) {
 }
 static __device__ inline float amd_rocm_base__zzprivate_fold4(float p0, float p1, float p2, float p3, uint32_t lane) {
     const bool upper = (lane & 32u) != 0u, second = (lane & 16u) != 0u;
-    const float a = (upper ? p1 : p0) + __shfl_xor(upper ? p0 : p1, 32);
-    const float b = (upper ? p3 : p2) + __shfl_xor(upper ? p2 : p3, 32);
+    const float a = (upper ? p1 : p0) + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(upper ? p0 : p1, 32);
+    const float b = (upper ? p3 : p2) + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(upper ? p2 : p3, 32);
     float v = (second ? b : a) + amd_rocm_base__zzprivate_xor<16u>(second ? a : b);
     v += amd_rocm_base__zzprivate_xor<8u>(v);
     v += amd_rocm_base__zzprivate_xor<4u>(v);
@@ -626,7 +626,7 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
         }
 #pragma unroll
         for (uint32_t s = 0u; s < 4u; ++s)
-            for (uint32_t off = 1u; off < AMD_ROCM_BASE__ZZPRIVATE_WAVE; off <<= 1) q[s] += __shfl_xor(q[s], (int)off);
+            for (uint32_t off = 1u; off < AMD_ROCM_BASE__ZZPRIVATE_WAVE; off <<= 1) q[s] += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(q[s], (int)off);
         if (lane == 0u) out[r] = nn__kernels__zzabi_to_half(((q[0] + q[1]) + (q[2] + q[3])) * 1.0f, over);
     }
 }
@@ -875,7 +875,7 @@ static __device__ inline float amd_rocm_base__zzprivate_sums8(float* part, uint3
 #pragma unroll
         for (uint32_t a = 0u; a < 4u; ++a) {
             const float give = up ? part[a] : part[a + 4u], keep = up ? part[a + 4u] : part[a];
-            part[a] = keep + __shfl_xor(give, 32);
+            part[a] = keep + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(give, 32);
         }
     }
     {
@@ -883,15 +883,15 @@ static __device__ inline float amd_rocm_base__zzprivate_sums8(float* part, uint3
 #pragma unroll
         for (uint32_t a = 0u; a < 2u; ++a) {
             const float give = up ? part[a] : part[a + 2u], keep = up ? part[a + 2u] : part[a];
-            part[a] = keep + __shfl_xor(give, 16);
+            part[a] = keep + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(give, 16);
         }
     }
     {
         const bool up = (lane & 8u) != 0u;
         const float give = up ? part[0] : part[1], keep = up ? part[1] : part[0];
-        part[0] = keep + __shfl_xor(give, 8);
+        part[0] = keep + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(give, 8);
     }
-    for (uint32_t off = 4u; off > 0u; off >>= 1) part[0] += __shfl_xor(part[0], (int)off);
+    for (uint32_t off = 4u; off > 0u; off >>= 1) part[0] += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(part[0], (int)off);
     return part[0];
 }
 template <uint32_t RW>
@@ -901,16 +901,16 @@ static __device__ inline float amd_rocm_base__zzprivate_sums(float* part, uint32
         const bool up = (lane & 32u) != 0u;
         const float give0 = up ? part[0] : part[2], give1 = up ? part[1] : part[3];
         const float keep0 = up ? part[2] : part[0], keep1 = up ? part[3] : part[1];
-        part[0] = keep0 + __shfl_xor(give0, 32);
-        part[1] = keep1 + __shfl_xor(give1, 32);
+        part[0] = keep0 + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(give0, 32);
+        part[1] = keep1 + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(give1, 32);
     }
     if (RW >= 2u) {
         const uint32_t m = AMD_ROCM_BASE__ZZPRIVATE_WAVE / RW;
         const bool up = (lane & m) != 0u;
         const float give = up ? part[0] : part[1], keep = up ? part[1] : part[0];
-        part[0] = keep + __shfl_xor(give, (int)m);
+        part[0] = keep + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(give, (int)m);
     }
-    for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / RW / 2u; off > 0u; off >>= 1) part[0] += __shfl_xor(part[0], (int)off);
+    for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / RW / 2u; off > 0u; off >>= 1) part[0] += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(part[0], (int)off);
     return part[0];
 }
 
@@ -1145,7 +1145,7 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_pooled(uint16_t* o
 #pragma unroll
         for (uint32_t a = 0u; a < RU; ++a) {
             part[a] += sub[a];                                                   /* the first block: every lane has one */
-            const float handed = __shfl(sub_rest, (int)(a * T + lane % T));      /* row a's rest block 64 + lane, from its pool */
+            const float handed = AMD_ROCM_BASE__ZZPACKAGE_SHFL(sub_rest, (int)(a * T + lane % T));      /* row a's rest block 64 + lane, from its pool */
             part[a] += lane < T ? handed : 0.0f;
         }
         const float v = (RU == 8u ? amd_rocm_base__zzprivate_sums8(part, lane) : amd_rocm_base__zzprivate_sums<RU == 8u ? 4u : RU>(part, lane)) * scale;
@@ -1391,7 +1391,7 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_sum_slices(uint16_
                 part += sub * (nn__silicon__half_to_float((uint16_t)scale_bits[j]) * group_weight[i]);
             }
         }
-        for (uint32_t off = S / 2u; off > 0u; off >>= 1) part += __shfl_xor(part, (int)off);
+        for (uint32_t off = S / 2u; off > 0u; off >>= 1) part += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(part, (int)off);
         if (b == 0u && r0 + mine < rows)
             out[r0 + mine] = nn__kernels__zzabi_to_half(nn__silicon__half_to_float(residual[r0 + mine]) + part, over);
     }
@@ -1613,7 +1613,7 @@ static __device__ inline float amd_rocm_base__zzpackage_narrow_sum8(const uint8_
     }
     float v = 0.0f + (real ? sub : 0.0f);                           /* the units kernel's part: zero, then its block */
     v = v + 0.0f;                                                   /* its exchanges with the lanes past the row */
-    for (uint32_t off = L / 2u; off > 0u; off >>= 1) v += __shfl_xor(v, (int)off);
+    for (uint32_t off = L / 2u; off > 0u; off >>= 1) v += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(v, (int)off);
     return v;
 }
 template <uint32_t L>
@@ -1892,7 +1892,7 @@ static __device__ inline void amd_rocm_base__zzprivate_wide_rows(uint16_t* out, 
 #pragma unroll
         for (uint32_t a = 0u; a < RW; ++a) {
             float v = part[a];
-            for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; off > 0u; off >>= 1) v += __shfl_xor(v, (int)off);
+            for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; off > 0u; off >>= 1) v += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(v, (int)off);
             const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)luts[rr[a] * 2ull] | ((uint32_t)luts[rr[a] * 2ull + 1ull] << 8)));
             if (lane == 0u && r0 + a < rows) out[r0 + a] = nn__kernels__zzabi_to_half(v * scale, over);
         }
@@ -1974,7 +1974,7 @@ static __device__ inline void amd_rocm_base__zzprivate_wide_row(uint16_t* out, c
             part += s;
         }
         float v = part;
-        for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; off > 0u; off >>= 1) v += __shfl_xor(v, (int)off);
+        for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; off > 0u; off >>= 1) v += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(v, (int)off);
         const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)luts[r * 2ull] | ((uint32_t)luts[r * 2ull + 1ull] << 8)));
         if (lane == 0u) out[r] = nn__kernels__zzabi_to_half(v * scale, over);
     }

@@ -1,7 +1,8 @@
 #ifndef SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_OVERRIDES_CONV_CUH
 #define SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_OVERRIDES_CONV_CUH
 /* ══ conv's DOORS — nvidia_cuda12 ═════════════════════════════════════════════════════════════════════════════════════
- * nn's convolution words (`nn/gpu/kernels/kernels.cuh`), where this family covers them: a convolution's rows. */
+ * nn's convolution words (`nn/gpu/kernels/kernels.cuh`), where this family covers them: a convolution's rows, and a short
+ * causal convolution's steps over a chunk. */
 
 /* What this file needs, named where a reader — and an editor — can follow it. */
 #include <stdint.h>
@@ -45,6 +46,79 @@ static void nvidia_cuda12__override_unfold_rows(uint16_t* o, const uint16_t* x, 
     const size_t sizes[] = { sizeof o4, sizeof x4, sizeof w, sizeof c8, sizeof kw32, sizeof cells, sizeof st, sizeof pt, sizeof pl,
                              sizeof up32, sizeof hu, sizeof wu, sizeof wo, sizeof first, sizeof total };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_unfold, "nvidia_cuda12__zzprivate_unfold", blocks, 256u, args, sizes, 15u);
+}
+
+/* ⭐ A SHORT CAUSAL CONVOLUTION OVER A CHUNK, EVERY POSITION AT ONCE — nn's `convolution_steps`: position `p`'s output from
+ *   its input and the `count − 1` before it, which are the chunk's own inputs `x + (p − lag)·width` from `p − lag` ≥ 0
+ *   and the history's rows before that (its row `lag − p − 1`, the newest first). nn's body gives a channel one lane
+ *   that walks the chunk's positions in turn, sliding the history through memory at each — a few blocks for the card.
+ *   Here a block takes a position and its lanes the channels, each output summed as nn's body sums it: the first tap's
+ *   product, then each lag's in order, the input added, the scale, rounded to a half once; the sum added to `add` and
+ *   rounded once. A second launch, a lane a channel, leaves the history as the `n` steps leave it: the chunk's last
+ *   `count − 1` inputs, or the old history's rows where the chunk is shorter. */
+#define NVIDIA_CUDA12__ZZPRIVATE_CONV_TAPS 16u        /* the most taps the family takes; past it, nn's */
+#define NVIDIA_CUDA12__ZZPRIVATE_CONV_BOUNDS __launch_bounds__(256)
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_CONV_BOUNDS void nvidia_cuda12__zzprivate_convolution_steps(uint16_t* o, uint16_t* sum, const uint16_t* s,
+                                                                                          const uint16_t* w, const uint16_t* made,
+                                                                                          const uint16_t* x, const uint16_t* add,
+                                                                                          uint64_t width, uint64_t count, uint64_t group,
+                                                                                          float scale, uint64_t n, uint64_t made_stride,
+                                                                                          unsigned int* over) {
+    for (uint64_t p = nn__silicon__block(); p < n; p += nn__silicon__blocks()) {
+        const uint16_t* mp = made + (group != 0ull ? p * made_stride : 0ull);
+        for (uint64_t c = nn__silicon__lane(); c < width; c += nn__silicon__lanes()) {
+            const uint64_t at = p * width + c;
+            const uint64_t run = group != 0ull ? (uint64_t)((uint32_t)c / (uint32_t)group) * count : 0ull;
+            const float xc = nn__silicon__half_to_float(x[at]);
+            float tap = nn__silicon__half_to_float(w[c]);
+            if (group != 0ull) tap += nn__silicon__half_to_float(mp[run]);
+            float total = tap * xc;
+            for (uint64_t lag = 1ull; lag < count; ++lag) {
+                tap = nn__silicon__half_to_float(w[lag * width + c]);
+                if (group != 0ull) tap += nn__silicon__half_to_float(mp[run + lag]);
+                const uint16_t back = p >= lag ? x[at - lag * width] : s[(lag - p - 1ull) * width + c];
+                total += tap * nn__silicon__half_to_float(back);
+            }
+            const uint16_t out = nn__kernels__zzabi_to_half((total + xc) * scale, over);
+            o[at] = out;
+            if (sum != 0) {
+                if (add != 0) sum[at] = nn__kernels__zzabi_to_half(nn__silicon__half_to_float(add[at]) + nn__silicon__half_to_float(out), over);
+                else sum[at] = out;
+            }
+        }
+    }
+}
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_CONV_BOUNDS void nvidia_cuda12__zzprivate_convolution_history(uint16_t* s, const uint16_t* x, uint64_t width,
+                                                                                            uint64_t count, uint64_t n) {
+    for (uint64_t c = (uint64_t)nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); c < width;
+         c += (uint64_t)nn__silicon__blocks() * nn__silicon__lanes()) {
+        for (uint64_t k = count - 1ull; k-- > 0ull;)                 /* the oldest row first: it reads a row nearer the top */
+            s[k * width + c] = k < n ? x[(n - 1ull - k) * width + c] : s[(k - n) * width + c];
+    }
+}
+/* Taps 1 to 16, a group not larger than the width; anything else is nn's. */
+static void nvidia_cuda12__override_convolution_steps(uint16_t* o, uint16_t* sum, uint16_t* s, const uint16_t* w, const uint16_t* made,
+                                                      const uint16_t* x, const uint16_t* add, uint64_t width, uint64_t count,
+                                                      uint64_t group, float scale, uint64_t n, uint64_t made_stride, unsigned int* over) {
+    if (n == 0u || width == 0u || count == 0u || count > NVIDIA_CUDA12__ZZPRIVATE_CONV_TAPS || width > 0xFFFFFFFFull
+     || (group != 0u && group > width)) {
+        nn__convolution__zzabi_launch_steps(o, sum, s, w, made, x, add, width, count, group, scale, n, made_stride, over);
+        return;
+    }
+    const uint32_t blocks = n < NN__KERNELS__BLOCKS_MAX ? (uint32_t)n : NN__KERNELS__BLOCKS_MAX;
+    const uint16_t* sr = s;
+    void* args[] = { &o, &sum, &sr, &w, &made, &x, &add, &width, &count, &group, &scale, &n, &made_stride, &over };
+    const size_t sizes[] = { sizeof o, sizeof sum, sizeof sr, sizeof w, sizeof made, sizeof x, sizeof add, sizeof width, sizeof count,
+                             sizeof group, sizeof scale, sizeof n, sizeof made_stride, sizeof over };
+    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_convolution_steps, "nvidia_cuda12__zzprivate_convolution_steps", blocks,
+                        256u, args, sizes, 14u);
+    if (count < 2u) return;
+    const uint64_t want = (width + 255u) / 256u;
+    const uint32_t hblocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+    void* hargs[] = { &s, &x, &width, &count, &n };
+    const size_t hsizes[] = { sizeof s, sizeof x, sizeof width, sizeof count, sizeof n };
+    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_convolution_history, "nvidia_cuda12__zzprivate_convolution_history",
+                        hblocks, 256u, hargs, hsizes, 5u);
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_OVERRIDES_CONV_CUH */

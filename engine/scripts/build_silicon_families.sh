@@ -150,6 +150,14 @@ for P in $(echo "${SILVANN_SILICON_FAMILIES:-$ALL}" | tr ',' ' '); do
         [ -x "$NVCC" ] || { echo "⛔ nvidia_cuda12: no nvcc (set SILVANN_NVCC)"; FAILED=1; continue; }
         tu nvidia_cuda12 > "$OUT/nvidia_cuda12.cu"
         WANT=$(targets nvidia_cuda12 NVIDIA_CUDA12__TARGETS | sed 's/^sm_//' | paste -sd,)
+        # ⛳ ONLY WHAT THIS nvcc BUILDS: CUDA 13 builds no Volta (`sm_70`), which CUDA 12.9 does — the row's other cards are
+        #   left to it (`nvcc --list-gpu-arch`, CUDA 11 on); a list named in SILVANN_CUDA_ARCHES is built as named
+        BUILDS=$("$NVCC" --list-gpu-arch 2>/dev/null | sed -n 's/^compute_//p' | paste -sd,)
+        if [ -n "$BUILDS" ]; then
+            KEPT=$(echo "$WANT" | tr ',' '\n' | grep -Fxf <(echo "$BUILDS" | tr ',' '\n') | paste -sd,)
+            [ "$KEPT" = "$WANT" ] || echo "   ⚠ nvidia_cuda12: $("$NVCC" --version | grep -o 'release [0-9.]*') builds no $(echo "$WANT" | tr ',' '\n' | grep -vFxf <(echo "$BUILDS" | tr ',' '\n') | sed 's/^/sm_/' | paste -sd ' ') — those cards go through OpenCL 1.2"
+            WANT=$KEPT
+        fi
         GENCODE=""; LAST=""
         for a in $(echo "${SILVANN_CUDA_ARCHES:-$WANT}" | tr ',' ' '); do
             GENCODE="$GENCODE -gencode arch=compute_$a,code=sm_$a"; LAST=$a; done

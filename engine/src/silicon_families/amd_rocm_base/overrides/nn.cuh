@@ -15,6 +15,7 @@
 #include "index.cuh"        /* the indexer's top k */
 #include "kda.cuh"          /* KDA's steps over a prompt's rows */
 #include "gated.cuh"        /* the gated residual's rank (its activation and rotation in a block) and mean */
+#include "convolution.cuh"  /* the short convolution over a prompt's chunk */
 #include "doors.cuh"        /* into nn's table */
 
 /* ⛳ `kernels.cuh` FIRST, since every file uses it, and `doors.cuh` LAST, since it names every door. The groups between

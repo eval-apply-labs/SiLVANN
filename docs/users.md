@@ -91,7 +91,8 @@ from then on — SiLVANN on a USB drive, say, and its models on the machine's ow
 - the models (`models/`) and the accounts' folders (`users/<name>/`): the conversations, the model's workspace, the
   folders it was allowed and the definitions it kept;
 - your skills (`skills/`) and the tools file (`tools/`);
-- the Hugging Face token (`.huggingface_token`) and the UI's last start (`ui_last_start.json`).
+- the Hugging Face token (`.huggingface_token`), the downloads over plain HTTP (`.huggingface_no_xet`) and the UI's
+  last start (`ui_last_start.json`).
 
 What the old folder holds stays there, and the command names what to move across. Where the folder is gone — its disk
 removed or wiped — `silvann data <folder>` names another, and the installer, run again, says so. A server or a UI started by hand,
@@ -293,7 +294,7 @@ driver inside WSL) and CUDA's toolkit from NVIDIA's WSL-Ubuntu page; the install
 machine's RAM for a model with its experts in RAM; the UI at `http://localhost:8090` in a Windows browser. Nobody has
 tried it yet: tell us in Discussions if you do. ROCm inside WSL supports recent Radeon cards only, not the MI50: an RX
 9070 XT has run SiLVANN inside WSL2 (a rented container, ROCm 7.2), the card found with nothing set — AMD's Windows
-driver and its ROCm for WSL, 7.2 or later, for a Radeon of RDNA4; an RDNA3 card (an RX 7900) runs OpenCL 2.0.
+driver and its ROCm for WSL, 7.2 or later, for a Radeon of RDNA4 or RDNA3 (an RX 7800 XT has run it that way too).
 
 ## 2. Get a model
 

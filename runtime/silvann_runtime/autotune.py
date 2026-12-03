@@ -60,7 +60,7 @@ import time
 
 from . import expert_tier, experts_file
 from .machine import CPU_FAMILIES, HEAP_MB, OPENCL1_FAMILIES, OPENCL_FAMILIES, Machine, own_memory
-from .model_folder import ModelFolder, Refused, retired_options
+from .model_folder import ModelFolder, NoRoom, Refused, retired_options
 from .system import LIBRARY_SUFFIX, card_budgets, cards_held, memory, past_the_card, spilled
 from .vision import video_ram
 
@@ -88,7 +88,7 @@ DISK_CHUNK = 1024        # GLM's prompt rows a step with its experts on the disk
 #   with 4,096 (the tier 2.0 GB), 172.3 with 10,240 — the CPU's path 11–14
 STREAM_ROWS = 4096
 FREED_GB = 1             # a card this much emptier than when a kept choice was made chooses again (`_freed`)
-RULES = 12               # the rules' version, in what a kept choice was made for: a change to them chooses again
+RULES = 13               # the rules' version, in what a kept choice was made for: a change to them chooses again
 REGISTER_TABLES = 512    # registered RAM over the card memory that maps it: an 8-byte page-table entry a 4 KiB page.
                          # MEASURED node03 2026-10-26: GLM's 142 GiB registered took 281 MiB more of the MI50 at its peak
                          # (measurements/2026-10-26_v0200_r730_rows_node03.md, vram_register.sh); held beside the margin,
@@ -244,6 +244,7 @@ class _Prober:
         #   and what the search found of an integrated GPU in its place: said if nothing else runs (▶ `choose`)
         self.missing = None
         self.integrated_note = None
+        self.no_room = None          # what the last setup with no room here said (▶ `boots`), said if nothing runs
 
     def model(self, max_context, options):
         """The architecture's model for these options, unbooted: what it plans, and refuses, before the card."""
@@ -252,8 +253,15 @@ class _Prober:
     def boots(self, max_context, options, then=None):
         """Whether the card holds this setup's pool: booted, then shut down. A refusal of anything but the pool's room is
         raised — the setup is wrong, not too large. `then(model)`, run while it is booted, leaves its answer in
-        `self.answer`."""
-        model = self.model(max_context, options)
+        `self.answer`.
+        ⭐ A SETUP THIS MACHINE HAS NO ROOM FOR (the model's `NoRoom`: a cache of experts its RAM leaves too small) does not
+        run here, and the search goes on — said if nothing else runs (▶ `choose`)."""
+        try:
+            model = self.model(max_context, options)
+        except NoRoom as ex:
+            self.no_room = str(ex)
+            self.log("[autotune] %s: this setup does not run here" % ex)
+            return False
         machine = model.m
         # a setup with a worker this machine has no device for does not run here, whatever its size: the search goes on
         missing = machine.missing_worker(model.workers())
@@ -716,8 +724,9 @@ def choose(path, max_context, options=None, silicon=None, fresh=False, log=print
                                                          "; %s" % p.integrated_note if p.integrated_note else ""))
     if found is None:
         moe = bool(getattr(p.model(MIN_CONTEXT, options), "MOE", False)) or "experts_on" not in takes and "card_experts_gb" in takes
-        raise Refused("%s does not fit this card even at a %d-token context%s: a larger card, or a smaller pack"
-                      % (folder.path, MIN_CONTEXT, " with its experts on the CPU" if moe else ""))
+        raise Refused("%s does not fit this card even at a %d-token context%s: a larger card, or a smaller pack%s"
+                      % (folder.path, MIN_CONTEXT, " with its experts on the CPU" if moe else "",
+                         "; the setups with its experts from the disk: %s" % p.no_room if p.no_room else ""))
     chosen, ctx, why = found
     chosen, why = _table(p, ctx, chosen, why)
     why += "; the context %d, %s" % (ctx, ("the model's whole length" if most else "as asked") if ctx == top else
@@ -976,6 +985,16 @@ def _streams_beside_a_tier(p, options):
         return True
 
 
+def _streams_with_a_tier(p, options):
+    """Whether the model streams its prompt with these options once a tier is named, though it refuses a stream before
+    — a Qwen MoE's, whose ring is the tier's own collection (▶ qwen3_5.py's `_plan`): its tier is sized with the stream
+    beside it."""
+    try:
+        return _streamed(p, MIN_CONTEXT, dict(options, stream=STREAM_ROWS, card_experts_gb=TIER_MAX_GB))
+    except Refused:
+        return False
+
+
 def _setup(p, ctx, options, takes, grow=False):
     """The fastest setup the card boots with, as (options, context, why); None when none does. `ctx` is the context —
     or, with `grow`, the most it may be: the context then takes what the card holds beside the model up to it, and a
@@ -1004,8 +1023,8 @@ def _setup(p, ctx, options, takes, grow=False):
         # n-gram tables the config puts in RAM take their room before the experts (NN-185)
         table = getattr(whole, "TABLE", None)
         tables = table[2] if table is not None and options.get(table[0]) == "ram" else 0
-        room = (held * (1 - FILES_SHARE) - max(experts_file.OWN, getattr(p.arch, "HOST_OWN", 0) or 0) - experts_file.SPARE
-                - video_ram(p.folder.config, p.video_tokens) - tables)
+        room = (held * (1 - FILES_SHARE) - experts_file.own_beside(held, getattr(p.arch, "HOST_OWN", None))
+                - experts_file.SPARE - video_ram(p.folder.config, p.video_tokens) - tables)
         n = int(max(0, min(layers, room // a_layer)))
         if "card_experts_gb" in takes and "card_experts_gb" not in options and "card_experts" not in options:
             # the card's tier sized below as any family's: from RAM where every layer fits, else fed from the disk's
@@ -1064,6 +1083,16 @@ def _setup(p, ctx, options, takes, grow=False):
         return dict(options, experts_on="card"), ctx, "the experts on the card, the whole context beside them (%s)" % gb
     if "experts_from" in options:
         source, gb = options["experts_from"], gb + ("; where from, as the config says" if said else "")
+        # ⚠ RAM NAMED WHERE IT DOES NOT FIT IS SAID IN THE SETUP'S LINE, NOT REFUSED: a config naming 'ram' is kept, so a
+        #   machine too small for its experts is stopped by the system at the load without a word (⚖ 2026-12-03 "maybe add
+        #   the boot memory checker fix that the precision raised"; measurements/2026-12-02_cpu_pool_spares_precision.md ⑤:
+        #   Inkling 2 Mini's 11.44 GiB of experts in RAM peak at 12.5 GB and run in a 13 GiB cgroup, `REASONED` a cap under
+        #   that kills the load). `auto`'s own reckoning (`in_ram`); said here, where the config's word is kept, and not
+        #   where a model is built to be sized — the search builds them with 'ram' at every boot
+        if source == "ram" and not experts_file.in_ram(need, held, video_ram(p.folder.config, p.video_tokens),
+                                                       getattr(p.arch, "HOST_OWN", None)):
+            gb += ("; ⚠ they do not fit in what this process may hold beside its own memory: the system may stop the load "
+                   "(experts_from 'auto' reads them from the disk)")
     else:
         # where the experts live: RAM when they fit in what this process may hold, beside its own memory and the spare
         source = "ram" if experts_file.in_ram(need, held, video_ram(p.folder.config, p.video_tokens),
@@ -1126,6 +1155,15 @@ def _setup(p, ctx, options, takes, grow=False):
     if "stream" in takes and "stream" not in options and cpu.get("experts_on", "cpu") == "cpu" and _streams(p, cpu) \
             and _streams_beside_a_tier(p, cpu):
         cpu["stream"], streamed = STREAM_ROWS, ", the prompt's experts streamed onto the card %d rows a slice" % STREAM_ROWS
+    # ⭐ A STREAM BESIDE A NAMED TIER (⚖ 2026-11-30 the architect, of a llama.cpp prompt on an 8 GB card over PCIe 3.0 at
+    #   2,384 positions/s: *"maybe we should try a3b and see how far off we are right now"*): a model whose stream is the
+    #   tier's own collection (a Qwen MoE's) refuses `stream` above, so it is offered one with its tier, sized beside it.
+    #   `MEASURED` node03, the 35B with a 10 GB tier on a 16 GB MI50 (measurements/2026-11-30_a3b_prompt_node03.md):
+    #   4,096 positions at 473.6 a second streamed against 253.0, 16,384 at 187.6 against 137.4, the answers' rates alike
+    beside = ""
+    if "stream" in takes and "stream" not in options and not streamed and cpu.get("experts_on", "cpu") == "cpu" \
+            and _streams_with_a_tier(p, cpu):
+        beside = ", the prompt's experts streamed onto the card %d rows a slice" % STREAM_ROWS
     chunked = ""
     if from_disk and "experts_on" not in takes and "chunk" in takes and "chunk" not in options and "card_experts" not in takes \
             and sized(dict(cpu, chunk=DISK_CHUNK)) is not None:
@@ -1145,6 +1183,10 @@ def _setup(p, ctx, options, takes, grow=False):
         most = _most(p, dict(cpu, card_experts_gb=least), ctx) if least else None
         if most is not None:
             lent = dict(cpu, card_experts_gb=least)
+            if beside:
+                most_streamed = _most(p, dict(lent, stream=STREAM_ROWS), ctx)
+                if most_streamed is not None:
+                    lent["stream"], most, chunked = STREAM_ROWS, most_streamed, chunked + beside
             return (lent, most, "the experts on the CPU from %s (%s), a tier of %g GB of its own lent the cache's rows a "
                     "conversation has not reached%s" % (where, gb, least, chunked) + computing)
         if streamed and not _streamed(p, got, cpu):
@@ -1154,15 +1196,21 @@ def _setup(p, ctx, options, takes, grow=False):
         return cpu, got, "the experts on the CPU from %s (%s), no tier: the context has the card%s" % (where, gb, chunked) + computing
     # the context whole: the largest tier the card boots with beside it, the margin held, in steps of STEP_GB
     #   — none under the least the model takes (a slot a MoE layer, its `TIER_LEAST`), which it refuses
-    least = getattr(p.model(ctx, dict(cpu, card_experts_gb=TIER_MAX_GB)), "TIER_LEAST", 0)
-    lo, hi = 0, int(TIER_MAX_GB / STEP_GB)
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        if mid * STEP_GB * 2**30 >= least and p.boots(ctx, dict(cpu, card_experts_gb=mid * STEP_GB)):
-            lo = mid
-        else:
-            hi = mid
-    tier = lo * STEP_GB
+    def largest_tier(opts):
+        least = getattr(p.model(ctx, dict(opts, card_experts_gb=TIER_MAX_GB)), "TIER_LEAST", 0)
+        lo, hi = 0, int(TIER_MAX_GB / STEP_GB)
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if mid * STEP_GB * 2**30 >= least and p.boots(ctx, dict(opts, card_experts_gb=mid * STEP_GB)):
+                lo = mid
+            else:
+                hi = mid
+        return lo * STEP_GB
+    tier = largest_tier(dict(cpu, stream=STREAM_ROWS)) if beside else 0
+    if tier:
+        cpu["stream"], chunked = STREAM_ROWS, chunked + beside
+    else:
+        tier = largest_tier(cpu)
     if not tier:
         return cpu, ctx, "the experts on the CPU from %s (%s), no room on the card for a tier%s" % (where, gb, chunked) + computing
     cpu["card_experts_gb"] = tier

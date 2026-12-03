@@ -289,7 +289,9 @@ typedef struct nn__expert__backing {
 #define NN__EXPERT__FLIGHT_MAX        64u   /* a worker's reads queued or in flight at once, over every layer */
 #define NN__EXPERT__FLIGHT_OWNERS      4u   /* the workers whose reads the table holds at once, each its own MAX */
 #define NN__EXPERT__FLIGHT_RECORDS    (NN__EXPERT__FLIGHT_MAX * NN__EXPERT__FLIGHT_OWNERS)
-#define NN__EXPERT__LOADERS_STANDARD   4u    /* threads, unless SILVANN_EXPERT_LOADERS says otherwise */
+#define NN__EXPERT__LOADERS_STANDARD   8u    /* threads, unless SILVANN_EXPERT_LOADERS says otherwise: a streamed prompt's
+                                                promotions over two cards wait the less with eight (`MEASURED`
+                                                measurements/2026-12-01_stream_pad_node03.md) */
 #define NN__EXPERT__LOADERS_MAX       32u
 #define NN__EXPERT__COUNT_MISSES          0u   /* reads a pick had to ask for itself            */
 #define NN__EXPERT__COUNT_PREDICTED       1u   /* reads a prediction queued                     */
