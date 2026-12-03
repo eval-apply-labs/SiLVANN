@@ -53,7 +53,8 @@ The script checks each of these and says what to run where one is missing.
 - **An AMD card**, and you in the `video` and `render` groups: `sudo usermod -aG video,render $USER`, then log out and
   in again. The image holds ROCm 7's runtime; the card's driver is the machine's — the `amdgpu` driver your system
   has, or AMD's `amdgpu-dkms`. It runs the Instinct MI50 and MI60 and the Radeon VII (gfx906), the Instinct MI100 and
-  later, and the Radeon RX 9060 and 9070 (RDNA4), and every such card of the machine is the container's. An AMD card
+  later, the Radeon RX 7000s (RDNA3, from 1.13) and the RX 9060 and 9070 (RDNA4), and every such card of the machine
+  is the container's. An AMD card
   the image runs comes before an NVIDIA card in the same machine, as it does where SiLVANN is installed: `--card
   nvidia` takes the NVIDIA card. A card the image is not built for (an older Radeon, a processor's own graphics) is
   hidden beside one that is, comes after an NVIDIA card, and alone it runs no image: `--card cpu`, or an image of your
@@ -185,7 +186,7 @@ server imports what is there as it starts.
 
 | image | for |
 |---|---|
-| `ghcr.io/eval-apply-labs/silvann:1-amd` | AMD's Instinct MI50 and MI60 and Radeon VII (gfx906), Instinct MI100 and later (gfx908, gfx90a, gfx942, gfx950) and Radeon RX 9060 and 9070 (gfx1200, gfx1201), with ROCm 7.2.4's runtime; and the CPU |
+| `ghcr.io/eval-apply-labs/silvann:1-amd` | AMD's Instinct MI50 and MI60 and Radeon VII (gfx906), Instinct MI100 and later (gfx908, gfx90a, gfx942, gfx950), Radeon RX 7000 (gfx1100 – gfx1102, from 1.13) and Radeon RX 9060 and 9070 (gfx1200, gfx1201), with ROCm 7.2.4's runtime; and the CPU |
 | `ghcr.io/eval-apply-labs/silvann:1-nvidia` | NVIDIA cards CUDA 12.9 builds for (the GeForce RTX 20 to 50 series among them); and the CPU |
 
 `:1-amd` and `:1-nvidia` are the newest release of major version 1; `:1.5.0-amd` and the like stay that release.
@@ -230,9 +231,9 @@ with the chat answering and both cards in it; in a container with its flags the 
 and a model's commands stayed fenced, 95 checks of 95. Against 1.4.4's image for the MI50, which held ROCm 6.1.3, on
 the same card: the same tokens, a prompt read as fast or 3 to 4 % faster, the answer 2 to 5 % slower — the 2B 167
 tokens a second where it gave 176 (`MEASURED`, measurements/2026-11-23_nn206_gfx906_rocm7_node03.md). An Instinct
-MI100 or later, a Radeon RX 9060 or 9070, an MI50 beside one of them in the container, and an MI50 under a kernel
-newer than 5.15: `ASSUMED`, not yet run — the family has run on an MI355X, an RX 9070 XT and an RX 9060 XT outside a
-container ([`docs/platforms.md`](../docs/platforms.md)).
+MI100 or later, a Radeon RX 7000, 9060 or 9070, an MI50 beside one of them in the container, and an MI50 under a
+kernel newer than 5.15: `ASSUMED`, not yet run — the family has run on an MI355X, an RX 9070 XT, an RX 9060 XT and an
+RX 7800 XT outside a container ([`docs/platforms.md`](../docs/platforms.md)).
 
 ## More
 

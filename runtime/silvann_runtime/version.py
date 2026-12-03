@@ -5,7 +5,7 @@ names another.
 """
 import re
 
-RELEASE = "1.13.1"
+RELEASE = "1.13.2"
 
 _VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)$")
 

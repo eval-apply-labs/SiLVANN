@@ -158,13 +158,14 @@ find_cards() {
                 amd_rocm6_wave64,*gfx9[0-9][0-9a-f]*) echo "$gfx" | tr ',' '\n' | grep -qvx gfx906 \
                     && note "   ⚠ ROCm 6 builds the MI50 (gfx906) alone: a card from the MI100 on needs ROCm 7 or later (amd_rocm10)" ;;
             esac
-            # ⭐ A RADEON OF RDNA4 IS amd_rocm10's, IN WAVE64 — the targets its row lists
-            #   (src/silicon_families/amd_rocm10/includes.cuh); any other Radeon, or one beside ROCm 6, runs OpenCL 2.0's
+            # ⭐ A RADEON OF RDNA3 OR RDNA4 IS amd_rocm10's, IN WAVE64 — the targets its row lists
+            #   (src/silicon_families/amd_rocm10/includes.cuh: gfx1100 – gfx1102 from 1.13, gfx1200 and gfx1201); any other
+            #   Radeon, or one beside ROCm 6, runs OpenCL 2.0's
             local one
             for one in $(echo "$gfx" | tr ',' ' '); do
                 case "$fam,$one" in
-                    amd_rocm10,gfx1200|amd_rocm10,gfx1201) ;;
-                    amd_rocm6_wave64,gfx1200|amd_rocm6_wave64,gfx1201)
+                    amd_rocm10,gfx110[0-2]|amd_rocm10,gfx1200|amd_rocm10,gfx1201) ;;
+                    amd_rocm6_wave64,gfx110[0-2]|amd_rocm6_wave64,gfx1200|amd_rocm6_wave64,gfx1201)
                         note "   ⚠ $one, a Radeon: ROCm 7.2 or later builds it (amd_rocm10, in wave64); with ROCm 6 it runs OpenCL 2.0's" ;;
                     *,gfx1[0-9]*) note "   ⚠ $one, a Radeon no AMD family lists: it runs OpenCL 2.0's (khronos_opencl2)" ;;
                 esac

@@ -145,7 +145,7 @@ fi
 # ── the card ──────────────────────────────────────────────────────────────────────────────────────────────────────
 # AMD's cards as the kernel driver lists them, a line a card: its number as ROCm counts the cards, its architecture, and
 # `amd` where the AMD image holds a family for it — the Instinct MI50 and MI60 (gfx906), the MI100 and later, the
-# Radeons of RDNA4 — or `-` where no image does. ROCm numbers the driver's card nodes in their order, the processors'
+# Radeons of RDNA3 (gfx1100 – gfx1102, from 1.13) and RDNA4 — or `-` where no image does. ROCm numbers the driver's card nodes in their order, the processors'
 # nodes left out. SILVANN_KFD_NODES names another folder of the driver's nodes.
 KFD=${SILVANN_KFD_NODES:-/sys/class/kfd/kfd/topology/nodes}
 gfx_name() { printf 'gfx%d%d%x' $(($1 / 10000)) $(($1 / 100 % 100)) $(($1 % 100)); }
@@ -155,7 +155,7 @@ amd_cards() {
         v=$(awk '$1 == "gfx_target_version" {print $2}' "$KFD/$node/properties" 2>/dev/null || true)
         [ -n "$v" ] && [ "$v" != 0 ] || continue
         case "$v" in
-            90006|90008|90010|90402|90500|120000|120001) echo "$n $(gfx_name "$v") amd" ;;
+            90006|90008|90010|90402|90500|110000|110001|110002|120000|120001) echo "$n $(gfx_name "$v") amd" ;;
             *) echo "$n $(gfx_name "$v") -" ;;
         esac
         n=$((n + 1))
@@ -196,7 +196,8 @@ if [ "$CARD" = amd ]; then
         found=$(echo "$AMD_CARDS" | awk '{print $2}' | sort -u | paste -sd, - | sed 's/,/, /g')
         stop_here "This machine's AMD card ($found) is not one the published image is built for." \
             "$IMAGE_BASE:$MAJOR-amd is built for gfx906 (Instinct MI50 and MI60, Radeon VII), gfx908, gfx90a, gfx942, gfx950" \
-            "(Instinct MI100 and later), gfx1200 and gfx1201 (Radeon RX 9060, 9070)." \
+            "(Instinct MI100 and later), gfx1100 – gfx1102 (Radeon RX 7900, 7800 and 7700, 7600) and gfx1200 and gfx1201" \
+            "(Radeon RX 9060, 9070)." \
             "Build an image for it (docker/advanced.md, 'Building an image') and add --image <its name>," \
             "or run on the CPU: add --card cpu."
     fi

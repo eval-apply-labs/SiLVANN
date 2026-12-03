@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # SiLVANN's image for AMD's cards, on ROCm 7 — the Instinct MI50 and MI60 and the Radeon VII (gfx906), the Instinct
-# MI100 and later (gfx908, gfx90a, gfx942, gfx950) and the Radeons of RDNA4 (gfx1200, the RX 9060s; gfx1201, the RX
-# 9070s): the release installed by install.sh with the family for them (amd_rocm10, built for every architecture it
+# MI100 and later (gfx908, gfx90a, gfx942, gfx950), the Radeons of RDNA3 (gfx1100 – gfx1102, the RX 7900s to 7600s) and
+# of RDNA4 (gfx1200, the RX 9060s; gfx1201, the RX 9070s): the release installed by install.sh with the family for them (amd_rocm10, built for every architecture it
 # lists unless `AMD_ARCHES` names fewer) and for the CPU (x86_avx2), built with ROCm 7's compiler and copied onto a
 # plain Ubuntu 22.04 that holds ROCm's HIP runtime and no compiler. The models and the conversations live in a folder
 # of yours at /data; the UI is the app, on port 8080.
