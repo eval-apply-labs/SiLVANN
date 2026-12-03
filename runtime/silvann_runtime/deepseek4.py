@@ -39,7 +39,7 @@ import numpy as np
 from . import census, experts_file, expert_tier, progress, ram_table, sampling
 from .generate import STOPS_MOST, Generates
 from .machine import CPU_FAMILIES, EngineError, OPENCL1_FAMILIES, own_memory
-from .model_folder import NL, Refused, retired_value
+from .model_folder import NL, NoRoom, Refused, retired_value
 
 ARCHITECTURES = ("deepseek_v41_text",)
 CARD = 0                           # the first card is worker 0; the CPU worker comes after the cards (`self.CPU`)
@@ -529,7 +529,7 @@ class DeepSeek4(Generates):
                 budget -= sum(self.ARENAS) + (2 << 30)
             self.SLOTS = self.cpu_slots = min(self.cpu_slots, max(0, budget) // self.EPLAN.slot_bytes)
             if self.SLOTS < 3 * 16 + self.TOPK:
-                raise Refused("%d experts is too few for a cache of them — a prompt reads two batches of 16 at once"
+                raise NoRoom("%d experts is too few for a cache of them — a prompt reads two batches of 16 at once"
                               % self.SLOTS)
         self.cpu_arena = self.EPLAN.slot_bytes * self.cpu_slots
         # each socket's slot of an expert: its part's gate and up rows, their scales, its columns of every down row, every

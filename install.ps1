@@ -22,7 +22,7 @@ and, only to build the libraries here (scripts\build.ps1, or a release whose lib
   SILVANN_REF      a branch of it                       default the repository's own
   SILVANN_NVCC     CUDA's compiler, when not found      default %CUDA_PATH%\bin\nvcc.exe
   SILVANN_SILICON_FAMILIES  the families to build, e.g. "x86_avx2 nvidia_cuda12"   default the CPU's and OpenCL's, and
-                            CUDA's for an NVIDIA card of compute 7.5 or newer
+                            CUDA's for an NVIDIA card of compute 7.0 or newer (7.0 where the nvcc builds it)
 
   install.ps1               fetch (or update), the environment, the libraries, the command
   install.ps1 -FromSource   the same, the libraries built here (scripts\build.ps1 runs this)
@@ -132,22 +132,25 @@ function Find-Cards {
                   Where-Object { $_.Cap -match "^[0-9]+$" })
         if ($cards) {
             Note "NVIDIA: $cards"
-            # CUDA's family takes compute 7.5 and newer (its targets, sm_75 ...) but a Turing card without tensor cores: an older
+            # CUDA's family takes compute 7.0 and newer (its targets, sm_70 ...) but a Turing card without tensor cores: an older
             # card - Pascal's GTX 10x0, compute 6.1 - is not built for (CUDA 13 builds no sm_61, and 12.9 stops at its tensor
             # cores), and a GTX 16xx - compute 7.5, no tensor cores - runs CUDA's tensor-core kernels slower than OpenCL 1.2's:
-            # both run through OpenCL 1.2
-            $isOld = { param($r) [int]$r.Cap -lt 75 -or ($r.Cap -eq "75" -and $r.Name -match $bare) }
+            # both run through OpenCL 1.2. Volta (7.0, a V100 or a Titan V) is CUDA's where the nvcc builds it - CUDA 12.9
+            # does, CUDA 13 does not - and OpenCL 1.2's otherwise
+            $nvcc = $env:SILVANN_NVCC
+            if (-not $nvcc -and $env:CUDA_PATH) { $nvcc = Join-Path $env:CUDA_PATH "bin\nvcc.exe" }
+            if (-not $nvcc) { $c = Get-Command nvcc -ErrorAction SilentlyContinue; if ($c) { $nvcc = $c.Source } }
+            $volta = $false
+            if ($nvcc -and (Test-Path $nvcc)) { $volta = [bool](& $nvcc --list-gpu-arch 2>$null | Where-Object { "$_".Trim() -eq "compute_70" }) }
+            $isOld = { param($r) ([int]$r.Cap -lt 75 -and -not ($r.Cap -eq "70" -and $volta)) -or ($r.Cap -eq "75" -and $r.Name -match $bare) }
             $new = @($rows | Where-Object { -not (& $isOld $_) } | ForEach-Object { $_.Cap } | Sort-Object -Unique)
             $old = @($rows | Where-Object { & $isOld $_ })
             if ($old.Count -gt 0) {
                 $said = ($old | ForEach-Object { "$($_.Name) ($($_.Cap.Substring(0, $_.Cap.Length - 1)).$($_.Cap.Substring($_.Cap.Length - 1)))" }) -join ", "
-                Note "   $said - not CUDA's family (compute 7.5 and newer, with tensor cores): runs through OpenCL 1.2"
+                Note "   $said - not CUDA's family (compute 7.0 and newer, with tensor cores; 7.0 where the nvcc builds it): runs through OpenCL 1.2"
                 $openclCard = $true
             }
             if ($new.Count -gt 0 -or $old.Count -eq 0) {     # a card CUDA's family takes, or none whose compute was read
-                $nvcc = $env:SILVANN_NVCC
-                if (-not $nvcc -and $env:CUDA_PATH) { $nvcc = Join-Path $env:CUDA_PATH "bin\nvcc.exe" }
-                if (-not $nvcc) { $c = Get-Command nvcc -ErrorAction SilentlyContinue; if ($c) { $nvcc = $c.Source } }
                 if ($nvcc -and (Test-Path $nvcc)) {
                     $release = (& $nvcc --version | Select-String -Pattern "release [0-9.]+").Matches.Value
                     Note "   built with $nvcc ($release)$(if ($new.Count -gt 0) { ", for compute capability $($new -join ',')" })"

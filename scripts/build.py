@@ -397,6 +397,19 @@ def main():
                 with open(tu, "w", encoding="utf-8") as f:
                     f.write(tu_line % family)
             want = [t[3:] for t in targets("nvidia_cuda12", "NVIDIA_CUDA12__TARGETS")]
+            # ⛳ ONLY WHAT THIS nvcc BUILDS: CUDA 13 builds no Volta (`sm_70`), which CUDA 12.9 does — the row's other cards
+            #   are left to it (`nvcc --list-gpu-arch`); a list named in SILVANN_CUDA_ARCHES is built as named
+            try:
+                listed = subprocess.run([nvcc, "--list-gpu-arch"], capture_output=True, text=True).stdout.split()
+            except OSError:
+                listed = []
+            builds = [a[len("compute_"):] for a in listed if a.startswith("compute_")]
+            if builds and not DRY:
+                dropped = [a for a in want if a not in builds]
+                if dropped:
+                    say("   ⚠ nvidia_cuda12: this nvcc builds no %s — those cards go through OpenCL 1.2"
+                        % " ".join("sm_" + a for a in dropped))
+                want = [a for a in want if a in builds]
             arches = os.environ.get("SILVANN_CUDA_ARCHES", ",".join(want)).replace(",", " ").split()
             gencode = []
             for a in arches:

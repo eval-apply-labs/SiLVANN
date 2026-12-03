@@ -78,7 +78,23 @@ class Positional:
 
 
 def resident():
-    """This process's resident memory, in bytes — what it holds now; 0 where the system does not say (Windows here)."""
+    """This process's resident memory, in bytes — what it holds now: its `VmRSS` (Linux), its working set (Windows), the
+    pages the system's available memory leaves out; 0 where the system does not say."""
+    if WINDOWS:
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong)] + [
+                (n, ctypes.c_size_t) for n in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                                               "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                                               "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+        try:
+            k = ctypes.windll.kernel32
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            k.K32GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(Counters), ctypes.c_ulong]
+            c = Counters()
+            c.cb = ctypes.sizeof(Counters)
+            return int(c.WorkingSetSize) if k.K32GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(c), c.cb) else 0
+        except Exception:                                   # noqa: BLE001 — a count it cannot read is 0, never a failed boot
+            return 0
     try:
         with open("/proc/self/status") as f:
             return next(int(l.split()[1]) << 10 for l in f if l.startswith("VmRSS:"))

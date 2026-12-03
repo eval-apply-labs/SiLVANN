@@ -65,7 +65,7 @@ def card_in_ram(machine):
 def place(said, option, need, beside, own=None):
     """`"ram"`, `"cache"` or `"disk"` for a table's `option` as a config says it. `"auto"`: RAM where the table's `need`
     bytes, what the process holds beside it in its plan (`beside`: the experts in RAM, or their cache), its own memory
-    (`own`, a family's `HOST_OWN` where it holds more than `experts_file.OWN`) and the system's share —
+    (`own`, a family's `HOST_OWN`, ▶ `experts_file.own_beside`) and the system's share —
     `experts_file.FILES_SHARE` of what this process may hold, and the spare — fit in what this process may hold
     (`experts_file.in_ram`'s rule); else the disk. A table is chosen after the experts: "auto" never takes RAM from them.
 

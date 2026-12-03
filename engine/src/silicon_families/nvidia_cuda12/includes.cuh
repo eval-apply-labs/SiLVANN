@@ -16,13 +16,15 @@
  *
  * ⭐ THE LIST IS ALSO WHAT THE FAMILY IS BUILT FOR. `scripts/build_silicon_families.sh` reads its targets
  *   from the row below, so the family cannot say it takes a card its binary has no code for.
+ * ⭐ AND VOLTA (`sm_70`, a V100 or a Titan V — NN-235): its tensor cores take m8n8k4 alone, which the family's one product
+ *   (`nvidia_cuda12__zzpackage_mma`) is built from there; CUDA 12.9 is the last CUDA to build it.
  * ⛳ A CARD NOT NAMED HERE IS NOT TAKEN — ⚖ *"we drop the optimistic setup"*. The binary also carries the
  *   last target as PTX, which a newer driver could compile for a newer card; that is a way a new card might
  *   run, not a statement that it does, so it is not a reason to take one. `REASONED`, not measured: this
  *   box has no NVIDIA card. Adding one is a row, checked against NVIDIA's CUDA release notes.
  * ⭐ BUT NOT A TURING CARD WITHOUT TENSOR CORES (`sm_75:tc-`, a GTX 16xx — ▶ `../nvidia_tensor_cores.cuh`): this family's
  *   kernels are the tensor cores', and `nvidia_opencl1` runs such a card faster. */
-#define NVIDIA_CUDA12__TARGETS(X)  X(sm_75) X(sm_80) X(sm_86) X(sm_89) X(sm_90) X(sm_100) X(sm_103) X(sm_120) X(sm_121)
+#define NVIDIA_CUDA12__TARGETS(X)  X(sm_70) X(sm_75) X(sm_80) X(sm_86) X(sm_89) X(sm_90) X(sm_100) X(sm_103) X(sm_120) X(sm_121)
 
 static inline bool nvidia_cuda12__includes(const char* card) {
     if (silicon_families__card_flag(card, "tc-")) return false;

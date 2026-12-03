@@ -157,6 +157,10 @@ page on Hugging Face, and **made from** the original model's: its makers' card, 
   yet, or Hugging Face did not answer (the reason on the word).
 - A **Hugging Face token** (read access, from huggingface.co/settings/tokens) makes the downloads faster. **save**
   checks it with Hugging Face and keeps it for every download after; **forget** removes it.
+- **use Xet**, beside it, ticked: the downloads go over Hugging Face's Xet transfer, its client's default. Where they
+  crawl — an antivirus scanning Xet's cache on disk, a slow disk — untick it, and the next download goes over plain
+  HTTP. The setting is the file `.huggingface_no_xet` in the data folder (there: plain HTTP); `HF_HUB_DISABLE_XET=1` in
+  the environment does the same for `silvann` at a terminal.
 
 Pick a **model** and one of its **configs**, a **Port**, and **start**. The UI runs the server, connects to
 it, and shows its output in the **Subprocess log**. Under **status** the server says what it chose for this machine:

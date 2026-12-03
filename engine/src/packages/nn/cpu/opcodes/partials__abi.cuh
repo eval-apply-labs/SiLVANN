@@ -1,10 +1,14 @@
 #ifndef SILVANN__PACKAGES_NN_CPU_OPCODES_PARTIALS__ABI_CUH
 #define SILVANN__PACKAGES_NN_CPU_OPCODES_PARTIALS__ABI_CUH
 /* ══ A TENSOR-PARALLEL GROUP'S PARTIAL SUMS ════════════════════════════════════════════════════════════════════════════
- * Each rank of a group runs on its own worker and its own card. The sums are `vector_sum` launches that read the other
- * cards' memory in place, and the order between cards is sys's marks: the reading card's queue waits for the writing
- * card's mark, so no card waits for the host and the host waits for no card. ▶ `contracts/objects/partials.cuh` for the
- * words, the tree and what a rank may not write between two calls. */
+ * Each rank of a group runs on its own worker and its own card. A card WRITES into another's memory and never reads it:
+ * a rank's partial into a landing on the rank above it, which adds its landings in its own memory; the sum into each
+ * `out` below. The order between cards is sys's marks: the queue that needs a write waits for the writing card's mark,
+ * so no card waits for the host and the host waits for no card. ▶ `contracts/objects/partials.cuh` for the words, the
+ * tree and what a rank may not touch between two calls.
+ * ⛳ WRITES, NOT READS: `MEASURED` node03 (two MI50 under two sockets, measurements/2026-12-01_push_reduce_node03.md ①),
+ *   21 MB from one card to the other — a kernel reading the other card's memory 0.7 and 1.2 GB/s, writing into it 7.6
+ *   and 8.1, the DMA engine 8.7 and 8.9. */
 #include "../../../../operating_systems/os.cuh"   /* the clock and a yield: the system's */
 #include "../doors.cuh"
 #include "../../contracts/objects/partials.cuh"
@@ -19,24 +23,58 @@ typedef struct nn__partials__group {
     uint32_t worker[NN__PARTIALS__RANKS_MAX];
     sys__silicon_family__id family[NN__PARTIALS__RANKS_MAX];
     uint32_t device[NN__PARTIALS__RANKS_MAX];
-    void*    up_mark[NN__PARTIALS__RANKS_MAX];     /* reached when the rank's partial, with what it added, is written */
-    void*    down_mark[NN__PARTIALS__RANKS_MAX];   /* reached when the rank's `out` holds the whole sum */
+    void*    up_mark[NN__PARTIALS__RANKS_MAX];     /* reached when the rank's partial, with what it added, is in its landing */
+    void*    down_mark[NN__PARTIALS__RANKS_MAX];   /* reached when the rank's `out` holds the whole sum, and so do the
+                                                      `out`s of the ranks that sent it their partials */
     uint64_t calls[NN__PARTIALS__RANKS_MAX];
-    uint64_t up_at[NN__PARTIALS__RANKS_MAX];
-    uint64_t down_at[NN__PARTIALS__RANKS_MAX];
+    uint64_t down_at[NN__PARTIALS__RANKS_MAX];     /* the rank's `out`, where the rank above writes the sum */
     uint64_t up_gen[NN__PARTIALS__RANKS_MAX];
     uint64_t down_gen[NN__PARTIALS__RANKS_MAX];
+    /* a rank's landings, on its own card: one for each rank that sends it a partial, `land_n` halves each, and the call
+     * they were published for — what a sending rank's thread waits for before it writes there */
+    void*    land[NN__PARTIALS__RANKS_MAX][NN__PARTIALS__RANKS_MAX];
+    uint64_t land_n[NN__PARTIALS__RANKS_MAX];
+    uint64_t land_gen[NN__PARTIALS__RANKS_MAX];
 } nn__partials__group;
 
 static nn__partials__group nn__partials__zzprivate_groups[NN__PARTIALS__GROUPS_MAX];
 
-/* Closes a rank's marks and empties its place. */
+/* Gives a rank's landings back. */
+static inline void nn__partials__zzprivate_drop_landings(nn__partials__group* g, uint32_t r) {
+    for (uint32_t c = 0u; c < NN__PARTIALS__RANKS_MAX; ++c) {
+        if (g->land[r][c] != 0) sys__gpu__memory_free(g->family[r], g->land[r][c]);
+        g->land[r][c] = 0;
+    }
+    g->land_n[r] = 0u;
+}
+
+/* Closes a rank's marks, gives its landings back and empties its place. */
 static inline void nn__partials__zzprivate_leave(nn__partials__group* g, uint32_t r) {
     if (!g->joined[r]) return;
     sys__gpu__mark_close(g->family[r], g->up_mark[r]);
     sys__gpu__mark_close(g->family[r], g->down_mark[r]);
     g->up_mark[r] = g->down_mark[r] = 0;
+    nn__partials__zzprivate_drop_landings(g, r);
     g->joined[r] = 0u;
+}
+
+/* Rank `r`'s landings for the ranks `children` names, each `n` halves or more, on its own card — made larger where they
+ * are smaller, once every call before this one is done with them (its queue's work all finished) — then published for
+ * call `call`. False where the card has not the room. */
+static inline bool nn__partials__zzprivate_landings(nn__partials__group* g, sys__silicon_family__id fam, uint32_t r,
+                                                    const uint32_t* children, uint32_t n_children, uint64_t n, uint64_t call) {
+    if (n_children != 0u && g->land_n[r] < n) {
+        if (!sys__gpu__compute_completed(fam)) return false;
+        nn__partials__zzprivate_drop_landings(g, r);
+        for (uint32_t j = 0u; j < n_children; ++j) {
+            void* at = 0;
+            if (!sys__gpu__memory_allocate(fam, &at, (size_t)(2u * n))) return false;
+            g->land[r][children[j]] = at;
+        }
+        g->land_n[r] = n;
+    }
+    __atomic_store_n(&g->land_gen[r], call, __ATOMIC_RELEASE);
+    return true;
 }
 
 /* Waits until another rank's thread has published call `want` — it has QUEUED that call's work, not finished it.
@@ -97,9 +135,10 @@ static sys__heap_node nn__partials__zzabi_apply_join(const sys__heap_node* argv,
     g->up_mark[r] = up;
     g->down_mark[r] = down;
     g->calls[r] = 0u;
-    g->up_at[r] = g->down_at[r] = 0u;
+    g->down_at[r] = 0u;
     __atomic_store_n(&g->up_gen[r], 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&g->down_gen[r], 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g->land_gen[r], 0ull, __ATOMIC_RELEASE);
     g->joined[r] = 1u;
     return sys__opcodes__truth(true);
 }
@@ -128,35 +167,46 @@ static inline uint64_t nn__partials__reduce_onto(sys__engine__ctx* ctx, const nn
         doors->vector_sum((uint16_t*)(uintptr_t)out, parts, n, ctx->fault_word);
         return 0u;
     }
-    /* up: at each level a rank either sends its partial on, or adds its children's onto it */
-    uint32_t parent = r;
+    /* the ranks that send this one their partials, in rank order a level at a time — the order they are added in — and
+     *   the rank this one sends its own to */
+    uint32_t parent = r, children[NN__PARTIALS__RANKS_MAX], n_children = 0u;
     for (uint32_t s = 1u; s < P; s *= F) {
         if (r % (s * F) != 0u) { parent = r - r % (s * F); break; }
+        for (uint32_t k = 1u; k < F && r + s * k < P; ++k) children[n_children++] = r + s * k;
+    }
+    /* its landings published before it waits for a partial: a sending rank's thread waits for them first */
+    if (!nn__partials__zzprivate_landings(g, fam, r, children, n_children, n, call)) return NN__PRIMITIVES__FAULT_NO_DEVICE;
+    /* up: at each level a rank either sends its partial on, or adds the partials written into its landings onto it */
+    uint32_t j = 0u;
+    for (uint32_t s = 1u; s < P; s *= F) {
+        if (r % (s * F) != 0u) break;
         const bool last = r == 0u && s * F >= P;
         parts.count = 0u;
         if (last && residual != 0u) parts.at[parts.count++] = residual;
         parts.at[parts.count++] = part;
-        for (uint32_t k = 1u; k < F && r + s * k < P; ++k) {
-            const uint32_t c = r + s * k;
+        for (uint32_t k = 1u; k < F && r + s * k < P; ++k, ++j) {
+            const uint32_t c = children[j];
             if (!nn__partials__zzprivate_await(&g->up_gen[c], call)) return NN__PARTIALS__FAULT_PEER;
             if (!sys__gpu__mark_wait(fam, g->up_mark[c])) return NN__PRIMITIVES__FAULT_NO_DEVICE;
-            parts.at[parts.count++] = g->up_at[c];
+            parts.at[parts.count++] = (uint64_t)(uintptr_t)g->land[r][c];
         }
         if (!last && parts.count == 1u) continue;
         doors->vector_sum((uint16_t*)(uintptr_t)(last ? out : part), parts, n, ctx->fault_word);
     }
     if (r != 0u) {
-        g->up_at[r] = part;
+        /* its partial into its landing on the rank above, its `out` published for the sum to be written into */
+        if (!nn__partials__zzprivate_await(&g->land_gen[parent], call)) return NN__PARTIALS__FAULT_PEER;
+        g->down_at[r] = out;
+        doors->vector_copy((uint16_t*)g->land[parent][r], (const uint16_t*)(uintptr_t)part, n);
         if (!sys__gpu__mark_record(fam, g->up_mark[r])) return NN__PRIMITIVES__FAULT_NO_DEVICE;
         __atomic_store_n(&g->up_gen[r], call, __ATOMIC_RELEASE);
-        /* down: the sum, from the rank this one sent its partial to */
+        /* down: the sum, once the rank above has written it into `out` */
         if (!nn__partials__zzprivate_await(&g->down_gen[parent], call)) return NN__PARTIALS__FAULT_PEER;
         if (!sys__gpu__mark_wait(fam, g->down_mark[parent])) return NN__PRIMITIVES__FAULT_NO_DEVICE;
-        parts.count = 1u;
-        parts.at[0] = g->down_at[parent];
-        doors->vector_sum((uint16_t*)(uintptr_t)out, parts, n, ctx->fault_word);
     }
-    g->down_at[r] = out;
+    /* …and written on into the `out` of every rank that sent this one its partial */
+    for (uint32_t k = 0u; k < n_children; ++k)
+        doors->vector_copy((uint16_t*)(uintptr_t)g->down_at[children[k]], (const uint16_t*)(uintptr_t)out, n);
     if (!sys__gpu__mark_record(fam, g->down_mark[r])) return NN__PRIMITIVES__FAULT_NO_DEVICE;
     __atomic_store_n(&g->down_gen[r], call, __ATOMIC_RELEASE);
     return 0u;

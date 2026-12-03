@@ -390,4 +390,58 @@ static void nvidia_cuda12__override_expert_groups(uint16_t* out, nn__expert__gro
     nn__expert__zzabi_launch_groups(out, g, x, rows, cols, over);
 }
 
+/* ⭐ A CHUNK'S ROWS ROUNDED, EACH PICK'S SUM ADDED IN ITS ORDER — nn's `expert_rows_reduce`: `out[t][c] = residual[t][c] +
+ *   Σ_j acc[t][j][c]`, the `k` picks added in their order into a sum from nought, the residual then added and rounded to a
+ *   half once, `acc` left at nought. nn's body gives an element a lane and finds its row and column by a 64-bit division,
+ *   a pick's float at a time. Here a block takes a row and a lane four columns: each pick's four floats read and zeroed
+ *   sixteen bytes at a time, the `k` loads of a lane in flight together, each column summed exactly as nn's body sums it.
+ *   Columns a whole number of 4 and `acc` on sixteen bytes, `out` and `residual` on eight; anything else is nn's. */
+#define NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS 16u     /* picks read together; more are taken sixteen at a time */
+static __global__ void nvidia_cuda12__zzprivate_rows_reduce(uint16_t* out, float4* acc, const uint16_t* residual, uint64_t n,
+                                                            uint32_t k, uint32_t c4, unsigned int* over) {
+    for (uint64_t t = nn__silicon__block(); t < n; t += nn__silicon__blocks()) {
+        float4* at = acc + t * k * c4;
+        for (uint32_t c = (uint32_t)nn__silicon__lane(); c < c4; c += (uint32_t)nn__silicon__lanes()) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (uint32_t j0 = 0u; j0 < k; j0 += NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS) {
+                /* up to sixteen picks' floats read before any is zeroed — a store between them would hold each read back */
+                float4 a[NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS];
+                const uint32_t m = k - j0 < NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS ? k - j0 : NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS;
+#pragma unroll
+                for (uint32_t j = 0u; j < NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS; ++j) if (j < m) a[j] = at[(uint64_t)(j0 + j) * c4 + c];
+#pragma unroll
+                for (uint32_t j = 0u; j < NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS; ++j)
+                    if (j < m) { s0 += a[j].x; s1 += a[j].y; s2 += a[j].z; s3 += a[j].w; }
+#pragma unroll
+                for (uint32_t j = 0u; j < NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS; ++j)
+                    if (j < m) at[(uint64_t)(j0 + j) * c4 + c] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            const uint64_t i = t * 4u * c4 + 4u * c;
+            const uint2 r = *(const uint2*)(const void*)(residual + i);
+            uint2 o;
+            o.x = (uint32_t)nn__kernels__zzabi_to_half(nn__silicon__half_to_float((uint16_t)(r.x & 0xFFFFu)) + s0, over)
+                | ((uint32_t)nn__kernels__zzabi_to_half(nn__silicon__half_to_float((uint16_t)(r.x >> 16)) + s1, over) << 16);
+            o.y = (uint32_t)nn__kernels__zzabi_to_half(nn__silicon__half_to_float((uint16_t)(r.y & 0xFFFFu)) + s2, over)
+                | ((uint32_t)nn__kernels__zzabi_to_half(nn__silicon__half_to_float((uint16_t)(r.y >> 16)) + s3, over) << 16);
+            *(uint2*)(void*)(out + i) = o;
+        }
+    }
+}
+static void nvidia_cuda12__override_expert_rows_reduce(uint16_t* out, float* acc, const uint16_t* residual, uint64_t n, uint64_t k,
+                                                       uint64_t cols, unsigned int* over) {
+    if (n == 0u || k == 0u || cols == 0u || cols % 4u != 0u || cols / 4u > 0xFFFFFFFFull || k > 0xFFFFFFFFull
+     || ((uint64_t)(uintptr_t)acc) % 16u != 0u || ((uint64_t)(uintptr_t)out) % 8u != 0u || ((uint64_t)(uintptr_t)residual) % 8u != 0u) {
+        nn__expert__zzabi_launch_rows_reduce(out, acc, residual, n, k, cols, over);
+        return;
+    }
+    float4* a4 = (float4*)(void*)acc;
+    uint32_t k32 = (uint32_t)k, c4 = (uint32_t)(cols / 4u);
+    const uint32_t blocks = n < NN__KERNELS__BLOCKS_MAX ? (uint32_t)n : NN__KERNELS__BLOCKS_MAX;
+    const uint32_t lanes = c4 >= 256u ? 256u : c4 > 128u ? 256u : c4 > 64u ? 128u : 64u;
+    void* args[] = { &out, &a4, &residual, &n, &k32, &c4, &over };
+    const size_t sizes[] = { sizeof out, sizeof a4, sizeof residual, sizeof n, sizeof k32, sizeof c4, sizeof over };
+    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_rows_reduce, "nvidia_cuda12__zzprivate_rows_reduce", blocks, lanes, args,
+                        sizes, 7u);
+}
+
 #endif /* SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_OVERRIDES_EXPERT_CUH */

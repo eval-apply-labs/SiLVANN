@@ -23,7 +23,7 @@ import numpy as np
 from . import experts_file, expert_tier, progress, sampling
 from .generate import GENERATE_MOST, STOPS_MOST, Generates
 from .machine import CPU_FAMILIES, OPENCL1_FAMILIES, OPENCL_FAMILIES
-from .model_folder import NL, Refused
+from .model_folder import NL, NoRoom, Refused
 from .qwen4_exp import Qwen4Exp as _Sizes          # its buffer classes' arithmetic (`_classes`, `_pools`)
 
 import nn_unpack_model as NU      # noqa: E402  (python/ on the path, as model_folder puts it)
@@ -83,6 +83,11 @@ class Inkling2(Generates):
     PROGRAM = ("inkling2", "inkling2_tp", "inkling2_cpu", "sampling", "generate")   # the pack's lisp/ files (▶ `ModelFolder.program`)
     BINDINGS = 1024
     SAMPLES_ON_CARD = True          # `head_sample` — ▶ `sampling`
+    # what its process holds beside its experts in RAM, for the autotune's RAM rule (▶ `experts_file.own_beside`):
+    #   `MEASURED` the precision 2026-12-02 (measurements/2026-12-02_cpu_pool_spares_precision.md ⑤, an RTX 5060 Ti, the
+    #   experts in RAM, 16 – 13 GiB cgroups): the load and run's peak of anonymous memory 12.5 GB with the experts' 11.44
+    #   GiB, ~0.8 GB beside them — against `OWN`'s 2 GiB, which kept auto from RAM below 15.5 GiB where 13 runs it
+    HOST_OWN = 1 << 30
 
     @staticmethod
     def longest_context(config):
@@ -254,7 +259,7 @@ class Inkling2(Generates):
                              experts_file.cache_bytes(self.EXPERTS * self.LAYERS * self.EPLAN.slot_bytes, experts_ram_gb)
                              // self.EPLAN.slot_bytes)
             if self.SLOTS < 4 * self.TOPK:
-                raise Refused("%d experts is too few for a cache of them" % self.SLOTS)
+                raise NoRoom("%d experts is too few for a cache of them" % self.SLOTS)
         self.cpu_arena = (self.SLOTS if self.SLOTS is not None else self.EXPERTS * self.LAYERS) * self.EPLAN.slot_bytes
 
     # ── what goes where ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -349,6 +354,7 @@ class Inkling2(Generates):
         self.EPLAN = NL.expert_plan(b, 0, self.EXPERTS)
         head = self.global_["lm_head.weight"]
         data, lut = np.asarray(head["vbr_data"]).tobytes(), np.asarray(head["vbr_lut"]).astype("<f2").tobytes()
+        head.pop("vbr_data", None), head.pop("vbr_lut", None)   # one copy held, not two (▶ qwen4_exp.py's `_plan`)
         self.GLOBAL = {"head": (data, lut, NL.SlotPlan(len(data), 0, 0, len(lut)))}
         self.T_GLOBAL = {k: len(self.ALL) + i for i, k in enumerate(self.GLOBAL)}
         self.T_EXPERTS = len(self.ALL) + len(self.GLOBAL)          # the card's own experts, where it holds them
@@ -363,6 +369,7 @@ class Inkling2(Generates):
         emb = self.global_["model.language_model.embed_tokens.weight"]
         self.emb_data = np.asarray(emb["vbr_data"]).tobytes()
         self.emb_lut = np.asarray(emb["vbr_lut"]).astype("<f2").tobytes()
+        emb.pop("vbr_data", None), emb.pop("vbr_lut", None)
         self.EMB_ROW_BYTES, self.EMB_BITS, self.EMB_DATA_BYTES = int(emb["row_bytes"]), int(emb["d"]), len(self.emb_data)
         self.TABLE_BYTES = (len(self.emb_data) + len(self.emb_lut) + 255) // 256 * 256
         self.arena = (sum(self.PLAN[n].slot_bytes * self.COUNT[n] for n in self.ALL)
@@ -610,7 +617,7 @@ class Inkling2(Generates):
             self.CPU_BUFS["c_emb"] = H * 2         # a token's row, decoded from the CPU's table (▶ inkling2_cpu.lisp)
         cpu_asks = list(self.CPU_BUFS.values())
         cpu_classes = self.CLASSES[:-1] + [max(self.CLASSES[-1], _Sizes._room(max(cpu_asks)))]
-        cpu = (_Sizes._pools(cpu_classes, cpu_asks, 6, max(cpu_asks))
+        cpu = (_Sizes._pools(cpu_classes, cpu_asks, 1, max(cpu_asks))   # ▶ qwen4_exp.py's CPU_SPARES (the Precision, 12-02)
                + "nn__expert_cache_l1__size_mb:%d\n" % ((self.cpu_arena + (256 << 20)) >> 20) + common
                + "nn__expert__types:1\nnn__expert__type0__up_bytes:%d\nnn__expert__type0__down_bytes:%d\n"
                  "nn__expert__type0__slots:%d\n" % (p.up_bytes, p.down_bytes, slots))

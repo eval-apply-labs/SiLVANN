@@ -43,7 +43,8 @@
  * `(ai_qwen_4__attention_rows m table kc vc ik ip first n y shape)` -> `y`: positions `first .. first + n`, every row's
  *   key and value into the cache, its indexer key into `ik` and every block the chunk ends into `ip`, before any row's
  *   query reads them; row r attending 0 … first + r while every block is chosen, past that its own choice, as the
- *   position's verb; the angles the shape's, a row ROT floats.
+ *   position's verb — the shape's SPARSE rows at once, through nn's rows doors (their choice the one-row doors' to the
+ *   bit); the angles the shape's, a row ROT floats.
  * `(ai_qwen_4__shared_rows x xr table out n shape)` -> `out`.
  * `(ai_qwen_4__route_rows m mr table logits hands n shape)` -> `logits`: `m` rotated into `mr`, the router over every
  *   row into `logits` (`n` rows of the experts' count), and each row's `mr` into its hand row (HAND_ROW bytes a row) — the
@@ -108,8 +109,10 @@
 #define AI_QWEN_4__SH__ID      22u    /*   the positions it attends besides the unfinished block's (its budget)    */
 #define AI_QWEN_4__SH__RATIO   23u
 #define AI_QWEN_4__SH__BUDGET  24u
-#define AI_QWEN_4__SH__EPS     25u    /* a float: the norms' epsilon                                               */
-#define AI_QWEN_4__SH__TABLE   26u
+#define AI_QWEN_4__SH__SPARSE  25u    /* the rows past the indexer's window a rows verb attends at once — its scratch */
+                                      /*   holds that many rows' scores, choices, keys and values; a position's 1     */
+#define AI_QWEN_4__SH__EPS     26u    /* a float: the norms' epsilon                                               */
+#define AI_QWEN_4__SH__TABLE   27u
 
 #define AI_QWEN_4__RANK_FIRST  256u   /* the rank's rotation: a block of 256, then one of 128 (▶ the program's rotate_rank) */
 #define AI_QWEN_4__RANK_LAST   128u

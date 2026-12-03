@@ -60,6 +60,60 @@ static __device__ inline uint32_t nn__silicon__lanes(void) { return (uint32_t)bl
 static __device__ inline uint32_t nn__silicon__block(void)  { return (uint32_t)blockIdx.x; }
 static __device__ inline uint32_t nn__silicon__blocks(void) { return (uint32_t)gridDim.x; }
 
+/* ⛳ A LANE'S VALUE FROM ANOTHER LANE OF THE WAVE — every shuffle of this family is written as one of these two. On RDNA3
+ *   built in wave64 (gfx1100 – gfx1102) the shuffle, `ds_bpermute`, reaches only the caller's own half of 32 lanes:
+ *   `__shfl_xor(v, 32)` answers the lane's own value, `__shfl` from the other half the same lane of its own half; DPP, the
+ *   swizzles, readlane, ballot and `v_permlane64` reach the whole wave (`MEASURED` an RX 7800 XT, ROCm 7.2, 2026-12-02: a
+ *   probe of every cross-lane operation of this family, measurements/2026-12-02_rdna3_wave64.md). There a value is moved a
+ *   32-bit word at a time: `v_permlane64` swaps the halves, and a lane of the other half is read through the swapped word.
+ * ⛔ ON EVERY OTHER CARD THEY ARE HIP'S OWN SHUFFLES, WRITTEN OUT BY THE PREPROCESSOR, so the code there is the code the
+ *   shuffles made before to the instruction. A function forwarding to them, inlined or not, moved the scheduling of ten
+ *   kernels on gfx906 (`MEASURED`, the same record ①). */
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+/* ⛔ `v_permlane64` WRITTEN AS ASSEMBLY THE COMPILER MAY NOT MOVE: ROCm 7.2's compiler, given the builtin, moved it — and the
+ *   add before it — into a branch only lane 0 of each wave takes (`if (me % 64 == 0) parts[me / 64] = x` after a wave's
+ *   sum), where it read the other half's lanes that had not done that add: a wave's sum three quarters of itself, every
+ *   norm, softmax, dot product and GEMV of the family wrong by it (`MEASURED` an RX 7800 XT: nn's dot product body 0.749
+ *   of the host's sum with every lane's part right; as assembly 1.000; the same record ②). */
+static __device__ inline uint32_t amd_rocm_base__zzprivate_halves_swapped(uint32_t w) {
+    uint32_t r;
+    asm volatile("v_permlane64_b32 %0, %1" : "=v"(r) : "v"(w));
+    return r;
+}
+static __device__ inline uint32_t amd_rocm_base__zzprivate_word_from(uint32_t w, int src) {
+    const uint32_t mine = (uint32_t)__shfl((int)w, src);
+    const uint32_t across = (uint32_t)__shfl((int)amd_rocm_base__zzprivate_halves_swapped(w), src);
+    return (((uint32_t)src ^ (uint32_t)__lane_id()) & 32u) == 0u ? mine : across;
+}
+static __device__ inline uint32_t amd_rocm_base__zzprivate_word_xor(uint32_t w, int m) {
+    const uint32_t near = (m & 31) != 0 ? (uint32_t)__shfl_xor((int)w, m & 31) : w;
+    return (m & 32) != 0 ? amd_rocm_base__zzprivate_halves_swapped(near) : near;
+}
+/* The value of lane `src`, a word at a time. */
+template <typename T>
+static __device__ inline T amd_rocm_base__zzpackage_halves_shfl(T v, int src) {
+    uint32_t w[sizeof(T) / 4u];
+    __builtin_memcpy(w, &v, sizeof(T));
+    for (uint32_t k = 0u; k < sizeof(T) / 4u; ++k) w[k] = amd_rocm_base__zzprivate_word_from(w[k], src);
+    __builtin_memcpy(&v, w, sizeof(T));
+    return v;
+}
+/* The value of lane `me ^ m`, `m` under 64, a word at a time. */
+template <typename T>
+static __device__ inline T amd_rocm_base__zzpackage_halves_shfl_xor(T v, int m) {
+    uint32_t w[sizeof(T) / 4u];
+    __builtin_memcpy(w, &v, sizeof(T));
+    for (uint32_t k = 0u; k < sizeof(T) / 4u; ++k) w[k] = amd_rocm_base__zzprivate_word_xor(w[k], m);
+    __builtin_memcpy(&v, w, sizeof(T));
+    return v;
+}
+#define AMD_ROCM_BASE__ZZPACKAGE_SHFL(v, src)  amd_rocm_base__zzpackage_halves_shfl(v, src)
+#define AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(v, m)  amd_rocm_base__zzpackage_halves_shfl_xor(v, m)
+#else
+#define AMD_ROCM_BASE__ZZPACKAGE_SHFL(v, src)  __shfl(v, src)
+#define AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(v, m)  __shfl_xor(v, m)
+#endif
+
 /* The block's sums or largests, handed to every lane: each part is folded pairwise in a fixed order (so a run is
  * repeatable, and a value's answer is the same folded alone or with others), and every lane reads the results. In a
  * block of whole waves, a power of two of them, the folds inside a wave are its lanes' exchanges — lane `me` and lane
@@ -81,7 +135,7 @@ static __device__ inline void amd_rocm_base__zzprivate_fold(float* part, uint32_
             for (uint32_t k = 0u; k < m; ++k) {
                 float x = part[k0 + k];
                 for (uint32_t w = 1u; w < W; w <<= 1) {
-                    const float y = __shfl_xor(x, (int)w);
+                    const float y = AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(x, (int)w);
                     x = largest ? fmaxf(x, y) : x + y;
                 }
                 if (me % W == 0u) parts[k][me / W] = x;
@@ -124,12 +178,14 @@ static __device__ inline nn__gemm__tile nn__silicon__gemm_tile(void) { nn__gemm_
 /* A half as a float: the card's own conversion, one instruction. */
 static __device__ inline float nn__silicon__half_to_float(uint16_t h) { return (float)__builtin_bit_cast(_Float16, h); }
 /* Two halves by two halves onto a float: the card's dot instruction (`v_dot2_f32_f16`) where the target has it —
- * gfx906 and gfx908, as the overrides' own dot says, and the Radeons `amd_rocm10` takes (RDNA4: `MEASURED` an
+ * gfx906 and gfx908, as the overrides' own dot says, and the Radeons `amd_rocm10` takes (RDNA3: `MEASURED` an RX 7800 XT,
+ * the instruction against the host's on 64 lanes, measurements/2026-12-02_rdna3_wave64.md; RDNA4: `MEASURED` an
  * RX 9070 XT, the instruction against the two products one rounding apart, 7.6e-6 at most over a million pairs of halves
  * below 4, measurements/2026-11-10_amd_radeon_wave64.md) — and the two products widened and added on any other. */
 typedef _Float16 amd_rocm_base__half2 __attribute__((ext_vector_type(2)));   /* two halves, one register */
 static __device__ inline float nn__silicon__dot2(uint32_t a, uint32_t b, float c) {
-#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(amd_rocm_base__half2, a),
                                   __builtin_bit_cast(amd_rocm_base__half2, b), c, false);
 #else

@@ -152,6 +152,43 @@ static void khronos_opencl1_base__override_index_scores_rows(float* scores, uint
     khronos_opencl1_base__zzprivate_index_scores_launch(scores, scores_row, q, w, pooled, heads, dim, len0, kpool, rows, scale);
 }
 
+/* The chosen rows gathered: rows of an even number of halves, every row's start on 4 bytes; anything else is nn's. */
+static void khronos_opencl1_base__override_index_gather_rows(uint16_t* out, uint64_t out_row, const uint16_t* src, const uint32_t* index,
+                                                             uint64_t index_row, const uint32_t* counts, uint64_t most, uint64_t row,
+                                                             uint64_t rows) {
+    if (rows == 0u || most == 0u || row == 0u || row % 2u != 0u || out_row % 2u != 0u || ((uint64_t)(uintptr_t)out) % 4u != 0u
+     || ((uint64_t)(uintptr_t)src) % 4u != 0u) {
+        nn__index__zzabi_launch_gather_rows(out, out_row, src, index, index_row, counts, most, row, rows);
+        return;
+    }
+    void* args[] = { &out, &out_row, &src, &index, &index_row, &counts, &most, &row, &rows };
+    const size_t sizes[] = { sizeof out, sizeof out_row, sizeof src, sizeof index, sizeof index_row, sizeof counts, sizeof most,
+                             sizeof row, sizeof rows };
+    nn__silicon__launch(0, "khronos_opencl1_base__zzprivate_gather_rows__kernel", khronos_opencl1_base__zzprivate_blocks(rows * most), 64u,
+                        args, sizes, 9u);
+}
+
+/* A short convolution's steps over a chunk: taps 1 to 16, a group no wider than the width; anything else is nn's. */
+static void khronos_opencl1_base__override_convolution_steps(uint16_t* o, uint16_t* sum, uint16_t* s, const uint16_t* w, const uint16_t* made,
+                                                             const uint16_t* x, const uint16_t* add, uint64_t width, uint64_t count,
+                                                             uint64_t group, float scale, uint64_t n, uint64_t made_stride, unsigned int* over) {
+    if (n == 0u || width == 0u || count == 0u || count > 16u || width > 0xFFFFFFFFull || (group != 0u && group > width)) {
+        nn__convolution__zzabi_launch_steps(o, sum, s, w, made, x, add, width, count, group, scale, n, made_stride, over);
+        return;
+    }
+    const uint16_t* sr = s;
+    void* args[] = { &o, &sum, &sr, &w, &made, &x, &add, &width, &count, &group, &scale, &n, &made_stride, &over };
+    const size_t sizes[] = { sizeof o, sizeof sum, sizeof sr, sizeof w, sizeof made, sizeof x, sizeof add, sizeof width, sizeof count,
+                             sizeof group, sizeof scale, sizeof n, sizeof made_stride, sizeof over };
+    nn__silicon__launch(0, "khronos_opencl1_base__zzprivate_convolution_steps__kernel", khronos_opencl1_base__zzprivate_blocks(n), 256u,
+                        args, sizes, 14u);
+    if (count < 2u) return;
+    void* hargs[] = { &s, &x, &width, &count, &n };
+    const size_t hsizes[] = { sizeof s, sizeof x, sizeof width, sizeof count, sizeof n };
+    nn__silicon__launch(0, "khronos_opencl1_base__zzprivate_convolution_history__kernel", khronos_opencl1_base__zzprivate_blocks((width + 255u) / 256u),
+                        256u, hargs, hsizes, 5u);
+}
+
 /* The mix over rows of their own: whole groups. */
 static void khronos_opencl1_base__override_attention_mix_rows(uint16_t* o, uint64_t o_row, const float* p, uint64_t p_row, const uint16_t* v,
                                                               uint64_t v_row, const uint32_t* lens, uint64_t q_heads, uint64_t kv_heads,
@@ -745,6 +782,8 @@ static inline void khronos_opencl1_base__override_doors(nn__doors* doors) {
     doors->attention_expand_rows = khronos_opencl1_base__override_attention_expand_rows;
     doors->index_scores          = khronos_opencl1_base__override_index_scores;
     doors->index_scores_rows     = khronos_opencl1_base__override_index_scores_rows;
+    doors->index_gather_rows     = khronos_opencl1_base__override_index_gather_rows;
+    doors->convolution_steps     = khronos_opencl1_base__override_convolution_steps;
     doors->attention_mix_rows    = khronos_opencl1_base__override_attention_mix_rows;
 }
 

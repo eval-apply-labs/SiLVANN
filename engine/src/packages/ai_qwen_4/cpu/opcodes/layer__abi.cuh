@@ -463,18 +463,19 @@ static sys__heap_node ai_qwen_4__inject_rows__zzabi_apply(const sys__heap_node* 
     if (!ai_qwen_4__table__zzpackage_shape(&argv[4], &s) || !ai_qwen_4__rows__zzprivate_n(&argv[3], &s, &n))
         return sys__engine__abi__error(AI_QWEN_4__LAYER__FAULT_TABLE);
     const uint64_t H = s.v[AI_QWEN_4__SH__HIDDEN], M = s.v[AI_QWEN_4__SH__STREAMS], S = M * H, mf = 2u * M + M * M;
-    const uint64_t mix = s.at[AI_QWEN_4__SH__MIX];
+    const uint64_t mix = s.at[AI_QWEN_4__SH__MIX], scratch = s.at[AI_QWEN_4__SH__SCRATCH];
+    uint64_t next = scratch;
+    const uint64_t post = ai_qwen_4__layer__zzprivate_take(&next, 2u * n * M);       /* every row's injection weights, floats */
     if (4u * n * S > sf_room || !nn__primitives__fits(n * H, y_room) || !nn__primitives__fits(n * M, inj_room)
-     || 4u * n * mf > s.room[AI_QWEN_4__SH__MIX])
+     || 4u * mf > s.room[AI_QWEN_4__SH__MIX] || next - scratch > s.room[AI_QWEN_4__SH__SCRATCH])
         return sys__engine__abi__error(AI_QWEN_4__LAYER__FAULT_ROOM);
     const nn__doors* doors = nn__doors_for(ctx);
     if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    /* row r's mix: no pre, its injection weights as post, the identity as comb (the boot's) — stream j += inj_j · y */
-    for (uint64_t r = 0u; r < n; ++r) {
-        doors->vector_widen((float*)(uintptr_t)(mix + 4u * (r * mf + M)), (const uint16_t*)(uintptr_t)(inj + 2u * r * M), M);
-        doors->hyper_post_fp32((float*)(uintptr_t)(sf + 4u * r * S), (const float*)(uintptr_t)(sf + 4u * r * S),
-                               (const uint16_t*)(uintptr_t)(y + 2u * r * H), (const float*)(uintptr_t)(mix + 4u * r * mf), H, M);
-    }
+    /* every row: no pre, its injection weights as post, the identity as comb (the first mix's, the boot's) — stream j +=
+     * inj_j · y, every row at once (NN-234), each element a row at a time's to the bit */
+    doors->vector_widen((float*)(uintptr_t)post, (const uint16_t*)(uintptr_t)inj, n * M);
+    doors->hyper_post_fp32_rows((float*)(uintptr_t)sf, (const float*)(uintptr_t)sf, (const uint16_t*)(uintptr_t)y,
+                                (const float*)(uintptr_t)post, M, (const float*)(uintptr_t)(mix + 4u * 2u * M), 0u, H, M, n);
     return nn__doors_answer(&argv[0]);
 }
 
@@ -575,22 +576,25 @@ static sys__heap_node ai_qwen_4__attention_rows__zzabi_apply(const sys__heap_nod
     const uint64_t att = ai_qwen_4__layer__zzprivate_take(&next, n * QW), gated = ai_qwen_4__layer__zzprivate_take(&next, n * QW);
     const uint64_t arot = ai_qwen_4__layer__zzprivate_take(&next, n * QW);
     /* the indexer's (▶ the position's verb): its map a row, the chosen rows' query heads gathered and normed, the blocks'
-     * zeros, means and angles, one chosen row's scores, positions, keys and values at a time */
+     * zeros, means and angles, and SPARSE chosen rows' scores, positions, counts, keys and values at a time */
     const uint64_t ixo = ai_qwen_4__layer__zzprivate_take(&next, n * IW);
     const uint64_t iqc = ai_qwen_4__layer__zzprivate_take(&next, (n - dense) * IH * ID);
     const uint64_t iq = ai_qwen_4__layer__zzprivate_take(&next, (n - dense) * IH * ID);
     const uint64_t zeros = ai_qwen_4__layer__zzprivate_take(&next, nb * RATIO * ID), pn = ai_qwen_4__layer__zzprivate_take(&next, nb * ID);
     const uint64_t csb = ai_qwen_4__layer__zzprivate_take(&next, nb * 2u * ROT);
-    const uint64_t sc = ai_qwen_4__layer__zzprivate_take(&next, dense < n ? 2u * (to / RATIO) : 0u);
-    const uint64_t idx = ai_qwen_4__layer__zzprivate_take(&next, 2u * PICK), cnt = ai_qwen_4__layer__zzprivate_take(&next, 2u);
-    const uint64_t kg = ai_qwen_4__layer__zzprivate_take(&next, dense < n ? PICK * KVW : 0u);
-    const uint64_t vg = ai_qwen_4__layer__zzprivate_take(&next, dense < n ? PICK * KVW : 0u);
-    const uint64_t dense_scores = dense * QH * (first + dense), chosen_scores = dense < n ? QH * PICK : 0u;
+    const uint64_t SP = s.v[AI_QWEN_4__SH__SPARSE] < n - dense ? s.v[AI_QWEN_4__SH__SPARSE] : n - dense;
+    const uint64_t pools = to / RATIO;                                       /* a chosen row's scores' room: the chunk's last */
+    const uint64_t sc = ai_qwen_4__layer__zzprivate_take(&next, 2u * SP * pools);
+    const uint64_t idx = ai_qwen_4__layer__zzprivate_take(&next, 2u * SP * PICK), cnt = ai_qwen_4__layer__zzprivate_take(&next, 2u * SP);
+    const uint64_t kg = ai_qwen_4__layer__zzprivate_take(&next, SP * PICK * KVW);
+    const uint64_t vg = ai_qwen_4__layer__zzprivate_take(&next, SP * PICK * KVW);
+    const uint64_t dense_scores = dense * QH * (first + dense), chosen_scores = SP * QH * PICK;
     if (!nn__primitives__fits(n * H, m_room) || !nn__primitives__fits(n * H, y_room) || !nn__primitives__fits(to * KVW, kc_room)
      || !nn__primitives__fits(to * KVW, vc_room) || !nn__primitives__fits(to * ID, ik_room)
      || !nn__primitives__fits((to / RATIO) * ID, ip_room)
      || s.room[AI_QWEN_4__SH__SCORES] / 4u < (dense_scores > chosen_scores ? dense_scores : chosen_scores)
-     || s.room[AI_QWEN_4__SH__CS] / 4u < n * ROT || next - scratch > s.room[AI_QWEN_4__SH__SCRATCH])
+     || s.room[AI_QWEN_4__SH__CS] / 4u < n * ROT || next - scratch > s.room[AI_QWEN_4__SH__SCRATCH]
+     || (dense < n && SP == 0u))
         return sys__engine__abi__error(AI_QWEN_4__LAYER__FAULT_ROOM);
     const nn__doors* doors = nn__doors_for(ctx);
     if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
@@ -630,13 +634,28 @@ static sys__heap_node ai_qwen_4__attention_rows__zzabi_apply(const sys__heap_nod
                             ID, rest * IH, ID, ID, eps, over);
         doors->rope_rows((uint16_t*)(uintptr_t)iq, (const uint16_t*)(uintptr_t)iq, (const float*)(uintptr_t)(cs + 4u * dense * ROT),
                          rest, IH, ID, IH * ID, ROT, over);
-        for (uint64_t r = dense; r < n; ++r) {
-            const uint64_t got = ai_qwen_4__layer__zzprivate_choose(doors, &s, iq + 2u * (r - dense) * IH * ID, ip, kc, vc, first + r,
-                                                                     sc, idx, cnt, kg, vg);
-            doors->attention_scores((float*)(uintptr_t)scores, (const uint16_t*)(uintptr_t)(qn + 2u * r * QW), (const uint16_t*)(uintptr_t)kg,
-                                    QH, KVH, AD, got);
-            doors->attention_mix((uint16_t*)(uintptr_t)(att + 2u * r * QW), (const float*)(uintptr_t)scores, (const uint16_t*)(uintptr_t)vg,
-                                 QH, KVH, AD, got, over);
+        /* ⭐ SP ROWS AT ONCE (NN-234), each its own choice — nn's rows doors, the indexer's each the one-row door's to the
+         *   bit (NN-115 ③): its finished blocks' scores, the best of them and its unfinished block's positions, their keys
+         *   and values gathered, then the scores, the softmax and the mix over each row's own count. A row at a time was
+         *   five launches of a few heads each — `MEASURED` node03, one MI50, a 20k prompt: 80.5 s of the card's 158.6 s
+         *   (measurements/2026-11-30_flash_next_group_node03.md ④) */
+        for (uint64_t r0 = dense; r0 < n; r0 += SP) {
+            const uint64_t b = n - r0 < SP ? n - r0 : SP, len0 = first + r0 + 1u;
+            doors->index_scores_rows((float*)(uintptr_t)sc, pools, (const uint16_t*)(uintptr_t)(iq + 2u * (r0 - dense) * IH * ID),
+                                     (const uint16_t*)(uintptr_t)s.at[AI_QWEN_4__SH__ONES], (const uint16_t*)(uintptr_t)ip, IH, ID, len0,
+                                     RATIO, b, 1.0f / sqrtf((float)ID));
+            doors->index_select_rows((uint32_t*)(uintptr_t)idx, PICK, (uint32_t*)(uintptr_t)cnt, (const float*)(uintptr_t)sc, pools,
+                                     best, RATIO, len0, b);
+            doors->index_gather_rows((uint16_t*)(uintptr_t)kg, PICK * KVW, (const uint16_t*)(uintptr_t)kc, (const uint32_t*)(uintptr_t)idx,
+                                     PICK, (const uint32_t*)(uintptr_t)cnt, PICK, KVW, b);
+            doors->index_gather_rows((uint16_t*)(uintptr_t)vg, PICK * KVW, (const uint16_t*)(uintptr_t)vc, (const uint32_t*)(uintptr_t)idx,
+                                     PICK, (const uint32_t*)(uintptr_t)cnt, PICK, KVW, b);
+            doors->attention_scores_grouped_rows((float*)(uintptr_t)scores, QH * PICK, (const uint16_t*)(uintptr_t)(qn + 2u * r0 * QW), QW,
+                                                 (const uint16_t*)(uintptr_t)kg, PICK * KVW, (const uint32_t*)(uintptr_t)cnt, QH, KVH,
+                                                 AD, PICK, b);
+            doors->attention_softmax_lens((float*)(uintptr_t)scores, QH * PICK, (const uint32_t*)(uintptr_t)cnt, QH, b);
+            doors->attention_mix_rows((uint16_t*)(uintptr_t)(att + 2u * r0 * QW), QW, (const float*)(uintptr_t)scores, QH * PICK,
+                                      (const uint16_t*)(uintptr_t)vg, PICK * KVW, (const uint32_t*)(uintptr_t)cnt, QH, KVH, AD, b, over);
         }
     }
     /* gated by σ of its heads' gates, the output projection */
@@ -684,9 +703,8 @@ static sys__heap_node ai_qwen_4__shared_rows__zzabi_apply(const sys__heap_node* 
     ai_qwen_4__rows__zzprivate_gemm(doors, over, &t, AI_QWEN_4__LT__SD, sact, sactr, sdo, pairs, n, H, I);
     ai_qwen_4__rows__zzprivate_gemm(doors, over, &t, AI_QWEN_4__LT__SEG, x, xr, segv, pairs, n, 1u, H);
     doors->sigmoid((uint16_t*)(uintptr_t)segs, (const uint16_t*)(uintptr_t)segv, n, over);
-    for (uint64_t r = 0u; r < n; ++r)
-        doors->vector_scale_at((uint16_t*)(uintptr_t)(out + 2u * r * H), (const uint16_t*)(uintptr_t)(sdo + 2u * r * H),
-                               (const uint16_t*)(uintptr_t)segs, r, H, over);
+    /* each row's shared answer by its own gate, every row at once (NN-234), each element `scale_at`'s to the bit */
+    doors->vector_scale_rows((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)sdo, (const uint16_t*)(uintptr_t)segs, H, n, over);
     return nn__doors_answer(&argv[3]);
 }
 

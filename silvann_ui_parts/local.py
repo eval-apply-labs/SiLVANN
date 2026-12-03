@@ -16,6 +16,7 @@ DATA_DIR = Path(os.environ.get("SILVANN_DATA") or REPO_ROOT)
 MODELS_DIR = DATA_DIR / "models"                     # models/<name>/ — self-contained model folders
 LAST_START = DATA_DIR / "ui_last_start.json"         # the model a --local UI starts again when it starts
 TOKEN_FILE = DATA_DIR / ".huggingface_token"         # the Hugging Face token, as silvann_core.py's hf-token saves it
+NO_XET_FILE = DATA_DIR / ".huggingface_no_xet"      # there: downloads over plain HTTP, not Xet (▶ silvann_core.py)
 # the documents: docs/ beside the UI in a release, release/ in the development tree
 RELEASE_DIR = REPO_ROOT if (REPO_ROOT / "docs" / "users.md").exists() else REPO_ROOT.parent / "release"
 DOCS_DIR = RELEASE_DIR / "docs"

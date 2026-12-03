@@ -76,11 +76,15 @@ BINDING = "nn__expert_tier"
 LANDING_LINE = "nn__expert_tier_landing_line"
 
 
-# ⭐ THE CARD'S LANDING PAD (NN-115, ▶ sys's `pad.cuh`): two chunks up and two down, each the largest expert — a card
-#   slot — and 1 MB for the messages beside it, whole pages. ⚖ 2026-10-24 *"just keep 4 slots per card of expert max size
-#   for the full duplex"* · *"add like 1mb to the biggest expert when sizing for the message passing"*: two threads fill
-#   each promotion and keep the link full (`MEASURED` measurements/2026-10-24_nn115_pad_node03.md).
-PAD_UP, PAD_DOWN = 2, 2
+# ⭐ THE CARD'S LANDING PAD (NN-115, ▶ sys's `pad.cuh`): eight chunks up and two down, each the largest expert — a card
+#   slot — and 1 MB for the messages beside it, whole pages, in pinned RAM. ⚖ 2026-10-24 *"add like 1mb to the biggest
+#   expert when sizing for the message passing"*: two threads fill each promotion and keep the link full (`MEASURED`
+#   measurements/2026-10-24_nn115_pad_node03.md). Up, a chunk is filled again only once its copy has landed, so a card
+#   has as many experts staging as it has up chunks: a streamed prompt promotes every expert of every layer a slice,
+#   two batches ahead (▶ nn's `nn__routed__rows`), and with two up chunks its batches waited for them — ⚖ 2026-12-01
+#   *"the design looks ok"*: Flash-Next's 20k prompt on one MI50 waited 103 against 24.5 ms a layer for its batches, 203.2
+#   against 220.7 positions/s, with eight (`MEASURED` measurements/2026-12-01_stream_pad_node03.md).
+PAD_UP, PAD_DOWN = 8, 2
 
 
 def pad_bytes(slot_bytes):

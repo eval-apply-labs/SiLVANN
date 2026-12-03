@@ -114,7 +114,7 @@ static __device__ inline void amd_rocm_base__zzprivate_row_pairs(uint32_t d, con
         }
 #pragma unroll
         for (uint32_t q = 0u; q < AMD_ROCM_BASE__ZZPRIVATE_XR; ++q)
-            for (uint32_t off = span / 2u; off > 0u; off >>= 1) part[q] += __shfl_xor(part[q], (int)off);
+            for (uint32_t off = span / 2u; off > 0u; off >>= 1) part[q] += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(part[q], (int)off);
         if (mine == 0u)
 #pragma unroll
             for (uint32_t q = 0u; q < AMD_ROCM_BASE__ZZPRIVATE_XR; ++q) {
@@ -202,10 +202,13 @@ typedef struct amd_rocm_base__tile_job {
  *   measurements/2026-11-08_amd_mfma_tiles_mi355x.md): the door bench's 256-row chunk through 17,408 × 5,120 at 4 bits
  *   279 µs against `v_dot2`'s 1,853 (6.6×), its worst difference from nn's host body the same; GLM 5.3 Flash's prompt
  *   whole on the card 304 positions/s against 127, its answer the same. */
-#if defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__)
+/* ⭐ AND ON RDNA4's (gfx1200, gfx1201): the same products by WMMA in wave64 — its A and B as MFMA's, its result's rows by
+ *   kernels.cuh's `matrix_rows` (`MEASURED` on an RX 9070 XT) — the tile's sums the matrix cores' there as on the MI cards,
+ *   where RDNA4 summed by `v_dot2` before. */
+#if AMD_ROCM_BASE__ZZPACKAGE_MATRIX
 #define AMD_ROCM_BASE__ZZPRIVATE_MFMA 1
-typedef _Float16 amd_rocm_base__half4 __attribute__((ext_vector_type(4)));
-typedef float amd_rocm_base__float4 __attribute__((ext_vector_type(4)));
+typedef amd_rocm_base__matrix_half4 amd_rocm_base__half4;
+typedef amd_rocm_base__matrix_float4 amd_rocm_base__float4;
 #else
 #define AMD_ROCM_BASE__ZZPRIVATE_MFMA 0
 #endif
@@ -331,7 +334,7 @@ static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile(const amd_r
 #pragma unroll
                 for (uint32_t q = 0u; q < TP / 16u; ++q) {
                     const amd_rocm_base__half4 bq = __builtin_bit_cast(amd_rocm_base__half4, make_uint2(xs[16u * q + mi][cw], xs[16u * q + mi][cw + 1u]));
-                    mf[q] = __builtin_amdgcn_mfma_f32_16x16x16f16(a, bq, mf[q], 0, 0, 0);
+                    mf[q] = amd_rocm_base__zzpackage_matrix(a, bq, mf[q]);
                 }
             }
 #endif
@@ -375,13 +378,13 @@ static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile(const amd_r
             __syncthreads();
         }
 #if AMD_ROCM_BASE__ZZPRIVATE_MFMA
-        {                                                    /* the matrix cores' answers: rows `4 (l / 16) ..`, pair `l % 16` */
+        {                                  /* the matrix cores' answers: rows `4 · matrix_rows(l / 16) ..`, pair `l % 16` */
             const uint8_t* mlut = (const uint8_t*)(uintptr_t)j.luts[i];
 #pragma unroll
             for (uint32_t q = 0u; q < TP / 16u; ++q)
 #pragma unroll
                 for (uint32_t e = 0u; e < 4u; ++e) {
-                    const uint64_t r = r0 + 16u * mw + 4u * mk + e, p = p0 + 16u * q + mi;
+                    const uint64_t r = r0 + 16u * mw + 4u * amd_rocm_base__zzpackage_matrix_rows(mk) + e, p = p0 + 16u * q + mi;
                     if (r >= j.out_rows[i] || p >= j.pairs[i]) continue;
                     const float scale = HALVES ? 1.0f
                         : nn__silicon__half_to_float((uint16_t)((uint32_t)mlut[r * 2u] | ((uint32_t)mlut[r * 2u + 1u] << 8)));
@@ -476,6 +479,48 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     amd_rocm_base__zzprivate_tile<true, 1u>(&j, 64u, 64u, 4u, 4u);
 }
 
+/* ⭐ A FEW ROWS OF HALVES OVER A CHUNK (NN-241) — a 16-bit matrix of a few rows read by many pairs (Flash-Next's two
+ *   `block_inject_weight` a layer, 4 rows of 10,240 columns over a chunk's 512 rows) took the tile above, 64 rows by 64
+ *   pairs a block: 60 of its rows empty and 8 blocks for the card, each walking all 160 slices — `MEASURED` (the door bench,
+ *   `BENCH_TILE_AT=16,4,10240,512`, node03's MI50) 1,511 µs a call, 0.03 TFLOP/s, where the router's 512 rows of 2,560 take
+ *   537; the two a layer ~85% of the 6.7 s Flash-Next's 20k prompt spent in `tile_wide_halves`
+ *   (measurements/2026-12-01_flash_next_heads_node03.md ④). Here a lane takes one (pair, row) — a pair's rows on lanes
+ *   side by side, so they read its row of `x` together — and walks the row's columns as the tile's lane does: a slice of 64
+ *   columns its own chain of 32 `dot2` in the columns' order, the tail past the last column as the tile's zeros, each
+ *   slice's sum then onto the row's, times the scale a 16-bit row does not carry (one). So each answer is the tile's to the
+ *   bit, and a row's reads are the matrix's row (in the cache for every pair) and the pair's row of `x`. */
+#define AMD_ROCM_BASE__ZZPRIVATE_FEW_ROWS 16u
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_few_rows_halves(amd_rocm_base__tile_job j) {
+    const uint64_t total = j.first[j.count], units = j.cols / 8u;                  /* sixteen bytes: four pairs of halves */
+    for (uint64_t e = (uint64_t)nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); e < total;
+         e += (uint64_t)nn__silicon__blocks() * nn__silicon__lanes()) {
+        uint64_t i = 0u;
+        while (e >= j.first[i + 1u]) ++i;
+        const uint64_t local = e - j.first[i], p = local / j.out_rows[i], r = local - p * j.out_rows[i];
+        const uint32_t* pr = j.rows + 2u * j.pairs_at[i];
+        const uint4* wr = (const uint4*)(const void*)((const uint8_t*)(uintptr_t)j.codes[i] + r * j.cols * 2u);
+        const uint4* xr = (const uint4*)(const void*)(j.x + (uint64_t)pr[2u * p] * j.cols);
+        float sum = 0.0f;
+        for (uint64_t u0 = 0u; u0 < units; u0 += 8u) {                              /* a slice: 64 columns, 8 loads */
+            float part = 0.0f;
+#pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint4 wv = make_uint4(0u, 0u, 0u, 0u), xv = make_uint4(0u, 0u, 0u, 0u);
+                if (u0 + k < units) { wv = wr[u0 + k]; xv = xr[u0 + k]; }
+                part = nn__silicon__dot2(wv.x, xv.x, part);
+                part = nn__silicon__dot2(wv.y, xv.y, part);
+                part = nn__silicon__dot2(wv.z, xv.z, part);
+                part = nn__silicon__dot2(wv.w, xv.w, part);
+            }
+            sum += part;
+        }
+        const float v = sum * 1.0f;                                                   /* a 16-bit row carries no scale */
+        const uint64_t at = (uint64_t)pr[2u * p + 1u] * j.out_rows[i] + r;
+        if (j.out) (j.out + j.out_at[i])[at] = nn__kernels__zzabi_to_half(v, j.over);
+        else j.acc[at] += v * nn__silicon__half_to_float(j.w[pr[2u * p]]);
+    }
+}
+
 /* A tile job for `count` matrices, each checked as the generic body would — every one 4 or 8 bits over whole slices of
  * 64 columns, or every one 16 bits over any even number of columns — the rows the room holds, launched on the shape
  * its pairs want; false when one does not fit, for the caller's fallback. */
@@ -505,6 +550,23 @@ static inline bool amd_rocm_base__zzprivate_tiles(amd_rocm_base__tile_job* j) {
     /* a token's few rows of 16 bits stay where they were: through a tile the 35B's answer was 1.1% slower (`MEASURED`
      * on the MI50, four rounds, test/src_runtime_bench.py), where a prompt's many rows were 7% faster */
     if (halves && few) return false;
+    /* matrices of halves of a few rows over many pairs: a lane a (pair, row), the tile's sums (▶ `few_rows_halves`) */
+    bool narrow = halves && j->cols % 8u == 0u && ((uint64_t)(uintptr_t)j->x) % 16u == 0u;
+    for (uint64_t i = 0u; narrow && i < j->count; ++i)
+        narrow = j->out_rows[i] <= AMD_ROCM_BASE__ZZPRIVATE_FEW_ROWS && ((uint64_t)(uintptr_t)j->codes[i]) % 16u == 0u;
+    if (narrow) {
+        j->first[0] = 0u;
+        for (uint64_t i = 0u; i < j->count; ++i) j->first[i + 1u] = j->first[i] + j->out_rows[i] * j->pairs[i];
+        if (j->first[j->count] == 0u) return true;
+        const uint32_t threads = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+        const uint64_t want = (j->first[j->count] + threads - 1u) / threads;
+        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+        void* args[] = { j };
+        const size_t sizes[] = { sizeof *j };
+        nn__silicon__launch((const void*)amd_rocm_base__zzprivate_few_rows_halves, "amd_rocm_base__zzprivate_few_rows_halves", blocks,
+                            threads, args, sizes, 1u);
+        return true;
+    }
     const uint64_t TP = few ? 16u : 64u;
     j->first[0] = 0u;
     for (uint64_t i = 0u; i < j->count; ++i)
@@ -593,7 +655,7 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
         }
 #pragma unroll
         for (uint32_t s = 0u; s < 4u; ++s)
-            for (uint32_t off = 1u; off < WV; off <<= 1) q[s] += __shfl_xor(q[s], (int)off);
+            for (uint32_t off = 1u; off < WV; off <<= 1) q[s] += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(q[s], (int)off);
         if (lane == 0u) out[r] = nn__kernels__zzabi_to_half((q[0] + q[1]) + (q[2] + q[3]), over);
     }
 }

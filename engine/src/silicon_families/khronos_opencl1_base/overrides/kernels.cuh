@@ -206,6 +206,68 @@ static __device__ inline void khronos_opencl1_base__zzprivate_index_scores16(flo
     khronos_opencl1_base__zzprivate_index_scores(scores, scores_row, q, w, pooled, heads, dim, len0, kpool, rows, scale, 16u);
 }
 
+/* ⭐ THE CHOSEN ROWS GATHERED, A BLOCK A POSITION — nn's `index_gather_rows` (a sparse attention's keys and values,
+ *   Flash-Next's and GLM 5.3 Flash's): row `u`'s `counts[u]` positions at `index + u·index_row`, each `row` halves of `src`,
+ *   into `out + u·out_row` one after another, nothing past a row's count written. nn's body walks every half of every row's
+ *   `most` slots with a divide and a remainder each; here a block takes a slot, leaves at once past its row's count, and
+ *   its lanes move the position's halves four bytes each — a copy, so the bytes are nn's. */
+static __device__ inline void khronos_opencl1_base__zzprivate_gather_rows(uint16_t* out, uint64_t out_row, const uint16_t* src,
+                                                                          const uint32_t* index, uint64_t index_row, const uint32_t* counts,
+                                                                          uint64_t most, uint64_t row, uint64_t rows) {
+    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), pairs = row / 2u;
+    for (uint64_t x = nn__silicon__block(); x < rows * most; x += nn__silicon__blocks()) {
+        const uint64_t u = x / most, i = x - u * most;
+        if (i >= (uint64_t)counts[u]) continue;                              /* the same for every lane of the block */
+        const uint32_t* from = (const uint32_t*)(src + (uint64_t)index[u * index_row + i] * row);
+        uint32_t* to = (uint32_t*)(out + u * out_row + i * row);
+        for (uint64_t c = lane; c < pairs; c += lanes) to[c] = from[c];
+    }
+}
+
+/* ⭐ A SHORT CAUSAL CONVOLUTION OVER A CHUNK, EVERY POSITION AT ONCE — nn's `convolution_steps`: position `p`'s history is
+ *   only the inputs before it — the chunk's own `x + (p − lag)·width` from `p − lag` ≥ 0, the history's row `lag − p − 1`
+ *   before that — so a block takes a position and its lanes the channels, each output summed as nn's body sums it (the
+ *   first tap's product, each lag's in order, the input added, the scale, rounded once; the sum added to `add` and rounded
+ *   once). nn's body gives a channel one lane that walks the chunk's positions in turn, sliding the history through memory
+ *   at each. `history` then leaves the history as the `n` steps leave it, a lane a channel, the oldest row first. */
+static __device__ inline void khronos_opencl1_base__zzprivate_convolution_steps(uint16_t* o, uint16_t* sum, const uint16_t* s,
+                                                                                const uint16_t* w, const uint16_t* made, const uint16_t* x,
+                                                                                const uint16_t* add, uint64_t width, uint64_t count,
+                                                                                uint64_t group, float scale, uint64_t n, uint64_t made_stride,
+                                                                                unsigned int* over) {
+    for (uint64_t p = nn__silicon__block(); p < n; p += nn__silicon__blocks()) {
+        const uint16_t* mp = made + (group != 0u ? p * made_stride : 0u);
+        for (uint64_t c = nn__silicon__lane(); c < width; c += nn__silicon__lanes()) {
+            const uint64_t at = p * width + c;
+            const uint64_t run = group != 0u ? (uint64_t)((uint32_t)c / (uint32_t)group) * count : 0u;
+            const float xc = nn__silicon__half_to_float(x[at]);
+            float tap = nn__silicon__half_to_float(w[c]);
+            if (group != 0u) tap += nn__silicon__half_to_float(mp[run]);
+            float total = tap * xc;
+            for (uint64_t lag = 1u; lag < count; ++lag) {
+                tap = nn__silicon__half_to_float(w[lag * width + c]);
+                if (group != 0u) tap += nn__silicon__half_to_float(mp[run + lag]);
+                const uint16_t back = p >= lag ? x[at - lag * width] : s[(lag - p - 1u) * width + c];
+                total += tap * nn__silicon__half_to_float(back);
+            }
+            const uint16_t out = nn__kernels__zzabi_to_half((total + xc) * scale, over);
+            o[at] = out;
+            if (sum != 0) {
+                if (add != 0) sum[at] = nn__kernels__zzabi_to_half(nn__silicon__half_to_float(add[at]) + nn__silicon__half_to_float(out), over);
+                else sum[at] = out;
+            }
+        }
+    }
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_convolution_history(uint16_t* s, const uint16_t* x, uint64_t width,
+                                                                                  uint64_t count, uint64_t n) {
+    for (uint64_t c = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); c < width;
+         c += nn__silicon__blocks() * nn__silicon__lanes()) {
+        for (uint64_t k = count - 1u; k-- > 0u;)                             /* the oldest row first: it reads a row nearer the top */
+            s[k * width + c] = k < n ? x[(n - 1u - k) * width + c] : s[(k - n) * width + c];
+    }
+}
+
 /* ⭐ THE MIX FOR `rows` QUERIES, EACH OVER VALUES OF ITS OWN — nn's `mix_rows`: an item `Q` of a row's query heads of one kv
  *   head by the block's `lanes` columns, a lane a column, each sum over the row's positions in order as nn's lane adds it. */
 static __device__ inline void khronos_opencl1_base__zzprivate_mix_rows(uint16_t* o, uint64_t o_row, const float* p, uint64_t p_row,
@@ -1601,7 +1663,10 @@ static __device__ inline void khronos_opencl1_base__zzprivate_gemv16(uint16_t* o
     X(khronos_opencl1_base__zzprivate_index_scores8, (float* scores, uint64_t scores_row, const uint16_t* q, const uint16_t* w, const uint16_t* pooled, uint64_t heads, uint64_t dim, uint64_t len0, uint64_t kpool, uint64_t rows, float scale)) \
     X(khronos_opencl1_base__zzprivate_index_scores16, (float* scores, uint64_t scores_row, const uint16_t* q, const uint16_t* w, const uint16_t* pooled, uint64_t heads, uint64_t dim, uint64_t len0, uint64_t kpool, uint64_t rows, float scale)) \
     X(khronos_opencl1_base__zzprivate_mix_rows8, (uint16_t* o, uint64_t o_row, const float* p, uint64_t p_row, const uint16_t* v, uint64_t v_row, const uint32_t* lens, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t rows, unsigned int* over)) \
-    X(khronos_opencl1_base__zzprivate_mix_rows16, (uint16_t* o, uint64_t o_row, const float* p, uint64_t p_row, const uint16_t* v, uint64_t v_row, const uint32_t* lens, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t rows, unsigned int* over))
+    X(khronos_opencl1_base__zzprivate_mix_rows16, (uint16_t* o, uint64_t o_row, const float* p, uint64_t p_row, const uint16_t* v, uint64_t v_row, const uint32_t* lens, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t rows, unsigned int* over)) \
+    X(khronos_opencl1_base__zzprivate_gather_rows, (uint16_t* out, uint64_t out_row, const uint16_t* src, const uint32_t* index, uint64_t index_row, const uint32_t* counts, uint64_t most, uint64_t row, uint64_t rows)) \
+    X(khronos_opencl1_base__zzprivate_convolution_steps, (uint16_t* o, uint16_t* sum, const uint16_t* s, const uint16_t* w, const uint16_t* made, const uint16_t* x, const uint16_t* add, uint64_t width, uint64_t count, uint64_t group, float scale, uint64_t n, uint64_t made_stride, unsigned int* over)) \
+    X(khronos_opencl1_base__zzprivate_convolution_history, (uint16_t* s, const uint16_t* x, uint64_t width, uint64_t count, uint64_t n))
 
 /* ⭐ THE KERNELS THAT READ THROUGH THE READ-ONLY ARENAS — each one whose pointers to `const` reach only memory no lane
  *   writes while it runs: the GEMVs' and the GEMMs' codes, row scales, levels, `x`, weights and rows. `residual` may be

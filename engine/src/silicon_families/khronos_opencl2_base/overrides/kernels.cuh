@@ -502,77 +502,107 @@ __kernel void khronos_opencl2_base__scores_grouped(ulong p__address, ulong q__ad
  *   · the mix: a lane an element of the head over every position, eight in flight, so a sub-group reads a value row
  *     together and each lane owns what it sums.
  *   nn's products and fp32 sums; only the order of addition differs. Any head width; a sub-group's width is not assumed. */
-__kernel void khronos_opencl2_base__attention_weights(ulong p__address, ulong res__address, ulong q__address, ulong k__address,
-                                                 uint64_t q_heads, uint64_t kv_heads, uint64_t D, uint64_t length) {
-    __global float* p = (__global float*)p__address;
-    __global float* res = (__global float*)res__address;
-    __global const uint16_t* q = (__global const uint16_t*)q__address;
-    __global const uint16_t* k = (__global const uint16_t*)k__address;
+/* One query head `h`'s weights over `length` positions — the work-group's whole work for it, every lane reaching the
+ * work-group's reductions. */
+static inline void khronos_opencl2_base__zzprivate_weights_head(__global float* p, __global float* res, __global const uint16_t* q,
+                                                               __global const uint16_t* k, uint64_t q_heads, uint64_t kv_heads, uint64_t D,
+                                                               uint64_t length, uint64_t h) {
     const uint32_t lane = (uint32_t)get_sub_group_local_id(), lanes = (uint32_t)get_sub_group_size();
     const uint32_t sg = (uint32_t)get_sub_group_id(), sgs = (uint32_t)get_num_sub_groups();
     const uint64_t group = q_heads / kv_heads, row = kv_heads * D;
     const float scale = 1.0f / sqrt((float)D);
-    for (uint64_t h = get_group_id(0); h < q_heads; h += get_num_groups(0)) {
-        __global const uint16_t* qh = q + h * D;
-        __global const uint16_t* kh = k + (h / group) * D;
-        __global float* ph = p + h * length;
-        float top = -INFINITY;
-        /* the sub-group's k-th position is `sg + k·sgs`; lane `k % lanes` writes its score and later exponentiates it */
-        for (uint64_t k0 = 0ul; sg + k0 * sgs < length; k0 += 4ul) {          /* four positions in flight */
-            float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            for (uint64_t e = lane; e < D; e += lanes) {
-                const float qe = nn__silicon__half_to_float(qh[e]);
-                for (uint32_t u = 0u; u < 4u; ++u) {
-                    const uint64_t pos = sg + (k0 + u) * sgs;
-                    if (pos < length) part[u] += qe * nn__silicon__half_to_float(kh[pos * row + e]);
-                }
-            }
+    __global const uint16_t* qh = q + h * D;
+    __global const uint16_t* kh = k + (h / group) * D;
+    __global float* ph = p + h * length;
+    float top = -INFINITY;
+    /* the sub-group's k-th position is `sg + k·sgs`; lane `k % lanes` writes its score and later exponentiates it */
+    for (uint64_t k0 = 0ul; sg + k0 * sgs < length; k0 += 4ul) {          /* four positions in flight */
+        float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint64_t e = lane; e < D; e += lanes) {
+            const float qe = nn__silicon__half_to_float(qh[e]);
             for (uint32_t u = 0u; u < 4u; ++u) {
                 const uint64_t pos = sg + (k0 + u) * sgs;
-                const float s = sub_group_reduce_add(part[u]) * scale;
-                if (pos < length) {
-                    if (lane == (uint32_t)((k0 + u) % lanes)) ph[pos] = s;
-                    top = s > top ? s : top;
-                }
+                if (pos < length) part[u] += qe * nn__silicon__half_to_float(kh[pos * row + e]);
             }
         }
-        top = work_group_reduce_max(top);
-        float sum = 0.0f;
-        for (uint64_t k = lane; sg + k * sgs < length; k += lanes) {
-            const uint64_t pos = sg + k * sgs;
-            const float e = exp(ph[pos] - top);
-            ph[pos] = e;
-            sum += e;
-        }
-        sum = work_group_reduce_add(sum);
-        if (get_local_id(0) == 0u) {
-            res[h * (D + 2ul)] = top;
-            res[h * (D + 2ul) + 1ul] = sum;
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            const uint64_t pos = sg + (k0 + u) * sgs;
+            const float s = sub_group_reduce_add(part[u]) * scale;
+            if (pos < length) {
+                if (lane == (uint32_t)((k0 + u) % lanes)) ph[pos] = s;
+                top = s > top ? s : top;
+            }
         }
     }
+    top = work_group_reduce_max(top);
+    float sum = 0.0f;
+    for (uint64_t k = lane; sg + k * sgs < length; k += lanes) {
+        const uint64_t pos = sg + k * sgs;
+        const float e = exp(ph[pos] - top);
+        ph[pos] = e;
+        sum += e;
+    }
+    sum = work_group_reduce_add(sum);
+    if (get_local_id(0) == 0u) {
+        res[h * (D + 2ul)] = top;
+        res[h * (D + 2ul) + 1ul] = sum;
+    }
 }
-
-__kernel void khronos_opencl2_base__attention_mix(ulong res__address, ulong p__address, ulong v__address, uint64_t q_heads,
-                                             uint64_t kv_heads, uint64_t D, uint64_t length) {
-    __global float* res = (__global float*)res__address;
-    __global const float* p = (__global const float*)p__address;
-    __global const uint16_t* v = (__global const uint16_t*)v__address;
+__kernel void khronos_opencl2_base__attention_weights(ulong p__address, ulong res__address, ulong q__address, ulong k__address,
+                                                 uint64_t q_heads, uint64_t kv_heads, uint64_t D, uint64_t length) {
+    for (uint64_t h = get_group_id(0); h < q_heads; h += get_num_groups(0))
+        khronos_opencl2_base__zzprivate_weights_head((__global float*)p__address, (__global float*)res__address,
+                                                    (__global const uint16_t*)q__address, (__global const uint16_t*)k__address,
+                                                    q_heads, kv_heads, D, length, h);
+}
+/* One query head `h`'s mix over `length` positions into its residual's accumulator. */
+static inline void khronos_opencl2_base__zzprivate_mix_head(__global float* res, __global const float* p, __global const uint16_t* v,
+                                                           uint64_t q_heads, uint64_t kv_heads, uint64_t D, uint64_t length, uint64_t h) {
     const uint64_t t = get_local_id(0), lanes = get_local_size(0);
     const uint64_t group = q_heads / kv_heads, row = kv_heads * D;
-    for (uint64_t h = get_group_id(0); h < q_heads; h += get_num_groups(0)) {
-        __global const float* ph = p + h * length;
-        __global const uint16_t* vh = v + (h / group) * D;
-        for (uint64_t e = t; e < D; e += lanes) {
-            float acc = 0.0f;
-            uint64_t pos = 0ul;
-            for (; pos + 8ul <= length; pos += 8ul) {
-                float w[8], x[8];
-                for (uint32_t u = 0u; u < 8u; ++u) { w[u] = ph[pos + u]; x[u] = nn__silicon__half_to_float(vh[(pos + u) * row + e]); }
-                for (uint32_t u = 0u; u < 8u; ++u) acc += w[u] * x[u];
-            }
-            for (; pos < length; ++pos) acc += ph[pos] * nn__silicon__half_to_float(vh[pos * row + e]);
-            res[h * (D + 2ul) + 2ul + e] = acc;
+    __global const float* ph = p + h * length;
+    __global const uint16_t* vh = v + (h / group) * D;
+    for (uint64_t e = t; e < D; e += lanes) {
+        float acc = 0.0f;
+        uint64_t pos = 0ul;
+        for (; pos + 8ul <= length; pos += 8ul) {
+            float w[8], x[8];
+            for (uint32_t u = 0u; u < 8u; ++u) { w[u] = ph[pos + u]; x[u] = nn__silicon__half_to_float(vh[(pos + u) * row + e]); }
+            for (uint32_t u = 0u; u < 8u; ++u) acc += w[u] * x[u];
         }
+        for (; pos < length; ++pos) acc += ph[pos] * nn__silicon__half_to_float(vh[pos * row + e]);
+        res[h * (D + 2ul) + 2ul + e] = acc;
+    }
+}
+__kernel void khronos_opencl2_base__attention_mix(ulong res__address, ulong p__address, ulong v__address, uint64_t q_heads,
+                                             uint64_t kv_heads, uint64_t D, uint64_t length) {
+    for (uint64_t h = get_group_id(0); h < q_heads; h += get_num_groups(0))
+        khronos_opencl2_base__zzprivate_mix_head((__global float*)res__address, (__global const float*)p__address,
+                                                (__global const uint16_t*)v__address, q_heads, kv_heads, D, length, h);
+}
+/* ⭐ THE MANY-ROW RESIDUALS, EVERY ROW IN ONE LAUNCH (NN-237) — nn's `attention_weights_rows` and `_residual_mix_rows` are
+ *   the family's one-row door a row at a time (nn's `gpu/doors.cuh`): a launch a row of the two kernels above, a work-group
+ *   a query head. Here a work-group takes a (row, query head) — the same head's body, row `r`'s queries, weights and
+ *   residual, `first + r + 1` positions — so each row is the one-row door's to the bit, in one launch. */
+__kernel void khronos_opencl2_base__attention_weights_rows(ulong p__address, ulong res__address, ulong q__address, ulong k__address,
+                                                      uint64_t q_heads, uint64_t kv_heads, uint64_t D, uint64_t first, uint64_t rows) {
+    const uint64_t span = first + rows;
+    for (uint64_t b = get_group_id(0); b < rows * q_heads; b += get_num_groups(0)) {
+        const uint64_t r = b / q_heads, h = b - r * q_heads;
+        khronos_opencl2_base__zzprivate_weights_head((__global float*)p__address + r * q_heads * span,
+                                                    (__global float*)res__address + r * q_heads * (D + 2ul),
+                                                    (__global const uint16_t*)q__address + r * q_heads * D, (__global const uint16_t*)k__address,
+                                                    q_heads, kv_heads, D, first + r + 1ul, h);
+    }
+}
+__kernel void khronos_opencl2_base__attention_mix_rows_residual(ulong res__address, ulong p__address, ulong v__address, uint64_t q_heads,
+                                                           uint64_t kv_heads, uint64_t D, uint64_t first, uint64_t rows) {
+    const uint64_t span = first + rows;
+    for (uint64_t b = get_group_id(0); b < rows * q_heads; b += get_num_groups(0)) {
+        const uint64_t r = b / q_heads, h = b - r * q_heads;
+        khronos_opencl2_base__zzprivate_mix_head((__global float*)res__address + r * q_heads * (D + 2ul),
+                                                (__global const float*)p__address + r * q_heads * span, (__global const uint16_t*)v__address,
+                                                q_heads, kv_heads, D, first + r + 1ul, h);
     }
 }
 
@@ -1571,6 +1601,223 @@ __kernel void khronos_opencl2_base__hyper_pre4_fp32(ulong out__address, ulong mi
         float sum = 0.0f;
         for (uint64_t i = 0u; i < KHRONOS_OPENCL2_BASE__ZZPRIVATE_MULT; ++i) sum += pre[i] * streams[i * hidden + e];
         out[e] = sum;
+    }
+}
+
+#endif /* __OPENCL_C_VERSION__ */
+
+#if defined(__OPENCL_C_VERSION__)
+/* ══ ⭐⭐ THE NIGHT'S ROWS DOORS (NN-236, NN-239, NN-240) — the AMD base's designs (▶ amd_rocm_base/overrides: `index.cuh`,
+ * `convolution.cuh`, `attention.cuh`) in OpenCL C. No sub-group and no wave width assumed: a work-group of 256 lanes,
+ * its local memory and its barriers, so they run wherever the family runs. Each output is nn's generic body's on the same
+ * device to the bit: the same arithmetic in the same order through the family's own `dot2`, `half_to_float` and nn's
+ * `to_half`. */
+
+/* ⭐ A SPARSE ATTENTION'S CHOSEN ROWS GATHERED (NN-239) — 64 lanes a chosen row, four rows a work-group, its count and its
+ *   index read once, its halves moved sixteen bytes a lane; a position past its row's count left as it was. */
+__kernel void khronos_opencl2_base__gather_rows(ulong out__address, uint64_t out_row, ulong src__address, ulong index__address,
+                                                uint64_t index_row, ulong counts__address, uint64_t most, uint64_t row, uint64_t rows) {
+    __global uint16_t* out = (__global uint16_t*)out__address;
+    __global const uint16_t* src = (__global const uint16_t*)src__address;
+    __global const uint* index = (__global const uint*)index__address;
+    __global const uint* counts = (__global const uint*)counts__address;
+    const uint32_t lane = (uint32_t)get_local_id(0) % 64u, slot = (uint32_t)get_local_id(0) / 64u;
+    const uint32_t slots = (uint32_t)get_local_size(0) / 64u;
+    const uint64_t units = row / 8u;                                   /* sixteen bytes */
+    for (uint64_t item = (uint64_t)get_group_id(0) * slots + slot; item < rows * most; item += (uint64_t)get_num_groups(0) * slots) {
+        const uint64_t u = item / most, i = item - u * most;
+        if (i >= (uint64_t)counts[u]) continue;
+        __global const uint4* from = (__global const uint4*)(src + (uint64_t)index[u * index_row + i] * row);
+        __global uint4* to = (__global uint4*)(out + u * out_row + i * row);
+        for (uint64_t k = lane; k < units; k += 64u) to[k] = from[k];
+    }
+}
+
+/* ⭐ A SHORT CONVOLUTION OVER A CHUNK'S POSITIONS (NN-240) — a lane a (position, channel), each summing as nn's lane does at
+ *   that position (its input and the `count − 1` before it, the chunk's or the history's); the history a second kernel. */
+__kernel void khronos_opencl2_base__convolution_steps(ulong o__address, ulong sum__address, ulong s__address, ulong w__address,
+                                                      ulong made__address, ulong x__address, ulong add__address, uint width, uint count,
+                                                      uint group, float scale, uint n, uint64_t made_stride, ulong over__address) {
+    __global uint16_t* o = (__global uint16_t*)o__address;
+    __global uint16_t* sum = (__global uint16_t*)sum__address;
+    __global const uint16_t* s = (__global const uint16_t*)s__address;
+    __global const uint16_t* w = (__global const uint16_t*)w__address;
+    __global const uint16_t* made = (__global const uint16_t*)made__address;
+    __global const uint16_t* x = (__global const uint16_t*)x__address;
+    __global const uint16_t* add = (__global const uint16_t*)add__address;
+    __global unsigned int* over = (__global unsigned int*)over__address;
+    for (uint e = (uint)get_global_id(0); e < n * width; e += (uint)get_global_size(0)) {
+        const uint p = e / width, c = e - p * width, run = group != 0u ? (c / group) * count : 0u;
+        __global const uint16_t* mp = made + (group != 0u ? (uint64_t)p * made_stride : 0ul);
+        const float xc = nn__silicon__half_to_float(x[e]);
+        float tap = nn__silicon__half_to_float(w[c]);
+        if (group != 0u) tap += nn__silicon__half_to_float(mp[run]);
+        float total = tap * xc;
+        for (uint lag = 1u; lag < count; ++lag) {
+            tap = nn__silicon__half_to_float(w[lag * width + c]);
+            if (group != 0u) tap += nn__silicon__half_to_float(mp[run + lag]);
+            const uint16_t back = p >= lag ? x[e - lag * width] : s[(lag - 1u - p) * width + c];
+            total += tap * nn__silicon__half_to_float(back);
+        }
+        const uint16_t out = nn__kernels__zzabi_to_half((total + xc) * scale, over);
+        o[e] = out;
+        if (sum__address != 0ul)
+            sum[e] = add__address != 0ul ? nn__kernels__zzabi_to_half(nn__silicon__half_to_float(add[e]) + nn__silicon__half_to_float(out), over) : out;
+    }
+}
+/* The history after the chunk, moved from the furthest row down so nothing is read after it is written. */
+__kernel void khronos_opencl2_base__convolution_history(ulong s__address, ulong x__address, uint width, uint count, uint n) {
+    __global uint16_t* s = (__global uint16_t*)s__address;
+    __global const uint16_t* x = (__global const uint16_t*)x__address;
+    for (uint c = (uint)get_global_id(0); c < width; c += (uint)get_global_size(0))
+        for (uint j = count - 1u; j-- > 0u;)
+            s[j * width + c] = j >= n ? s[(j - n) * width + c] : x[(n - 1u - j) * width + c];
+}
+
+/* ⭐ INKLING 2'S WINDOW OVER A CHUNK'S ROWS (NN-236) — the scores the GEMM over the run of key rows a chunk's windows read,
+ *   64 by 64 a work-group, the queries and keys staged 64 halves of the head at a time, the bias's states and table rows
+ *   beside; a lane 4 rows by 4 keys 16 apart, each score `dot2` over the width's pairs in order and the bias's over the
+ *   rank's, joined as nn's body joins them. */
+__kernel void khronos_opencl2_base__window_scores_tile(ulong p__address, uint64_t p_row, ulong q__address, ulong k__address, uint64_t kr,
+                                                       ulong bq__address, ulong table__address, uint64_t last, uint64_t len0, uint64_t step,
+                                                       uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t rank, uint64_t rows) {
+    __local uint qs[64][33];
+    __local uint ks[64][33];
+    __local uint bs[64][17];
+    __local uint ts[128][17];
+    __global float* p = (__global float*)p__address;
+    __global const uint16_t* q = (__global const uint16_t*)q__address;
+    __global const uint16_t* k = (__global const uint16_t*)k__address;
+    __global const uint* bq2 = (__global const uint*)bq__address;
+    __global const uint* table2 = (__global const uint*)table__address;
+    const uint32_t t = (uint32_t)get_local_id(0), n = (uint32_t)get_local_size(0);
+    const uint32_t tr = (t / 16u) * 4u, tp = t % 16u;
+    const uint64_t group = q_heads / kv_heads, M = rows * group, row = kv_heads * head_dim, pairs = rank / 2u, d = kr + step;
+    const uint64_t longest = len0 + (rows - 1u) * step, keys = (rows - 1u) * kr + longest;
+    const uint64_t mt = (M + 63u) / 64u, nt = (keys + 63u) / 64u, low = last + 1u - longest;
+    const float scale = 1.0f / nn__silicon__sqrtf((float)head_dim), bias_scale = 1.0f / nn__silicon__sqrtf((float)rank);
+    for (uint64_t b = get_group_id(0); b < kv_heads * mt * nt; b += get_num_groups(0)) {
+        const uint64_t g = b / (mt * nt), mi = (b / nt) % mt, ni = b % nt, m0 = mi * 64u, a0 = ni * 64u;
+        const uint64_t u_lo = m0 / group, u_hi = (m0 + 63u < M ? m0 + 63u : M - 1u) / group;
+        if (a0 + 64u <= u_lo * kr || a0 >= u_hi * kr + len0 + u_hi * step) continue;
+        const long from = (long)last + 1 - (long)len0 + (long)a0;
+        long lo = from - (long)(u_hi * d), hi = from + 63 - (long)(u_lo * d);
+        if (lo < (long)low) lo = (long)low;
+        if (hi > (long)last) hi = (long)last;
+        for (uint32_t i = t; i < 64u * (uint32_t)pairs; i += n) {
+            const uint32_t r = i / (uint32_t)pairs, e = i % (uint32_t)pairs;
+            const uint64_t m = m0 + r;
+            bs[r][e] = m < M ? bq2[((m / group) * q_heads + g * group + m % group) * pairs + e] : 0u;
+        }
+        for (uint32_t i = t; hi >= lo && i < (uint32_t)(hi - lo + 1) * (uint32_t)pairs; i += n) {
+            const uint32_t r = i / (uint32_t)pairs, e = i % (uint32_t)pairs;
+            ts[r][e] = table2[((uint64_t)lo + r) * pairs + e];
+        }
+        float sum[4][4];
+        for (uint32_t a = 0u; a < 4u; ++a)
+            for (uint32_t j = 0u; j < 4u; ++j) sum[a][j] = 0.0f;
+        for (uint64_t k0 = 0u; k0 < head_dim; k0 += 64u) {
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint32_t i = t + n * h, r = i / 8u, c = (i % 8u) * 4u;
+                uint4 qv = (uint4)(0u), kv = (uint4)(0u);
+                const uint64_t m = m0 + r, a = a0 + r;
+                if (m < M) qv = *(__global const uint4*)(q + ((m / group) * q_heads + g * group + m % group) * head_dim + k0 + 2u * c);
+                if (a < keys) kv = *(__global const uint4*)(k + a * row + g * head_dim + k0 + 2u * c);
+                qs[r][c] = qv.x; qs[r][c + 1u] = qv.y; qs[r][c + 2u] = qv.z; qs[r][c + 3u] = qv.w;
+                ks[r][c] = kv.x; ks[r][c + 1u] = kv.y; ks[r][c + 2u] = kv.z; ks[r][c + 3u] = kv.w;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint32_t c = 0u; c < 32u; ++c) {
+                uint qv[4], kv[4];
+                for (uint32_t a = 0u; a < 4u; ++a) qv[a] = qs[tr + a][c];
+                for (uint32_t j = 0u; j < 4u; ++j) kv[j] = ks[tp + 16u * j][c];
+                for (uint32_t a = 0u; a < 4u; ++a)
+                    for (uint32_t j = 0u; j < 4u; ++j) sum[a][j] = nn__silicon__dot2(qv[a], kv[j], sum[a][j]);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        for (uint32_t a = 0u; a < 4u; ++a) {
+            const uint64_t m = m0 + tr + a;
+            if (m >= M) continue;
+            const uint64_t u = m / group, h = g * group + m % group, first = u * kr, length = len0 + u * step;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint64_t key = a0 + tp + 16u * j;
+                if (key < first || key >= first + length) continue;
+                const uint32_t at = (uint32_t)(from + (long)(tp + 16u * j) - (long)(u * d) - lo);
+                float bias = 0.0f;
+                for (uint32_t e = 0u; e < (uint32_t)pairs; ++e) bias = nn__silicon__dot2(bs[tr + a][e], ts[at][e], bias);
+                p[u * p_row + h * length + (key - first)] = sum[a][j] * scale + bias * bias_scale;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+/* …and the mix the same GEMM the other way: 64 rows by 64 elements of the head a work-group, the run's keys 32 at a time,
+ *   a lane 4 rows by 4 elements 16 apart, each element one chain over its row's window in order from its first key, a key
+ *   outside the window skipped. */
+__kernel void khronos_opencl2_base__window_mix_tile(ulong o__address, uint64_t o_row, ulong p__address, uint64_t p_row, ulong v__address,
+                                                    uint64_t kr, uint64_t len0, uint64_t step, uint64_t q_heads, uint64_t kv_heads,
+                                                    uint64_t head_dim, uint64_t rows, ulong over__address) {
+    __local float ps[64][33];
+    __local float vs[32][65];
+    __global uint16_t* o = (__global uint16_t*)o__address;
+    __global const float* p = (__global const float*)p__address;
+    __global const uint16_t* v = (__global const uint16_t*)v__address;
+    __global unsigned int* over = (__global unsigned int*)over__address;
+    const uint32_t t = (uint32_t)get_local_id(0), n = (uint32_t)get_local_size(0);
+    const uint32_t tr = (t / 16u) * 4u, tp = t % 16u;
+    const uint64_t group = q_heads / kv_heads, M = rows * group, row = kv_heads * head_dim;
+    const uint64_t mt = (M + 63u) / 64u, et = head_dim / 64u;
+    for (uint64_t b = get_group_id(0); b < kv_heads * mt * et; b += get_num_groups(0)) {
+        const uint64_t g = b / (mt * et), mi = (b / et) % mt, e0 = (b % et) * 64u, m0 = mi * 64u;
+        const uint64_t u_lo = m0 / group, u_hi = (m0 + 63u < M ? m0 + 63u : M - 1u) / group;
+        const uint64_t start = u_lo * kr, end = u_hi * kr + len0 + u_hi * step;
+        const uint64_t inner_from = u_hi * kr, inner_to = u_lo * kr + len0 + u_lo * step;
+        uint64_t first[4], past[4];
+        for (uint32_t a = 0u; a < 4u; ++a) {
+            const uint64_t m = m0 + tr + a, u = (m < M ? m : M - 1u) / group;
+            first[a] = u * kr; past[a] = m < M ? first[a] + len0 + u * step : first[a];
+        }
+        float acc[4][4];
+        for (uint32_t a = 0u; a < 4u; ++a)
+            for (uint32_t j = 0u; j < 4u; ++j) acc[a][j] = 0.0f;
+        for (uint64_t pos0 = start; pos0 < end; pos0 += 32u) {
+            for (uint32_t i = t; i < 64u * 32u; i += n) {
+                const uint32_t r = i / 32u, c = i % 32u;
+                const uint64_t m = m0 + r, key = pos0 + c;
+                float wgt = 0.0f;
+                if (m < M) {
+                    const uint64_t u = m / group, lead = u * kr, length = len0 + u * step;
+                    if (key >= lead && key < lead + length) wgt = p[u * p_row + (g * group + m % group) * length + (key - lead)];
+                }
+                ps[r][c] = wgt;
+            }
+            for (uint32_t i = t; i < 32u * 64u; i += n) {
+                const uint32_t r = i / 64u, c = i % 64u;
+                const uint64_t key = pos0 + r;
+                vs[r][c] = key < end ? nn__silicon__half_to_float(v[key * row + g * head_dim + e0 + c]) : 0.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            const uint32_t span = (uint32_t)(end - pos0 < 32u ? end - pos0 : 32u);
+            const bool inner = pos0 >= inner_from && pos0 + span <= inner_to;
+            for (uint32_t c = 0u; c < span; ++c) {
+                const uint64_t key = pos0 + c;
+                float pv[4], vv[4];
+                for (uint32_t a = 0u; a < 4u; ++a) pv[a] = ps[tr + a][c];
+                for (uint32_t j = 0u; j < 4u; ++j) vv[j] = vs[c][tp + 16u * j];
+                for (uint32_t a = 0u; a < 4u; ++a) {
+                    if (!inner && (key < first[a] || key >= past[a])) continue;
+                    for (uint32_t j = 0u; j < 4u; ++j) acc[a][j] += pv[a] * vv[j];
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        for (uint32_t a = 0u; a < 4u; ++a) {
+            const uint64_t m = m0 + tr + a;
+            if (m >= M) continue;
+            const uint64_t u = m / group, h = g * group + m % group;
+            for (uint32_t j = 0u; j < 4u; ++j) o[u * o_row + h * head_dim + e0 + tp + 16u * j] = nn__kernels__zzabi_to_half(acc[a][j], over);
+        }
     }
 }
 

@@ -104,26 +104,30 @@ find_cards() {
         #   here with no message — a driver that does not know the field, a card the user may not open
         cards=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | paste -sd ';' || true)
         note "NVIDIA: $cards"
-        # ⛳ CUDA'S FAMILY TAKES COMPUTE 7.5 AND NEWER (its targets, sm_75 …) BUT A TURING CARD WITHOUT TENSOR CORES: an older
+        # ⛳ CUDA'S FAMILY TAKES COMPUTE 7.0 AND NEWER (its targets, sm_70 …) BUT A TURING CARD WITHOUT TENSOR CORES: an older
         #   card — Pascal's GTX 10x0, compute 6.1 — is not built for (CUDA 13 builds no sm_61, and 12.9 stops at its tensor
         #   cores), and a GTX 16xx — compute 7.5, no tensor cores (src/silicon_families/nvidia_tensor_cores.cuh) — runs CUDA's
-        #   tensor-core kernels slower than OpenCL 1.2's: both run through OpenCL 1.2
+        #   tensor-core kernels slower than OpenCL 1.2's: both run through OpenCL 1.2. Volta (7.0, a V100 or a Titan V) is
+        #   CUDA's where the nvcc builds it — CUDA 12.9 does, CUDA 13 does not — and OpenCL 1.2's otherwise
         local c n old="" new="" said=""
+        nvcc=${SILVANN_NVCC:-$(command -v nvcc || ls -d /usr/local/cuda/bin/nvcc /usr/local/cuda-1[2-9]*/bin/nvcc 2>/dev/null | sort -V | tail -1 || true)}
+        local volta=""
+        if [ -n "$nvcc" ] && [ -x "$nvcc" ] && "$nvcc" --list-gpu-arch 2>/dev/null | grep -qx compute_70; then volta=1; fi
         while IFS=, read -r n c; do
             c=$(echo "$c" | tr -d ' .'); n=$(echo "$n" | sed 's/^ *//; s/ *$//')
             [ -n "$c" ] || continue
             if [ "$c" = 75 ] && no_tensor_cores "$n"; then old="$old${old:+,}$c"; said="$said${said:+, }$n (7.5, no tensor cores)"
-            elif [ "$c" -ge 75 ] 2>/dev/null; then new="$new${new:+,}$c"
+            elif [ "$c" -ge 75 ] 2>/dev/null || { [ "$c" = 70 ] && [ -n "$volta" ]; }; then new="$new${new:+,}$c"
+            elif [ "$c" = 70 ]; then old="$old${old:+,}$c"; said="$said${said:+, }$n (7.0: CUDA 12.9's nvcc builds it, this one does not)"
             else old="$old${old:+,}$c"; said="$said${said:+, }$n (${c%?}.${c: -1})"; fi
         done < <(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>/dev/null || true)
         if [ -n "$old" ]; then
-            note "   $said: not CUDA's family (compute 7.5 and newer, with tensor cores) — runs through OpenCL 1.2"
+            note "   $said: not CUDA's family (compute 7.0 and newer, with tensor cores) — runs through OpenCL 1.2"
             opencl_card=1
         fi
         caps=$(echo "$new" | tr ',' '\n' | sort -u | paste -sd ',' || true)
         new=$caps
         if [ -n "$new" ] || [ -z "$old" ]; then          # a card CUDA's family takes, or none whose compute was read
-            nvcc=${SILVANN_NVCC:-$(command -v nvcc || ls -d /usr/local/cuda/bin/nvcc /usr/local/cuda-1[2-9]*/bin/nvcc 2>/dev/null | sort -V | tail -1 || true)}
             if [ -n "$nvcc" ] && [ -x "$nvcc" ]; then
                 note "   built with $nvcc ($("$nvcc" --version | grep -o 'release [0-9.]*'))${caps:+, for compute capability $caps}"
                 BUILD_ENV+=("SILVANN_NVCC=$nvcc"); FAMILIES="$FAMILIES nvidia_cuda12"
@@ -304,7 +308,7 @@ case "\$cmd" in
             # what is the user's in the folder left behind, by name: a model's folder, a skill's, the conversations — not
             # the release's own files in models/ and skills/ when that folder is this one (an update needs them here)
             kept=\$(cd "\$DATA" && for f in models/* skills/* users user_sessions workspace tools tools.json tools_library.json \\
-                         .huggingface_token ui_last_start.json; do
+                         .huggingface_token .huggingface_no_xet ui_last_start.json; do
                          case \$f in (models/*|skills/*) [ -d "\$f" ] || continue ;;
                                      (*) [ -n "\$(ls -A "\$f" 2>/dev/null)" ] || continue ;; esac
                          if [ "\$DATA" = "\$HERE" ] && [ "\${f%%/*}" = skills ]; then

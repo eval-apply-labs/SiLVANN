@@ -370,6 +370,18 @@ static __device__ inline void nn__vector__zzabi_body_scale_at(uint16_t* o, const
     }
 }
 
+/* Row `r` of `x` (`n` halves a row) times `a[r]` into row `r` of `o` (NN-234) — each element `scale_at`'s with `which`
+ * the row, to the bit; `o` may be `x`, and `a` lies in neither. */
+static __device__ inline void nn__vector__zzabi_body_scale_rows(uint16_t* o, const uint16_t* x, const uint16_t* a, uint64_t n,
+                                                                 uint64_t rows, unsigned int* over) {
+    for (uint64_t ie = nn__kernels__zzprivate_first(); ie < rows * n; ie += nn__kernels__zzprivate_stride()) {
+        const uint64_t r = ie / n;
+        bool hit = false;
+        o[ie] = nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(x[ie]) * nn__silicon__half_to_float(a[r]), &hit);
+        if (hit) *over = NN__KERNELS__OVERFLOWED;
+    }
+}
+
 /* ── THE TWO NESTED-LOOP ONES IN THIS FILE ──────────────────────────────────────────────────────── */
 
 static __device__ inline void nn__matrix__zzabi_body_transpose(uint16_t* d, const uint16_t* s,
@@ -3256,6 +3268,32 @@ static __device__ inline void nn__hyper__zzabi_body_post_fp32(float* out, const 
             float sum = mix[mult + j] * ye;
             for (uint64_t i = 0ull; i < mult; ++i) sum += mix[2ull * mult + i * mult + j] * s[i];
             out[j * hidden + e] = sum;
+        }
+    }
+}
+
+/* ⭐ THE SAME FOR `rows` ROWS AT ONCE (NN-234): row `t`'s streams at `streams + t·mult·hidden`, its sublayer's output at
+ * `y + t·hidden`, its post weights at `post + t·post_row` and its comb at `comb + t·comb_row` (`comb_row` 0: one comb
+ * every row's — Flash-Next's identity; a row's own mix's — DeepSeek-V4's) — each element row `t`'s one-row door's to the
+ * bit, its mix those post weights and that comb. A row at a time was a launch a row and a site — `MEASURED` node03,
+ * one MI50, Flash-Next's 20k prompt: 1.96 million launches, 12.9 s of the card's 158.6 s
+ * (measurements/2026-11-30_flash_next_group_node03.md ④). */
+static __device__ inline void nn__hyper__zzabi_body_post_fp32_rows(float* out, const float* streams, const uint16_t* y, const float* post,
+                                                                    uint64_t post_row, const float* comb, uint64_t comb_row, uint64_t hidden,
+                                                                    uint64_t mult, uint64_t rows) {
+    for (uint64_t ie = nn__kernels__zzprivate_first(); ie < rows * hidden; ie += nn__kernels__zzprivate_stride()) {
+        const uint64_t t = ie / hidden, e = ie - t * hidden;
+        const float* st = streams + t * mult * hidden;
+        const float* pt = post + t * post_row;
+        const float* ct = comb + t * comb_row;
+        float* ot = out + t * mult * hidden;
+        float s[NN__HYPER__MULT_MAX];
+        for (uint64_t i = 0ull; i < mult; ++i) s[i] = st[i * hidden + e];
+        const float ye = nn__silicon__half_to_float(y[ie]);
+        for (uint64_t j = 0ull; j < mult; ++j) {
+            float sum = pt[j] * ye;
+            for (uint64_t i = 0ull; i < mult; ++i) sum += ct[i * mult + j] * s[i];
+            ot[j * hidden + e] = sum;
         }
     }
 }

@@ -625,6 +625,110 @@ static void khronos_opencl2_base__override_hyper_pre_fp32(float* out, float* mix
                         KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 8u);
 }
 
+/* ⭐ THE NIGHT'S ROWS DOORS (`kernels.cuh`'s last block, NN-236, NN-237, NN-239, NN-240) — each where its kernel and its
+ *   fit are the AMD base's, else nn's generic door. */
+static void khronos_opencl2_base__override_index_gather_rows(uint16_t* out, uint64_t out_row, const uint16_t* src, const uint32_t* index,
+                                                             uint64_t index_row, const uint32_t* counts, uint64_t most, uint64_t row,
+                                                             uint64_t rows) {
+    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__gather_rows") || rows == 0u || most == 0u || row == 0u
+     || row % 8u != 0u || out_row % 8u != 0u || ((uint64_t)(uintptr_t)out) % 16u != 0u || ((uint64_t)(uintptr_t)src) % 16u != 0u) {
+        nn__index__zzabi_launch_gather_rows(out, out_row, src, index, index_row, counts, most, row, rows);
+        return;
+    }
+    const uint64_t want = (rows * most + 3u) / 4u;                     /* four rows a work-group */
+    const uint32_t most_groups = khronos_opencl2_base__zzprivate_resident();
+    const uint32_t groups = want < most_groups ? (uint32_t)want : most_groups;
+    void* args[] = { &out, &out_row, &src, &index, &index_row, &counts, &most, &row, &rows };
+    const size_t sizes[] = { sizeof out, sizeof out_row, sizeof src, sizeof index, sizeof index_row, sizeof counts, sizeof most, sizeof row,
+                             sizeof rows };
+    nn__silicon__launch(0, "khronos_opencl2_base__gather_rows", groups, KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 9u);
+}
+static void khronos_opencl2_base__override_convolution_steps(uint16_t* o, uint16_t* sum, uint16_t* s, const uint16_t* w, const uint16_t* made,
+                                                             const uint16_t* x, const uint16_t* add, uint64_t width, uint64_t count,
+                                                             uint64_t group, float scale, uint64_t n, uint64_t made_stride, unsigned int* over) {
+    const uint64_t all = n * width;
+    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__convolution_steps")
+     || !khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__convolution_history")
+     || n == 0u || width == 0u || count == 0u || all >= (1ull << 31) || count * width >= (1ull << 31) || group >= (1ull << 31)
+     || !khronos_opencl2_base__zzprivate_apart(o, all, x, all) || (sum != 0 && !khronos_opencl2_base__zzprivate_apart(sum, all, x, all))
+     || (count > 1u && !khronos_opencl2_base__zzprivate_apart(s, (count - 1u) * width, x, all))) {
+        nn__convolution__zzabi_launch_steps(o, sum, s, w, made, x, add, width, count, group, scale, n, made_stride, over);
+        return;
+    }
+    uint32_t w32 = (uint32_t)width, c32 = (uint32_t)count, g32 = (uint32_t)group, n32 = (uint32_t)n;
+    void* args[] = { &o, &sum, &s, (void*)&w, (void*)&made, (void*)&x, (void*)&add, &w32, &c32, &g32, &scale, &n32, &made_stride, &over };
+    const size_t sizes[] = { sizeof o, sizeof sum, sizeof s, sizeof w, sizeof made, sizeof x, sizeof add, sizeof w32, sizeof c32, sizeof g32,
+                             sizeof scale, sizeof n32, sizeof made_stride, sizeof over };
+    nn__silicon__launch(0, "khronos_opencl2_base__convolution_steps", khronos_opencl2_base__zzprivate_blocks((all + 255u) / 256u),
+                        KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 14u);
+    if (count < 2u) return;
+    void* hargs[] = { &s, (void*)&x, &w32, &c32, &n32 };
+    const size_t hsizes[] = { sizeof s, sizeof x, sizeof w32, sizeof c32, sizeof n32 };
+    nn__silicon__launch(0, "khronos_opencl2_base__convolution_history", khronos_opencl2_base__zzprivate_blocks((width + 255u) / 256u),
+                        KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, hargs, hsizes, 5u);
+}
+static void khronos_opencl2_base__override_attention_window_scores(float* p, uint64_t p_row, const uint16_t* q, const uint16_t* k,
+                                                                   uint64_t k_row, const uint16_t* bq, const uint16_t* table, uint64_t last,
+                                                                   uint64_t len0, uint64_t step, uint64_t q_heads, uint64_t kv_heads,
+                                                                   uint64_t head_dim, uint64_t rank, uint64_t rows) {
+    const uint64_t row = kv_heads * head_dim, kr = row != 0u && k_row == row ? 1u : 0u;
+    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__window_scores_tile")
+     || rows == 0u || len0 == 0u || kv_heads == 0u || q_heads % kv_heads != 0u || head_dim % 64u != 0u || (k_row != 0u && k_row != row)
+     || kr + step > 1u || rank == 0u || rank % 2u != 0u || rank / 2u > 16u || last + 1u < len0 + (rows - 1u) * step
+     || ((uint64_t)(uintptr_t)q) % 16u != 0u || ((uint64_t)(uintptr_t)k) % 16u != 0u
+     || ((uint64_t)(uintptr_t)bq) % 4u != 0u || ((uint64_t)(uintptr_t)table) % 4u != 0u) {
+        nn__attention__zzabi_launch_window_scores(p, p_row, q, k, k_row, bq, table, last, len0, step, q_heads, kv_heads, head_dim, rank, rows);
+        return;
+    }
+    const uint64_t keys = (rows - 1u) * kr + len0 + (rows - 1u) * step;
+    const uint64_t tiles = kv_heads * ((rows * (q_heads / kv_heads) + 63u) / 64u) * ((keys + 63u) / 64u);
+    void* args[] = { &p, &p_row, &q, &k, (void*)&kr, &bq, &table, &last, &len0, &step, &q_heads, &kv_heads, &head_dim, &rank, &rows };
+    const size_t sizes[] = { sizeof p, sizeof p_row, sizeof q, sizeof k, sizeof kr, sizeof bq, sizeof table, sizeof last, sizeof len0,
+                             sizeof step, sizeof q_heads, sizeof kv_heads, sizeof head_dim, sizeof rank, sizeof rows };
+    nn__silicon__launch(0, "khronos_opencl2_base__window_scores_tile", khronos_opencl2_base__zzprivate_blocks(tiles),
+                        KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 15u);
+}
+static void khronos_opencl2_base__override_attention_window_mix(uint16_t* o, uint64_t o_row, const float* p, uint64_t p_row, const uint16_t* v,
+                                                                uint64_t v_row, uint64_t len0, uint64_t step, uint64_t q_heads, uint64_t kv_heads,
+                                                                uint64_t head_dim, uint64_t rows, unsigned int* over) {
+    const uint64_t row = kv_heads * head_dim, kr = row != 0u && v_row == row ? 1u : 0u;
+    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__window_mix_tile")
+     || rows == 0u || len0 == 0u || kv_heads == 0u || q_heads % kv_heads != 0u || head_dim % 64u != 0u || (v_row != 0u && v_row != row)) {
+        nn__attention__zzabi_launch_window_mix(o, o_row, p, p_row, v, v_row, len0, step, q_heads, kv_heads, head_dim, rows, over);
+        return;
+    }
+    const uint64_t tiles = kv_heads * ((rows * (q_heads / kv_heads) + 63u) / 64u) * (head_dim / 64u);
+    void* args[] = { &o, &o_row, &p, &p_row, &v, (void*)&kr, &len0, &step, &q_heads, &kv_heads, &head_dim, &rows, &over };
+    const size_t sizes[] = { sizeof o, sizeof o_row, sizeof p, sizeof p_row, sizeof v, sizeof kr, sizeof len0, sizeof step, sizeof q_heads,
+                             sizeof kv_heads, sizeof head_dim, sizeof rows, sizeof over };
+    nn__silicon__launch(0, "khronos_opencl2_base__window_mix_tile", khronos_opencl2_base__zzprivate_blocks(tiles),
+                        KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 13u);
+}
+static void khronos_opencl2_base__override_attention_weights_rows(float* p, float* res, const uint16_t* q, const uint16_t* k, uint64_t q_heads,
+                                                                  uint64_t kv_heads, uint64_t head_dim, uint64_t first, uint64_t rows) {
+    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__attention_weights_rows") || rows == 0u || kv_heads == 0u
+     || q_heads % kv_heads != 0u || head_dim == 0u) {
+        nn__attention__zzabi_launch_weights_rows(p, res, q, k, q_heads, kv_heads, head_dim, first, rows);
+        return;
+    }
+    void* args[] = { &p, &res, &q, &k, &q_heads, &kv_heads, &head_dim, &first, &rows };
+    const size_t sizes[] = { sizeof p, sizeof res, sizeof q, sizeof k, sizeof q_heads, sizeof kv_heads, sizeof head_dim, sizeof first, sizeof rows };
+    nn__silicon__launch(0, "khronos_opencl2_base__attention_weights_rows", khronos_opencl2_base__zzprivate_blocks(rows * q_heads),
+                        KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 9u);
+}
+static void khronos_opencl2_base__override_attention_residual_mix_rows(float* res, const float* p, const uint16_t* v, uint64_t q_heads,
+                                                                       uint64_t kv_heads, uint64_t head_dim, uint64_t first, uint64_t rows) {
+    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__attention_mix_rows_residual") || rows == 0u || kv_heads == 0u
+     || q_heads % kv_heads != 0u || head_dim == 0u) {
+        nn__attention__zzabi_launch_residual_mix_rows(res, p, v, q_heads, kv_heads, head_dim, first, rows);
+        return;
+    }
+    void* args[] = { &res, &p, &v, &q_heads, &kv_heads, &head_dim, &first, &rows };
+    const size_t sizes[] = { sizeof res, sizeof p, sizeof v, sizeof q_heads, sizeof kv_heads, sizeof head_dim, sizeof first, sizeof rows };
+    nn__silicon__launch(0, "khronos_opencl2_base__attention_mix_rows_residual", khronos_opencl2_base__zzprivate_blocks(rows * q_heads),
+                        KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 8u);
+}
+
 static inline void khronos_opencl2_base__override_doors(nn__doors* doors) {
     doors->turboquant_gemv            = khronos_opencl2_base__override_turboquant_gemv;
     doors->turboquant_gemv_groups     = khronos_opencl2_base__override_gemv_groups;
@@ -658,6 +762,12 @@ static inline void khronos_opencl2_base__override_doors(nn__doors* doors) {
     doors->hyper_pre                     = khronos_opencl2_base__override_hyper_pre;
     doors->hyper_pre_fp32                = khronos_opencl2_base__override_hyper_pre_fp32;
     doors->vector_top_k_scored           = khronos_opencl2_base__override_vector_top_k_scored;
+    doors->index_gather_rows             = khronos_opencl2_base__override_index_gather_rows;
+    doors->convolution_steps             = khronos_opencl2_base__override_convolution_steps;
+    doors->attention_window_scores       = khronos_opencl2_base__override_attention_window_scores;
+    doors->attention_window_mix          = khronos_opencl2_base__override_attention_window_mix;
+    doors->attention_weights_rows        = khronos_opencl2_base__override_attention_weights_rows;
+    doors->attention_residual_mix_rows   = khronos_opencl2_base__override_attention_residual_mix_rows;
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_KHRONOS_OPENCL2_BASE_OVERRIDES_NN_CUH */

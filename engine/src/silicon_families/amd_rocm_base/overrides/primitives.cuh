@@ -9,19 +9,6 @@
 #include "kernels.cuh"      /* what the overrides share */
 #include "hadamard.cuh"     /* the rotation's butterfly, for the norm that rotates */
 
-/* The device's compute units, kept per thread as the blocks above are. */
-static inline uint32_t amd_rocm_base__zzprivate_compute_units(void) {
-    static thread_local int seen_device = -1;
-    static thread_local uint32_t seen_units = 1u;
-    int device = 0, units = 0;
-    (void)hipGetDevice(&device);
-    if (device != seen_device) {
-        if (hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess || units < 1) units = 1;
-        seen_device = device; seen_units = (uint32_t)units;
-    }
-    return seen_units;
-}
-
 /* ══ ⭐ rmsnorm, A ROW A BLOCK, EIGHT HALVES A READ ═══════════════════════════════════════════════════════════
  * nn's body takes a row's squares one half at a time, `lane`, `lane + lanes`, …: at the 27B's 5120 that is twenty dependent
  * reads a lane, and a call cost ~24 us on the card (`MEASURED`, rocprof over a 27B decode) where its bytes are 30 KB. Here
@@ -159,7 +146,7 @@ static void amd_rocm_base__override_rmsnorm_rows(uint16_t* o, const uint16_t* x,
     }
     /* a wave's slices while the rows are fewer than the compute units, so every unit has work; a row a block beyond */
     const uint64_t held = (n / 8u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    if (held <= AMD_ROCM_BASE__ZZPRIVATE_NORM_HELD && rows < amd_rocm_base__zzprivate_compute_units()) {
+    if (held <= AMD_ROCM_BASE__ZZPRIVATE_NORM_HELD && rows < amd_rocm_base__zzpackage_compute_units()) {
         const void* kernel = held == 1u ? (const void*)amd_rocm_base__zzprivate_norm_h1
                            : held <= 4u ? (const void*)amd_rocm_base__zzprivate_norm_h4
                            :              (const void*)amd_rocm_base__zzprivate_norm_h12;

@@ -110,7 +110,8 @@ def with_cards(path, num_cards, options, multi_user=None, visible=None):
     all the ones it can see"*): every card the machine shows of the first one's size (▶ `cards_seen`, `visible` their sizes
     for a check) where the family uses several in the way `multi_user` asks — split for one conversation (`tensor_parallel`,
     `cards`), a conversation a card for several — and one card where it does not: Ministral runs on one, Inkling 2 on two
-    at the most, Flash-Next splits nothing. A split the boot then refuses (no path between the cards, a LoRA, heads the
+    at the most, Flash-Next on one with `multi_user` "no" (its group, `tensor_parallel`, is a `num_cards` named: every
+    card the whole dense model, the experts shared out among the cards' tiers). A split the boot then refuses (no path between the cards, a LoRA, heads the
     cards do not share evenly) is the server's to fall back from to one card. `MEASURED` node03, two MI50s: the 35B with `{}`
     over both, a split the runtime refuses booted again on one (measurements/2026-11-27_num_cards_auto_node03.md). `options`' own `tensor_parallel` (or `cards`) is still read
     where `num_cards` is left out, the configs written before it. `num_cards` and `multi_user` are the config's own keys,
@@ -175,7 +176,7 @@ def with_cards(path, num_cards, options, multi_user=None, visible=None):
             if "experts_on" in takes:
                 options["experts_on"] = "cpu"
         return options
-    if seats:
+    if seats and "tensor_parallel" not in takes:
         raise Refused("%s splits nothing over its cards, it seats a conversation on each: multi_user \"yes\", or num_cards 1"
                       % name)
     if "tensor_parallel" in takes:
@@ -202,7 +203,9 @@ def _cards_auto(path, many, seen):
         apart = bool(getattr(arch, "CONVERSATION_A_CARD", False)) and _routed(path)
         return seen if getattr(arch, "CARDS_ARE_SEATS", False) or apart else 1
     if getattr(arch, "CARDS_ARE_SEATS", False):
-        return 1                                  # it splits nothing: a conversation a card is multi_user "yes"
+        # a conversation a card is multi_user "yes"; Flash-Next's group is num_cards named — at the context autotune gives
+        #   it, it reads and steps as one card does with less context (measurements/2026-11-30_flash_next_group_node03.md)
+        return 1
     return seen if "tensor_parallel" in takes or "cards" in takes else 1
 
 

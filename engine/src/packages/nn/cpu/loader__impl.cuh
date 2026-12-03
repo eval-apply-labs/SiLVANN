@@ -19,8 +19,8 @@
  *   can choose it as a victim while its bytes are arriving.
  * ⛳ A READ IS SETTLED BY WHOEVER NEEDS ITS LAYER: `settle` waits for every read of a (layer, type) band and
  *   admits each, whether a program picked it or a prediction did — so no reserved slot outlives its layer.
- * The threads start the first time a read is queued (`SILVANN_EXPERT_LOADERS`, 4 by default) and are joined
- * at the package's teardown. */
+ * The threads start the first time a read is queued (`SILVANN_EXPERT_LOADERS`, NN__EXPERT__LOADERS_STANDARD by default)
+ * and are joined at the package's teardown. */
 
 #define NN__LOADER__FREE     0u
 #define NN__LOADER__QUEUED   1u

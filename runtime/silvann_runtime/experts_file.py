@@ -33,19 +33,25 @@ def available():
     return memory()[1]
 
 
-def limit():
-    """What this process may hold: its cgroup's memory limit when it has one (a `systemd-run -p MemoryMax=…` scope, a
-    container), else what the system says is available."""
+def capped():
+    """This process's cgroup's memory limit when it has one (a `systemd-run -p MemoryMax=…` scope, a container) — what
+    holds the process's own memory as well as its cache — else None."""
     try:
         with open("/proc/self/cgroup") as f:
             path = next(l.strip().split(":", 2)[2] for l in f if l.startswith("0::"))
         with open(os.path.join("/sys/fs/cgroup", path.lstrip("/"), "memory.max")) as f:
             said = f.read().strip()
         if said != "max":
-            return min(int(said), available())
+            return int(said)
     except (OSError, StopIteration, ValueError):
         pass
-    return available()
+    return None
+
+
+def limit():
+    """What this process may hold: its cgroup's memory limit when it has one, else what the system says is available."""
+    cap = capped()
+    return available() if cap is None else min(cap, available())
 
 
 def free():
@@ -100,18 +106,46 @@ def own():
 
 def cache_bytes(total, ram_gb=None, beside=0):
     """How much of `total` bytes of experts a cache in memory holds: `ram_gb` when a config says so, else what the process
-    may hold less what everything else takes — a quarter of it, at least 3 GB and at most 8, or what the process holds of
-    its own already and 3 GB more, whichever is larger — and less `beside`, what the process holds in RAM beside its
+    may hold less what everything else takes — a quarter of it, at least 3 GB and at most 8, or (under a cgroup, whose
+    limit counts it) what the process holds of its own already and 3 GB more, whichever is larger — and less `beside`, what the process holds in RAM beside its
     experts by the config's word (an n-gram table, ▶ `ram_table`). `MEASURED` on node03, the 35B under an 8 GB cap: with
     2 GB kept the cgroup killed the process (5.7 GB of its own memory and 1.5 GB of mapped files at the kill) — the card's
     pinned host memory cannot be given back, and the cap counts it. `REASONED` for the process's own: the search's trials
     held 3.1 to 4.6 GB of it before a boot (node03, the 35B from the disk, measurements/2026-11-26_v180_candidate.md),
     more than a 10 or 16 GB PC's quarter keeps."""
+    global SIZED
     if ram_gb is not None:
-        return min(total, int(float(ram_gb) * (1 << 30)))
+        got = min(total, int(float(ram_gb) * (1 << 30)))
+        SIZED = dict(cache=got, named=True)
+        return got
     held = limit() - int(beside)
     reserve = max(min(8 << 30, max(3 << 30, held // 4)), own() + (3 << 30))
-    return max(0, min(total, held - reserve))
+    if capped() is None:
+        # ⛳ WITH NO CGROUP, WHAT THE SYSTEM SAYS IS AVAILABLE ALREADY LEAVES OUT THIS PROCESS'S OWN MEMORY — so it is not
+        #   kept again: on Windows a 16 GB PC with a GTX 1660 left Inkling 2 Mini's cache 0 experts after the search's
+        #   first trial (its private bytes, CUDA's committed memory among them, counted twice; a tester, 2026-12-02)
+        reserve = max(3 << 30, min(8 << 30, held // 4))
+    got = max(0, min(total, held - reserve))
+    SIZED = dict(cache=got, named=False, held=held, reserve=reserve, cgroup=capped() is not None)
+    return got
+
+
+SIZED = None             # the last cache `cache_bytes` sized, for the boot's line (▶ `cache_said`)
+
+
+def cache_said(slots=None):
+    """The line a boot says of its experts' cache in RAM — its size and why, so a report shows it — from the last one
+    `cache_bytes` sized; None where none was."""
+    s = SIZED
+    if s is None:
+        return None
+    size = "a cache of %.1f GB in RAM%s" % (s["cache"] / 2**30, " (%d experts)" % slots if slots else "")
+    if s["named"]:
+        return "the experts from the disk: %s, as the config's experts_ram_gb says" % size
+    return ("the experts from the disk: %s — %.1f GB this process may hold %s, %.1f GB of it kept beside the cache "
+            "(experts_ram_gb in the config sets the cache's size instead)"
+            % (size, s["held"] / 2**30, "under its cgroup's limit" if s["cgroup"] else "as the system has available",
+               s["reserve"] / 2**30))
 
 
 # what the experts in RAM leave beside them: the process's own memory and the system's spare
@@ -138,13 +172,20 @@ def in_ram(need, held=None, video=0, own_bytes=None):
     `MEASURED` 2026-11-06 on the precision, 62 GB (measurements/2026-11-06_home_rows_precision.md ③): the 122B's
     54.141 GiB of experts + OWN 2 + the spare 0.488 against 56.521 GiB available, the process already holding 4.254 —
     `OWN` taken twice, RAM missed by 0.108 GiB, and its experts read from the disk at 10.11 tokens/s where in RAM with a
-    tier they answer 16.43. `own_bytes`: a family's own measure of what its process holds beside its experts, where it
-    holds more than `OWN` (its `HOST_OWN`)."""
+    tier they answer 16.43. `own_bytes`: a family's own measure of what its process holds beside its experts (its
+    `HOST_OWN`, ▶ `own_beside`)."""
     held = limit() if held is None else held
-    total = OWN if own_bytes is None else max(OWN, int(own_bytes))
+    return need + own_beside(held, own_bytes) + video + SPARE <= held
+
+
+def own_beside(held, own_bytes=None):
+    """What of `held` the server's own memory takes beside its experts, counted once: `OWN`, or `own_bytes` — a family's
+    own measure (its `HOST_OWN`), below `OWN` or above it. With no cgroup `held` is what the system has available, net of
+    what this process holds already (`resident`), so only the rest of its own is taken from it; a cgroup's limit counts
+    everything the process holds, so there the larger of its own and what it holds now is."""
+    total = OWN if own_bytes is None else int(own_bytes)
     mine = resident()
-    own = max(0, total - mine) if held >= available() else max(total, mine)
-    return need + own + video + SPARE <= held
+    return max(0, total - mine) if held >= available() else max(total, mine)
 
 
 # ⛔ what a seated boot whose experts come from the disk is told — every family's seats (⚖ 2026-11-06 *"experts need to
@@ -166,6 +207,16 @@ def choose(experts_from, need, video=0):
         raise Refused("experts_from is 'auto', 'ram' or 'disk', not %r" % (experts_from,))
     if experts_from == "auto":
         return "ram" if in_ram(need, video=video) else "disk"
+    # ⚠ RAM NAMED WHERE IT DOES NOT FIT IS SAID AT THE BOOT, NOT REFUSED: a config naming 'ram' is not checked, so a
+    #   machine too small for its experts is stopped by the system at the load without a word. `MEASURED` the Precision
+    #   2026-12-02 (measurements/2026-12-02_cpu_pool_spares_precision.md ⑤): Inkling 2 Mini's 11.44 GiB of experts in RAM
+    #   peak at 12.5 GB and run in a 13 GiB cgroup; `REASONED` a cap under that kills the load. The reckoning is `auto`'s
+    #   (`in_ram`, the server's own `OWN` beside them), so a model holding less than `OWN` beside its experts — Inkling at
+    #   13 – 15 GiB — is warned where it would still run.
+    if experts_from == "ram" and not in_ram(need, video=video):
+        print("⚠ experts_from 'ram': %.1f GB of experts and %.1f GB of the server's own beside them, %.1f GB this process may "
+              "hold — the system may stop the load; experts_from 'auto' reads them from the disk where they do not fit"
+              % (need / 1e9, (OWN + SPARE) / 1e9, limit() / 1e9), flush=True)
     return experts_from
 
 

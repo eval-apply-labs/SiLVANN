@@ -38,10 +38,53 @@ static __device__ __forceinline__ float nvidia_cuda12__zzpackage_warp_sum(float 
  *   rows `g` (`c[0]`, `c[1]`) and `g + 8` (`c[2]`, `c[3]`) at columns `2t` and `2t + 1`. The products of two halves are
  *   exact in a float; the order the tensor core adds them in is its own.
  * ⛳ TURING (`sm_75`) HAS NO k16 SHAPE: there it is the same product as two k8 steps, the first eight columns and then the
- *   last eight. `REASONED` from the PTX ISA's fragment layouts; the family is tested on `sm_120` only. */
+ *   last eight. `REASONED` from the PTX ISA's fragment layouts; the family is tested on `sm_120` only.
+ * ⭐ VOLTA (`sm_70`, NN-235) HAS ONLY m8n8k4: each of the warp's four quad-pairs (lanes 4q … 4q+3 and 4q+16 … 4q+19) an
+ *   8 × 8 × 4 product of its own, a lane holding a whole row of its A (rows u and 4 + u of the quad-pair's lanes u and
+ *   16 + u) and a whole column of its B the same way, and of D, at r = (u & 1) + 4·hi and b = 2·(u >> 1), rows r and r + 2
+ *   at columns b, b + 1, b + 4, b + 5 — `MEASURED` on a Tesla V100-SXM2 (test/src_volta_mma_probe.cu: every one of 256
+ *   random products the layout's within 7.6e-4, measurements/2026-11-30_volta_cuda_runpod.md). So the product here is two
+ *   of them: quad-pair q takes rows 8·(q >> 1) … and the k-blocks (q & 1) and (q & 1) + 2, its A row and B column shuffled
+ *   from the lanes that hold them; the two quad-pairs of a row block add their sums, and each lane takes its four outputs
+ *   from where they landed. */
 static __device__ __forceinline__ void nvidia_cuda12__zzpackage_mma(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                                      uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    uint32_t L;
+    asm volatile("mov.u32 %0, %%laneid;\n" : "=r"(L));                 /* the lane, whatever the block's shape */
+    const uint32_t u = L & 3u, hi = L >> 4, q = (L >> 2) & 3u, R = q >> 1, odd = q & 1u;
+    const uint32_t ra = u + 4u * hi;                           /* this lane's row of A and column of B in its quad-pair */
+    const int sa = (int)(4u * ra + 2u * odd), sb = (int)(4u * ra + 2u * odd);
+    float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (uint32_t step = 0u; step < 2u; ++step) {
+        /* k-block (q & 1) + 2·step: its four columns of A row 8R + ra, two lanes' registers — a0/a1 below column 8, a2/a3 past */
+        const uint32_t lo_r0 = step == 0u ? a0 : a2, lo_r1 = step == 0u ? a1 : a3;
+        const uint32_t x00 = __shfl_sync(0xFFFFFFFFu, lo_r0, sa), x01 = __shfl_sync(0xFFFFFFFFu, lo_r0, sa + 1);
+        const uint32_t x10 = __shfl_sync(0xFFFFFFFFu, lo_r1, sa), x11 = __shfl_sync(0xFFFFFFFFu, lo_r1, sa + 1);
+        const uint32_t xa = R == 0u ? x00 : x10, xb = R == 0u ? x01 : x11;
+        const uint32_t bb = step == 0u ? b0 : b1;
+        const uint32_t ya = __shfl_sync(0xFFFFFFFFu, bb, sb), yb = __shfl_sync(0xFFFFFFFFu, bb, sb + 1);
+        asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+                     "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+                     : "r"(xa), "r"(xb), "r"(ya), "r"(yb));
+    }
+    /* the row block's two quad-pairs, the k-blocks each summed, add theirs: quad-pair q ^ 1 is four lanes away */
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) d[i] += __shfl_xor_sync(0xFFFFFFFFu, d[i], 4);
+    /* this lane's outputs: C[g][2t, 2t + 1] from quad-pair 0's lane at u = (g & 1) + 2·(t & 1), hi = g >> 2, registers j, j + 1
+     *   with j = 2·((g >> 1) & 1) + 4·(t >> 1) — and C[g + 8][…] from quad-pair 2's; each lane sends every pair, a round a pair */
+    const uint32_t g = L >> 2, t = L & 3u;
+    const int src0 = (int)(((g & 1u) + 2u * (t & 1u)) + 16u * (g >> 2)), src1 = src0 + 8;
+    const uint32_t want = ((g >> 1) & 1u) + 2u * (t >> 1);    /* the pair: registers 2·want, 2·want + 1 */
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const float p0 = __shfl_sync(0xFFFFFFFFu, d[2u * k], src0), p1 = __shfl_sync(0xFFFFFFFFu, d[2u * k + 1u], src0);
+        const float p2 = __shfl_sync(0xFFFFFFFFu, d[2u * k], src1), p3 = __shfl_sync(0xFFFFFFFFu, d[2u * k + 1u], src1);
+        if (k == want) { c[0] += p0; c[1] += p1; c[2] += p2; c[3] += p3; }
+    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b0));
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"

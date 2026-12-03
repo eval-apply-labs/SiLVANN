@@ -805,9 +805,9 @@ static sys__heap_node ai_deepseek_4__attention_rows__zzabi_apply(const sys__heap
     uint64_t out = y;
     const uint64_t f = ai_deepseek_4__rows__zzprivate_sum(ctx, doors, y, n, H, argc == 9u ? tp : 0, &out);
     if (f != 0u) return sys__engine__abi__error(f);
-    for (uint64_t t = 0u; t < n; ++t)
-        doors->hyper_post_fp32((float*)(uintptr_t)(streams + t * SB), (const float*)(uintptr_t)(streams + t * SB),
-                               (const uint16_t*)(uintptr_t)(out + 2u * t * H), (const float*)(uintptr_t)(amixes + t * mix), H, M);
+    /* every row's streams by its own mix's post and comb, every row at once (NN-234), each element a row at a time's to the bit */
+    doors->hyper_post_fp32_rows((float*)(uintptr_t)streams, (const float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)out,
+                                (const float*)(uintptr_t)amixes + M, mix / 4u, (const float*)(uintptr_t)amixes + 2u * M, mix / 4u, H, M, n);
     return nn__doors_answer(&argv[0]);
 }
 
@@ -915,9 +915,9 @@ static sys__heap_node ai_deepseek_4__close_rows__zzabi_apply(const sys__heap_nod
     uint64_t out = sh;
     const uint64_t f = ai_deepseek_4__rows__zzprivate_sum(ctx, doors, sh, n, H, argc == 9u ? tp : 0, &out);
     if (f != 0u) return sys__engine__abi__error(f);
-    for (uint64_t t = 0u; t < n; ++t)
-        doors->hyper_post_fp32((float*)(uintptr_t)(streams + t * SB), (const float*)(uintptr_t)(streams + t * SB),
-                               (const uint16_t*)(uintptr_t)(out + 2u * t * H), (const float*)(uintptr_t)(bmixes + t * mix), H, M);
+    /* every row's streams by its own mix's post and comb, every row at once (NN-234), each element a row at a time's to the bit */
+    doors->hyper_post_fp32_rows((float*)(uintptr_t)streams, (const float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)out,
+                                (const float*)(uintptr_t)bmixes + M, mix / 4u, (const float*)(uintptr_t)bmixes + 2u * M, mix / 4u, H, M, n);
     return nn__doors_answer(&argv[0]);
 }
 

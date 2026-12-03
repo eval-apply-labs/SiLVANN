@@ -9,7 +9,7 @@
 #include "attention.cuh"    /* a prompt's causal attention: the scores on the tensor cores; a latent's; MLA's absorb and expand */
 #include "result.cuh"       /* argmax */
 #include "expert.cuh"       /* the expert-major GEMM, on the tensor cores */
-#include "conv.cuh"         /* a convolution's rows */
+#include "conv.cuh"         /* a convolution's rows; a short convolution's steps over a chunk */
 #include "vector.cuh"       /* a sampler's top k, a scored router's, a group's sum, the repetition penalty */
 #include "primitives.cuh"   /* the norms of a row, of rows, of floats; the norm with its rotation */
 #include "index.cuh"        /* the indexer's pool scores and top k */

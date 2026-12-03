@@ -111,6 +111,21 @@ static inline bool nvidia_cuda12__memory_allocate_host_ram_mapped(void** at, voi
  *   precision's 5060 Ti (nsys), and the binding and the count ask this at every token's boundary — three calls, 4.7 ms
  *   of Inkling 2 Mini's 23.5 ms token, the card idle through them. A card's model does not change in a process, so the
  *   answer is kept: 0 not yet asked, 1 this family's, 2 not. Two threads asking at once each write the same answer. */
+/* Whether this binary carries code for a card of compute capability `major.minor`: nvcc's `__CUDA_ARCH_LIST__` (11.5 on)
+ *   names what it was built for. An nvcc that builds no Volta leaves `sm_70` out of a family whose row names it
+ *   (`scripts/build_silicon_families.sh`, `release/scripts/build.py`), and such a card is not this family's. */
+static inline bool nvidia_cuda12__zzprivate_built_for(int major, int minor) {
+#if defined(__CUDA_ARCH_LIST__)
+    static const int built[] = { __CUDA_ARCH_LIST__ };
+    for (size_t i = 0u; i < sizeof built / sizeof built[0]; ++i)
+        if (built[i] == major * 100 + minor * 10) return true;
+    return false;
+#else
+    (void)major; (void)minor;
+    return true;
+#endif
+}
+
 static inline bool nvidia_cuda12__zzprivate_takes(int ordinal) {
     static volatile uint8_t known[64];
     if (ordinal >= 0 && ordinal < 64 && known[ordinal] != 0u) return known[ordinal] == 1u;
@@ -119,7 +134,7 @@ static inline bool nvidia_cuda12__zzprivate_takes(int ordinal) {
     if (cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) return false;
     snprintf(card, sizeof card, silicon_families__no_tensor_cores(p.major, p.minor, p.name) ? "sm_%d%d:tc-" : "sm_%d%d",
              p.major, p.minor);
-    const bool mine = nvidia_cuda12__includes(card);
+    const bool mine = nvidia_cuda12__includes(card) && nvidia_cuda12__zzprivate_built_for(p.major, p.minor);
     if (ordinal >= 0 && ordinal < 64) known[ordinal] = mine ? 1u : 2u;
     return mine;
 }
