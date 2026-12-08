@@ -191,6 +191,10 @@ server imports what is there as it starts.
 
 `:2-amd` and `:2-nvidia` are the newest release of major version 2 — major 1's, `:1-amd` and `:1-nvidia`, stay at its
 last release; `:2.0.0-amd` and the like stay that release.
+`:latest-amd` and `:latest-nvidia` are the newest release of any major, from 2.0.1: a container that should follow every
+major, not only its own, names one — `setup.sh`'s `update` with `--image ghcr.io/eval-apply-labs/silvann:latest-amd`
+(each time: without it `update` takes the major's image), or `podman pull` and the same `podman run` by hand. A new major
+may ask something of the folder or the conversations it keeps: its notes say what ([`release_logs`](../docs/release_logs/)).
 1.4.4 had two AMD images, `:1-amd-rocm6` and `:1-amd-rocm7`: there is one AMD image from 1.5.0 and those two names
 ended with 1.6.0 — [`setup.sh`](setup.sh)'s `update` moves a container made with either to `:1-amd`, and a command of
 your own names `:1-amd` in their place. The image with ROCm 6's runtime ended with 1.4.4 (`:1.4.4-amd-rocm6`): the

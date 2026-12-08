@@ -261,8 +261,10 @@ is the faster, by about 10% (`measurements/2026-10-29_qwen36_35b_two_16gb_mi50_n
 <!-- rates:model Qwen 4 35B-A3B -->
 | GPU | RAM | CPU | Disk | Setup | Prefill | Decode | Max context | Version |
 |---|---|---|---|---|---|---|---|---|
-| [8 GB · MI50 16 GB, 8 GiB held](results.md#an-8-gb-card) | 8 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 3.6 GB/s | `D8E4` · the experts and the n-gram table from the disk, a tier lent the cache's unreached rows, the prompt streamed onto the card (`auto`) | 241.9 positions/s | 15.39 tokens/s after 2k | 94,208 | v2.0.0 |
-| [16 GB · MI50](results.md#a-16-gb-card) | 56 GB | 2× Xeon E5-2680 v4 (28 cores) | — | `D8E4` · the experts and the n-gram table in RAM, a tier lent the cache's unreached rows, the prompt streamed onto the card (`auto`) | 365.4 positions/s | 31.24 tokens/s after 2k | 313,344 | v2.0.0 |
+| [8 GB · MI50 16 GB, 8 GiB held](results.md#an-8-gb-card) | 8 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 3.6 GB/s | `D8E4` · the experts and the n-gram table from the disk, a tier lent the cache's unreached rows, the prompt streamed onto the card (`auto`) | 241.9 positions/s | 17.30 tokens/s after 2k | 94,208 | v2.0.0 |
+| [16 GB · MI50](results.md#a-16-gb-card) | 56 GB | 2× Xeon E5-2680 v4 (28 cores) | — | `D8E4` · the experts and the n-gram table in RAM, a tier lent the cache's unreached rows, the prompt streamed onto the card (`auto`) | 365.4 positions/s | 32.61 tokens/s after 2k | 313,344 | v2.0.0 |
+| [8 GB · RTX 5060 Ti 16 GB, 7.5 GiB held](results.md#an-8-gb-card) | 8 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | `D8E4` · the experts and the n-gram table from the disk, a tier lent the cache's unreached rows, the prompt streamed onto the card (`auto`) | 380.5 positions/s | 17.05 tokens/s after 90k | 94,208 | v2.0.0 |
+| [16 GB · RTX 5060 Ti](results.md#a-16-gb-card) | 62 GB | Xeon W-2123 (4 cores) | — | `D8E4` · the experts and the n-gram table in RAM (53 GiB resident), a tier lent the cache's unreached rows, the prompt streamed onto the card (`auto`) | 405.4 positions/s | 31.99 tokens/s after 100k | 300,032 | v2.0.0 |
 <!-- /rates -->
 
 Qwen's mixture of experts of Qwen 3.6 35B-A3B's shape — 35 B parameters, 3 B a token; 40 layers, 10 of them attending the
