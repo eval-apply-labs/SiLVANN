@@ -41,6 +41,10 @@
     /* that sometimes owns its bytes and sometimes does not is a bit every reader carries at every      */ \
     /* site — and getting it wrong is a leak with no event. That argument is already written two        */ \
     /* paragraphs down about `nn__kv_ref`; this is the same call, made the same way, a second time.     */ \
-    X(PKG,  2, "nn__weights",         NN__KIND__WEIGHTS)
+    X(PKG,  2, "nn__weights",         NN__KIND__WEIGHTS)                                               \
+    /* ⭐ A MATRIX — its planes held, its rows, columns and datatype recorded: ▶ `contracts/objects/matrix.cuh`.     */ \
+    X(PKG,  3, "nn__matrix",          NN__KIND__MATRIX)                                                \
+    /* ⭐ A TURBOQUANT VECTOR — the matrix's layout, one row: ▶ `contracts/objects/matrix.cuh`.                        */ \
+    X(PKG,  4, "nn__vector",          NN__KIND__VECTOR)
 
 #endif /* SILVANN__PACKAGES_NN_CONTRACTS_MACROS_LANGUAGE_CONTRACT__KINDS_CUH */

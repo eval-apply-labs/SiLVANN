@@ -48,8 +48,8 @@
  *
  * ⚠ AND THE NAME COLUMN IS PUBLISHED SURFACE, WHICH IS SAID HERE RATHER THAN LEFT TO BE NOTICED. The
  * DISPATCH reads the number and the wrapper and discards the spelling, but the spelling leaves the build
- * anyway: `ENG__ABI__VERB_ROW` in `engine/abi.cuh` gathers these rows into a {spelling, id} table, the C
- * interface publishes it through `eng_abi_verb_count`/`_name`/`_id`, pybind hands it over as `verbs()`,
+ * anyway: `ENGINE__MACHINE__VERB_ROW` in `engine/abi.cuh` gathers these rows into a {spelling, id} table, the C
+ * interface publishes it through `engine_abi__verb__count`/`_name`/`_id`, pybind hands it over as `verbs()`,
  * and the composer in `python/silvann_runtime/composer.py` resolves every word a program writes through that
  * map. ⇒ ★ A WORD TYPED IN A TEST REACHES A VERB BY THIS COLUMN AND BY NOTHING ELSE.
  * ⛳ IT IS NOT THE DANGEROUS KIND OF ROW — that one is a method that runs and does nothing, and leaks while
@@ -67,52 +67,44 @@
  * in `sys__LANGUAGE_CONTRACT__KINDS` (`language_contract__kinds.cuh`) carries the spelling the host
  * binds, so a composer names the kind and gets the same number this package switches on. Every other
  * package's kinds are gathered beside `sys`'s, over `PACKAGE_LIST`, in `language_contract_kinds.cuh`. */
-/* ⛔⛔ ONE ARITHMETIC ROW IS INDIRECTED, AND THE REASON IS AN EXPERIMENT THAT HAS NEVER BEEN VALIDLY
- * MEASURED. `sys__int__add` is the only verb in the tree with a second body: the `SILVANN_ONE_READ`
- * one-read operand fetch (`opcodes.cuh`), armed by `-DSILVANN_ONE_READ=1`. ⚖ *"do try a poc about
- * changing a opcode to c parameter assignment so you do only one read."*
- * ⛳ THE PoC IS LIVE AND UNMEASURED — no valid A/B of it exists — so repointing this row unconditionally
- * would delete an experiment rather than conclude it.
- * ⇒ ⛳ SO THE ROW NAMES THE PoC WHEN THE PoC IS ARMED AND THE ABI ADAPTER OTHERWISE. Both arms are real
- *   builds and `verb_never_abandons_form` follows both.
- * ⚠ AND THE TWO DO NOT COMPETE ON THE SAME AXIS: the PoC removes locates by walking the form ONCE; the
- *   ABI removes them by never giving the verb a form at all.
- * ⛳ `defined()` IS TESTED EXPLICITLY because this file is included BEFORE `opcodes.cuh`, where the
- *   shipping default lives — an `#if SILVANN_ONE_READ` alone would read an undefined name here. It
- *   happens to yield the right answer; writing it out means it does not depend on happening to. */
-#  define SYS__OPCODES__ZZABI_INT_ADD_APPLY  sys__opcodes__zzabi_adapter_int_add
-
+/* The function the dispatch runs for one of these rows: the adapter the bridge made beside the entry the row names
+ * (▶ `SYS__ENGINE__ABI__ENTRY`, `SYS__ENGINE__FORM__ENTRY`). */
+#define sys__LANGUAGE_CONTRACT__ADAPTER(ENTRY)  ENTRY##_adapter
 #define sys__LANGUAGE_CONTRACT__VERBS(X, PKG)                                                                \
-    X(PKG, 0, "sys__clone",  sys__opcodes__zzabi_adapter_clone,        SYS__HEAP_OBJECT__CLONE)                     \
-    X(PKG, 1, "sys__type",   sys__opcodes__zzabi_adapter_type,         SYS__HEAP_OBJECT__TYPE)                      \
-    X(PKG, 2, "sys__create", sys__opcodes__zzabi_adapter_create,       SYS__HEAP_OBJECT__CREATE)                    \
+    X(PKG, 0, "sys__list__clone",  sys_abi__list__clone,   SYS__LIST__CLONE)                            \
+    X(PKG, 1, "sys__object__type",   sys_abi__object__type,  SYS__OBJECT__TYPE)                           \
+    X(PKG, 2, "sys__object__create", sys_abi__object__create, SYS__OBJECT__CREATE)                        \
+    /* The system register: a row for each thing the whole machine has to reach and no scope may shadow */ \
+    /* — the workers, the symbol tables, the settings, the scheduler's queues.                          */ \
     /* Reading and writing a row of the system register. They are published for the reason the register  */ \
     /* exists at all: what a scope cannot own, a program still has to be able to reach — and the only    */ \
     /* way in is these, from the language exactly as from C.                                            */ \
-    X(PKG, 3, "sys__system_register__get", sys__opcodes__zzabi_adapter_register_get,                        \
+    X(PKG, 3, "sys__system_register__get", sys_abi__system_register__get,                        \
       SYS__SYSTEM_REGISTER__GET)                                                                       \
-    X(PKG, 4, "sys__system_register__set", sys__opcodes__zzabi_adapter_register_set,                        \
+    X(PKG, 4, "sys__system_register__set", sys_abi__system_register__set,                        \
       SYS__SYSTEM_REGISTER__SET)                                                                             \
+    /* The bindings: what each name means, scope by scope, in the environment a form runs in.           */ \
     /* Assignment. It is published where reading a name is not, because a program ASKS to assign and     */ \
     /* only MENTIONS a name — so the read is the evaluator's own step and has no caller to be given one. */ \
-    X(PKG, 5, "sys__bindings__set", sys__opcodes__zzabi_adapter_bindings_set,                                      \
+    X(PKG, 5, "sys__bindings__set", sys_abi__bindings__set,                                      \
       SYS__BINDINGS__SET)                                                                                    \
-    /* What a first program needs. `let` binds inline and leaves a `remove_bindings` behind it, and both   */ \
-    /* of those are published on their own too, so a scope is an instruction in the list rather than a    */ \
-    /* shape in the evaluator's control flow — whether a program writes it or a `let` does.               */ \
+    /* What a first program needs. `let` binds inline and leaves a `sys__bindings__remove` behind it, and */ \
+    /* both of those are published on their own too, so a scope is an instruction in the list rather than */ \
+    /* a shape in the evaluator's control flow — whether a program writes it or a `let` does.             */ \
     /* ⛳ 11 IS NOT REUSED: a number a program has held must not come to mean a different verb.            */ \
-    X(PKG, 6, "sys__add_bindings",    sys__opcodes__zzabi_adapter_add_bindings,      SYS__OPCODES__ADD_BINDINGS)    \
-    X(PKG, 7, "sys__remove_bindings", sys__opcodes__zzpackage_apply_remove_bindings, SYS__OPCODES__REMOVE_BINDINGS) \
-    X(PKG, 8, "sys__eq",              sys__opcodes__zzabi_adapter_eq  ,              SYS__OPCODES__EQ)              \
-    X(PKG, 9, "sys__add",             sys__opcodes__zzabi_adapter_add,               SYS__OPCODES__ADD)             \
-    X(PKG, 10, "sys__if",             sys__opcodes__zzabi_adapter_if,                SYS__OPCODES__IF)              \
-    X(PKG, 12, "sys__begin",          sys__opcodes__zzpackage_apply_begin,           SYS__OPCODES__BEGIN)         \
+    X(PKG, 6, "sys__bindings__add",    sys_abi__bindings__add,      SYS__BINDINGS__ADD)            \
+    X(PKG, 7, "sys__bindings__remove", sys_abi__bindings__remove, SYS__BINDINGS__REMOVE)         \
+    X(PKG, 8, "sys__eq",              sys_abi__eq  ,              SYS__OPCODES__EQ)              \
+    X(PKG, 9, "sys__add",             sys_abi__add,               SYS__OPCODES__ADD)             \
+    X(PKG, 10, "sys__if",             sys_abi__if,                SYS__OPCODES__IF)              \
+    X(PKG, 12, "sys__begin",          sys_abi__begin,           SYS__OPCODES__BEGIN)         \
     /* What a CALL is made of. `prog1` is `begin`'s mirror and exists because a call's value has to      */ \
     /* survive the unbinding that follows it; `defun` binds a name to a procedure, because a defun's     */ \
     /* destination is lexical and there is no table of functions anywhere.                              */ \
-    X(PKG, 13, "sys__prog1",          sys__opcodes__zzpackage_apply_prog1,           SYS__OPCODES__PROG1)         \
-    X(PKG, 14, "sys__sub",            sys__opcodes__zzabi_adapter_sub,               SYS__OPCODES__SUB)           \
-    X(PKG, 15, "sys__less",           sys__opcodes__zzabi_adapter_less,              SYS__OPCODES__LESS)          \
+    X(PKG, 13, "sys__prog1",          sys_abi__prog1,           SYS__OPCODES__PROG1)         \
+    X(PKG, 14, "sys__subtract",            sys_abi__subtract,               SYS__OPCODES__SUB)           \
+    X(PKG, 15, "sys__less_than",           sys_abi__less_than,              SYS__OPCODES__LESS)          \
+    /* An int's arithmetic: both operands ints, the answer an int, wrapping at 64 bits.                 */ \
     /* ⭐⭐⭐ THE TYPED ARITHMETIC — ⚖ RULED: *"let's simply publish type specific additions, */ \
     /* so sys__int__add and sys__float__add, and add will take the first element, check its type and   */ \
     /* run the add for that type … you are guaranteed to have as an output the same data type as the   */ \
@@ -123,32 +115,36 @@
     /* ALLOWED, and the first operand choosing the domain is what makes that decidable by reading.     */ \
     /* ⛳ AND `sys__add` IS THE WORD A PROGRAM WRITES — it dispatches on the first operand's kind, it  */ \
     /* does not compute, so an int program reduces through `sys__int__add` whatever it was frozen as. */ \
-    X(PKG, 25, "sys__int__add",       SYS__OPCODES__ZZABI_INT_ADD_APPLY,             SYS__OPCODES__INT_ADD)       \
-    X(PKG, 26, "sys__float__add",     sys__opcodes__zzabi_adapter_float_add,         SYS__OPCODES__FLOAT_ADD)     \
-    X(PKG, 27, "sys__int__sub",       sys__opcodes__zzabi_adapter_int_sub,           SYS__OPCODES__INT_SUB)       \
-    X(PKG, 28, "sys__float__sub",     sys__opcodes__zzabi_adapter_float_sub,         SYS__OPCODES__FLOAT_SUB)     \
-    X(PKG, 29, "sys__int__less",      sys__opcodes__zzabi_adapter_int_less,          SYS__OPCODES__INT_LESS)      \
-    X(PKG, 30, "sys__float__less",    sys__opcodes__zzabi_adapter_float_less,        SYS__OPCODES__FLOAT_LESS)    \
+    X(PKG, 25, "sys__int__add",       sys_abi__int__add,               SYS__OPCODES__INT_ADD)       \
+    /* A float's arithmetic: the first operand a float, the second a float or an int widened into it.   */ \
+    X(PKG, 26, "sys__float__add",     sys_abi__float__add,         SYS__OPCODES__FLOAT_ADD)     \
+    X(PKG, 27, "sys__int__subtract",       sys_abi__int__subtract,           SYS__OPCODES__INT_SUB)       \
+    X(PKG, 28, "sys__float__subtract",     sys_abi__float__subtract,         SYS__OPCODES__FLOAT_SUB)     \
+    X(PKG, 29, "sys__int__less_than",      sys_abi__int__less_than,          SYS__OPCODES__INT_LESS)      \
+    X(PKG, 30, "sys__float__less_than",    sys_abi__float__less_than,        SYS__OPCODES__FLOAT_LESS)    \
     /* The product, as the sum: typed by name, or by the first operand's kind. An offset into a table — a row `i` of  */ \
     /* `width` — is a product, which a program walking rows has to write.                                         */ \
-    X(PKG, 38, "sys__int__mul",       sys__opcodes__zzabi_adapter_int_mul,           SYS__OPCODES__INT_MUL)       \
-    X(PKG, 39, "sys__float__mul",     sys__opcodes__zzabi_adapter_float_mul,         SYS__OPCODES__FLOAT_MUL)     \
-    X(PKG, 40, "sys__mul",            sys__opcodes__zzabi_adapter_mul,               SYS__OPCODES__MUL)           \
-    X(PKG, 16, "sys__defun",          sys__opcodes__zzabi_adapter_defun,             SYS__OPCODES__DEFUN)         \
+    X(PKG, 38, "sys__int__multiply",       sys_abi__int__multiply,           SYS__OPCODES__INT_MUL)       \
+    X(PKG, 39, "sys__float__multiply",     sys_abi__float__multiply,         SYS__OPCODES__FLOAT_MUL)     \
+    X(PKG, 40, "sys__multiply",            sys_abi__multiply,               SYS__OPCODES__MUL)           \
+    X(PKG, 16, "sys__defun",          sys_abi__defun,             SYS__OPCODES__DEFUN)         \
     /* A scope, as one word rather than three forms a program has to place in the right order. It is the   */ \
     /* environment's, beside `set!`, because binding and unbinding is what it does.                        */ \
-    X(PKG, 17, "sys__let",            sys__bindings__zzpackage_apply_let,            SYS__BINDINGS__LET)          \
+    X(PKG, 17, "sys__let",            sys_abi__let,            SYS__BINDINGS__LET)          \
     /* The word that makes the names a dispatch sends (`sys__scheduler__add`, below), and the two that read  */ \
-    /* what it answers. A program sends a COPY of its program and a COPY of what its names mean; the block   */ \
-    /* that receives them builds its own of each, so two blocks share a snapshot and neither writes anything  */ \
+    /* what it answers. A program sends a COPY of its program and a COPY of what its names mean; the worker   */ \
+    /* that receives them builds its own of each, so two workers share a snapshot and neither writes anything  */ \
     /* the other reads.                                                                                      */ \
-    X(PKG, 18, "sys__bindings__viewonly", sys__opcodes__zzabi_adapter_viewonly,  SYS__BINDINGS__VIEWONLY)  \
-    X(PKG, 20, "sys__result",         sys__opcodes__zzabi_adapter_result,   SYS__COMPUTING_BASE__RESULT) \
+    X(PKG, 18, "sys__bindings__viewonly", sys_abi__bindings__viewonly,  SYS__BINDINGS__VIEWONLY)  \
+    X(PKG, 20, "sys__answer__ready",         sys_abi__answer__ready, SYS__OPCODES__ANSWER_READY) \
+    /* A package stood up: the call of its init in the list of inits the boot evaluates.                */ \
     /* Standing this package up, which is a call in a list the boot evaluates rather than a C entry     */ \
     /* point the boot knows the name of. It is published like any other word because that is how a      */ \
     /* package hands one over, and because a package that wants to run another's init has no other      */ \
     /* way to name it — which is the same reason the list can be asked what has not run yet.            */ \
-    X(PKG, 22, "sys__package__init",  sys__opcodes__zzabi_adapter_package_init,            SYS__PACKAGE__INIT) \
+    X(PKG, 22, "sys__package__init",  sys_abi__package__init,            SYS__PACKAGE__INIT) \
+    /* A dictionary: values under keys — the settings, the symbol tables and the bindings are built on  */ \
+    /* it.                                                                                              */ \
     /* ⭐⭐⭐ THE DICTIONARY, REACHABLE FROM A PROGRAM — ⚖ *"publish the verbs"*. The settings reader,  */ \
     /* the symbol tables and the bindings all run on it in C, and these rows are what let a program ask */ \
     /* it anything. ⇒ ★ A STRUCTURE EVERY INTERNAL CALLER USES AND NO PROGRAM CAN REACH IS A LIBRARY,   */ \
@@ -156,65 +152,88 @@
     /* ⚖ WHAT IT WAS PUBLISHED FOR: the dispatch table `nn` publishes and an extension package REWORKS  */ \
     /* — *"by modifying that list it can do code injection"* — keyed on the expert-type enum, *"a       */ \
     /* dictionary so key val is less punitive"*. ⚖ That table is v2; the two verbs stand   */ \
-    /* on their own. ⛳ TWO ROWS AND NOT THREE: `sys__create` is generic and the dictionary's OBJECTS    */ \
+    /* on their own. ⛳ TWO ROWS AND NOT THREE: `sys__object__create` is generic and the dictionary's OBJECTS    */ \
     /* row already names its constructor, so `(create <dictionary>)` needs no row of its own.           */ \
-    X(PKG, 23, "sys__dictionary__put", sys__opcodes__zzabi_adapter_dict_put,          SYS__DICTIONARY__PUT) \
-    X(PKG, 24, "sys__dictionary__get", sys__opcodes__zzabi_adapter_dict_get,          SYS__DICTIONARY__GET) \
+    X(PKG, 23, "sys__dictionary__put", sys_abi__dictionary__put,          SYS__DICTIONARY__PUT) \
+    X(PKG, 24, "sys__dictionary__get", sys_abi__dictionary__get,          SYS__DICTIONARY__GET) \
+    /* A node array: values in a row, read and written by position — a table of planes, a card's        */ \
+    /* answers.                                                                                         */ \
     /* ⭐ AN ELEMENT OF A NODE ARRAY, BY POSITION — what a program reads a card's answer out of when the  */ \
     /* card wrote it into nodes the program made (⚖ *"allocate the return nodes beforehand and send the */ \
     /* node array base address"*): `nn__vector__top_k`'s picks, expert `j` of them.                     */ \
-    X(PKG, 31, "sys__node_array__get", sys__opcodes__zzabi_adapter_array_get,         SYS__NODE_ARRAY__GET) \
+    X(PKG, 31, "sys__node_array__get", sys_abi__node_array__get,         SYS__NODE_ARRAY__GET) \
     /* ⭐ AND ITS MIRROR, THE WRITE — what a boot program fills a table with: ⚖ *"plane table"*, a layer's  */ \
     /* weights as a node array one verb is handed. The array owns what it holds, so storing takes a hold. */ \
-    X(PKG, 32, "sys__node_array__set", sys__opcodes__zzabi_adapter_array_set,         SYS__NODE_ARRAY__SET) \
+    X(PKG, 32, "sys__node_array__set", sys_abi__node_array__set,         SYS__NODE_ARRAY__SET) \
+    /* A file, read-only, as a handle: what a verb reads an expert's bytes from.                        */ \
     /* ⭐ A FILE, READ-ONLY, AS A HANDLE — ⚖ *"sys door"*: what a boot program names a model's weights on disk */ \
     /* with, so a verb can read an expert that is not in memory. The reading itself is the family's door.  */ \
-    X(PKG, 33, "sys__file__open",     sys__opcodes__zzabi_adapter_file_open,         SYS__FILE__OPEN)        \
-    X(PKG, 34, "sys__file__close",    sys__opcodes__zzabi_adapter_file_close,        SYS__FILE__CLOSE) \
+    X(PKG, 33, "sys__file__open",     sys_abi__file__open,         SYS__FILE__OPEN)        \
+    X(PKG, 34, "sys__file__close",    sys_abi__file__close,        SYS__FILE__CLOSE) \
     /* ⭐ WHICH WORKER THIS IS — ⚖ *"every worker has an id that corresponds to its array index in the         */ \
-    /* computing_base"*: a device of a family, and block `w` runs as worker `w`.                             */ \
-    X(PKG, 35, "sys__worker",         sys__opcodes__zzabi_adapter_worker,            SYS__WORKER) \
+    /* computing_base"*: a computing unit, its computing base and the evaluator that uses both.               */ \
+    X(PKG, 35, "sys__worker__id",         sys_abi__worker__id,         SYS__WORKER__ID) \
     /* ⭐ A QUOTED FORM RUN WHERE IT STANDS — what `if` does to the arm it picks, on its own.               */ \
-    X(PKG, 36, "sys__unquote",        sys__opcodes__zzabi_adapter_unquote,           SYS__UNQUOTE) \
+    X(PKG, 36, "sys__unquote",        sys_abi__unquote,           SYS__UNQUOTE) \
     /* ⭐ A LOOP IN ONE FORM — the verb rewrites its own form each turn, so a loop of any length holds what  */ \
     /* one turn holds. As a defun each turn nested inside the last and the heap ran out in ~1600 turns.   */ \
-    X(PKG, 37, "sys__while",          sys__opcodes__zzpackage_apply_while,           SYS__WHILE) \
+    X(PKG, 37, "sys__while",          sys_abi__while,           SYS__WHILE) \
+    /* A card's landing pad: pinned RAM between the card and the machine, in chunks, one way to the     */ \
+    /* card and one back.                                                                               */ \
     /* ⭐ A CARD'S LANDING PAD — pinned RAM between the card and the rest of the machine, its chunks up and down, ▶   */ \
     /* `cpu/silicon/pad.cuh` (NN-115).                                                                            */ \
-    X(PKG, 41, "sys__pad__open",      sys__opcodes__zzabi_adapter_pad_open,          SYS__PAD__OPEN) \
-    X(PKG, 42, "sys__pad__move",      sys__opcodes__zzabi_adapter_pad_move,          SYS__PAD__MOVE) \
-    X(PKG, 43, "sys__pad__close",     sys__opcodes__zzabi_adapter_pad_close,         SYS__PAD__CLOSE) \
+    X(PKG, 41, "sys__pinned_ram_pad__open",      sys_abi__pinned_ram_pad__open,          SYS__PAD__OPEN) \
+    X(PKG, 42, "sys__pinned_ram_pad__move",      sys_abi__pinned_ram_pad__move,          SYS__PAD__MOVE) \
+    X(PKG, 43, "sys__pinned_ram_pad__close",     sys_abi__pinned_ram_pad__close,         SYS__PAD__CLOSE) \
+    /* The garbage collection: an object torn down when its last hold goes — or, in the manual mode,    */ \
+    /* held until the thread collects.                                                                  */ \
     /* ⭐ THE MANUAL MODE — a thread's teardowns waiting, and everything waiting done now, ▶              */ \
     /* `cpu/garbage_collection__header.cuh` (NN-151).                                                     */ \
-    X(PKG, 44, "sys__garbage_collection__collect", sys__opcodes__zzabi_adapter_gc_collect, SYS__GARBAGE_COLLECTION__COLLECT) \
-    X(PKG, 45, "sys__garbage_collection__manual",  sys__opcodes__zzabi_adapter_gc_manual,  SYS__GARBAGE_COLLECTION__MANUAL) \
-    /* ⭐ A LIST SEVERAL BLOCKS SHARE, under its lock — ▶ `cpu/list__header.cuh`.                           */ \
-    X(PKG, 46, "sys__list__shared_append", sys__opcodes__zzabi_adapter_list_shared_append, SYS__LIST__SHARED_APPEND) \
-    X(PKG, 47, "sys__list__shared_take",   sys__opcodes__zzabi_adapter_list_shared_take,   SYS__LIST__SHARED_TAKE)   \
-    X(PKG, 48, "sys__list__shared_length", sys__opcodes__zzabi_adapter_list_shared_length, SYS__LIST__SHARED_LENGTH) \
-    /* ⭐ THE SCHEDULER — work queued on a block into an answer, and a computation going on as its next     */ \
+    X(PKG, 44, "sys__garbage_collection__collect", sys_abi__garbage_collection__collect, SYS__GARBAGE_COLLECTION__COLLECT) \
+    X(PKG, 45, "sys__garbage_collection__manual",  sys_abi__garbage_collection__manual,  SYS__GARBAGE_COLLECTION__MANUAL) \
+    /* A list several workers share, under its lock.                                                     */ \
+    /* ⭐ A LIST SEVERAL WORKERS SHARE, under its lock — ▶ `cpu/list__header.cuh`.                           */ \
+    X(PKG, 46, "sys__list__shared_append", sys_abi__list__shared_append, SYS__LIST__SHARED_APPEND) \
+    X(PKG, 47, "sys__list__shared_take",   sys_abi__list__shared_take,   SYS__LIST__SHARED_TAKE)   \
+    X(PKG, 48, "sys__list__shared_length", sys_abi__list__shared_length, SYS__LIST__SHARED_LENGTH) \
+    /* The scheduler: computations queued on workers, each into an answer, and a computation going on   */ \
+    /* as its next step on another worker.                                                              */ \
+    /* ⭐ THE SCHEDULER — work queued on a worker into an answer, and a computation going on as its next     */ \
     /* step once the answers it names are filled, ▶ `cpu/scheduler__header.cuh`.                           */ \
-    X(PKG, 49, "sys__scheduler__add",      sys__opcodes__zzabi_adapter_scheduler_add,      SYS__SCHEDULER__ADD)      \
-    X(PKG, 51, "sys__scheduler__continue", sys__opcodes__zzabi_adapter_scheduler_continue, SYS__SCHEDULER__CONTINUE) \
+    X(PKG, 49, "sys__scheduler__add",      sys_abi__scheduler__add,      SYS__SCHEDULER__ADD)      \
+    X(PKG, 51, "sys__scheduler__continue", sys_abi__scheduler__continue, SYS__SCHEDULER__CONTINUE) \
     /* the dictionary's third door: a key taken out (▶ `cpu/dictionary.cuh`, "WHAT A WRITE CLEARS")         */ \
-    X(PKG, 52, "sys__dictionary__remove",  sys__opcodes__zzabi_adapter_dict_remove,        SYS__DICTIONARY__REMOVE) \
-    /* a computation moved to a block — its environment and its program as it stands (▶ `cpu/scheduler__header.cuh`) */ \
-    X(PKG, 53, "sys__scheduler__continue_on", sys__opcodes__zzabi_adapter_scheduler_continue_on, SYS__SCHEDULER__CONTINUE_ON) \
+    X(PKG, 52, "sys__dictionary__remove",  sys_abi__dictionary__remove,        SYS__DICTIONARY__REMOVE) \
+    /* a computation moved to a worker — its environment and its program as it stands (▶ `cpu/scheduler__header.cuh`) */ \
+    X(PKG, 53, "sys__scheduler__continue_on", sys_abi__scheduler__continue_on, SYS__SCHEDULER__CONTINUE_ON) \
     /* the processes: the one a computation is of, and one killed (▶ `cpu/scheduler__header.cuh`)                    */ \
-    X(PKG, 54, "sys__scheduler__pid",         sys__opcodes__zzabi_adapter_scheduler_pid,         SYS__SCHEDULER__PID)         \
-    X(PKG, 55, "sys__scheduler__kill",        sys__opcodes__zzabi_adapter_scheduler_kill,        SYS__SCHEDULER__KILL)         \
+    X(PKG, 54, "sys__scheduler__pid",         sys_abi__scheduler__pid,         SYS__SCHEDULER__PID)         \
+    X(PKG, 55, "sys__scheduler__kill",        sys_abi__scheduler__kill,        SYS__SCHEDULER__KILL)         \
     /* a form run never given up at a slice, and whether this computation may be (▶ `cpu/scheduler__header.cuh`)       */ \
-    X(PKG, 56, "sys__scheduler__compute_inline", sys__opcodes__zzpackage_apply_compute_inline,  SYS__SCHEDULER__COMPUTE_INLINE) \
-    X(PKG, 57, "sys__scheduler__preemptive",  sys__opcodes__zzabi_adapter_scheduler_preemptive,  SYS__SCHEDULER__PREEMPTIVE) \
+    X(PKG, 56, "sys__scheduler__compute_inline", sys_abi__scheduler__compute_inline,  SYS__SCHEDULER__COMPUTE_INLINE) \
+    X(PKG, 57, "sys__scheduler__preemptive",  sys_abi__scheduler__preemptive,  SYS__SCHEDULER__PREEMPTIVE) \
     /* a process asked to stop at the token it is on, and whether the running one has been (▶ `cpu/scheduler__header.cuh`) */ \
-    X(PKG, 58, "sys__scheduler__stop",        sys__opcodes__zzabi_adapter_scheduler_stop,        SYS__SCHEDULER__STOP)        \
-    X(PKG, 59, "sys__scheduler__stopped",     sys__opcodes__zzabi_adapter_scheduler_stopped,     SYS__SCHEDULER__STOPPED)     \
-    /* the value an answer came to, waited for — the data's end; and a block waited for until it is idle — the device's,  */ \
+    X(PKG, 58, "sys__scheduler__stop",        sys_abi__scheduler__stop,        SYS__SCHEDULER__STOP)        \
+    X(PKG, 59, "sys__scheduler__stopped",     sys_abi__scheduler__stopped,     SYS__SCHEDULER__STOPPED)     \
+    /* the value an answer came to, waited for — the data's end; and a worker waited for until it is idle — the device's,  */ \
     /* which hands no value over (▶ `cpu/opcodes/opcodes_abi.cuh`)                                                     */ \
-    X(PKG, 60, "sys__wait_for_result",        sys__opcodes__zzpackage_apply_wait_for_result,     SYS__COMPUTING_BASE__WAIT_FOR_RESULT) \
-    X(PKG, 61, "sys__wait_for_device",        sys__opcodes__zzpackage_apply_wait_for_device,     SYS__COMPUTING_BASE__WAIT_FOR_DEVICE) \
+    X(PKG, 60, "sys__answer__wait",        sys_abi__answer__wait,         SYS__ANSWER__WAIT)                    \
+    X(PKG, 61, "sys__worker__wait_idle",        sys_abi__worker__wait_idle,    SYS__WORKER__WAIT_IDLE)               \
     /* a name assigned where it has a scope here, given its first where it has none — what `define` lowers to (NN-193) */ \
-    X(PKG, 62, "sys__bindings__define",       sys__opcodes__zzabi_adapter_bindings_define,       SYS__BINDINGS__DEFINE)
+    X(PKG, 62, "sys__bindings__define",       sys_abi__bindings__define,       SYS__BINDINGS__DEFINE) \
+    /* a procedure chosen as a value, called with the arguments — Common Lisp's `funcall` (▶ `cpu/opcodes/opcodes_abi.cuh`) */ \
+    X(PKG, 63, "sys__funcall",                sys_abi__funcall,               SYS__FUNCALL) \
+    /* whether this engine was built with a package — a program's choice between its verbs and nn's (▶ opcodes_abi.cuh) */ \
+    X(PKG, 64, "sys__package__has",           sys_abi__package__has,           SYS__PACKAGE__HAS) \
+    /* whether a name is bound in an environment, and whether this engine has a verb of a name (▶ opcodes_abi.cuh)       */ \
+    X(PKG, 65, "sys__bindings__has",          sys_abi__bindings__has,          SYS__BINDINGS__HAS) \
+    /* A verb: a word of the engine's own, compiled into one of its packages — what a program calls by name.             */ \
+    X(PKG, 66, "sys__verb__has",              sys_abi__verb__has,              SYS__VERB__HAS) \
+    /* A string made from parts, and the name it spells — a generic's conversion named from two datatypes, then called   */ \
+    /* with `funcall` (▶ opcodes_abi.cuh)                                                                                  */ \
+    X(PKG, 67, "sys__string__concatenate",    sys_abi__string__concatenate,    SYS__STRING__CONCATENATE) \
+    X(PKG, 68, "sys__string__to_name",        sys_abi__string__to_name,        SYS__STRING__TO_NAME) \
+    X(PKG, 69, "sys__list__position", sys_abi__list__position, SYS__LIST__POSITION)
 
 /* ── AND THE OPCODES, NAMED ──────────────────────────────────────────────────────────────────────────
  * ⚖ ARCHITECT: *"the enum addition on the opcodes."* A published verb had a number and no name, so every

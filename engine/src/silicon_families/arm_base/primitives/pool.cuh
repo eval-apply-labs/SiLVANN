@@ -13,7 +13,7 @@
 /* ══ ⭐⭐ THE POOL — ONE THREAD A FREE CORE, AND A LAUNCH IS THEIR BLOCKS ══════════════════════════════
  * A launch of `blocks` blocks is those blocks spread over the pool's threads and the caller's own: each
  * takes the next block number, runs it, and takes another, and the launch returns when every block is
- * done. So the doors are synchronous here — there is no queue to wait on, and `compute_completed` has
+ * done. So the doors are synchronous here — there is no queue to wait on, and `sys__device__completed` has
  * nothing left to do.
  *
  * ⚖ *"your setup imagines the cpus threads as available, on a consumer pc it might not be the case… if we
@@ -21,7 +21,7 @@
  * (`measurements/2026-09-27_avx2_expert_gemv.md`): with 28 of 56 logical CPUs busy, taking all 56 cost 3x
  * against taking the 28 free ones, because a layer ends at a barrier and one preempted thread stalls all
  * of them. So the pool is sized to what is FREE, once, when the family binds its device:
- *     allowed   the CPUs this process may run on (`sys__os__cpus_of_thread` — `taskset`, a cgroup's cpuset)
+ *     allowed   the CPUs this process may run on (`sys_os__cpus__of_thread` — `taskset`, a cgroup's cpuset)
  *     cores     one per physical core among them, a sibling hyperthread never counted twice
  *     free      a core whose every CPU was idle more than half of a 50 ms sample of its ticks (`/proc/stat`)
  *     fast      first the cores at least `ARM_BASE__POOL_SPEED_FLOOR` percent of the fastest one's speed, then the slow,
@@ -54,10 +54,10 @@
 typedef struct arm_base__pool {
     uint32_t          workers;                 /* threads beside the caller */
     int               cpu[ARM_BASE__THREADS_MAX];
-    sys__os__thread   thread[ARM_BASE__THREADS_MAX];
-    sys__os__lock     lock;
-    sys__os__condition wake;
-    sys__os__lock     caller;                  /* held from a launch's job written to its last block done (▶ run_body) */
+    sys_os__thread   thread[ARM_BASE__THREADS_MAX];
+    sys_os__lock     lock;
+    sys_os__condition wake;
+    sys_os__lock     caller;                  /* held from a launch's job written to its last block done (▶ run_body) */
     /* the launch in flight */
     void            (*fn)(void*);
     void*             arg;
@@ -67,16 +67,16 @@ typedef struct arm_base__pool {
     uint32_t          generation;              /* one a launch, so a thread knows there is new work */
     int               started;
     int               node;                    /* the NUMA node it and its memory are on, or -1: every one */
-    sys__os__cpus     own;                     /* the whole machine's: the CPUs of the caller's core, left free for it */
-    sys__os__cpus     worked;                  /* ...and the CPUs of the cores the threads are on, siblings included */
-    sys__os__cpus     slow;                    /* ...and the CPUs of the slow cores (▶ THE SLOW CORES) */
+    sys_os__cpus     own;                     /* the whole machine's: the CPUs of the caller's core, left free for it */
+    sys_os__cpus     worked;                  /* ...and the CPUs of the cores the threads are on, siblings included */
+    sys_os__cpus     slow;                    /* ...and the CPUs of the slow cores (▶ THE SLOW CORES) */
     uint8_t           slow_worker[ARM_BASE__THREADS_MAX];   /* thread i on a slow core */
     uint32_t          fast_workers;            /* the threads on fast cores */
     int               every;                   /* the launch in flight takes the slow threads too */
 } arm_base__pool;
 
 static arm_base__pool arm_base__zzprivate_pools[ARM_BASE__DEVICES_MAX];
-static sys__os__lock arm_base__zzprivate_pools_lock = SYS__OS__LOCK_INIT;
+static sys_os__lock arm_base__zzprivate_pools_lock = SYS_OS__LOCK_INIT;
 /* the device the calling thread has bound — whose pool its launches run on, and whose node its memory is on */
 static __thread uint32_t arm_base__zzpackage_device = 0u;
 /* the block a thread is running, and how many the launch has — what nn's `block()` / `blocks()` answer */
@@ -126,7 +126,7 @@ static inline void arm_base__zzprivate_take(arm_base__pool* p, uint32_t generati
  *   sleeps, so an idle engine still costs no core. */
 static inline uint64_t arm_base__zzprivate_now_ns(void) {
     struct timespec t;
-    sys__os__clock(&t);
+    sys_os__clock__read(&t);
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 static inline uint64_t arm_base__zzprivate_spin_ns(void) {
@@ -144,7 +144,7 @@ static inline uint64_t arm_base__zzprivate_spin_ns(void) {
 static void* arm_base__zzprivate_worker(void* a) {
     arm_base__pool* p = &arm_base__zzprivate_pools[(uintptr_t)a >> 16];
     const int i = (int)((uintptr_t)a & 0xFFFFu);
-    sys__os__cpu_pin_thread(p->cpu[i]);
+    sys_os__cpu__pin_thread(p->cpu[i]);
     const uint64_t window = arm_base__zzprivate_spin_ns();
     uint32_t seen = 0u;
     for (;;) {
@@ -156,9 +156,9 @@ static void* arm_base__zzprivate_worker(void* a) {
             if ((spin & 255u) == 0u && arm_base__zzprivate_now_ns() - since > window) break;   /* the clock, now and then */
         }
         if (g == seen) {
-            sys__os__lock_take(&p->lock);
-            while ((g = __atomic_load_n(&p->generation, __ATOMIC_ACQUIRE)) == seen) sys__os__condition_wait(&p->wake, &p->lock);
-            sys__os__lock_give(&p->lock);
+            sys_os__lock__take(&p->lock);
+            while ((g = __atomic_load_n(&p->generation, __ATOMIC_ACQUIRE)) == seen) sys_os__condition__wait(&p->wake, &p->lock);
+            sys_os__lock__give(&p->lock);
         }
         seen = g;
         arm_base__zzprivate_take(p, g, p->slow_worker[i] != 0u);
@@ -169,20 +169,20 @@ static void* arm_base__zzprivate_worker(void* a) {
 /* ── WHERE: the CPUs this process may use, and the nodes they are on ───────────────────────────────── */
 enum { ARM_BASE__ZZPRIVATE_CPUS = 1024, ARM_BASE__ZZPRIVATE_NODES = 64 };
 /* ⛳ READ ONCE, BEFORE ANY THREAD IS PINNED: binding a socket device pins the thread that binds it, and a thread's
- *   affinity is what `sys__os__cpus_of_thread` answers — so a later read on a pinned thread would see one core. */
-static sys__os__cpus arm_base__zzprivate_allowed;
+ *   affinity is what `sys_os__cpus__of_thread` answers — so a later read on a pinned thread would see one core. */
+static sys_os__cpus arm_base__zzprivate_allowed;
 static int       arm_base__zzprivate_cpu_node[ARM_BASE__ZZPRIVATE_CPUS];
 static int       arm_base__zzprivate_node[ARM_BASE__DEVICES_MAX - 1u];   /* socket device 1 + s is node [s] */
 static uint32_t  arm_base__zzprivate_nodes = 0u;
-static sys__os__once arm_base__zzprivate_where_once = SYS__OS__ONCE_INIT;
+static sys_os__once arm_base__zzprivate_where_once = SYS_OS__ONCE_INIT;
 static void arm_base__zzprivate_where(void) {
-    sys__os__cpus_clear(&arm_base__zzprivate_allowed);
-    if (!sys__os__cpus_of_thread(&arm_base__zzprivate_allowed)) return;
+    sys_os__cpus__clear(&arm_base__zzprivate_allowed);
+    if (!sys_os__cpus__of_thread(&arm_base__zzprivate_allowed)) return;
     int seen[ARM_BASE__ZZPRIVATE_NODES] = {0};
-    for (int cpu = 0; cpu < ARM_BASE__ZZPRIVATE_CPUS && cpu < SYS__OS__CPUS_MOST; ++cpu) {
+    for (int cpu = 0; cpu < ARM_BASE__ZZPRIVATE_CPUS && cpu < SYS_OS__CPUS_MOST; ++cpu) {
         arm_base__zzprivate_cpu_node[cpu] = -1;
-        if (!sys__os__cpus_has(&arm_base__zzprivate_allowed, cpu)) continue;
-        const int n = sys__os__cpu_node(cpu);
+        if (!sys_os__cpus__has(&arm_base__zzprivate_allowed, cpu)) continue;
+        const int n = sys_os__cpu__node(cpu);
         if (n >= 0 && n < ARM_BASE__ZZPRIVATE_NODES) { arm_base__zzprivate_cpu_node[cpu] = n; seen[n] = 1; }
     }
     for (int n = 0; n < ARM_BASE__ZZPRIVATE_NODES && arm_base__zzprivate_nodes < ARM_BASE__DEVICES_MAX - 1u; ++n)
@@ -192,21 +192,21 @@ static void arm_base__zzprivate_where(void) {
 }
 /* How many devices: the whole machine, and a socket device a node when there is more than one. */
 static inline uint32_t arm_base__zzpackage_devices(void) {
-    sys__os__once_run(&arm_base__zzprivate_where_once, arm_base__zzprivate_where);
+    sys_os__once__run(&arm_base__zzprivate_where_once, arm_base__zzprivate_where);
     return 1u + arm_base__zzprivate_nodes;
 }
 /* The node device `index` is on, or -1 for the whole machine. */
 static inline int arm_base__zzpackage_node_of(uint32_t index) {
-    sys__os__once_run(&arm_base__zzprivate_where_once, arm_base__zzprivate_where);
+    sys_os__once__run(&arm_base__zzprivate_where_once, arm_base__zzprivate_where);
     return index == 0u || index > arm_base__zzprivate_nodes ? -1 : arm_base__zzprivate_node[index - 1u];
 }
 
 /* ── HOW MANY: the free physical cores of the device ───────────────────────────────────────────────── */
-/* ⛳ THE TOPOLOGY IN ONE PLACE: a CPU's package and physical core, the system's (`sys__os__cpu_core`). Where they cannot
+/* ⛳ THE TOPOLOGY IN ONE PLACE: a CPU's package and physical core, the system's (`sys_os__cpu__core`). Where they cannot
  *   be read — a container without `/sys` — the CPU counts as a core of its own on package 0, so the pool has a thread
  *   a free CPU; unread, every CPU would match one unknown core and the pool would be the caller alone. */
 static inline void arm_base__zzprivate_core_of(int cpu, int* pkg, int* id) {
-    sys__os__cpu_core(cpu, pkg, id);
+    sys_os__cpu__core(cpu, pkg, id);
     if (*pkg < 0 || *id < 0) { *pkg = 0; *id = ARM_BASE__ZZPRIVATE_CPUS + cpu; }
 }
 /* ⭐ THE SLOW CORES: on a processor whose cores differ (Arm's big and little) the pool's threads on the slow ones take only
@@ -216,7 +216,7 @@ static inline void arm_base__zzprivate_core_of(int cpu, int* pkg, int* id) {
  *   the fastest's arithmetic adds `s` to a launch's work while each block it takes last holds the launch `1/s` of a fast
  *   core's block longer, so where a launch's work is arithmetic a core well under the fastest costs more than it gives
  *   (`REASONED`). A core is slow under `ARM_BASE__POOL_SPEED_FLOOR` percent of the fastest, each core's speed the
- *   system's (`sys__os__cpu_capacity`: Linux's `cpu_capacity`, else the highest clock). `MEASURED` the phone
+ *   system's (`sys_os__cpu__capacity`: Linux's `cpu_capacity`, else the highest clock). `MEASURED` the phone
  *   (measurements/2026-11-11_nn175_arm_doors_razer_edge.md ⑦): its four Cortex-A55 are 30% of its X1 (`cpu_capacity` 308
  *   of 1024), its three A78 77%. The 2B's prompt read 12.2 positions/s with every core, 18.2 with the A55 out of the pool
  *   and 16.4 with them the GEMVs' alone; its exact decode 5.25, 4.46 and 5.35 tokens/s; the X1 alone 8.9 and 2.5. A floor,
@@ -231,20 +231,20 @@ static inline void arm_base__zzprivate_core_of(int cpu, int* pkg, int* id) {
  * On the whole machine the caller's own core is left out, as it always was — it runs blocks too; on a node every free core
  * has a thread, and the caller runs none. A caller on a slow core is given the fastest free core of its own instead
  * (`own`), which a launch moves it to (▶ caller_to_own). */
-static inline uint32_t arm_base__zzprivate_size(int* cpus_out, uint8_t* slow_out, int node, sys__os__cpus* own,
-                                                sys__os__cpus* worked, sys__os__cpus* slow) {
+static inline uint32_t arm_base__zzprivate_size(int* cpus_out, uint8_t* slow_out, int node, sys_os__cpus* own,
+                                                sys_os__cpus* worked, sys_os__cpus* slow) {
     enum { MOST = ARM_BASE__ZZPRIVATE_CPUS };
     static unsigned long long b0[MOST], t0[MOST], b1[MOST], t1[MOST];
     memset(b0, 0, sizeof b0); memset(t0, 0, sizeof t0); memset(b1, 0, sizeof b1); memset(t1, 0, sizeof t1);
-    sys__os__cpu_ticks(b0, t0, MOST);
+    sys_os__cpu__ticks(b0, t0, MOST);
     const struct timespec nap = { 0, 50 * 1000 * 1000 };
-    sys__os__sleep(&nap);
-    sys__os__cpu_ticks(b1, t1, MOST);
+    sys_os__thread__sleep(&nap);
+    sys_os__cpu__ticks(b1, t1, MOST);
     /* per physical core (package, core id): its first allowed CPU, and whether every CPU of it is idle */
     int core_cpu[MOST], core_pkg[MOST], core_id[MOST], core_busy[MOST], core_speed[MOST], core_slow[MOST], core_of[MOST], cores = 0;
     for (int cpu = 0; cpu < MOST; ++cpu) core_of[cpu] = -1;
-    for (int cpu = 0; cpu < MOST && cpu < SYS__OS__CPUS_MOST; ++cpu) {
-        if (!sys__os__cpus_has(&arm_base__zzprivate_allowed, cpu)) continue;
+    for (int cpu = 0; cpu < MOST && cpu < SYS_OS__CPUS_MOST; ++cpu) {
+        if (!sys_os__cpus__has(&arm_base__zzprivate_allowed, cpu)) continue;
         if (node >= 0 && arm_base__zzprivate_cpu_node[cpu] != node) continue;
         int pkg, id;
         arm_base__zzprivate_core_of(cpu, &pkg, &id);
@@ -254,7 +254,7 @@ static inline uint32_t arm_base__zzprivate_size(int* cpus_out, uint8_t* slow_out
         while (k < cores && !(core_pkg[k] == pkg && core_id[k] == id)) ++k;
         if (k == cores) { core_cpu[k] = cpu; core_pkg[k] = pkg; core_id[k] = id; core_busy[k] = 0; core_speed[k] = -1; ++cores; }
         core_busy[k] |= busy;
-        const int speed = sys__os__cpu_capacity(cpu);
+        const int speed = sys_os__cpu__capacity(cpu);
         if (speed > core_speed[k]) core_speed[k] = speed;
         core_of[cpu] = k;
     }
@@ -274,7 +274,7 @@ static inline uint32_t arm_base__zzprivate_size(int* cpus_out, uint8_t* slow_out
                     if (core_pkg[k] == pkg && !core_busy[k] && core_slow[k] == pass && seen++ == round) order[n++] = core_cpu[k];
             }
     /* on the whole machine, minus the caller's own core; capped by the setting */
-    const int self = node >= 0 ? -1 : sys__os__cpu_now();
+    const int self = node >= 0 ? -1 : sys_os__cpu__now();
     const uint32_t caller = node >= 0 ? 0u : 1u;             /* whether the caller is one of the threads */
     uint32_t workers = 0u;
     const char* cap_s = getenv("SILVANN_CPU_THREADS");
@@ -301,16 +301,16 @@ static inline uint32_t arm_base__zzprivate_size(int* cpus_out, uint8_t* slow_out
     if (caller == 1u && n > 0 && workers + 1u > (uint32_t)n) workers = (uint32_t)n - 1u;
     /* the CPUs of the threads' cores, and on the whole machine those of the caller's own core when it is free — or of
      *   the fast core kept for a caller on a slow one; and the slow cores' */
-    sys__os__cpus_clear(own); sys__os__cpus_clear(worked); sys__os__cpus_clear(slow);
+    sys_os__cpus__clear(own); sys_os__cpus__clear(worked); sys_os__cpus__clear(slow);
     for (uint32_t w = 0u; w < workers; ++w)
-        for (int cpu = 0; cpu < MOST && cpu < SYS__OS__CPUS_MOST; ++cpu)
-            if (core_of[cpu] >= 0 && core_of[cpu] == core_of[cpus_out[w]]) sys__os__cpus_add(worked, cpu);
+        for (int cpu = 0; cpu < MOST && cpu < SYS_OS__CPUS_MOST; ++cpu)
+            if (core_of[cpu] >= 0 && core_of[cpu] == core_of[cpus_out[w]]) sys_os__cpus__add(worked, cpu);
     const int own_core = kept_core >= 0 ? kept_core : self >= 0 && self < MOST ? core_of[self] : -1;
-    if (own_core >= 0 && !core_busy[own_core] && !sys__os__cpus_has(worked, core_cpu[own_core]))
-        for (int cpu = 0; cpu < MOST && cpu < SYS__OS__CPUS_MOST; ++cpu)
-            if (core_of[cpu] == own_core) sys__os__cpus_add(own, cpu);
-    for (int cpu = 0; cpu < MOST && cpu < SYS__OS__CPUS_MOST; ++cpu)
-        if (core_of[cpu] >= 0 && core_slow[core_of[cpu]]) sys__os__cpus_add(slow, cpu);
+    if (own_core >= 0 && !core_busy[own_core] && !sys_os__cpus__has(worked, core_cpu[own_core]))
+        for (int cpu = 0; cpu < MOST && cpu < SYS_OS__CPUS_MOST; ++cpu)
+            if (core_of[cpu] == own_core) sys_os__cpus__add(own, cpu);
+    for (int cpu = 0; cpu < MOST && cpu < SYS_OS__CPUS_MOST; ++cpu)
+        if (core_of[cpu] >= 0 && core_slow[core_of[cpu]]) sys_os__cpus__add(slow, cpu);
     return workers;
 }
 
@@ -320,17 +320,17 @@ static inline arm_base__pool* arm_base__zzpackage_start(void) {
     const uint32_t device = arm_base__zzpackage_device < arm_base__zzpackage_devices() ? arm_base__zzpackage_device : 0u;
     arm_base__pool* p = &arm_base__zzprivate_pools[device];
     if (__atomic_load_n(&p->started, __ATOMIC_ACQUIRE)) return p;
-    sys__os__lock_take(&arm_base__zzprivate_pools_lock);
+    sys_os__lock__take(&arm_base__zzprivate_pools_lock);
     if (!p->started) {
-        sys__os__lock_init(&p->lock);
-        sys__os__lock_init(&p->caller);
-        sys__os__condition_init(&p->wake);
+        sys_os__lock__init(&p->lock);
+        sys_os__lock__init(&p->caller);
+        sys_os__condition__init(&p->wake);
         p->node = arm_base__zzpackage_node_of(device);
         p->workers = arm_base__zzprivate_size(p->cpu, p->slow_worker, p->node, &p->own, &p->worked, &p->slow);
         p->fast_workers = 0u;
         for (uint32_t i = 0u; i < p->workers; ++i) p->fast_workers += p->slow_worker[i] == 0u;
         for (uint32_t i = 0u; i < p->workers; ++i)
-            if (!sys__os__thread_start(&p->thread[i], arm_base__zzprivate_worker, (void*)(uintptr_t)((device << 16) | i))) { p->workers = i; break; }
+            if (!sys_os__thread__start(&p->thread[i], arm_base__zzprivate_worker, (void*)(uintptr_t)((device << 16) | i))) { p->workers = i; break; }
         /* ⛳ `SILVANN_CPU_POOL_REPORT=1` says what was chosen: the size is decided from the machine's load at
          *   the moment of binding, so the one way to know it is to be told. */
         if (getenv("SILVANN_CPU_POOL_REPORT") != 0) {
@@ -345,7 +345,7 @@ static inline arm_base__pool* arm_base__zzpackage_start(void) {
         }
         __atomic_store_n(&p->started, 1, __ATOMIC_RELEASE);
     }
-    sys__os__lock_give(&arm_base__zzprivate_pools_lock);
+    sys_os__lock__give(&arm_base__zzprivate_pools_lock);
     return p;
 }
 
@@ -380,13 +380,13 @@ static inline void arm_base__zzpackage_run_every(uint32_t blocks, void (*fn)(voi
  *   later onto a sibling of a pool thread's core, where two of a launch's runners share a core while another idles: the
  *   placement a bad sizing gave, 131 against 110 ms a 35B token on the CPU alone (`MEASURED`, ▶ the sizing). So a launch
  *   that finds its caller on a pool thread's core moves it to its own for the launch and hands its affinity back after: a
- *   `sys__os__cpu_now` a launch, and a move only when the caller was misplaced (`REASONED`; the case after a good sizing is not
+ *   `sys_os__cpu__now` a launch, and a move only when the caller was misplaced (`REASONED`; the case after a good sizing is not
  *   one this box has been seen to produce). */
-static inline bool arm_base__zzprivate_caller_to_own(const arm_base__pool* p, sys__os__cpus* saved) {
-    if (p->node >= 0 || sys__os__cpus_count(&p->own) == 0) return false;
-    const int cpu = sys__os__cpu_now();
-    if (cpu < 0 || cpu >= SYS__OS__CPUS_MOST || !(sys__os__cpus_has(&p->worked, cpu) || sys__os__cpus_has(&p->slow, cpu))) return false;
-    return sys__os__cpus_of_thread(saved) && sys__os__cpus_to_thread(&p->own);
+static inline bool arm_base__zzprivate_caller_to_own(const arm_base__pool* p, sys_os__cpus* saved) {
+    if (p->node >= 0 || sys_os__cpus__count(&p->own) == 0) return false;
+    const int cpu = sys_os__cpu__now();
+    if (cpu < 0 || cpu >= SYS_OS__CPUS_MOST || !(sys_os__cpus__has(&p->worked, cpu) || sys_os__cpus__has(&p->slow, cpu))) return false;
+    return sys_os__cpus__of_thread(saved) && sys_os__cpus__to_thread(&p->own);
 }
 /* ⛔⛔ ONE CALLER A POOL AT A TIME. A launch writes the pool's job and counters and waits for its blocks; two threads that
  *   bound the same device — two workers of one model on the CPU family's one device, DeepSeek's dense part and its experts
@@ -400,12 +400,12 @@ static inline void arm_base__zzprivate_run_body(uint32_t blocks, void (*fn)(void
     arm_base__pool* p = arm_base__zzpackage_start();
     if (blocks == 0u) return;
     const bool shared = p->workers != 0u && blocks > 1u;
-    if (shared) sys__os__lock_take(&p->caller);
-    sys__os__cpus saved;
+    if (shared) sys_os__lock__take(&p->caller);
+    sys_os__cpus saved;
     const bool moved = shared && arm_base__zzprivate_caller_to_own(p, &saved);
     arm_base__zzprivate_launch(p, blocks, fn, arg, every);
-    if (moved) (void)sys__os__cpus_to_thread(&saved);
-    if (shared) sys__os__lock_give(&p->caller);
+    if (moved) (void)sys_os__cpus__to_thread(&saved);
+    if (shared) sys_os__lock__give(&p->caller);
 }
 static inline void arm_base__zzprivate_launch(arm_base__pool* p, uint32_t blocks, void (*fn)(void*), void* arg, int every) {
     if (p->workers == 0u || blocks == 1u) {
@@ -427,7 +427,7 @@ static inline void arm_base__zzprivate_launch(arm_base__pool* p, uint32_t blocks
      *   then reads the counter's old generation and the new `blocks`, wins its claim, and runs a block past the old
      *   launch's end — the new launch's block a second time, or the old `fn` on an `arg` whose caller has returned.
      *   `MEASURED` on the GB10 (measurements/2026-11-10_arm_pool_order_gb10.md): without the fence one 4B prompt in
-     *   four on arm_neon came out other bits, three runs in one process crashed in `hadamard_blocks`' block, and one
+     *   four on arm_neon came out other bits, three runs in one process crashed in `nn__vector__hadamard_blocks`' block, and one
      *   thread alone always repeated. The fence makes the counter seen before the job: a worker that reads the new
      *   `blocks` (an acquire load) finds the new counter in its claim, which fails. */
     const uint32_t g = __atomic_load_n(&p->generation, __ATOMIC_RELAXED) + 1u;
@@ -438,10 +438,10 @@ static inline void arm_base__zzprivate_launch(arm_base__pool* p, uint32_t blocks
     __atomic_store_n(&p->every, every || p->fast_workers == 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&p->blocks, blocks, __ATOMIC_RELAXED);
     __atomic_store_n(&p->done, 0u, __ATOMIC_RELAXED);
-    sys__os__lock_take(&p->lock);
+    sys_os__lock__take(&p->lock);
     __atomic_store_n(&p->generation, g, __ATOMIC_RELEASE);
-    sys__os__condition_wake_all(&p->wake);
-    sys__os__lock_give(&p->lock);
+    sys_os__condition__wake_all(&p->wake);
+    sys_os__lock__give(&p->lock);
     if (p->node < 0) arm_base__zzprivate_take(p, g, false);  /* on a node the caller only waits */
     while (__atomic_load_n(&p->done, __ATOMIC_ACQUIRE) < blocks) ARM_BASE__ZZPRIVATE_PAUSE();
     arm_base__zzpackage_block = 0u; arm_base__zzpackage_blocks = 1u;

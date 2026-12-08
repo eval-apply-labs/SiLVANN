@@ -16,7 +16,7 @@
  * ⛳ THE TYPE ITSELF SITS OUTSIDE THE BACKEND GUARD BELOW, because a struct is not device code: the boot
  * path names it to set the room aside and it is a host function that does so.
  *
- * ⛳ AND IT IS SHAPED LIKE `sys__heap_counters` ON PURPOSE — a plain block of words the boot path owns,
+ * ⛳ AND IT IS SHAPED LIKE `sys__heap_counters` ON PURPOSE — a plain worker of words the boot path owns,
  * handed to a publish, written by whoever faults and read back whole. The allocator already proved that is
  * enough, and a second mechanism for the same job would be a second thing to keep true.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
@@ -66,13 +66,13 @@ static __device__ SYS__NOINLINE void sys__fault__raise(uint64_t failed_pc, uint6
     channel->op = failed_op;
     /* ⛳ THE COUNT LAST. A reader that looks at the channel while raisers are running needs the context
      * written before the count it keys on, so the order is the one that stays correct.
-     * ⛔⛔ AND THE ORDER ALONE IS NOT ENOUGH. The raisers are RUNNER THREADS in the reader's own address
+     * ⛔⛔ AND THE ORDER ALONE IS NOT ENOUGH. The raisers are EVALUATOR THREADS in the reader's own address
      * space, running concurrently with it and with each other, so the non-atomic `raised += 1u` can lose
      * a count, two raisers can interleave `pc` and `op`, and a reader would need a volatile view it does
      * not have.
      * ⚠ NOT FIXED HERE, AND IT IS NOT A COMMENT FIX. Making this thread-safe is a design decision —
-     * per-runner channels, or an atomic count with a claimed slot — and it belongs with whoever rules
-     * on how a multi-runner evaluator reports a fault at all. **UNRULED.** */
+     * per-worker channels, or an atomic count with a claimed slot — and it belongs with whoever rules
+     * on how a multi-worker evaluator reports a fault at all. **UNRULED.** */
     channel->raised += 1u;
 }
 

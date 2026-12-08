@@ -73,12 +73,73 @@
  *   ladder unreadable. The rule is: **the array is half, the register is float.**
  *
  * ⛳ AND THE ONE PLACE THAT RULE IS NOT OBVIOUSLY SATISFIABLE IS THE BUTTERFLY, WHERE THE ACCUMULATOR
- *   *IS* THE ARRAY — `nn__hadamard__zzabi_body_rotate` rewrites its output `log2(n)` times, so
+ *   *IS* THE ARRAY — `nn_base__vector__hadamard_rotate_body` rewrites its output `log2(n)` times, so
  *   fp16 storage rounds eleven times at n=2048. `MEASURED` rather than argued: **0.07%
  *   relative error on four real q_proj rows, against 9.7% for q4 itself** — 1/140th of the error
  *   budget it sits inside. ⇒ ★ IT NEEDED NO fp32 SCRATCH, and the reason to record the number is that
  *   the obvious remedy (a scratch array of `n` floats) would have cost a span allocation for nothing.
  */
 #define NN__PRIMITIVES__ELEMENT_BYTES 2ull
+
+/* ══ A VECTOR: A BUFFER OR A VIEW THAT KNOWS ITS ELEMENTS ═════════════════════════════════════════════
+ * ⚖ 2026-12-05 *"shall we make the vector be an extension of buffer?"* — a vector is an `nn__buffer` or an
+ * `nn__weights` view that records what its elements are and how many, in one word, its SHAPE: the buffer's
+ * datatype in the top byte (`nn__buffer__datatype__vector`, or 0 for bytes nobody typed), the vector's datatype in
+ * the next (`nn__vector__datatype__fp16` …), the bytes it uses below. A buffer the pool handed out by bytes
+ * (`nn__buffer__getnew`) records none: its room is its class's, and a verb counts it in 2-byte units. A verb given
+ * vectors reads the count from them, and refuses vectors whose lengths differ or whose datatype is not the one it
+ * computes in. ⚖ *"it should be nn__vector__datatype__fp16 tho so it reads javalike"*: the names a program writes
+ * for these numbers are nn's constants (`contracts/macros/language_contract__constants.cuh`). */
+#define NN__BUFFER__DATATYPE_NONE    0ull   /* bytes nobody typed                                          */
+#define NN__BUFFER__DATATYPE_VECTOR  1ull   /* a vector: its datatype and its length recorded              */
+/* ⭐ THE DATATYPES — ONE LIST FOR A VECTOR'S ELEMENTS AND A MATRIX'S VALUES. ⚖ 2026-12-05 *"if turboquant needs to be
+ * expressed as turboquant_4bit and turboquant_8bit then we need to modify the heap object. it should have the same data
+ * types as the vector"*: TurboQuant a datatype a width (its codes' bits), so a matrix records one datatype and nothing
+ * beside it. A vector's elements are fp16, fp32, bytes or int32; a matrix's values fp16, fp32 or TurboQuant at a width (at 16
+ * bits TurboQuant's code is the weight's own half: an fp16 matrix). */
+#define NN__DATATYPE_NONE             0ull   /* not a vector: counted in 2-byte units                       */
+#define NN__DATATYPE_FP16             1ull   /* IEEE half precision: a sign, 5 bits of exponent, 10 of fraction */
+#define NN__DATATYPE_FP32             2ull   /* IEEE single precision                                       */
+#define NN__DATATYPE_BYTE             3ull   /* bytes: packed planes, codes, anything read a byte at a time */
+#define NN__DATATYPE_TQ1  4ull   /* TurboQuant's codes at 1 bit a weight, one fp16 scale a row  */
+#define NN__DATATYPE_TQ2  5ull
+#define NN__DATATYPE_TQ3  6ull
+#define NN__DATATYPE_TQ4  7ull
+#define NN__DATATYPE_TQ5  8ull
+#define NN__DATATYPE_TQ8  9ull
+/* ⚖ 2026-12-05 *"yes with the int32 value in the vector"*: a vector of places or indices — a row's place in a reorder. */
+#define NN__DATATYPE_INT32           10ull   /* two's-complement 32-bit integers                            */
+/* ⚖ 2026-12-06 *"i think we need a tqfp16 vector data type, so we dont need to compress and decompress vectors all of the
+ * time for no reason, especially if the operations are chained"*: halves in the pack's rotated basis — each row turned by
+ * the pack's rotation, as the codec turned the matrices before coding them. A TurboQuant row decodes into it, it encodes
+ * into one, and an input turned once is read by every product of the matrices the codec turned. */
+#define NN__DATATYPE_TQFP16          11ull   /* fp16 values in the pack's rotated basis                      */
+#define NN__DATATYPES                12ull
+#define NN__DATATYPE_IS_ELEMENT(datatype) \
+    (((datatype) >= NN__DATATYPE_FP16 && (datatype) <= NN__DATATYPE_BYTE) || (datatype) == NN__DATATYPE_INT32 \
+     || (datatype) == NN__DATATYPE_TQFP16)
+#define NN__DATATYPE_IS_TURBOQUANT(datatype) \
+    ((datatype) >= NN__DATATYPE_TQ1 && (datatype) <= NN__DATATYPE_TQ8)
+/* A TurboQuant datatype's bits a weight, and the datatype of a width the codec defines below 16 (else NONE). */
+#define NN__DATATYPE_TURBOQUANT_BITS(datatype) \
+    ((datatype) == NN__DATATYPE_TQ8 ? 8ull : (datatype) - NN__DATATYPE_TQ1 + 1ull)
+#define NN__DATATYPE_OF_TURBOQUANT_BITS(bits) \
+    ((bits) == 8ull ? NN__DATATYPE_TQ8 : (bits) >= 1ull && (bits) <= 5ull \
+        ? NN__DATATYPE_TQ1 + (bits) - 1ull : NN__DATATYPE_NONE)
+/* A vector element's bytes — and NONE's 2-byte unit. */
+#define NN__DATATYPE_WIDTH(datatype)  \
+    ((datatype) == NN__DATATYPE_FP32 || (datatype) == NN__DATATYPE_INT32 ? 4ull : (datatype) == NN__DATATYPE_BYTE ? 1ull : 2ull)
+
+#define NN__SHAPE__BYTES_MASK          0x0000FFFFFFFFFFFFull
+#define NN__SHAPE_OF_BYTES(bytes)      ((uint64_t)(bytes) & NN__SHAPE__BYTES_MASK)
+#define NN__SHAPE_OF_VECTOR(datatype, bytes) \
+    ((NN__BUFFER__DATATYPE_VECTOR << 56) | (((uint64_t)(datatype) & 0xFFull) << 48) | NN__SHAPE_OF_BYTES(bytes))
+#define NN__SHAPE__BUFFER_DATATYPE(shape)  ((uint64_t)(shape) >> 56)
+#define NN__SHAPE__VECTOR_DATATYPE(shape)  (((uint64_t)(shape) >> 48) & 0xFFull)
+#define NN__SHAPE__BYTES(shape)            ((uint64_t)(shape) & NN__SHAPE__BYTES_MASK)
+
+#define NN__PRIMITIVES__FAULT_LENGTH   0x4E504C4Eull   /* "NPLN" — vectors given together whose lengths differ  */
+#define NN__PRIMITIVES__FAULT_DATATYPE 0x4E504454ull   /* "NPDT" — not a vector of the datatype the verb computes
+                                                          in: another datatype, or a buffer nobody typed        */
 
 #endif /* SILVANN__PACKAGES_NN_CONTRACTS_OBJECTS_PRIMITIVES_CUH */

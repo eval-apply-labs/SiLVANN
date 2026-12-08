@@ -12,40 +12,12 @@
 
 /* Every row of a `rows`-row matrix at width `d` inside `w_room` bytes of codes and `l_room` of scales:
  * the last row's location, asked the way the kernel asks it. */
-static inline bool nn__turboquant__zzabi_zzprivate_rows_fit(uint64_t w_at, uint64_t w_room, uint64_t l_at,
+static inline bool nn__turboquant__zzprivate_rows_fit(uint64_t w_at, uint64_t w_room, uint64_t l_at,
                                                             uint64_t l_room, uint64_t d, uint64_t rows,
                                                             uint64_t cols) {
     const uint8_t *row_base = 0, *lut_base = 0;
     return nn__turboquant__zzpackage_row((const uint8_t*)(uintptr_t)w_at, w_room, (const uint8_t*)(uintptr_t)l_at,
                                          l_room, d, rows - 1ull, cols, &row_base, &lut_base);
-}
-
-/* ── `(nn__turboquant__decode weights lut out rows cols d)` ─────────────────────────────────────────────────
- * The two planes of a family-2 matrix to a dense fp16 `[rows*cols]`.
- * ⛳ IT IS THE WHOLE MATRIX AND NOT ONE ROW, because that is the shape the port inherited. A per-row
- * verb would be the better primitive the day a caller wants one row; nothing wants one yet. */
-/* `(nn__turboquant__decode codes scales out rows cols d)` — the matrix expanded to fp16. */
-static sys__heap_node nn__turboquant__zzabi_apply_decode(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    if (argc != 6u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    uint64_t w_at = 0, l_at = 0, d_at = 0, w_room = 0, l_room = 0, d_room = 0;
-    if (argv[3].dtype != SYS__KIND__VALUE_INT || argv[4].dtype != SYS__KIND__VALUE_INT
-     || argv[5].dtype != SYS__KIND__VALUE_INT
-     || !nn__primitives__room(&argv[0], &w_at, &w_room)
-     || !nn__primitives__room(&argv[1], &l_at, &l_room)
-     || !nn__primitives__room(&argv[2], &d_at, &d_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t rows = argv[3].args[0], cols = argv[4].args[0], d = argv[5].args[0];
-    if (rows == 0ull || cols == 0ull) return sys__engine__abi__error(NN__TURBOQUANT__FAULT_BOUNDS);
-    if (!nn__turboquant__rate_is_known(d)) return sys__engine__abi__error(NN__TURBOQUANT__FAULT_RATE);
-    if ((cols != 0ull && rows > 0xFFFFFFFFFFFFFFFFull / cols) || !nn__primitives__fits(rows * cols, d_room))
-        return sys__engine__abi__error(NN__TURBOQUANT__FAULT_BOUNDS);
-    if (!nn__turboquant__zzabi_zzprivate_rows_fit(w_at, w_room, l_at, l_room, d, rows, cols))
-        return sys__engine__abi__error(nn__turboquant__zzpackage_fault_for(d));
-
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    doors->turboquant_decode((uint16_t*)(uintptr_t)d_at, (const uint8_t*)(uintptr_t)w_at, w_room, (const uint8_t*)(uintptr_t)l_at, l_room,
-                             d, rows, cols, ctx->fault_word);
-    return nn__doors_answer(&argv[2]);
 }
 
 /* ── ⭐⭐ THE GEMV — `out[r] = Σ_c W[r][c] * x[c]`, WITHOUT EVER MATERIALISING W ───────────────────────
@@ -84,9 +56,9 @@ static sys__heap_node nn__turboquant__zzabi_apply_decode(const sys__heap_node* a
  * ⛳ AND IT IS A GEMV AND NOT A GEMM, DELIBERATELY. A model decodes one token at a time through these
  * weights; the batched form is a different verb with a different tiling, and inventing it now would be
  * a shape nothing has asked for. ⚖ *"import it as is"* applies here too. */
-/* `(nn__turboquant__gemv codes scales x out rows cols d)` — `out = W x`, each weight decoded where it is
+/* `(nn__turboquant__gemv codes scales x out rows cols d)` — MARKED FOR RETIREMENT (→ nn__vector__matrix_multiply_vector): `out = W x`, each weight decoded where it is
  * used and never stored. */
-static sys__heap_node nn__turboquant__zzabi_apply_gemv(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+static sys__heap_node nn_abi__turboquant__gemv(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
     if (argc != 7u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     uint64_t w_at = 0, l_at = 0, x_at = 0, d_at = 0, w_room = 0, l_room = 0, x_room = 0, d_room = 0;
     if (argv[4].dtype != SYS__KIND__VALUE_INT || argv[5].dtype != SYS__KIND__VALUE_INT
@@ -100,20 +72,20 @@ static sys__heap_node nn__turboquant__zzabi_apply_gemv(const sys__heap_node* arg
     if (!nn__turboquant__rate_is_known(d)) return sys__engine__abi__error(NN__TURBOQUANT__FAULT_RATE);
     if (!nn__primitives__fits(cols, x_room) || !nn__primitives__fits(rows, d_room))
         return sys__engine__abi__error(NN__TURBOQUANT__FAULT_BOUNDS);
-    if (!nn__turboquant__zzabi_zzprivate_rows_fit(w_at, w_room, l_at, l_room, d, rows, cols))
+    if (!nn__turboquant__zzprivate_rows_fit(w_at, w_room, l_at, l_room, d, rows, cols))
         return sys__engine__abi__error(nn__turboquant__zzpackage_fault_for(d));
 
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    doors->turboquant_gemv((uint16_t*)(uintptr_t)d_at, (const uint8_t*)(uintptr_t)w_at, w_room, (const uint8_t*)(uintptr_t)l_at, l_room,
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16((uint16_t*)(uintptr_t)d_at, (const uint8_t*)(uintptr_t)w_at, w_room, (const uint8_t*)(uintptr_t)l_at, l_room,
                            (const uint16_t*)(uintptr_t)x_at, d, rows, cols, ctx->fault_word);
-    return nn__doors_answer(&argv[3]);
+    return nn_abi__answer__operand(&argv[3]);
 }
 
-/* `(nn__turboquant__gemv_n codes scales x out rows cols d n)` — `nn__turboquant__gemv` for `n` inputs (1 … 4), `x`'s rows
+/* `(nn__turboquant__gemv_n codes scales x out rows cols d n)` — MARKED FOR RETIREMENT (→ nn__matrix__matrix_multiply): `nn__turboquant__gemv` for `n` inputs (1 … 4), `x`'s rows
  * `cols` apart and `out`'s `rows` apart, each answer the one-input verb's to the bit: the matrix read once for all of them
- * (a draft's check, both positions through the head). ▶ nn's `turboquant_gemv_groups_n`. */
-static sys__heap_node nn__turboquant__zzabi_apply_gemv_n(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+ * (a draft's check, both positions through the head). ▶ nn's `nn__matrix__matrix_multiply_grouped_tq_tqfp16_fp16`. */
+static sys__heap_node nn_abi__turboquant__gemv_n(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
     if (argc != 8u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     uint64_t w_at = 0, l_at = 0, x_at = 0, d_at = 0, w_room = 0, l_room = 0, x_room = 0, d_room = 0;
     if (argv[4].dtype != SYS__KIND__VALUE_INT || argv[5].dtype != SYS__KIND__VALUE_INT
@@ -127,72 +99,18 @@ static sys__heap_node nn__turboquant__zzabi_apply_gemv_n(const sys__heap_node* a
     if (!nn__turboquant__rate_is_known(d)) return sys__engine__abi__error(NN__TURBOQUANT__FAULT_RATE);
     if (!nn__primitives__fits(n * cols, x_room) || !nn__primitives__fits(n * rows, d_room))
         return sys__engine__abi__error(NN__TURBOQUANT__FAULT_BOUNDS);
-    if (!nn__turboquant__zzabi_zzprivate_rows_fit(w_at, w_room, l_at, l_room, d, rows, cols))
+    if (!nn__turboquant__zzprivate_rows_fit(w_at, w_room, l_at, l_room, d, rows, cols))
         return sys__engine__abi__error(nn__turboquant__zzpackage_fault_for(d));
 
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    nn__turboquant__groups g = {};
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn__matrix_groups g = {};
     g.codes[0] = w_at; g.luts[0] = l_at; g.rows[0] = rows; g.d[0] = d; g.out_at[0] = 0u; g.count = 1u;
-    doors->turboquant_gemv_groups_n((uint16_t*)(uintptr_t)d_at, g, (const uint16_t*)(uintptr_t)x_at, cols, n, rows, ctx->fault_word);
-    return nn__doors_answer(&argv[3]);
+    nn->nn__matrix__matrix_multiply_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)d_at, g, (const uint16_t*)(uintptr_t)x_at, cols, n, rows, ctx->fault_word);
+    return nn_abi__answer__operand(&argv[3]);
 }
 
-/* `(nn__turboquant__gemv_int8 codes scales x out rows cols d)` — the same product as `nn__turboquant__gemv`,
- * with `x` and the levels in int8 and the products in integers. ⚖ *"two different instructions so at boot
- * time the lisp can decide how to write its defun"*. ▶ `gpu/kernels/kernels.cuh` for what every family's body
- * agrees on. ⛔ It refuses the width with no table (16, whose codes are the weights) and columns that are not
- * a multiple of the 32 `x` is quantised in. */
-static sys__heap_node nn__turboquant__zzabi_apply_gemv_int8(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    if (argc != 7u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    uint64_t w_at = 0, l_at = 0, x_at = 0, d_at = 0, w_room = 0, l_room = 0, x_room = 0, d_room = 0;
-    if (argv[4].dtype != SYS__KIND__VALUE_INT || argv[5].dtype != SYS__KIND__VALUE_INT
-     || argv[6].dtype != SYS__KIND__VALUE_INT
-     || !nn__primitives__room(&argv[0], &w_at, &w_room)
-     || !nn__primitives__room(&argv[1], &l_at, &l_room)
-     || !nn__primitives__room(&argv[2], &x_at, &x_room)
-     || !nn__primitives__room(&argv[3], &d_at, &d_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t rows = argv[4].args[0], cols = argv[5].args[0], d = argv[6].args[0];
-    if (rows == 0ull || cols == 0ull || cols % NN__TURBOQUANT__INT8_BLOCK != 0ull)
-        return sys__engine__abi__error(NN__TURBOQUANT__FAULT_BOUNDS);
-    if (!nn__turboquant__rate_is_known(d) || d == 16ull) return sys__engine__abi__error(NN__TURBOQUANT__FAULT_RATE);
-    if (!nn__primitives__fits(cols, x_room) || !nn__primitives__fits(rows, d_room))
-        return sys__engine__abi__error(NN__TURBOQUANT__FAULT_BOUNDS);
-    if (!nn__turboquant__zzabi_zzprivate_rows_fit(w_at, w_room, l_at, l_room, d, rows, cols))
-        return sys__engine__abi__error(nn__turboquant__zzpackage_fault_for(d));
-
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    doors->turboquant_gemv_int8((uint16_t*)(uintptr_t)d_at, (const uint8_t*)(uintptr_t)w_at, w_room, (const uint8_t*)(uintptr_t)l_at,
-                                l_room, (const uint16_t*)(uintptr_t)x_at, d, rows, cols, ctx->fault_word);
-    return nn__doors_answer(&argv[3]);
-}
-
-/* `(nn__turboquant__encode x codes scales rows cols d)` — `rows` rows of `cols` halves, already rotated, as TurboQuant
- * rows at width `d` (4 or 8): the codes a row after another, a half scale a row. The KV cache's cooling. */
-static sys__heap_node nn__turboquant__zzabi_apply_encode(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    if (argc != 6u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    uint64_t x_at = 0, c_at = 0, s_at = 0, x_room = 0, c_room = 0, s_room = 0;
-    if (argv[3].dtype != SYS__KIND__VALUE_INT || argv[4].dtype != SYS__KIND__VALUE_INT || argv[5].dtype != SYS__KIND__VALUE_INT
-     || !nn__primitives__room(&argv[0], &x_at, &x_room)
-     || !nn__primitives__room(&argv[1], &c_at, &c_room)
-     || !nn__primitives__room(&argv[2], &s_at, &s_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t rows = argv[3].args[0], cols = argv[4].args[0], d = argv[5].args[0];
-    if ((d != 4ull && d != 8ull) || rows == 0ull || cols == 0ull || rows > (1ull << 32) || cols > (1ull << 24))
-        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    if (!nn__primitives__fits(rows * cols, x_room) || rows * nn__turboquant__row_bytes(d, cols) > c_room
-     || !nn__primitives__fits(rows, s_room)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    doors->turboquant_encode_rows((uint8_t*)(uintptr_t)c_at, (uint16_t*)(uintptr_t)s_at, (const uint16_t*)(uintptr_t)x_at, rows, cols,
-                                  d, ctx->fault_word);
-    return nn__doors_answer(&argv[1]);
-}
-
-SYS__ENGINE__ABI__BRIDGE(nn__turboquant__zzabi_adapter_encode, nn__turboquant__zzabi_apply_encode)
-SYS__ENGINE__ABI__BRIDGE(nn__turboquant__zzabi_adapter_decode, nn__turboquant__zzabi_apply_decode)
-SYS__ENGINE__ABI__BRIDGE(nn__turboquant__zzabi_adapter_gemv_int8, nn__turboquant__zzabi_apply_gemv_int8)
-SYS__ENGINE__ABI__BRIDGE(nn__turboquant__zzabi_adapter_gemv,   nn__turboquant__zzabi_apply_gemv)
-SYS__ENGINE__ABI__BRIDGE(nn__turboquant__zzabi_adapter_gemv_n, nn__turboquant__zzabi_apply_gemv_n)
+SYS__ENGINE__ABI__ENTRY(nn_abi__turboquant__gemv)
+SYS__ENGINE__ABI__ENTRY(nn_abi__turboquant__gemv_n)
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_TURBOQUANT__ABI_CUH */

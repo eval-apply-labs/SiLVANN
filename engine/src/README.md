@@ -17,7 +17,7 @@ picture decoder) and `packages/ai_deepseek_4` (DeepSeek-V4.1-Flash's layers, a m
 
 ## How it runs
 
-- **The evaluator runs on the host CPU.** A machine is a set of runner threads — one per *block* — over
+- **The evaluator runs on the host CPU.** A machine is a set of *workers* — a thread each — over
   one heap in host memory. Everything the evaluator touches is a 64-byte node on that heap. Why it is
   shaped this way: ▶ `docs/design/evaluator.md` (`docs/` is in the development repository).
 - **Graphics cards, and the CPU's cores, are reached through *silicon families*.** A family is a runtime plus
@@ -42,9 +42,9 @@ pybind.cuh           the Python module: the engine's calls, each package's calls
                      the loading of silicon families
 engine/              the evaluator
   eval.cuh             the scan: find the next form, hand it to its verb, pick up what it left
-  launch.cuh           how runners are started — one, many, or resident until told to stop
+  launch.cuh           how workers are started — one, many, or resident until told to stop
   boot.cuh             standing a machine up and taking it down
-  opcodes.cuh          what a parked block does between programs
+  opcodes.cuh          what a parked worker does between programs
   abi.cuh + abi/       the C interface a host calls: the machine, building programs, running them,
                        residency, silicon families, and the vocabulary
 packages/            the language and the library, each a folder that owns its own names

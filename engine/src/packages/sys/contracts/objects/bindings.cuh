@@ -21,7 +21,7 @@
 #define SYS__BINDINGS__BASE    1u   /* the flat table underneath, shared and read-only, or nothing    */
 #define SYS__BINDINGS__UNBOUND 2u   /* the one error every name that nobody has bound answers with    */
 /* ⭐ ONE COMPUTATION'S ALONE, OR NOT: 1 for the environment `begin` builds over a snapshot — nobody else names it, so it
- *   may move with its computation to another block (`sys__scheduler__continue_on`); 0 for one somebody made to keep and
+ *   may move with its computation to another worker (`sys__scheduler__continue_on`); 0 for one somebody made to keep and
  *   share, the host's among them, which never moves. A word, not a hold: nothing is given up for it. */
 #define SYS__BINDINGS__ALONE   3u
 
@@ -72,14 +72,14 @@
  * it. ⇒ the answers are taken once, where the computation is told which bindings it has, and the lookup
  * is then a bounds test and a read.
  *
- * ⛔ WHAT MAKES IT SAFE IS THE BRACKET AND NOT THE KEY. Block-local storage belongs to a runner thread and
+ * ⛔ WHAT MAKES IT SAFE IS THE BRACKET AND NOT THE KEY. Worker-local storage belongs to a evaluator thread and
  * outlives the computation it was filled for, so a remembered offset that happens to match is the danger
  * rather than a comfort. It
- * cannot arise: a computation is opened by `begin`, which fills this from the bindings that block will
+ * cannot arise: a computation is opened by `begin`, which fills this from the bindings that worker will
  * read names out of, and closed by `read_result`, which empties it — as does `init`, so a base left for
  * somebody else carries nothing of this one. Nothing reads a name outside that bracket.
- * ⛔ THE ARMING IS IN `begin` AND NOT IN `init`, AND THE REACH BEING BLOCK-LOCAL IS WHY: `init` runs on
- * whoever SCHEDULED, which is not who will read the names, so filling it there fills the wrong block's —
+ * ⛔ THE ARMING IS IN `begin` AND NOT IN `init`, AND THE REACH BEING WORKER-LOCAL IS WHY: `init` runs on
+ * whoever SCHEDULED, which is not who will read the names, so filling it there fills the wrong worker's —
  * and what is scheduled may not be an environment yet, since a snapshot is a plain array until `begin`
  * builds one over it and asking it for scopes raises. The reason in full is at `sys__computing_base__init`.
  * ⛳ THE LOOKUP FILLS IT ITSELF ON A MISS, which is what keeps the harness — and anything else that

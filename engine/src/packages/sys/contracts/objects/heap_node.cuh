@@ -44,6 +44,16 @@ typedef struct alignas(64) {
     uint64_t       args[6];
 } sys__heap_node;
 
+/* The function the evaluator dispatches a verb to — an adapter, `(base, form)` — declared by the name the bridge makes
+ * beside an entry (▶ `SYS__ENGINE__ABI__ENTRY`, `cpu/opcodes/verb_abi.cuh`). Here, beside the node it takes, because a
+ * package's headers declare their entries' adapters wherever they declare the entries — a family's build and an
+ * OpenCL kernel's source read those headers too. */
+#define SYS__ENGINE__ABI__ENTRY_DECLARE(ENTRY)  static __device__ SYS__NOINLINE void ENTRY##_adapter(sys__heap_node* base, uint64_t form)
+/* A form-writing entry, `(base, form)`, has the adapter's shape already: its adapter hands the form on. Here too, since
+ * sys's own form-writing entries are compiled before the bridge's file. */
+#define SYS__ENGINE__FORM__ENTRY(ENTRY)                                                                      \
+    static __device__ SYS__NOINLINE void ENTRY##_adapter(sys__heap_node* base, uint64_t form) { ENTRY(base, form); }
+
 static_assert(sizeof(sys__heap_node) == 64,
               "sys__heap_node must stay 64 B — the heap hands out nodes and a chunk is a run of them, so this "
               "width is the allocation unit the addressing is built on. A seventh word makes it 128 and "

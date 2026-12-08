@@ -37,8 +37,9 @@
  * other. ⛳ The old tree clamps to the same figures and this keeps them.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 
-/* `(nn__swiglu__combine <gate> <up> <out> <count>)` — three `nn__buffer`s and a length, and it answers
- * the OUT buffer so a program can chain it. ⛳ IT ANSWERS THE BUFFER IT WAS GIVEN rather than a fresh
+/* `(nn__swiglu__combine gate up out)` — MARKED FOR RETIREMENT (→ nn__vector__silu_multiply): `out[i] =
+ * silu(gate[i]) * up[i]` over three fp16 vectors of one length, and
+ * it answers OUT so a program can chain it. ⛳ IT ANSWERS THE VECTOR IT WAS GIVEN rather than a fresh
  * one: the caller already holds it, allocation is the pool's business, and a verb that quietly allocated
  * would make every chain a leak the caller could not see. */
 

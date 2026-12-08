@@ -7,7 +7,7 @@
 #include <string.h>                 /* memset: a zero as the memory's */
 #include "../primitives/pool.cuh"   /* the threads a long vector is spread over */
 
-/* ══ ⭐ A ZERO AND AN ADD AS THE MEMORY'S, NOT AS A LANE AN ELEMENT — `vector_zero`, `vector_add` ═════════════════════
+/* ══ ⭐ A ZERO AND AN ADD AS THE MEMORY'S, NOT AS A LANE AN ELEMENT — `nn__vector__zero`, `nn__vector__add_fp16_fp16_fp16` ═════════════════════
  * nn's bodies give item `i` to block `i mod blocks`, so on this family every cache line is written by every thread.
  * `MEASURED` (the 2B on the Razer Edge, the launch profile, measurements/2026-11-11_nn175_arm_doors_razer_edge.md): a zero
  * of ~130,000 halves 432 µs, an add 35 µs. As `x86_avx2`'s: a vector the caller covers in a few microseconds is the
@@ -33,7 +33,7 @@ static inline void arm_base__zzprivate_add_run(const arm_base__pointwise_call* c
         hit = vorrq_u32(hit, vandq_u32(vcltq_f32(vabsq_f32(s1), inf), vceqq_f32(vabsq_f32(vcvt_high_f32_f16(h)), inf)));
     }
     for (; i < end; ++i)
-        c->z[i] = nn__kernels__zzabi_to_half(nn__silicon__half_to_float(c->x[i]) + nn__silicon__half_to_float(c->y[i]), c->over);
+        c->z[i] = nn_base__half__from_float(nn__silicon__half_to_float(c->x[i]) + nn__silicon__half_to_float(c->y[i]), c->over);
     if (vmaxvq_u32(hit) != 0u) *c->over = NN__KERNELS__OVERFLOWED;
 }
 static void arm_base__zzprivate_add(void* a) {
@@ -47,17 +47,17 @@ static void arm_base__zzprivate_zero(void* a) {
     const uint64_t end = first + ARM_BASE__ZZPRIVATE_RUN_HALVES < c->n ? first + ARM_BASE__ZZPRIVATE_RUN_HALVES : c->n;
     memset(c->z + first, 0, (size_t)(2u * (end - first)));
 }
-static void arm_base__override_vector_zero(uint16_t* v, uint64_t n) {
+static void nn_arm_base__vector__zero(uint16_t* v, uint64_t n) {
     const arm_base__pointwise_call c = { v, 0, 0, n, 0 };
     const uint64_t runs = n <= ARM_BASE__ZZPRIVATE_CALLER_HALVES ? 1u : (n + ARM_BASE__ZZPRIVATE_RUN_HALVES - 1u) / ARM_BASE__ZZPRIVATE_RUN_HALVES;
-    if (n == 0u || runs > 0xFFFFFFFFu) { nn__vector__zzabi_launch_zero(v, n); return; }
+    if (n == 0u || runs > 0xFFFFFFFFu) { nn_base__vector__zero(v, n); return; }
     if (runs == 1u) { memset(v, 0, (size_t)(2u * n)); return; }
     arm_base__zzpackage_run((uint32_t)runs, arm_base__zzprivate_zero, (void*)(uintptr_t)&c);
 }
-static void arm_base__override_vector_add(uint16_t* z, const uint16_t* x, const uint16_t* y, uint64_t n, unsigned int* over) {
+static void nn_arm_base__vector__add_fp16_fp16_fp16(uint16_t* z, const uint16_t* x, const uint16_t* y, uint64_t n, unsigned int* over) {
     const arm_base__pointwise_call c = { z, x, y, n, over };
     const uint64_t runs = (n + ARM_BASE__ZZPRIVATE_RUN_HALVES - 1u) / ARM_BASE__ZZPRIVATE_RUN_HALVES;
-    if (n == 0u || runs > 0xFFFFFFFFu) { nn__vector__zzabi_launch_add(z, x, y, n, over); return; }
+    if (n == 0u || runs > 0xFFFFFFFFu) { nn_base__vector__add_fp16_fp16_fp16(z, x, y, n, over); return; }
     if (n <= ARM_BASE__ZZPRIVATE_CALLER_HALVES) { arm_base__zzprivate_add_run(&c, 0u, n); return; }
     arm_base__zzpackage_run((uint32_t)runs, arm_base__zzprivate_add, (void*)(uintptr_t)&c);
 }

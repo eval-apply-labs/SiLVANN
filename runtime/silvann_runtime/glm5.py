@@ -16,9 +16,9 @@ model folder's — a loop over
 the layers, each ai_z__glm_5_3's sites over its tables, every CPU socket handed its share of a layer's picks. Either is
 `(position tok pos)`, so an answer is `generate` on the card (▶ lisp/generate.lisp), only its tokens coming back.
 
-The mixer is the model's: KDA (`nn__kda__step` over a conv window and a state a layer) or MLA — the query absorbed into
-a cache of rotated 512-wide latents, one kv head for 64 query heads (`nn__attention__absorb` · `decode` · `expand`).
-Past 2048 positions the DSA indexer chooses which of them a query attends, as the model's does.
+The mixer is the model's: KDA (`nn__vector__attention_kimi_delta_step` over a conv window and a state a layer) or MLA — the
+query absorbed into a cache of rotated 512-wide latents, one kv head for 64 query heads (`nn__vector__attention_absorb` ·
+`decode` · `expand`). Past 2048 positions the DSA indexer chooses which of them a query attends, as the model's does.
 
 ⭐ THE ROUTED EXPERTS FROM RAM OR FROM THE DISK. With memory for them they are copied in at the load; without it
 (`experts_from="disk"`, or `"auto"` when they would not fit) each socket's slots are a cache: an expert a token picks and
@@ -57,7 +57,7 @@ class Glm5(Generates):
     PROGRAM = ("glm5", "glm5_cpu", "sampling", "generate")    # the model folder's lisp/ files (▶ `ModelFolder.program`)
     SAMPLES_ON_CARD = True          # `head_sample` — ▶ `sampling`
 
-    def __init__(self, folder, machine, max_context=2048, layers=None, grid=True, fused=True, sockets=None, experts_int8=False,
+    def __init__(self, folder, machine, max_context=2048, layers=None, grid=True, fused=True, sockets=None, experts_int8=None,
                  experts_lock=False, experts_register="auto", experts_from="auto", experts_on="cpu", experts_dir=None, chunk=256, experts_ram_gb=None, card_experts_gb=0, card_hot=None,
                  card_landing="auto", card_line=None, card_landing_line=3,
                  lend_cache=True, picture_pixels=1 << 22, mtp=False, mtp_hidden="hn", tensor_parallel=1, card_shared="auto", card_visit_first=False,
@@ -68,7 +68,7 @@ class Glm5(Generates):
         c, b = folder.config, folder.bundle
         self.folder, self.m, self.b, self.c = folder, machine, b, c
         self.H, self.LAYERS, self.MULT = c["hidden_size"], c["num_hidden_layers"], c["hc_mult"]
-        self.ITERS, self.HC_EPS, self.EPS = c["hc_sinkhorn_iters"], float(c["hc_eps"]), float(c["rms_norm_eps"])
+        self.ITERS, self.HC_EPS, self.EPSILON = c["hc_sinkhorn_iters"], float(c["hc_eps"]), float(c["rms_norm_eps"])
         la = c["linear_attn_config"]
         self.KH, self.KD, self.LOWER = la["num_heads"], la["head_dim"], float(la["gate_lower_bound"])
         self.KW = self.KH * self.KD
@@ -84,7 +84,7 @@ class Glm5(Generates):
         self.max_context = max_context
         # the DSA indexer: past `topk` positions a query attends the top pools of `kpool` and the pool still filling
         self.IH, self.ID, self.KP, self.ITOPK = c["index_n_heads"], c["index_head_dim"], c["index_kpool"], c["index_topk"]
-        self.GRID = grid               # a token as one program over both blocks, or a program a part driven from here
+        self.GRID = grid               # a token as one program over both workers, or a program a part driven from here
         self.FUSED = fused             # the layer as ai_z__glm_5_3's verbs, a verb a device seam — or as nn's words
         self.run_layers = list(range(self.LAYERS)) if layers is None else list(layers)
         self.kinds = {l: ("f" if l in la["full_attn_layers"] else "d") for l in range(self.LAYERS)}
@@ -236,10 +236,10 @@ class Glm5(Generates):
         # a card's share of each width: all of it on one card
         self.KHC, self.QHC = self.KH // self.P, self.QH // self.P
         self.KWC, self.IC, self.MC = self.KHC * self.KD, self.INTER // self.P, self.MINTER // self.P
-        # the routed experts' products in integers on the CPU (nn's int8 gemvs) — exact by default, as every model's (⚖
-        #   2026-11-27 *"keep int8 but make it default no"*): `MEASURED` node03's AVX2, the 35B's decode 8-12% faster in
-        #   integers (measurements/2026-11-27_experts_int8_avx2_node03.md)
-        self.EXPERTS_INT8 = experts_int8
+        # the routed experts' products in integers on the CPU (nn's int8 gemvs) where it multiplies with AVX or AVX2, exact
+        #   where it has AVX-512 and on Arm — every model's default (▶ `experts_file.int8`): `MEASURED` node03's AVX2, the
+        #   35B's decode 8-12% faster in integers (measurements/2026-11-27_experts_int8_avx2_node03.md)
+        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine)
         # ⭐ THE CARD'S TIER OF ROUTED EXPERTS (NN-48): `card_experts_gb` of whole experts on the card, which computes the
         #   picks it holds while the CPU computes the rest. An expert the CPU computed earns a slot by nn's qualifier — three
         #   calls, the older of its last two newer than the card's least recent resident's — and is stitched from the
@@ -733,11 +733,7 @@ class Glm5(Generates):
             # every MLA layer's latent expansion — a card's heads of it — decoded once into halves beside its cache
             for l in self.run_layers:
                 if self.kinds[l] == "f":
-                    n = "self_attn.kv_b_proj.weight"
-                    r = b.record(l, n)
-                    m.must("(begin (nn__turboquant__decode %s %s %s %d %d %d) (type x))"
-                           % (self.plane(l, n, "data"), self.plane(l, n, "lut"), self.kv(l, "kvb"),
-                              self.QHC * (self.NOPE + self.VD), r.cols, r.d), "card %d: layer %d's latent expansion" % (card, l))
+                    m.must("(begin %s (type x))" % self._expansion(b, l), "card %d: layer %d's latent expansion" % (card, l))
         self.state_at = self.state_of[0]
         if self.EPLAN is not None:
             (self._cache_experts if self.EXPERTS_FROM == "disk" else self._load_experts)(progress)
@@ -768,7 +764,7 @@ class Glm5(Generates):
         if self.CPLAN is not None and not self.ON_CARD and ((self.P > 1 and self.CARD_SHARED is None) or self.CARD_LANDING is None):
             self._from_speeds()                     # after the line: a visit's landings from its copy reading
         if self.CPLAN is not None and self.CH and self.EPLAN is not None and self.P > 1:
-            # the other cards' blocks read the bindings through `names`, taken when the programs were defined: again, so
+            # the other cards' workers read the bindings through `names`, taken when the programs were defined: again, so
             #   their tiers' notes see the threshold just bound
             m.view("names")
         self.global_ = None                         # what was left of global.pkl, read by the buffers
@@ -809,11 +805,7 @@ class Glm5(Generates):
             self.LOGITS_OF[k] = self.LOGITS_AT
             for l in self.run_layers:              # every MLA layer's latent expansion, decoded once beside its cache
                 if self.kinds[l] == "f":
-                    n = "self_attn.kv_b_proj.weight"
-                    r = b.record(l, n)
-                    m.must("(begin (nn__turboquant__decode %s %s %s %d %d %d) (type x))"
-                           % (self.plane(l, n, "data"), self.plane(l, n, "lut"), self.kv(l, "kvb"),
-                              self.QHC * (self.NOPE + self.VD), r.cols, r.d), "card %d: layer %d's latent expansion" % (k, l))
+                    m.must("(begin %s (type x))" % self._expansion(b, l), "card %d: layer %d's latent expansion" % (k, l))
             if k == self.NCARDS - 1:               # the experts once, with the first card loaded
                 self._load_experts(progress)
             for i, c in enumerate(self.CPUS):      # the card's hand-off on every socket
@@ -837,7 +829,7 @@ class Glm5(Generates):
                     self._from_speeds()
             m.act_as(k)
             for local in reversed(range(self.CARD_SEATS)):
-                m.view("names")                    # what a socket's block sees of this card's step
+                m.view("names")                    # what a socket's worker sees of this card's step
                 m.view(self.view_of(k * self.CARD_SEATS + local))
         self.state_at = self.state_of[0]
         self._card_k = 0
@@ -858,9 +850,12 @@ class Glm5(Generates):
         self.HEAD_AT = loader.load_bytes(self.HPLAN, self.T_HEAD, 0, self.head_data, self.head_lut)
         if self.EMBED_CPU:                          # the first socket's own (▶ `__init__`)
             m.act_as(self.CPUS[0]["w"])
-        self.EMB_AT = m.buffer(self.TABLE_BYTES, self.cn(0, "embedding") if self.EMBED_CPU else "EMBEDDING", ram=True)
+        table = self.cn(0, "embedding") if self.EMBED_CPU else "EMBEDDING"
+        self.EMB_AT = m.buffer(self.TABLE_BYTES, table + "_planes", ram=True)
         m.write(self.EMB_AT, self.emb_data)
         m.write(self.EMB_AT + self.EMB_DATA_BYTES, self.emb_lut)
+        # the table as the matrix a program reads a row of: its codes, then one scale a row
+        m.matrix_turboquant(table, table + "_planes", self.EMB_DATA_BYTES // 2, self.EMB_DATA_BYTES // 2, self.VOCAB, self.H, self.EMB_BITS)
         if self.EMBED_CPU:
             m.act_as(CARD)
         if not last:                                # another card loads them after this one (▶ `_load_seat_cards`)
@@ -920,7 +915,7 @@ class Glm5(Generates):
         for (w, k), es in zip(owners, ends):
             self.m.act_as(w)
             self._int_array(self.sfx("lend_ends", k), es)
-            self.m.must("(nn__expert__lend %d %d %s)" % (self.T_CEXP, depth, self.sfx("lend_ends", k)),
+            self.m.must("(nn__element_cache__borrow %d %d %s)" % (self.T_CEXP, depth, self.sfx("lend_ends", k)),
                         "card %d's cache rows lent to its tier" % w)
         self.m.act_as(owners[0][0])
         self.LENT_GB = depth * len(ends[0]) * b / 2 ** 30
@@ -946,8 +941,8 @@ class Glm5(Generates):
         deep = max(0, min(L["depth"], min((e - s - need) // b for s, e in zip(L["starts"], L["ends"]))))
         live = deep * len(L["ends"])
         if live != L["live"]:
-            text = "(nn__expert__lent %d %d %s)" % (self.T_CEXP, live, expert_tier.BINDING)
-            if self.NCARDS > 1 and card is None:     # a seat's thread: on its card's block, in its view (▶ `_run`)
+            text = "(nn__element_cache__borrowed_in_use %d %d %s)" % (self.T_CEXP, live, expert_tier.BINDING)
+            if self.NCARDS > 1 and card is None:     # a seat's thread: on its card's worker, in its view (▶ `_run`)
                 got = self._card_must(text, "seat %d's tier's lent slots" % self.SEAT)
                 if got != live:
                     raise Refused("seat %d's card's tier holds %d lent slots, not %d" % (self.SEAT, got, live))
@@ -1074,17 +1069,18 @@ class Glm5(Generates):
         final_w = np.frombuffer(np.asarray(self.global_["model.language_model.norm.weight"]["vbr_data"]).tobytes(),
                                 dtype="<f2").astype(np.float64)[:H]
         m.buffer(1024, "signs", _half(signs[:512]))
+        m.vector(512, "fp16", "nn__rotation__signs", _half(signs[:512]))   # what nn's tqfp16 conversions read (▶ nn's init.lisp)
         m.buffer(1024, "ones512", _half(np.ones(512)))
-        m.buffer(H * 2, "signs_row", _half(np.tile(signs[:512], H // 512)))
-        m.buffer(H * 2, "fnw", _half(final_w))                   # GLM's norm is a plain gain
-        m.buffer(H * 2, "zero_h", _half(np.zeros(H)))
-        self.STREAMS_AT = m.buffer(self.MULT * H * 2, "streams")
+        m.vector(H, "fp16", "signs_row", _half(np.tile(signs[:512], H // 512)))
+        m.vector(H, "fp16", "fnw", _half(final_w))                   # GLM's norm is a plain gain
+        m.vector(H, "fp16", "zero_h", _half(np.zeros(H)))
+        self.STREAMS_AT = m.vector(self.MULT * H, "fp16", "streams")
         if self.P > 1:
             # ⛳ the group's sums land in a buffer of their own: between two reduces the other cards read it, so nothing but a
             #   reduce writes it (▶ nn's `contracts/objects/partials.cuh`)
-            m.buffer(self.MULT * H * 2, "tsum")
+            m.vector(self.MULT * H, "fp16", "tsum")
             if self.CH:
-                m.buffer(self.CH * H * 2, "tsums")         # a chunk's rows' sums, the same
+                m.vector(self.CH * H, "fp16", "tsums")         # a chunk's rows' sums, the same
         for nm, n in (("u", H), ("hu", H), ("e", H), ("xin", H), ("h", H), ("hr", H), ("y", H), ("sh", H),
                       ("routed", H), ("hm", H), ("hn", H), ("hnr", H),
                       ("qkv", 3 * KW), ("conved", 3 * KW), ("fb", KW + self.KH), ("fa", self.KD), ("far", self.KD),
@@ -1094,40 +1090,42 @@ class Glm5(Generates):
                       ("vh", self.QH * self.VD), ("vhr", self.QH * self.VD),
                       ("gu", 2 * self.INTER), ("act", self.INTER), ("actr", self.INTER),
                       ("router", self.EXPERTS), ("sgu", 2 * self.MINTER), ("sact", self.MINTER), ("sactr", self.MINTER)):
-            self.at[nm] = m.buffer(n * 2, nm)
+            # u the embedding's row decoded and still turned (tqfp16): nn's conversion into fp16 would turn it back too, and
+            #   the program turns it back itself (▶ lisp/glm5.lisp `embed_e`)
+            self.at[nm] = m.vector(n, "tqfp16" if nm == "u" else "fp16", nm)
         if self.MTP is not None:
             # the MTP layer's: its input's two halves and their rotation, its one residual, its head's norm and rotation
             for nm, n in (("mcat", 2 * H), ("mcatr", 2 * H), ("mres", H), ("mhn", H), ("mhnr", H)):
-                self.at[nm] = m.buffer(n * 2, nm)
+                self.at[nm] = m.vector(n, "fp16", nm)
             # ⭐ A DRAFT'S CHECK, TWO POSITIONS A LAYER (▶ `_check_procedures`): the second position's streams, hand and
             #   routed sum, its MoE sites' own scratch (a site's carry lives in it from the router to the close), the head's
             #   state at each of the two positions — and each KDA layer's state and window as they were after the first
             #   position, given back when the draft is refused
-            self.STREAMS2_AT = m.buffer(self.MULT * H * 2, "streams2")
+            self.STREAMS2_AT = m.vector(self.MULT * H, "fp16", "streams2")
             for nm, n in (("hand2", H + self.TOPK), ("routed2", H), ("hnA", H), ("hnB", H)):
-                self.at[nm] = m.buffer(n * 2, nm)
+                self.at[nm] = m.vector(n, "fp16", nm)
             m.buffer(1 << 19, "gscratch2")
             m.node_array("picks2", self.TOPK)
             m.node_array("CHECK", 2)
             for i in range(1, len(self.CPUS)):       # another socket's share of the second position's routed sum
-                m.buffer(2 * H, "routed2_%d" % i)
+                m.vector(H, "fp16", "routed2_%d" % i)
             for l in self.run_layers:
                 if self.kinds[l] == "d":
-                    m.buffer(self.S_BYTES, "kbS%d" % l)
-                    m.buffer(self.W_BYTES, "kbW%d" % l)
+                    m.vector(self.S_BYTES, "byte", "kbS%d" % l)
+                    m.vector(self.W_BYTES, "byte", "kbW%d" % l)
         m.buffer(256, "mix")
         m.buffer(64, "weights")
         m.buffer(64, "res")
         sampling.buffers(m)
         for i in range(1, len(self.CPUS)):
-            m.buffer(2 * H, "routed%d" % i)                    # another socket's share of the routed sum
+            m.vector(H, "fp16", "routed%d" % i)                    # another socket's share of the routed sum
         if self.CPLAN is not None:
-            m.buffer(2 * H, "routed_k")                        # the card's tier's share
+            m.vector(H, "fp16", "routed_k")                        # the card's tier's share
             m.buffer(2 * 4 * self.TOPK * self.MINTER, "kscratch")
             if self.CH:
                 # a chunk's: its rows' share, and `experts_rows`' scratch — the rows' inputs, the pairs and weights, gate-and-up,
                 # the activations twice, the fp32 sum
-                m.buffer(2 * self.CH * H, "rrows_k")
+                m.vector(self.CH * H, "fp16", "rrows_k")
                 self.KRS_AT = m.buffer(self.KRSCRATCH, "krscratch")
         self._answer_buffers()                      # what `generate` made, the end tokens it watches for
         m.buffer(1 << 19, "gscratch")                          # ai_z__glm_5_3's scratch, its first bytes the MLP site's carry
@@ -1146,14 +1144,14 @@ class Glm5(Generates):
                 r = self.b.record(l, "self_attn.indexer.index_kpool_compress_ape")
                 ape = np.asarray(NU.decode_record(r.rec, r.bundle.blob(l)), dtype=np.float64).reshape(self.KP, self.ID)
                 m.buffer(self.KP * self.ID * 2, "ape%d" % l, _half(ape))
-        self.LOGITS_AT = m.buffer(self.VOCAB * 2, "logits_h")
+        self.LOGITS_AT = m.vector(self.VOCAB, "fp16", "logits_h")
         m.node_array("picks", self.TOPK)
         if self.AHEAD is not None:
             m.node_array("guess", self.GUESS)
         # a seat's own past the first (▶ `seat_name`): its streams, its hand and picks, its sites' scratch
         for seat in range(1, self.CARD_SEATS):
             sn = lambda name: self.seat_name(name, seat)
-            self.at[sn("streams")] = m.buffer(self.MULT * H * 2, sn("streams"))
+            self.at[sn("streams")] = m.vector(self.MULT * H, "fp16", sn("streams"))
             self.at[sn("hand")] = m.buffer(2 * (H + self.TOPK), sn("hand"))
             m.buffer(1 << 19, sn("gscratch"))
             m.node_array(sn("picks"), self.TOPK)
@@ -1161,12 +1159,12 @@ class Glm5(Generates):
         if self.CH:
             # a chunk's rows: its streams, the hands and carries of its MoE sites, the routed sums back, its tokens
             CH = self.CH
-            self.SROWS_AT = m.buffer(CH * self.MULT * H * 2, "srows")
+            self.SROWS_AT = m.vector(CH * self.MULT * H, "fp16", "srows")
             m.buffer(CH * self.HAND, "hands")
             m.buffer(CH * (256 + 2 * H), "carries")
-            m.buffer(CH * H * 2, "rrows")
+            m.vector(CH * H, "fp16", "rrows")
             for i in range(1, len(self.CPUS)):
-                m.buffer(CH * H * 2, "rrows%d" % i)
+                m.vector(CH * H, "fp16", "rrows%d" % i)
             m.node_array("PROMPT", CH)            # a chunk's tokens
             m.node_array("nrows", 1)
             m.buffer(self.WORK, "rwork")                         # the rows verbs' — ▶ `_work_bytes`
@@ -1178,10 +1176,10 @@ class Glm5(Generates):
         card chooses the positions an MLA query attends, the same ones."""
         m, H, n = self.m, self.H, lambda name: self.sfx(name, k)
         m.buffer(1024, n("signs"), _half(self.signs[:512]))
-        m.buffer(H * 2, n("zero_h"), _half(np.zeros(H)))
-        self.at[n("streams")] = m.buffer(self.MULT * H * 2, n("streams"))
-        m.buffer(self.MULT * H * 2, n("zstreams"), _half(np.zeros(self.MULT * H)))
-        m.buffer(self.MULT * H * 2, n("tsum"))
+        m.vector(H, "fp16", n("zero_h"), _half(np.zeros(H)))
+        self.at[n("streams")] = m.vector(self.MULT * H, "fp16", n("streams"))
+        m.vector(self.MULT * H, "fp16", n("zstreams"), _half(np.zeros(self.MULT * H)))
+        m.vector(self.MULT * H, "fp16", n("tsum"))
         m.buffer(1 << 19, n("gscratch"))
         m.buffer(2 * (H + self.TOPK), n("hand"))
         m.node_array(n("picks"), self.TOPK)
@@ -1196,33 +1194,33 @@ class Glm5(Generates):
                 ape = np.asarray(NU.decode_record(r.rec, r.bundle.blob(l)), dtype=np.float64).reshape(self.KP, self.ID)
                 m.buffer(self.KP * self.ID * 2, n("ape%d" % l), _half(ape))
         if self.CPLAN is not None:
-            m.buffer(2 * H, n("routed_k"))
+            m.vector(H, "fp16", n("routed_k"))
             m.buffer(2 * 4 * self.TOPK * self.MINTER, n("kscratch"))
         if self.CH:
             # a chunk's rows, as card 0's: the streams and their zeros (its part of the chunk's embedding's sum), the hands
             #   and carries its route writes, the zeros its close adds in place of a routed sum, the sums, the work
             CH, MH = self.CH, self.MULT * H
-            m.buffer(CH * MH * 2, n("srows"))
-            m.buffer(CH * MH * 2, n("zsrows"), _half(np.zeros(CH * MH)))
+            m.vector(CH * MH, "fp16", n("srows"))
+            m.vector(CH * MH, "fp16", n("zsrows"), _half(np.zeros(CH * MH)))
             m.buffer(CH * self.HAND, n("hands"))
             m.buffer(CH * (256 + 2 * H), n("carries"))
-            m.buffer(CH * H * 2, n("zrows"), _half(np.zeros(CH * H)))
-            m.buffer(CH * H * 2, n("tsums"))
+            m.vector(CH * H, "fp16", n("zrows"), _half(np.zeros(CH * H)))
+            m.vector(CH * H, "fp16", n("tsums"))
             m.buffer(self.WORK, n("rwork"))
 
     def _cpu_buffers(self, i):
         m, H, c = self.m, self.H, lambda name: self.cn(i, name)
         m.buffer(1024, c("signs"), _half(self.signs[:512]))
         for nm, n in (("hr", H), ("gu", 2 * self.MINTER), ("act", self.MINTER), ("actr", self.MINTER), ("e", H), ("routed", H)):
-            self.at[c(nm)] = m.buffer(n * 2, c(nm))
-        m.buffer(64, c("w"))
+            self.at[c(nm)] = m.vector(n, "fp16", c(nm))
+        m.vector(32, "fp16", c("w"))   # an expert's weight read by its element
         if self.EMBED_CPU and i == 0:                 # a token's decoded row of the embedding (▶ `__init__`)
-            m.buffer(H * 2, c("emb"))
+            m.vector(H, "tqfp16", c("emb"))   # decoded and still turned, as the card's u
         m.buffer(2 * (H + self.TOPK), c("hand"))
-        m.buffer(2 * H, c("zero"), _half(np.zeros(H)))
+        m.vector(H, "fp16", c("zero"), _half(np.zeros(H)))
         for seat in range(1, self.CARD_SEATS):        # a seat's hand and share of the routed sum past the first
             m.buffer(2 * (H + self.TOPK), c(self.seat_name("hand", seat)))
-            m.buffer(2 * H, c(self.seat_name("routed", seat)))
+            m.vector(H, "fp16", c(self.seat_name("routed", seat)))
         if self.MTP is not None:                      # a draft's check: the second position's hand and routed sum
             m.buffer(2 * (H + self.TOPK), c("hand2"))
             m.buffer(2 * H, c("routed2"))
@@ -1321,27 +1319,48 @@ class Glm5(Generates):
         k = self.key(l, n)
         p = self.PLAN[k]
         at, size = (p.at_up_data, p.up_data) if which == "data" else (p.at_down_lut, p.down_lut)
-        return "(nn__expert__plane %d %d %d %d %d)" % (l, self.TYPE[k], self.WHICH[k], at, size)
+        return "(nn__element_cache__view %d %d %d %d %d)" % (l, self.TYPE[k], self.WHICH[k], at, size)
+
+    def _expansion(self, b, l):
+        """The program that decodes MLA layer `l`'s latent expansion into its slot beside the cache — decoded and still
+        turned (tqfp16), the basis the latent cache keeps its latents in (▶ `_mla`): nn's conversion into fp16 would turn
+        the rows back. A 16-bit record's halves are its rows as they are."""
+        n = "self_attn.kv_b_proj.weight"
+        r, rows = b.record(l, n), self.QHC * (self.NOPE + self.VD)
+        if r.d == 16:
+            return "(nn__buffer__copy %s %s %d)" % (self.plane(l, n, "data"), self.kv(l, "kvb"), rows * r.cols * 2)
+        return ("(nn__matrix__convert (nn__matrix__create_turboquant %s %s %d %d nn__matrix__datatype__tq%d) "
+                "(nn__matrix__create_tqfp16 %s %d %d))"
+                % (self.plane(l, n, "data"), self.plane(l, n, "lut"), rows, r.cols, r.d, self.kv(l, "kvb"), rows, r.cols))
+
+    def gain(self, l, n, count):
+        """A norm's gain, `count` halves of its plane, as an fp16 vector: a plane is bytes nobody typed."""
+        return "(nn__vector__view %s 0 %d nn__vector__datatype__fp16)" % (self.plane(l, n, "data"), count)
+
+    def state_bytes(self, l, which, seat=0):
+        """A KDA layer's whole state (`S`) or window (`W`) as a vector of bytes, what a copy or a zero reads its length from."""
+        return "(nn__vector__view %s 0 %d nn__vector__datatype__byte)" % (self.state(l, which, seat=seat),
+                                                                         self.S_BYTES if which == "S" else self.W_BYTES)
 
     def state(self, l, which, at=0, size=None, seat=0):
         """A KDA layer's state (`S`) or conv window (`W`), or a part of the window — seat `seat`'s."""
         p = self.SPLAN
         base, whole = (p.at_up_data, self.S_BYTES) if which == "S" else (p.at_down_data, self.W_BYTES)
-        return "(nn__expert__plane %d %d %d %d %d)" % (l, self.T_STATE, seat, base + at, whole if size is None else size)
+        return "(nn__element_cache__view %d %d %d %d %d)" % (l, self.T_STATE, seat, base + at, whole if size is None else size)
 
     def kv(self, l, which, at=None, size=None, seat=0):
         """An MLA layer's latent cache, one row of it (`at` an expression in bytes), or its decoded expansion — seat
         `seat`'s; the expansion is the weights', decoded once into seat 0's slot, which every seat's table reads."""
         p = self.KVPLAN
         if which == "kvb":
-            return "(nn__expert__plane %d %d %d %d %d)" % (l, self.T_KV, seat, p.at_down_data, self.KVB_BYTES)
+            return "(nn__element_cache__view %d %d %d %d %d)" % (l, self.T_KV, seat, p.at_down_data, self.KVB_BYTES)
         if which in ("ikeys", "igates", "ipool"):
             at, n = dict(ikeys=(self.IK_AT, self.IG_AT - self.IK_AT), igates=(self.IG_AT, self.IP_AT - self.IG_AT),
                          ipool=(self.IP_AT, self.UP_BYTES - self.IP_AT))[which]
-            return "(nn__expert__plane %d %d %d %d %d)" % (l, self.T_KV, seat, p.at_up_data + at, n)
+            return "(nn__element_cache__view %d %d %d %d %d)" % (l, self.T_KV, seat, p.at_up_data + at, n)
         if at is None:
-            return "(nn__expert__plane %d %d %d %d %d)" % (l, self.T_KV, seat, p.at_up_data, self.C_BYTES)
-        return "(nn__expert__plane %d %d %d (sys__add %d %s) %d)" % (l, self.T_KV, seat, p.at_up_data, at, size)
+            return "(nn__element_cache__view %d %d %d %d %d)" % (l, self.T_KV, seat, p.at_up_data, self.C_BYTES)
+        return "(nn__element_cache__view %d %d %d (sys__add %d %s) %d)" % (l, self.T_KV, seat, p.at_up_data, at, size)
 
     @staticmethod
     def seat_name(name, seat):
@@ -1454,16 +1473,16 @@ class Glm5(Generates):
 
     @staticmethod
     def rng(buf, at, n):
-        return "(nn__vector__range %s %d %d)" % (buf, at, n)
+        return "(nn__vector__view %s %d %d)" % (buf, at, n)
 
     # ── ③ the procedures ─────────────────────────────────────────────────────────────────────────────────────
     def _hc(self, l, site):
         p = lambda n: self.plane(l, "hc_%s_%s" % (site, n), "data")
-        return ("(nn__hyper__pre streams %s %s %s xin mix %d %d %d %r %r)"
-                % (p("fn"), p("base"), p("scale"), self.H, self.MULT, self.ITERS, self.EPS, self.HC_EPS))
+        return ("(nn__vector__attention_hyper_connection_pre streams %s %s %s xin mix %d %d %d %r %r)"
+                % (p("fn"), p("base"), p("scale"), self.H, self.MULT, self.ITERS, self.EPSILON, self.HC_EPS))
 
     def _post(self):
-        return "(nn__hyper__post streams y mix streams %d %d)" % (self.H, self.MULT)
+        return "(nn__vector__attention_hyper_connection_post streams y mix streams %d %d)" % (self.H, self.MULT)
 
     def _kda(self, l):
         H, KW, KH, KD, s = self.H, self.KW, self.KH, self.KD, "self_attn."
@@ -1477,34 +1496,34 @@ class Glm5(Generates):
                 + self.gemv(l, s + "b_proj.weight", "hr", self.rng("fb", KW, KH)) + " "
                 + self.gemv(l, s + "g_a_proj.weight", "hr", "ga") + " (nn__hadamard__rotate ga signs gar %d) " % KD
                 + self.gemv(l, s + "g_b_proj.weight", "gar", "gate")
-                + " (nn__kda__step %s conved fb %s %s gate %s ko %d %d %r %r)"
+                + " (nn__vector__attention_kimi_delta_step %s conved fb %s %s gate %s ko %d %d %r %r)"
                 % (self.state(l, "S"), self.plane(l, s + "dt_bias", "data"), self.plane(l, s + "A_log", "data"),
-                   self.plane(l, s + "o_norm.weight", "data"), KH, KD, self.LOWER, self.EPS)
+                   self.plane(l, s + "o_norm.weight", "data"), KH, KD, self.LOWER, self.EPSILON)
                 + " (nn__hadamard__rotate ko signs kor %d) " % KW + self.gemv(l, s + "o_proj.weight", "kor", "y"))
 
     def _mla(self, l):
         s, LAT = "self_attn.", self.LAT
         stride = self.NOPE + self.VD
         return (self.gemv(l, s + "q_a_proj.weight", "hr", "qa")
-                + " (nn__rmsnorm__apply qa %s qn %d %r) (nn__hadamard__rotate qn signs qnr %d) "
-                % (self.plane(l, s + "q_a_layernorm.weight", "data"), self.QR, self.EPS, self.QR)
+                + " (nn__vector__rmsnorm qa %s %r qn) (nn__hadamard__rotate qn signs qnr %d) "
+                % (self.gain(l, s + "q_a_layernorm.weight", self.QR), self.EPSILON, self.QR)
                 + self.gemv(l, s + "q_b_proj.weight", "qnr", "q") + " "
                 + self.gemv(l, s + "kv_a_proj_with_mqa.weight", "hr", "ckv")
-                + " (nn__rmsnorm__apply ckv %s ckn %d %r) (nn__hadamard__rotate ckn signs %s %d)"
-                % (self.plane(l, s + "kv_a_layernorm.weight", "data"), LAT, self.EPS, self.kv(l, "c", "at", LAT * 2), LAT)
+                + " (nn__vector__rmsnorm ckv %s %r ckn) (nn__hadamard__rotate ckn signs %s %d)"
+                % (self.gain(l, s + "kv_a_layernorm.weight", LAT), self.EPSILON, self.kv(l, "c", "at", LAT * 2), LAT)
                 # ⛳ the attention's own scale is 1/√latent and the model's 1/√head, so the absorbed query carries their ratio
-                + " (nn__attention__absorb q %s qabs %d %d %d %d %r)" % (self.kv(l, "kvb"), self.QH, self.NOPE, LAT, stride,
+                + " (nn__vector__attention_absorb q %s qabs %d %d %d %d %r)" % (self.kv(l, "kvb"), self.QH, self.NOPE, LAT, stride,
                                                                         float(np.sqrt(LAT / self.NOPE)))
-                + " (nn__attention__decode qabs %s %s scores olat %d 1 %d 0 len)" % (self.kv(l, "c"), self.kv(l, "c"), self.QH, LAT)
-                + " (nn__attention__expand olat %s vh %d %d %d %d %d)" % (self.kv(l, "kvb"), self.QH, self.VD, LAT, stride, self.NOPE)
+                + " (nn__vector__attention_decode qabs %s %s scores olat %d 1 %d 0 len)" % (self.kv(l, "c"), self.kv(l, "c"), self.QH, LAT)
+                + " (nn__vector__attention_expand olat %s vh %d %d %d %d %d)" % (self.kv(l, "kvb"), self.QH, self.VD, LAT, stride, self.NOPE)
                 + " (nn__hadamard__rotate vh signs vhr %d) " % (self.QH * self.VD)
                 + self.gemv(l, s + "o_proj.weight", "vhr", "y"))
 
     def _swiglu(self, l, pre, gu, act, actr, x, out, width):
         return (self.gemv(l, pre + "gate_proj.weight", x, self.rng(gu, 0, width)) + " "
                 + self.gemv(l, pre + "up_proj.weight", x, self.rng(gu, width, width))
-                + " (nn__swiglu__clamped %s %s %d %r) (nn__hadamard__rotate %s signs %s %d) "
-                % (gu, act, width, self.LIMIT, act, actr, width)
+                + " (nn__vector__clamp_silu_multiply %s %r %s) (nn__hadamard__rotate %s signs %s %d) "
+                % (gu, self.LIMIT, act, act, actr, width)
                 + self.gemv(l, pre + "down_proj.weight", actr, out))
 
     def _tables(self):
@@ -1546,7 +1565,7 @@ class Glm5(Generates):
     def _slice_plane(self, name):
         """A part of the slice (▶ `_plan`'s SLICE) as a plane of its slot: a view the rows' words read and write."""
         at, size = self.SLICE[name]
-        return "(nn__expert__plane 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
+        return "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
 
     def _from_speeds(self):
         """`card_shared` "auto" in a group and `card_landing` "auto": a CPU pick against a card expert and an expert's
@@ -1598,7 +1617,7 @@ class Glm5(Generates):
                             + [data(l, s + "%s_conv1d.weight" % c) for c in "qkv"]
                             + [data(l, s + "A_log"), data(l, s + "dt_bias"), data(l, s + "o_norm.weight"),
                                self.state(l, "S", seat=seat), self.state(l, "W", seat=seat), n("signs"), sn("gscratch")]
-                            + head + [self.KHC, self.KD] + [d(l, x) for x in mats] + [self.EPS, self.HC_EPS, self.LOWER]
+                            + head + [self.KHC, self.KD] + [d(l, x) for x in mats] + [self.EPSILON, self.HC_EPS, self.LOWER]
                             + self._masked(k, l, "attn"))
                 else:
                     mats = [s + n + ".weight" for n in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "o_proj")]
@@ -1607,7 +1626,7 @@ class Glm5(Generates):
                             + [data(l, s + "q_a_layernorm.weight"), data(l, s + "kv_a_layernorm.weight"), self.kv(l, "kvb"),
                                self.kv(l, "c", seat=seat), n("scores"), n("signs"), sn("gscratch")]
                             + head + [self.QHC, self.QR, self.LAT, self.NOPE, self.VD] + [d(l, x) for x in mats]
-                            + [self.EPS, self.HC_EPS]
+                            + [self.EPSILON, self.HC_EPS]
                             # the indexer — ▶ the package's AI_Z__GLM_5_3__IDX__ cells
                             + [c for x in ix for c in pair(l, x)]
                             + [data(l, s + "indexer.k_norm.weight"), data(l, s + "indexer.k_norm.bias"), n("ape%d" % l),
@@ -1619,7 +1638,7 @@ class Glm5(Generates):
                 mats = ["mlp.%s_proj.weight" % n for n in ("gate", "up", "down")]
                 m.table(n("ml%d" % l), hc(l, "ffn") + [data(l, "post_attention_layernorm.weight")] + [c for x in mats for c in pair(l, x)]
                         + [n("signs"), n("gscratch")] + head + [self.IC] + [d(l, x) for x in mats]
-                        + [self.EPS, self.HC_EPS, self.LIMIT])
+                        + [self.EPSILON, self.HC_EPS, self.LIMIT])
                 continue
             if self.CPLAN is not None:
                 cp = self.CPLAN
@@ -1647,7 +1666,7 @@ class Glm5(Generates):
                                               data(l, "mlp.gate.e_score_correction_bias")]
                         + [c for x in mats for c in pair(l, x)] + [n("signs"), scratch]
                         + head + [self.EXPERTS, self.TOPK, self.MC] + [d(l, x) for x in mats]
-                        + [self.EPS, self.HC_EPS, self.RSCALE, self.LIMIT] + self._masked(k, l, "shared"))
+                        + [self.EPSILON, self.HC_EPS, self.RSCALE, self.LIMIT] + self._masked(k, l, "shared"))
         if self.CPLAN is not None and not self.ON_CARD:
             # ⭐ THE CARD'S TIER, ONE FOR THE CARD: how one of its experts is cut, where the sockets keep every expert's parts
             #   a layer at a time, and the binding `nn__expert_tier` the programs hand the verbs (▶ `expert_tier.bind`)
@@ -1708,13 +1727,13 @@ class Glm5(Generates):
                               + ("(ai_z__glm_5_3__experts hand picks exk%d routed_k %s) " % (l, expert_tier.BINDING) if self.CPLAN is not None else "")
                               + "(let (" + " ".join("(expert_sum%d (sys__scheduler__add %d names xf%d_%d))" % (i, w, l, i) for i, w in ws) + ") "
                               + "(ai_z__glm_5_3__shared hand mo%d) " % l
-                              + " ".join("(sys__wait_for_result expert_sum%d)" % i for i, _ in ws) + " "
+                              + " ".join("(sys__answer__wait expert_sum%d)" % i for i, _ in ws) + " "
                               # the CPUs done: an exclusive tier's writes back to RAM, held on half duplex, go now
                               + ("(nn__expert_tier__written %s) " % expert_tier.BINDING if self.CPLAN is not None else "")
-                              + " ".join("(nn__buffer__copy (sys__wait_for_result expert_sum%d) %s %d)"
+                              + " ".join("(nn__buffer__copy (sys__answer__wait expert_sum%d) %s %d)"
                                          % (i, "routed" if i == 0 else "routed%d" % i, 2 * H) for i, _ in ws) + ") "
-                              + " ".join("(nn__vector__add routed routed%d routed %d)" % (i, H) for i, _ in ws if i > 0)
-                              + (" (nn__vector__add routed routed_k routed %d)" % H if self.CPLAN is not None else "")
+                              + " ".join("(nn__vector__add routed routed%d routed)" % i for i, _ in ws if i > 0)
+                              + (" (nn__vector__add routed routed_k routed)" if self.CPLAN is not None else "")
                               + " (ai_z__glm_5_3__close streams mo%d routed)" % l)
             else:
                 layers.append("(ai_z__glm_5_3__mlp streams ml%d)" % l)
@@ -1726,9 +1745,9 @@ class Glm5(Generates):
         indexed by its place in the layers this machine runs, and each socket's worker, the cell its answer is kept in,
         its buffers and experts tables."""
         m, H, run, K = self.m, self.H, self.run_layers, self.TOPK
-        head = lambda at, size: "(nn__expert__plane 0 %d 0 %d %d)" % (self.T_HEAD, at, size)
+        head = lambda at, size: "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_HEAD, at, size)
         tier = self.CPLAN is not None and not self.ON_CARD
-        m.bind_values(dict(HIDDEN=H, HIDDEN_BYTES=2 * H, MULT=self.MULT, MEAN=1.0 / self.MULT, VOCAB=self.VOCAB, EPS=self.EPS,
+        m.bind_values(dict(HIDDEN=H, HIDDEN_BYTES=2 * H, MULT=self.MULT, MEAN=1.0 / self.MULT, VOCAB=self.VOCAB, EPSILON=self.EPSILON,
                            RUN=len(run) - (1 if self.MTP is not None else 0), EMB_HALVES=self.EMB_ROW_BYTES // 2, EMB_SCALES=self.EMB_DATA_BYTES // 2,
                            EMB_BITS=self.EMB_BITS, STOPS=STOPS_MOST, SEEN=sampling.SEEN,
                            HEAD_CODES=head(self.HPLAN.at_up_data, self.HPLAN.up_data),
@@ -1858,16 +1877,16 @@ class Glm5(Generates):
         for k in range(1, self.P):
             m.act_as(k)
             n = lambda name: self.sfx(name, k)
-            m.picture(n("tp_first"), "(begin (nn__partials__reduce GROUP %s %s %d) %s (type %s))"
+            m.picture(n("tp_first"), "(begin (nn__vector__partials_reduce GROUP %s %s %d) %s (type %s))"
                       % (n("zstreams"), n("streams"), MH, self._group_layers(k), n("streams")))
             if self.T_SLICE is not None:
                 srows = self.sfx("SROWS_S", k)
                 m.picture(n("tp_slice"), "(let ((first (nth TP_SLICE 0)) (k (nth TP_SLICE 1)) (last_n (nth TP_SLICE 2)) (w (nth TP_SLICE 3)) "
-                          "(c 0) (n 0) (all 0)) (set! all (+ (* (- k 1) w) last_n)) (nn__vector__zero %s (* all SROW_HALVES)) "
-                          "(nn__partials__reduce GROUP %s %s (* all SROW_HALVES)) %s (type %s))"
+                          "(c 0) (n 0) (all 0)) (set! all (+ (* (- k 1) w) last_n)) (nn__vector__zero %s) "
+                          "(nn__vector__partials_reduce GROUP %s %s (* all SROW_HALVES)) %s (type %s))"
                           % (srows, srows, srows, self._group_slice(k), srows))
             if self.CH:
-                m.picture(n("tp_rows"), "(begin (nn__partials__reduce GROUP %s %s (* (nth TP_ROWS 1) %d)) %s (type %s))"
+                m.picture(n("tp_rows"), "(begin (nn__vector__partials_reduce GROUP %s %s (* (nth TP_ROWS 1) %d)) %s (type %s))"
                           % (n("zsrows"), n("srows"), MH, self._group_rows(k), n("srows")))
         m.act_as(CARD)
         m.view("names")
@@ -1876,17 +1895,17 @@ class Glm5(Generates):
         m.defun("(defun (moe i) (let ((s 0)) (ai_z__glm_5_3__route streams (nth MO i) hand picks) "
                 "(tier_and_sockets i) "
                 "(ai_z__glm_5_3__shared hand (nth MO i)) "
-                "(while '(< s SOCKETS) '(begin (sys__wait_for_result (nth ASKED s)) (set! s (+ s 1)))) "
+                "(while '(< s SOCKETS) '(begin (sys__answer__wait (nth ASKED s)) (set! s (+ s 1)))) "
                 "(if CARD_TIER (nn__expert_tier__written nn__expert_tier) 0) "
-                "(sockets_sum) (if CARD_TIER (nn__vector__add routed routed_k routed HIDDEN) 0) "
+                "(sockets_sum) (if CARD_TIER (nn__vector__add routed routed_k routed) 0) "
                 "(ai_z__glm_5_3__close streams (nth MO i) routed GROUP tsum)))")
         m.defun("(defun (layer i pos) (begin (mixer i pos) (if (nth MOE i) (moe i) (ai_z__glm_5_3__mlp streams (nth ML i) GROUP tsum)) "
                 "(type streams)))")
         # every other card handed its picture, its answer bound for the let's body (`asks`), and waited on (`wait`)
         asks = lambda pic: " ".join("(group_card%d (sys__scheduler__add %d names %s))" % (k, k, self.sfx(pic, k)) for k in range(1, self.P))
-        wait = " ".join("(sys__wait_for_result group_card%d)" % k for k in range(1, self.P))
+        wait = " ".join("(sys__answer__wait group_card%d)" % k for k in range(1, self.P))
         m.defun("(defun (position tok pos) (begin (sys__node_array__set TP_POS 0 pos) (let (%s) (embed tok) "
-                "(nn__partials__reduce GROUP streams streams %d) (layers_f pos) %s) (type streams)))" % (asks("tp_first"), MH, wait))
+                "(nn__vector__partials_reduce GROUP streams streams %d) (layers_f pos) %s) (type streams)))" % (asks("tp_first"), MH, wait))
         if self.CH:
             # a chunk's rows: lisp/glm5.lisp's rows sites, each taking the group's sum of the chunk's rows (card 0's MoE
             #   close its sockets' and its tier's routed rows, the other cards' none)
@@ -1898,10 +1917,10 @@ class Glm5(Generates):
                     "nn__expert_major__vram_promotion_threshold_picks) 0) "
                     "(sockets_start i xr) "
                     "(if CARD_TIER (ai_z__glm_5_3__experts_rows hands (nth EXKR i) rrows_k n nn__expert_tier) 0) "
-                    "(sockets_sum_rows) (if CARD_TIER (nn__vector__add rrows rrows_k rrows (* n HIDDEN)) 0) "
+                    "(sockets_sum_rows) (if CARD_TIER (let ((k (* n HIDDEN))) (nn__vector__add (nn__vector__view rrows 0 k) (nn__vector__view rrows_k 0 k) (nn__vector__view rrows 0 k))) 0) "
                     "(ai_z__glm_5_3__close_rows srows (nth MO i) rrows carries n rwork GROUP tsums)))")
             m.defun("(defun (rows first n) (let ((i 0)) (sys__node_array__set TP_ROWS 0 first) (sys__node_array__set TP_ROWS 1 n) "
-                    "(let (%s) (nn__partials__reduce GROUP srows srows (* n %d)) (sys__node_array__set nrows 0 n) "
+                    "(let (%s) (nn__vector__partials_reduce GROUP srows srows (* n %d)) (sys__node_array__set nrows 0 n) "
                     "(while '(< i RUN) '(begin (rows_layer i first n) (set! i (+ i 1)))) %s) (type srows)))"
                     % (asks("tp_rows"), MH, wait))
         if self.T_SLICE is not None:
@@ -1927,7 +1946,7 @@ class Glm5(Generates):
                        part("SROWS_S", "SROW_HALVES"), part("RROWS_S", "HIDDEN"), part("CARRIES_S", "CARRY_HALVES"), g))
             m.defun("(defun (rows_slice first k last_n w) (let ((i 0) (all (+ (* (- k 1) w) last_n))) "
                     "(sys__node_array__set TP_SLICE 0 first) (sys__node_array__set TP_SLICE 1 k) (sys__node_array__set TP_SLICE 2 last_n) "
-                    "(sys__node_array__set TP_SLICE 3 w) (let (%s) (nn__partials__reduce GROUP SROWS_S SROWS_S (* all SROW_HALVES)) "
+                    "(sys__node_array__set TP_SLICE 3 w) (let (%s) (nn__vector__partials_reduce GROUP SROWS_S SROWS_S (* all SROW_HALVES)) "
                     "(sys__node_array__set nrows 0 w) (while '(< i RUN) '(begin (slice_layer i first k last_n w) (set! i (+ i 1)))) "
                     "%s) (type SROWS_S)))" % (asks("tp_slice"), wait))
 
@@ -1989,32 +2008,32 @@ class Glm5(Generates):
         leaves its logits in `logits_h`: the model's head is read first."""
         m, H, l, s = self.m, self.H, self.MTP, "self_attn."
         p = lambda n: self.plane(l, n, "data")
-        m.defun("(defun (mtp_input tok hid) (begin (embed_e tok) (nn__rmsnorm__apply e %s %s %d %r) (nn__rmsnorm__apply hid %s %s %d %r) "
+        m.defun("(defun (mtp_input tok hid) (begin (embed_e tok) (nn__vector__rmsnorm e %s %r %s) (nn__vector__rmsnorm hid %s %r %s) "
                 "(nn__hadamard__rotate mcat signs mcatr %d) %s (type mres)))"
-                % (p("enorm.weight"), self.rng("mcat", 0, H), H, self.EPS, p("hnorm.weight"), self.rng("mcat", H, H),
-                   H, self.EPS, 2 * H, self.gemv(l, "eh_proj.weight", "mcatr", "mres")))
+                % (self.gain(l, "enorm.weight", H), self.EPSILON, self.rng("mcat", 0, H), self.gain(l, "hnorm.weight", H),
+                   self.EPSILON, self.rng("mcat", H, H), 2 * H, self.gemv(l, "eh_proj.weight", "mcatr", "mres")))
         moe = ("(ai_z__glm_5_3__route mres (nth MO i) hand picks) "
                "(if CARD_TIER (ai_z__glm_5_3__experts hand picks (nth EXK i) routed_k nn__expert_tier) 0) "
                "(sockets_start i xf) (ai_z__glm_5_3__shared hand (nth MO i)) "
-               "(while '(< s SOCKETS) '(begin (sys__wait_for_result (nth ASKED s)) (set! s (+ s 1)))) "
+               "(while '(< s SOCKETS) '(begin (sys__answer__wait (nth ASKED s)) (set! s (+ s 1)))) "
                "(if CARD_TIER (nn__expert_tier__written nn__expert_tier) 0) (sockets_sum) "
-               "(if CARD_TIER (nn__vector__add routed routed_k routed HIDDEN) 0) (ai_z__glm_5_3__close mres (nth MO i) routed)")
+               "(if CARD_TIER (nn__vector__add routed routed_k routed) 0) (ai_z__glm_5_3__close mres (nth MO i) routed)")
         # the layer alone — what a prompt's positions give it, its cache's row written, no draft read
         m.defun("(defun (mtp_cache_from tok pos hid) (let ((i RUN) (s 0)) (mtp_input tok hid) (ai_z__glm_5_3__mla mres (nth AT i) pos) %s "
                 "(type mres)))" % moe)
         m.defun("(defun (mtp_logits_from tok pos hid) (begin (mtp_cache_from tok pos hid) "
-                "(nn__rmsnorm__apply mres %s mhn %d %r) (nn__hadamard__rotate mhn signs mhnr %d) "
+                "(nn__vector__rmsnorm mres %s %r mhn) (nn__hadamard__rotate mhn signs mhnr %d) "
                 "(nn__turboquant__gemv HEAD_CODES HEAD_SCALES mhnr logits_h VOCAB HIDDEN HEAD_BITS) (type mhn)))"
-                % (p("shared_head.norm.weight"), H, self.EPS, H))
+                % (self.gain(l, "shared_head.norm.weight", H), self.EPSILON, H))
         if self.CH:
             # a prompt row's head state — the streams' mean, the final norm — into hnB, as `(logits)` leaves it for a position
-            MH, rr = self.MULT * H, lambda j: "(nn__vector__range srows (+ (* r %d) %d) %d)" % (self.MULT * H, j * H, H)
-            m.defun("(defun (row_hidden r) (begin (nn__vector__add %s %s hm %d) %s (nn__vector__scale hm %r hm %d) "
-                    "(nn__rmsnorm__apply hm fnw hn %d %r) (nn__vector__copy %s hnB %d) (type hnB)))"
-                    % (rr(0), rr(1), H, " ".join("(nn__vector__add hm %s hm %d)" % (rr(j), H) for j in range(2, self.MULT)),
-                       1.0 / self.MULT, H, H, self.EPS, self.MTP_HIDDEN, H))
+            MH, rr = self.MULT * H, lambda j: "(nn__vector__view srows (+ (* r %d) %d) %d)" % (self.MULT * H, j * H, H)
+            m.defun("(defun (row_hidden r) (begin (nn__vector__add %s %s hm) %s (nn__vector__scale hm %r hm) "
+                    "(nn__vector__rmsnorm hm fnw %r hn) (nn__vector__copy %s hnB) (type hnB)))"
+                    % (rr(0), rr(1), " ".join("(nn__vector__add hm %s hm)" % rr(j) for j in range(2, self.MULT)),
+                       1.0 / self.MULT, self.EPSILON, self.MTP_HIDDEN))
         m.defun("(defun (mtp_logits tok pos) (mtp_logits_from tok pos %s))" % self.MTP_HIDDEN)
-        m.defun("(defun (mtp_from tok pos hid) (begin (mtp_logits_from tok pos hid) (nn__argmax__find logits_h res VOCAB) (nn__buffer__read res)))")
+        m.defun("(defun (mtp_from tok pos hid) (begin (mtp_logits_from tok pos hid) (nn__result__argmax logits_h res) (nn__result__read res)))")
         m.defun("(defun (mtp tok pos) (mtp_from tok pos %s))" % self.MTP_HIDDEN)
         self._check_procedures()
 
@@ -2036,21 +2055,20 @@ class Glm5(Generates):
         #   boot whose programs were read had no `routed2_1` and no C_HAND2, and its checks faulted OPCT at the sockets' picture
         for cpu in self.CPUS:
             m.act_as(cpu["w"])
-            m.picture("xfp", "(let ((s (- (sys__worker) 1))) (nn__buffer__copy hand (nth C_HAND s) HAND_BYTES) "
+            m.picture("xfp", "(let ((s (- (sys__worker__id) 1))) (nn__buffer__copy hand (nth C_HAND s) HAND_BYTES) "
                       "(ai_z__glm_5_3__experts (nth C_HAND s) picks (nth (nth EX s) (nth HERE 0)) (nth C_ROUTED s)) (nth C_ROUTED s))")
-            m.picture("xfq", "(let ((s (- (sys__worker) 1))) (nn__buffer__copy hand2 (nth C_HAND2 s) HAND_BYTES) "
+            m.picture("xfq", "(let ((s (- (sys__worker__id) 1))) (nn__buffer__copy hand2 (nth C_HAND2 s) HAND_BYTES) "
                       "(ai_z__glm_5_3__experts (nth C_HAND2 s) picks2 (nth (nth EX s) (nth HERE 0)) (nth C_ROUTED2 s)) (nth C_ROUTED2 s))")
         m.act_as(CARD)
         m.view("names")
         rng = self.rng
         m.defun("(defun (embed2 tok) (begin (embed_e tok) %s (type e)))"
-                % " ".join("(nn__vector__add e zero_h %s %d)" % (rng("streams2", j * H, H), H) for j in range(M)))
+                % " ".join("(nn__vector__add e zero_h %s)" % rng("streams2", j * H, H) for j in range(M)))
         main = [l for l in self.run_layers if l != self.MTP]
         for i, l in enumerate(main):
             if self.kinds[l] == "d":
-                mix = ("(ai_z__glm_5_3__kda streams at%d) (nn__vector__copy %s kbS%d %d) (nn__vector__copy %s kbW%d %d) "
-                       "(ai_z__glm_5_3__kda streams2 at%d)" % (l, self.state(l, "S"), l, self.S_BYTES // 2, self.state(l, "W"), l,
-                                                           self.W_BYTES // 2, l))
+                mix = ("(ai_z__glm_5_3__kda streams at%d) (nn__vector__copy %s kbS%d) (nn__vector__copy %s kbW%d) "
+                       "(ai_z__glm_5_3__kda streams2 at%d)" % (l, self.state_bytes(l, "S"), l, self.state_bytes(l, "W"), l, l))
             else:
                 mix = "(ai_z__glm_5_3__mla streams at%d p) (ai_z__glm_5_3__mla streams2 at%d q)" % (l, l)
             if self.moe[l]:
@@ -2059,10 +2077,10 @@ class Glm5(Generates):
                 sums = []
                 for k, cpu in enumerate(self.CPUS):
                     into, into2 = ("routed", "routed2") if k == 0 else ("routed%d" % k, "routed2_%d" % k)
-                    sums.append("(nn__buffer__copy (sys__wait_for_result expert_sum%d) %s %d) "
-                                "(nn__buffer__copy (sys__wait_for_result draft_sum%d) %s %d)" % (k, into, 2 * H, k, into2, 2 * H))
+                    sums.append("(nn__buffer__copy (sys__answer__wait expert_sum%d) %s %d) "
+                                "(nn__buffer__copy (sys__answer__wait draft_sum%d) %s %d)" % (k, into, 2 * H, k, into2, 2 * H))
                     if k > 0:
-                        sums.append("(nn__vector__add routed %s routed %d) (nn__vector__add routed2 %s routed2 %d)" % (into, H, into2, H))
+                        sums.append("(nn__vector__add routed %s routed) (nn__vector__add routed2 %s routed2)" % (into, into2))
                 asks = (" ".join("(expert_sum%d (sys__scheduler__add %d names xfp))" % (k, c["w"]) for k, c in enumerate(self.CPUS)) + " "
                         + " ".join("(draft_sum%d (sys__scheduler__add %d names xfq))" % (k, c["w"]) for k, c in enumerate(self.CPUS)))
                 ffn = ("(ai_z__glm_5_3__route streams mo%d hand picks) (ai_z__glm_5_3__route streams2 mo%db hand2 picks2) "
@@ -2074,20 +2092,20 @@ class Glm5(Generates):
             m.defun("(defun (ck%d p q) (begin %s %s (type streams)))" % (l, mix, ffn))
 
         def head(buf, cell, keep):
-            mean = ("(nn__vector__add %s %s hm %d) " % (rng(buf, 0, H), rng(buf, H, H), H)
-                    + " ".join("(nn__vector__add hm %s hm %d)" % (rng(buf, j * H, H), H) for j in range(2, M))
-                    + " (nn__vector__scale hm %r hm %d)" % (1.0 / M, H))
-            return (mean + " (nn__rmsnorm__apply hm fnw hn %d %r) (nn__hadamard__rotate hn signs hnr %d) "
+            mean = ("(nn__vector__add %s %s hm) " % (rng(buf, 0, H), rng(buf, H, H))
+                    + " ".join("(nn__vector__add hm %s hm)" % rng(buf, j * H, H) for j in range(2, M))
+                    + " (nn__vector__scale hm %r hm)" % (1.0 / M))
+            return (mean + " (nn__vector__rmsnorm hm fnw %r hn) (nn__hadamard__rotate hn signs hnr %d) "
                     "(nn__turboquant__gemv HEAD_CODES HEAD_SCALES hnr logits_h VOCAB HIDDEN HEAD_BITS) "
-                    "(nn__argmax__find logits_h res VOCAB) (sys__node_array__set CHECK %d (nn__buffer__read res)) "
-                    "(nn__vector__copy %s %s %d)" % (H, self.EPS, H, cell, self.MTP_HIDDEN, keep, H))
+                    "(nn__result__argmax logits_h res) (sys__node_array__set CHECK %d (nn__result__read res)) "
+                    "(nn__vector__copy %s %s)" % (self.EPSILON, H, cell, self.MTP_HIDDEN, keep))
         m.defun("(defun (check_heads) (begin %s %s (type hnB)))" % (head("streams", 0, "hnA"), head("streams2", 1, "hnB")))
         m.defun("(defun (check a b p q) (begin (embed a) (embed2 b) %s (check_heads) (type streams)))"
                 % " ".join("(ck%d p q)" % l for l in main))
         for l in main:
             if self.kinds[l] == "d":
-                m.defun("(defun (rs%d) (begin (nn__vector__copy kbS%d %s %d) (nn__vector__copy kbW%d %s %d) (type streams)))"
-                        % (l, l, self.state(l, "S"), self.S_BYTES // 2, l, self.state(l, "W"), self.W_BYTES // 2))
+                m.defun("(defun (rs%d) (begin (nn__vector__copy kbS%d %s) (nn__vector__copy kbW%d %s) (type streams)))"
+                        % (l, l, self.state_bytes(l, "S"), l, self.state_bytes(l, "W")))
         m.defun("(defun (restore) (begin %s (type streams)))" % " ".join("(rs%d)" % l for l in main if self.kinds[l] == "d"))
 
     # ── a draft's check, from the host ──────────────────────────────────────────────────────────────────────────
@@ -2100,7 +2118,7 @@ class Glm5(Generates):
             if q > 0:      # the MTP layer at q-1: the token at q, the model's state at q-1 (kept in hnB)
                 self._run("(begin (mtp_logits_from %d %d hnB) (type mhn))" % (tok, q - 1), "the MTP layer at %d" % (q - 1))
             nxt = self._run("(begin (position %d %d) (head))" % (tok, q), "position %d" % q)
-            self._run("(begin (nn__vector__copy %s hnB %d) (type hnB))" % (self.MTP_HIDDEN, self.H), "the state kept")
+            self._run("(begin (nn__vector__copy %s hnB) (type hnB))" % self.MTP_HIDDEN, "the state kept")
         P = len(tokens)
         draft = self._run("(mtp_from %d %d hnB)" % (nxt, P - 1), "the first draft")
         self._mtp_have, self._mtp_hid, self._mtp_next = P - 1, P - 1, (P, nxt, draft)
@@ -2122,7 +2140,7 @@ class Glm5(Generates):
             if y1 == draft and (draft in stop or len(out) + 1 >= n):
                 out.append(draft)
                 self._run("(restore)", "the KDA states given back")
-                self._run("(begin (nn__vector__copy hnA hnB %d) (type hnB))" % self.H, "the state at %d" % pos)
+                self._run("(begin (nn__vector__copy hnA hnB) (type hnB))", "the state at %d" % pos)
                 self._mtp_have, self._mtp_hid, self._mtp_next = pos - 1, pos, None
                 return out, passes
             if y1 == draft:
@@ -2134,7 +2152,7 @@ class Glm5(Generates):
             else:
                 out.append(y1)
                 self._run("(restore)", "the KDA states given back")
-                self._run("(begin (nn__vector__copy hnA hnB %d) (type hnB))" % self.H, "the state at %d" % pos)
+                self._run("(begin (nn__vector__copy hnA hnB) (type hnB))", "the state at %d" % pos)
                 draft = self._run("(mtp_from %d %d hnA)" % (y1, pos), "the draft at %d" % pos)
                 token, pos, self._mtp_have, self._mtp_hid = y1, pos + 1, pos, pos
             if out[-1] in stop:
@@ -2149,46 +2167,42 @@ class Glm5(Generates):
         # the token's row of the embedding table, un-rotated (Rᵀu = S ⊙ H·u), into e — and into every stream
         if self.EMBED_CPU:                          # the first socket decodes the row (▶ lisp/glm5_cpu.lisp `xe`)
             m.act_as(self.CPUS[0]["w"])
-            m.picture("xe", "(let ((tok (nth EMB_TOK 0))) (nn__turboquant__decode (nn__vector__range c_embedding (* tok %d) %d) "
-                      "(nn__vector__range c_embedding (+ %d tok) 1) c_emb 1 %d %d) c_emb)"
-                      % (self.EMB_ROW_BYTES // 2, self.EMB_ROW_BYTES // 2, self.EMB_DATA_BYTES // 2, H, self.EMB_BITS))
+            m.picture("xe", "(let ((tok (nth EMB_TOK 0))) (nn__vector__convert (nn__vector__matrix_row c_embedding tok) c_emb) c_emb)")
             m.act_as(CARD)
             m.defun("(defun (embed_e tok) (begin (sys__node_array__set EMB_TOK 0 tok) "
-                    "(let ((emb_row (sys__scheduler__add %d names xe))) (nn__buffer__copy (sys__wait_for_result emb_row) u %d)) "
-                    "(nn__hadamard__rotate u ones512 hu %d) (nn__vector__pointwise_mul hu signs_row e %d)))"
-                    % (self.CPUS[0]["w"], 2 * H, H, H))
+                    "(let ((emb_row (sys__scheduler__add %d names xe))) (nn__buffer__copy (sys__answer__wait emb_row) u %d)) "
+                    "(nn__hadamard__rotate u ones512 hu %d) (nn__vector__pointwise_multiply hu signs_row e)))"
+                    % (self.CPUS[0]["w"], 2 * H, H))
         else:
-            m.defun("(defun (embed_e tok) (begin (nn__turboquant__decode (nn__vector__range EMBEDDING (* tok %d) %d) "
-                    "(nn__vector__range EMBEDDING (+ %d tok) 1) u 1 %d %d) (nn__hadamard__rotate u ones512 hu %d) "
-                    "(nn__vector__pointwise_mul hu signs_row e %d)))"
-                    % (self.EMB_ROW_BYTES // 2, self.EMB_ROW_BYTES // 2, self.EMB_DATA_BYTES // 2, H, self.EMB_BITS, H, H))
+            m.defun("(defun (embed_e tok) (begin (nn__vector__convert (nn__vector__matrix_row EMBEDDING tok) u) "
+                    "(nn__hadamard__rotate u ones512 hu %d) (nn__vector__pointwise_multiply hu signs_row e)))" % H)
         m.defun("(defun (embed tok) (begin (embed_e tok) %s (type e)))"
-                % " ".join("(nn__vector__add e zero_h %s %d)" % (self.rng("streams", j * H, H), H) for j in range(self.MULT)))
+                % " ".join("(nn__vector__add e zero_h %s)" % self.rng("streams", j * H, H) for j in range(self.MULT)))
         # the head: the streams' mean, the final norm, the logits
-        mean = ("(nn__vector__add %s %s hm %d) " % (self.rng("streams", 0, H), self.rng("streams", H, H), H)
-                + " ".join("(nn__vector__add hm %s hm %d)" % (self.rng("streams", j * H, H), H) for j in range(2, self.MULT))
-                + " (nn__vector__scale hm %r hm %d)" % (1.0 / self.MULT, H))
-        logits = (mean + " (nn__rmsnorm__apply hm fnw hn %d %r) (nn__hadamard__rotate hn signs hnr %d) " % (H, self.EPS, H)
-                  + "(nn__turboquant__gemv (nn__expert__plane 0 %d 0 %d %d) (nn__expert__plane 0 %d 0 %d %d) hnr logits_h %d %d %d)"
+        mean = ("(nn__vector__add %s %s hm) " % (self.rng("streams", 0, H), self.rng("streams", H, H))
+                + " ".join("(nn__vector__add hm %s hm)" % self.rng("streams", j * H, H) for j in range(2, self.MULT))
+                + " (nn__vector__scale hm %r hm)" % (1.0 / self.MULT))
+        logits = (mean + " (nn__vector__rmsnorm hm fnw %r hn) (nn__hadamard__rotate hn signs hnr %d) " % (self.EPSILON, H)
+                  + "(nn__turboquant__gemv (nn__element_cache__view 0 %d 0 %d %d) (nn__element_cache__view 0 %d 0 %d %d) hnr logits_h %d %d %d)"
                   % (self.T_HEAD, self.HPLAN.at_up_data, self.HPLAN.up_data, self.T_HEAD, self.HPLAN.at_down_lut,
                      self.HPLAN.down_lut, self.VOCAB, H, self.HEAD_BITS))
-        m.defun("(defun (head) (begin %s (nn__argmax__find logits_h res %d) (nn__buffer__read res)))" % (logits, self.VOCAB))
+        m.defun("(defun (head) (begin %s (nn__result__argmax logits_h res) (nn__result__read res)))" % logits)
         m.defun("(defun (head_logits) (begin %s (type hm)))" % logits)
         m.defun("(defun (logits) (begin %s))" % logits)      # what `head_sample` reads (▶ lisp/sampling.lisp)
         m.load_source(self.folder.program("sampling"))
         m.load_source(self.folder.program("generate"))      # `generate` over the `position` below
         for l in self.run_layers:
             mixer = self._kda(l) if self.kinds[l] == "d" else self._mla(l)
-            body = (self._hc(l, "attn") + " (nn__rmsnorm__apply xin %s h %d %r) (nn__hadamard__rotate h signs hr %d) "
-                    % (self.plane(l, "input_layernorm.weight", "data"), H, self.EPS, H)
+            body = (self._hc(l, "attn") + " (nn__vector__rmsnorm xin %s %r h) (nn__hadamard__rotate h signs hr %d) "
+                    % (self.gain(l, "input_layernorm.weight", H), self.EPSILON, H)
                     + mixer + " " + self._post() + " " + self._hc(l, "ffn")
-                    + " (nn__rmsnorm__apply xin %s h %d %r) (nn__hadamard__rotate h signs hr %d) "
-                    % (self.plane(l, "post_attention_layernorm.weight", "data"), H, self.EPS, H))
+                    + " (nn__vector__rmsnorm xin %s %r h) (nn__hadamard__rotate h signs hr %d) "
+                    % (self.gain(l, "post_attention_layernorm.weight", H), self.EPSILON, H))
             if not self.moe[l]:
                 body += self._swiglu(l, "mlp.", "gu", "act", "actr", "hr", "y", self.INTER) + " " + self._post()
             else:
                 body += (self.gemv(l, "mlp.gate.weight", "h", "router")
-                         + " (nn__vector__top_k_biased router %d %d picks weights %s %r) "
+                         + " (nn__vector__top_k_biased router %d picks weights %s %r) "
                          % (self.EXPERTS, self.TOPK, self.plane(l, "mlp.gate.e_score_correction_bias", "data"), self.RSCALE))
             m.defun("(defun (a%d at len) (begin %s (type streams)))" % (l, body))
             if self.moe[l]:
@@ -2196,30 +2210,30 @@ class Glm5(Generates):
                 m.defun("(defun (s%d) (begin %s (type sh)))"
                         % (l, self._swiglu(l, "mlp.shared_experts.", "sgu", "sact", "sactr", "hr", "sh", self.MINTER)))
                 # the close, over the CPU's routed sum the layer has copied into `routed` (▶ the layers below)
-                m.defun("(defun (c%d) (begin (nn__vector__add sh routed y %d) %s (type streams)))" % (l, H, self._post()))
+                m.defun("(defun (c%d) (begin (nn__vector__add sh routed y) %s (type streams)))" % (l, self._post()))
         if self.EPLAN is not None:
             m.act_as(CPU)
             p, I = self.EPLAN, self.MINTER
             for l in self.run_layers:
                 if not self.moe[l]:
                     continue
-                pl = lambda at, size: "(nn__expert__plane %d 0 x %d %d)" % (l, at, size)
+                pl = lambda at, size: "(nn__element_cache__view %d 0 x %d %d)" % (l, at, size)
                 experts = " ".join(
                     "(let ((x (sys__node_array__get picks %d))) "
-                    "(nn__turboquant__gemv %s %s c_hr c_gu %d %d %d) (nn__swiglu__clamped c_gu c_act %d %r) "
+                    "(nn__turboquant__gemv %s %s c_hr c_gu %d %d %d) (nn__vector__clamp_silu_multiply c_gu %r c_act) "
                     "(nn__hadamard__rotate c_act c_signs c_actr %d) (nn__turboquant__gemv %s %s c_actr c_e %d %d %d) "
-                    "(nn__vector__scale_at c_e c_w %d c_e %d) (nn__vector__add c_routed c_e c_routed %d))"
-                    % (j, pl(p.at_up_data, p.up_data), pl(p.at_up_lut, p.up_lut), 2 * I, H, self.E_D, I, self.LIMIT, I,
-                       pl(p.at_down_data, p.down_data), pl(p.at_down_lut, p.down_lut), H, I, self.E_D, j, H, H)
+                    "(nn__vector__scale_by_element c_e c_w %d c_e) (nn__vector__add c_routed c_e c_routed))"
+                    % (j, pl(p.at_up_data, p.up_data), pl(p.at_up_lut, p.up_lut), 2 * I, H, self.E_D, self.LIMIT, I,
+                       pl(p.at_down_data, p.down_data), pl(p.at_down_lut, p.down_lut), H, I, self.E_D, j)
                     for j in range(self.TOPK))
                 # the layer's experts over the card's input and weights, answered as c_routed
                 m.defun("(defun (x%d) (begin (nn__buffer__copy hr c_hr %d) (nn__buffer__copy weights c_w %d) "
-                        "(nn__vector__zero c_routed %d) %s c_routed))" % (l, H * 2, 2 * self.TOPK, H, experts))
+                        "(nn__vector__zero c_routed) %s c_routed))" % (l, H * 2, 2 * self.TOPK, experts))
                 m.picture("xw%d" % l, "(x%d)" % l)
             m.act_as(CARD)
-        # ⭐ A TOKEN AS ONE PROGRAM: the card runs every layer, and hands each MoE layer's experts to the CPU's block —
+        # ⭐ A TOKEN AS ONE PROGRAM: the card runs every layer, and hands each MoE layer's experts to the CPU's worker —
         #   `sys__scheduler__add` with that layer's picture over a snapshot of the names, its answer waited on with
-        #   `sys__wait_for_result` and the buffer it comes to copied across
+        #   `sys__answer__wait` and the buffer it comes to copied across
         fused = self._fused_body() if self.FUSED else None
         fused_tok = fused
         if self.CH and self.EPLAN is not None:
@@ -2235,7 +2249,7 @@ class Glm5(Generates):
         if fused is None:
             # the layers as nn's words, a layer's latent row `at` and the positions it attends `len`
             layers = " ".join(("(a%d at len) (let ((expert_sum (sys__scheduler__add %d names xw%d))) (s%d) "
-                               "(nn__buffer__copy (sys__wait_for_result expert_sum) routed %d)) (c%d)" % (l, CPU, l, l, H * 2, l))
+                               "(nn__buffer__copy (sys__answer__wait expert_sum) routed %d)) (c%d)" % (l, CPU, l, l, H * 2, l))
                               if self.moe[l] else "(a%d at len)" % l for l in self.run_layers)
             m.defun("(defun (position tok pos) (let ((at (* pos %d)) (len (+ pos 1))) (embed tok) %s (type streams)))"
                     % (self.LAT * 2, layers))
@@ -2280,16 +2294,16 @@ class Glm5(Generates):
                          + "(let (" + " ".join("(expert_sums%d (sys__scheduler__add %d names xr%d_%d))" % (i, w, l, i) for i, w in ws) + ") "
                          # the card's share computed while the CPUs compute theirs
                          + ("(ai_z__glm_5_3__experts_rows hands exkr%d rrows_k n %s) " % (l, expert_tier.BINDING) if self.CPLAN is not None else "")
-                         # ⛳ WAITED FOR WITHOUT A BOUND: `sys__wait_for_result` gives up after ~15 s where the computation
+                         # ⛳ WAITED FOR WITHOUT A BOUND: `sys__answer__wait` gives up after ~15 s where the computation
                          #   cannot park, and a chunk's experts read from the disk can take longer — so the card asks
-                         #   `sys__result` of each answer until it is filled, then collects. `(< 1 0)` is #f: the loop
+                         #   `sys__answer__ready` of each answer until it is filled, then collects. `(< 1 0)` is #f: the loop
                          #   runs while the answer is not filled
-                         + " ".join("(while '(sys__eq (sys__result expert_sums%d) (< 1 0)) '(< 0 1))" % i for i, _ in ws) + " "
+                         + " ".join("(while '(sys__eq (sys__answer__ready expert_sums%d) (< 1 0)) '(< 0 1))" % i for i, _ in ws) + " "
                          + ("(nn__expert_tier__written %s) " % expert_tier.BINDING if self.CPLAN is not None else "")
-                         + " ".join("(nn__buffer__copy (sys__wait_for_result expert_sums%d) %s %d)"
+                         + " ".join("(nn__buffer__copy (sys__answer__wait expert_sums%d) %s %d)"
                                     % (i, "rrows" if i == 0 else "rrows%d" % i, 2 * H * self.CH) for i, _ in ws) + ") "
-                         + " ".join("(nn__vector__add rrows rrows%d rrows %d)" % (i, H * self.CH) for i, _ in ws if i > 0)
-                         + (" (nn__vector__add rrows rrows_k rrows %d)" % (H * self.CH) if self.CPLAN is not None else "")
+                         + " ".join("(nn__vector__add rrows rrows%d rrows)" % i for i, _ in ws if i > 0)
+                         + (" (nn__vector__add rrows rrows_k rrows)" if self.CPLAN is not None else "")
                          + " (ai_z__glm_5_3__close_rows srows mo%d rrows carries n rwork)" % l)
             else:
                 body += " (ai_z__glm_5_3__mlp_rows srows ml%d n rwork)" % l
@@ -2297,7 +2311,7 @@ class Glm5(Generates):
         # a token's row, un-rotated, into every stream of a row of the chunk, its streams at `at0 ..`
         m.defun("(defun (embed_row tok %s) (begin (embed_e tok) %s (type e)))"
                 % (" ".join("at%d" % j for j in range(self.MULT)),
-                   " ".join("(nn__vector__add e zero_h (nn__vector__range srows at%d %d) %d)" % (j, H, H)
+                   " ".join("(nn__vector__add e zero_h (nn__vector__view srows at%d %d))" % (j, H)
                             for j in range(self.MULT))))
 
     # ── ④ running ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -2307,8 +2321,8 @@ class Glm5(Generates):
         zeros, local = [], self.place(self.SEAT)[1]          # the seat's slot on its card
         for l in self.run_layers:
             if self.kinds[l] == "d":
-                zeros += ["(nn__vector__zero %s %d)" % (self.state(l, "S", seat=local), self.S_BYTES // 2),
-                          "(nn__vector__zero %s %d)" % (self.state(l, "W", seat=local), self.W_BYTES // 2)]
+                zeros += ["(nn__vector__zero %s)" % self.state_bytes(l, "S", seat=local),
+                          "(nn__vector__zero %s)" % self.state_bytes(l, "W", seat=local)]
         if self.NCARDS > 1:                             # a conversation a card: on its card, in its view
             self._run("(begin %s (type streams))" % " ".join(zeros), "seat %d's reset" % self.SEAT)
             self._room(0, exact=True)                   # its card's lent slots its tier's again
@@ -2409,9 +2423,9 @@ class Glm5(Generates):
         return Generates.generate(self, token, pos, n, stop, sampler, lag)
 
     def _run(self, text, what):
-        """A program's answer, run with every block standing: it hands the CPU sockets their experts (`sys__scheduler__add`), and
-        a program that does not would find their blocks never started. ⭐ With a conversation a card, on the seat's card's
-        block in its view (▶ `_load_seat_cards`), beside the other cards' — inline (NN-159), as DeepSeek's and the Qwen
+        """A program's answer, run with every worker standing: it hands the CPU sockets their experts (`sys__scheduler__add`), and
+        a program that does not would find their workers never started. ⭐ With a conversation a card, on the seat's card's
+        worker in its view (▶ `_load_seat_cards`), beside the other cards' — inline (NN-159), as DeepSeek's and the Qwen
         MoE's seats run (▶ sys's `sys__scheduler__compute_inline`)."""
         if self.NCARDS > 1:
             kind, value = self.m.run_in(self.place(self.SEAT)[0], "(sys__scheduler__compute_inline '%s)" % self._seated(text),
@@ -2537,8 +2551,8 @@ class Glm5(Generates):
 
         def w(name):
             group, at, nbytes = self.VREC[name]
-            return "(nn__expert__plane 0 %d 0 %d %d)" % (self.T_VIS, self.VCARD[group] + at, nbytes)
-        sp = lambda name: "(nn__expert__plane 0 %d 0 %d %d)" % ((self.T_VSCR,) + self.VSCR[name])
+            return "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_VIS, self.VCARD[group] + at, nbytes)
+        sp = lambda name: "(nn__element_cache__view 0 %d 0 %d %d)" % ((self.T_VSCR,) + self.VSCR[name])
         d = lambda name: int(self.D_VIS[name])
         # a matrix's codes and scales; at 16 bits the scales' cell is not read, and the codes stand in
         pair = lambda n: [w(n), w(n + ":lut") if d(n) != 16 else w(n)]
@@ -2632,7 +2646,7 @@ class Glm5(Generates):
                 self._mtp_prime(first + i, tok)
                 out = self.step(tok, first + i, greedy, sample if i == len(tokens) - 1 else None)
                 if self.MTP is not None:
-                    self._run("(begin (nn__vector__copy %s hnB %d) (type hnB))" % (self.MTP_HIDDEN, self.H), "the state kept")
+                    self._run("(begin (nn__vector__copy %s hnB) (type hnB))" % self.MTP_HIDDEN, "the state kept")
                     self._mtp_hid = first + i
             return out
         if first + len(tokens) > self.max_context:
@@ -2724,8 +2738,8 @@ class Glm5(Generates):
             return m.read(self.SROWS_AT, n * M * H * 2)
         # the last row's streams, then the head
         last = (n - 1) * M * H
-        self._card_must("(begin %s (type streams))" % " ".join("(nn__vector__add %s zero_h %s %d)" % (
-            self.rng("srows", last + j * H, H), self.rng("streams", j * H, H), H) for j in range(M)), "the prompt's last row")
+        self._card_must("(begin %s (type streams))" % " ".join("(nn__vector__add %s zero_h %s)" % (
+            self.rng("srows", last + j * H, H), self.rng("streams", j * H, H)) for j in range(M)), "the prompt's last row")
         return self._card_must(head if isinstance(head, str) else sample or ("(head)" if greedy else "(head_logits)"),
                                "the head")
 
@@ -2749,8 +2763,8 @@ class Glm5(Generates):
             progress.read(s0 + len(part))
             last = len(part) - 1
         at = last * M * H
-        m.must("(begin %s (type streams))" % " ".join("(nn__vector__add (nn__vector__range SROWS_S %d %d) zero_h %s %d)" % (
-            at + j * H, H, self.rng("streams", j * H, H), H) for j in range(M)), "the prompt's last row")
+        m.must("(begin %s (type streams))" % " ".join("(nn__vector__add (nn__vector__view SROWS_S %d %d) zero_h %s)" % (
+            at + j * H, H, self.rng("streams", j * H, H)) for j in range(M)), "the prompt's last row")
         return m.must(sample or ("(head)" if greedy else "(head_logits)"), "the head")
 
     def logits(self, seat=None):

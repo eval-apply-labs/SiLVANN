@@ -6,8 +6,8 @@
 /* An answer: a head and the node that is the value. */
 #define SYS__ANSWER__NODES  2u
 #define SYS__ANSWER__STATE  1u   /* args[1] of the head — args[0] is the lock in every kind: one of the three below */
-#define SYS__ANSWER__WAITERS 2u  /* args[2] of the head: a bit a block, the blocks with a step parked until it fills —
-                                    two 32-bit words, so a block's door is at most 64 (`SYS__SCHEDULER__DOORS`)    */
+#define SYS__ANSWER__WAITERS 2u  /* args[2] of the head: a bit a worker, the workers with a step parked until it fills —
+                                    two 32-bit words, so a worker's door is at most 64 (`SYS__SCHEDULER__DOORS`)    */
 
 /* What an answer says. */
 #define SYS__ANSWER__EMPTY    0u   /* made, and asked of nobody                         */

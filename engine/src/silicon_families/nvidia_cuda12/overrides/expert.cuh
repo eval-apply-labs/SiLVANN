@@ -36,9 +36,9 @@
 #define NVIDIA_CUDA12__ZZPRIVATE_BOUNDS  __launch_bounds__(256, 2)
 
 typedef struct nvidia_cuda12__tile_job {
-    uint64_t codes[NN__EXPERT__GROUPS_MAX], luts[NN__EXPERT__GROUPS_MAX], out_rows[NN__EXPERT__GROUPS_MAX];
-    uint64_t d[NN__EXPERT__GROUPS_MAX], out_at[NN__EXPERT__GROUPS_MAX], pairs_at[NN__EXPERT__GROUPS_MAX];
-    uint64_t pairs[NN__EXPERT__GROUPS_MAX], first[NN__EXPERT__GROUPS_MAX + 1];
+    uint64_t codes[NN__EXPERT_GROUPS__MAX], luts[NN__EXPERT_GROUPS__MAX], out_rows[NN__EXPERT_GROUPS__MAX];
+    uint64_t d[NN__EXPERT_GROUPS__MAX], out_at[NN__EXPERT_GROUPS__MAX], pairs_at[NN__EXPERT_GROUPS__MAX];
+    uint64_t pairs[NN__EXPERT_GROUPS__MAX], first[NN__EXPERT_GROUPS__MAX + 1];
     uint64_t count, cols, x16;
     uint16_t* out; float* acc; const uint16_t* x; const uint32_t* rows; const uint16_t* w; unsigned int* over;
 } nvidia_cuda12__tile_job;
@@ -111,7 +111,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_tile(const nvidi
     const uint32_t lane = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
     uint32_t tl[4], th[4];                                 /* the 4-bit levels, in registers (▶ kernels.cuh) */
     nvidia_cuda12__zzpackage_levels4(tl, th);
-    for (uint32_t e = lane; e < 256u; e += lanes) lev8[e] = nn__turboquant__zzabi_levels(8u)[e];
+    for (uint32_t e = lane; e < 256u; e += lanes) lev8[e] = nn_base__turboquant__levels(8u)[e];
     __syncthreads();
     const uint32_t warp = lane / NVIDIA_CUDA12__ZZPACKAGE_WARP, l = lane % NVIDIA_CUDA12__ZZPACKAGE_WARP, g = l / 4u, t = l % 4u;
     const uint32_t TP = 8u * NT, KT = NVIDIA_CUDA12__ZZPRIVATE_KT;
@@ -179,7 +179,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_tile(const nvidi
                     if (p >= pairs) continue;
                     const uint64_t at = (uint64_t)pr[2u * p + 1u] * out_rows + r;
                     const float v = acc[n][2u * h + e] * scale;
-                    if (j->out) (j->out + j->out_at[i])[at] = nn__kernels__zzabi_to_half(v, j->over);
+                    if (j->out) (j->out + j->out_at[i])[at] = nn_base__half__from_float(v, j->over);
                     else j->acc[at] += v * nn__silicon__half_to_float(j->w[pr[2u * p]]);
                 }
         }
@@ -211,12 +211,12 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_BOUNDS void nvidia_cuda12__zzprivate_
  * eight words, the A operands as they stand, loaded a slice ahead; the columns are any even number, a slice past them
  * zeros in both operands (a 3 x 3 convolution of 96 channels is 864 columns, 13½ slices). `x` is staged a word at a time,
  * its row on four bytes. A kernel of its own, so the codes' tiles are compiled as they were. */
-static __device__ __forceinline__ void nvidia_cuda12__zzprivate_halves_row(const uint16_t* row, uint64_t k0, uint64_t cols, uint32_t t,
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_halves_row(const uint16_t* row, uint64_t k0, uint64_t columns, uint32_t t,
                                                                             uint32_t raw[8]) {
 #pragma unroll
     for (uint32_t q = 0u; q < 8u; ++q) {
         const uint64_t c = k0 + 16u * t + 2u * q;
-        raw[q] = row && c < cols ? *(const uint32_t*)(const void*)(row + c) : 0u;
+        raw[q] = row && c < columns ? *(const uint32_t*)(const void*)(row + c) : 0u;
     }
 }
 static __device__ __forceinline__ void nvidia_cuda12__zzprivate_tile_halves(const nvidia_cuda12__tile_job* j, const uint32_t NT) {
@@ -285,7 +285,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_tile_halves(cons
                     if (p >= pairs) continue;
                     const uint64_t at = (uint64_t)pr[2u * p + 1u] * out_rows + r;
                     const float v = acc[n][2u * h + e];
-                    if (j->out) (j->out + j->out_at[i])[at] = nn__kernels__zzabi_to_half(v, j->over);
+                    if (j->out) (j->out + j->out_at[i])[at] = nn_base__half__from_float(v, j->over);
                     else j->acc[at] += v * nn__silicon__half_to_float(j->w[pr[2u * p]]);
                 }
         }
@@ -307,7 +307,7 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_BOUNDS void nvidia_cuda12__zzprivate_
  * pairs want. A token's few rows of 16 bits (16 pairs or fewer) stay nn's, as on AMD's family, where a tile made the 35B's
  * answer slower. */
 static inline bool nvidia_cuda12__zzprivate_tiles(const nvidia_cuda12__tile_job* all) {
-    if (all->count == 0u || all->count > NN__EXPERT__GROUPS_MAX || all->cols == 0u || ((uint64_t)(uintptr_t)all->x) % 4u != 0u)
+    if (all->count == 0u || all->count > NN__EXPERT_GROUPS__MAX || all->cols == 0u || ((uint64_t)(uintptr_t)all->x) % 4u != 0u)
         return false;
     const bool halves = all->d[0] == 16u;
     if (halves ? all->cols % 2u != 0u : all->cols % NVIDIA_CUDA12__ZZPRIVATE_KT != 0u) return false;
@@ -351,62 +351,62 @@ static inline bool nvidia_cuda12__zzprivate_tiles(const nvidia_cuda12__tile_job*
     return true;
 }
 /* One matrix's call as a tile job: the rows the room holds, as the generic body bounds them. */
-static inline bool nvidia_cuda12__zzprivate_tiles_one(uint16_t* out, float* acc, const uint8_t* weights, uint64_t w_room,
-                                                     const uint8_t* luts, uint64_t l_room, const uint16_t* x, const uint32_t* rows,
-                                                     const uint16_t* w, uint64_t count, uint64_t d, uint64_t out_rows, uint64_t cols,
-                                                     unsigned int* over) {
-    const uint64_t row_bytes = cols * d / 8u;
-    if (count == 0u || row_bytes == 0u || out_rows > w_room / row_bytes || (d != 16u && out_rows > l_room / 2u)) return false;
+static inline bool nvidia_cuda12__zzprivate_tiles_one(uint16_t* out, float* acc, const uint8_t* weights, uint64_t weights_room,
+                                                     const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows,
+                                                     const uint16_t* weight, uint64_t count, uint64_t d, uint64_t out_rows, uint64_t columns,
+                                                     unsigned int* overflowed) {
+    const uint64_t row_bytes = columns * d / 8u;
+    if (count == 0u || row_bytes == 0u || out_rows > weights_room / row_bytes || (d != 16u && out_rows > scales_room / 2u)) return false;
     nvidia_cuda12__tile_job j = {};
-    j.codes[0] = (uint64_t)(uintptr_t)weights; j.luts[0] = (uint64_t)(uintptr_t)luts; j.out_rows[0] = out_rows; j.d[0] = d;
-    j.out_at[0] = 0u; j.pairs_at[0] = 0u; j.pairs[0] = count; j.count = 1u; j.cols = cols;
-    j.out = out; j.acc = acc; j.x = x; j.rows = rows; j.w = w; j.over = over;
+    j.codes[0] = (uint64_t)(uintptr_t)weights; j.luts[0] = (uint64_t)(uintptr_t)scales; j.out_rows[0] = out_rows; j.d[0] = d;
+    j.out_at[0] = 0u; j.pairs_at[0] = 0u; j.pairs[0] = count; j.count = 1u; j.cols = columns;
+    j.out = out; j.acc = acc; j.x = values; j.rows = rows; j.w = weight; j.over = overflowed;
     return nvidia_cuda12__zzprivate_tiles(&j);
 }
 
-static void nvidia_cuda12__override_expert_rows(uint16_t* out, const uint8_t* weights, uint64_t w_room, const uint8_t* luts, uint64_t l_room,
-                                                const uint16_t* x, const uint32_t* rows, uint64_t count, uint64_t d, uint64_t out_rows,
-                                                uint64_t cols, unsigned int* over) {
-    if (nvidia_cuda12__zzprivate_tiles_one(out, 0, weights, w_room, luts, l_room, x, rows, 0, count, d, out_rows, cols, over)) return;
-    nn__expert__zzabi_launch_rows(out, weights, w_room, luts, l_room, x, rows, count, d, out_rows, cols, over);
+static void nn_nvidia_cuda12__expert__rows(uint16_t* out, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room,
+                                                const uint16_t* values, const uint32_t* rows, uint64_t count, uint64_t d, uint64_t out_rows,
+                                                uint64_t columns, unsigned int* overflowed) {
+    if (nvidia_cuda12__zzprivate_tiles_one(out, 0, weights, weights_room, scales, scales_room, values, rows, 0, count, d, out_rows, columns, overflowed)) return;
+    nn_base__expert__rows(out, weights, weights_room, scales, scales_room, values, rows, count, d, out_rows, columns, overflowed);
 }
 
-static void nvidia_cuda12__override_expert_rows_sum(float* acc, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
-                                                    uint64_t l_room, const uint16_t* x, const uint32_t* rows, const uint16_t* w,
-                                                    uint64_t count, uint64_t d, uint64_t out_rows, uint64_t cols) {
-    if (nvidia_cuda12__zzprivate_tiles_one(0, acc, weights, w_room, luts, l_room, x, rows, w, count, d, out_rows, cols, 0)) return;
-    nn__expert__zzabi_launch_rows_sum(acc, weights, w_room, luts, l_room, x, rows, w, count, d, out_rows, cols);
+static void nn_nvidia_cuda12__expert__rows_sum(float* acc, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales,
+                                                    uint64_t scales_room, const uint16_t* values, const uint32_t* rows, const uint16_t* weight,
+                                                    uint64_t count, uint64_t d, uint64_t out_rows, uint64_t columns) {
+    if (nvidia_cuda12__zzprivate_tiles_one(0, acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns, 0)) return;
+    nn_base__expert__rows_sum(acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns);
 }
 
-static void nvidia_cuda12__override_expert_groups(uint16_t* out, nn__expert__groups g, const uint16_t* x, const uint32_t* rows,
-                                                  uint64_t cols, unsigned int* over) {
+static void nn_nvidia_cuda12__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16(uint16_t* out, nn__expert_groups gate, const uint16_t* values, const uint32_t* rows,
+                                                  uint64_t columns, unsigned int* overflowed) {
     nvidia_cuda12__tile_job j = {};
-    for (uint64_t i = 0u; i < g.count && i < NN__EXPERT__GROUPS_MAX; ++i) {
-        j.codes[i] = g.codes[i]; j.luts[i] = g.luts[i]; j.out_rows[i] = g.out_rows[i]; j.d[i] = g.d[i];
-        j.out_at[i] = g.out_at[i]; j.pairs_at[i] = g.pairs_at[i]; j.pairs[i] = g.pairs[i];
+    for (uint64_t i = 0u; i < gate.count && i < NN__EXPERT_GROUPS__MAX; ++i) {
+        j.codes[i] = gate.codes[i]; j.luts[i] = gate.luts[i]; j.out_rows[i] = gate.out_rows[i]; j.d[i] = gate.d[i];
+        j.out_at[i] = gate.out_at[i]; j.pairs_at[i] = gate.pairs_at[i]; j.pairs[i] = gate.pairs[i];
     }
-    j.count = g.count; j.cols = cols; j.out = out; j.acc = 0; j.x = x; j.rows = rows; j.w = 0; j.over = over;
+    j.count = gate.count; j.cols = columns; j.out = out; j.acc = 0; j.x = values; j.rows = rows; j.w = 0; j.over = overflowed;
     if (nvidia_cuda12__zzprivate_tiles(&j)) return;
-    nn__expert__zzabi_launch_groups(out, g, x, rows, cols, over);
+    nn_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16(out, gate, values, rows, columns, overflowed);
 }
 
-/* ⭐ A CHUNK'S ROWS ROUNDED, EACH PICK'S SUM ADDED IN ITS ORDER — nn's `expert_rows_reduce`: `out[t][c] = residual[t][c] +
+/* ⭐ A CHUNK'S ROWS ROUNDED, EACH PICK'S SUM ADDED IN ITS ORDER — nn's `nn__expert__rows_reduce`: `out[t][c] = residual[t][c] +
  *   Σ_j acc[t][j][c]`, the `k` picks added in their order into a sum from nought, the residual then added and rounded to a
  *   half once, `acc` left at nought. nn's body gives an element a lane and finds its row and column by a 64-bit division,
  *   a pick's float at a time. Here a block takes a row and a lane four columns: each pick's four floats read and zeroed
  *   sixteen bytes at a time, the `k` loads of a lane in flight together, each column summed exactly as nn's body sums it.
  *   Columns a whole number of 4 and `acc` on sixteen bytes, `out` and `residual` on eight; anything else is nn's. */
 #define NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS 16u     /* picks read together; more are taken sixteen at a time */
-static __global__ void nvidia_cuda12__zzprivate_rows_reduce(uint16_t* out, float4* acc, const uint16_t* residual, uint64_t n,
-                                                            uint32_t k, uint32_t c4, unsigned int* over) {
-    for (uint64_t t = nn__silicon__block(); t < n; t += nn__silicon__blocks()) {
-        float4* at = acc + t * k * c4;
+static __global__ void nvidia_cuda12__zzprivate_rows_reduce(uint16_t* out, float4* acc, const uint16_t* residual, uint64_t length,
+                                                            uint32_t key, uint32_t c4, unsigned int* overflowed) {
+    for (uint64_t t = nn__silicon__block(); t < length; t += nn__silicon__blocks()) {
+        float4* at = acc + t * key * c4;
         for (uint32_t c = (uint32_t)nn__silicon__lane(); c < c4; c += (uint32_t)nn__silicon__lanes()) {
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            for (uint32_t j0 = 0u; j0 < k; j0 += NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS) {
+            for (uint32_t j0 = 0u; j0 < key; j0 += NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS) {
                 /* up to sixteen picks' floats read before any is zeroed — a store between them would hold each read back */
                 float4 a[NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS];
-                const uint32_t m = k - j0 < NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS ? k - j0 : NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS;
+                const uint32_t m = key - j0 < NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS ? key - j0 : NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS;
 #pragma unroll
                 for (uint32_t j = 0u; j < NVIDIA_CUDA12__ZZPRIVATE_REDUCE_PICKS; ++j) if (j < m) a[j] = at[(uint64_t)(j0 + j) * c4 + c];
 #pragma unroll
@@ -419,27 +419,27 @@ static __global__ void nvidia_cuda12__zzprivate_rows_reduce(uint16_t* out, float
             const uint64_t i = t * 4u * c4 + 4u * c;
             const uint2 r = *(const uint2*)(const void*)(residual + i);
             uint2 o;
-            o.x = (uint32_t)nn__kernels__zzabi_to_half(nn__silicon__half_to_float((uint16_t)(r.x & 0xFFFFu)) + s0, over)
-                | ((uint32_t)nn__kernels__zzabi_to_half(nn__silicon__half_to_float((uint16_t)(r.x >> 16)) + s1, over) << 16);
-            o.y = (uint32_t)nn__kernels__zzabi_to_half(nn__silicon__half_to_float((uint16_t)(r.y & 0xFFFFu)) + s2, over)
-                | ((uint32_t)nn__kernels__zzabi_to_half(nn__silicon__half_to_float((uint16_t)(r.y >> 16)) + s3, over) << 16);
+            o.x = (uint32_t)nn_base__half__from_float(nn__silicon__half_to_float((uint16_t)(r.x & 0xFFFFu)) + s0, overflowed)
+                | ((uint32_t)nn_base__half__from_float(nn__silicon__half_to_float((uint16_t)(r.x >> 16)) + s1, overflowed) << 16);
+            o.y = (uint32_t)nn_base__half__from_float(nn__silicon__half_to_float((uint16_t)(r.y & 0xFFFFu)) + s2, overflowed)
+                | ((uint32_t)nn_base__half__from_float(nn__silicon__half_to_float((uint16_t)(r.y >> 16)) + s3, overflowed) << 16);
             *(uint2*)(void*)(out + i) = o;
         }
     }
 }
-static void nvidia_cuda12__override_expert_rows_reduce(uint16_t* out, float* acc, const uint16_t* residual, uint64_t n, uint64_t k,
-                                                       uint64_t cols, unsigned int* over) {
-    if (n == 0u || k == 0u || cols == 0u || cols % 4u != 0u || cols / 4u > 0xFFFFFFFFull || k > 0xFFFFFFFFull
+static void nn_nvidia_cuda12__expert__rows_reduce(uint16_t* out, float* acc, const uint16_t* residual, uint64_t length, uint64_t key,
+                                                       uint64_t columns, unsigned int* overflowed) {
+    if (length == 0u || key == 0u || columns == 0u || columns % 4u != 0u || columns / 4u > 0xFFFFFFFFull || key > 0xFFFFFFFFull
      || ((uint64_t)(uintptr_t)acc) % 16u != 0u || ((uint64_t)(uintptr_t)out) % 8u != 0u || ((uint64_t)(uintptr_t)residual) % 8u != 0u) {
-        nn__expert__zzabi_launch_rows_reduce(out, acc, residual, n, k, cols, over);
+        nn_base__expert__rows_reduce(out, acc, residual, length, key, columns, overflowed);
         return;
     }
     float4* a4 = (float4*)(void*)acc;
-    uint32_t k32 = (uint32_t)k, c4 = (uint32_t)(cols / 4u);
-    const uint32_t blocks = n < NN__KERNELS__BLOCKS_MAX ? (uint32_t)n : NN__KERNELS__BLOCKS_MAX;
+    uint32_t k32 = (uint32_t)key, c4 = (uint32_t)(columns / 4u);
+    const uint32_t blocks = length < NN__KERNELS__BLOCKS_MAX ? (uint32_t)length : NN__KERNELS__BLOCKS_MAX;
     const uint32_t lanes = c4 >= 256u ? 256u : c4 > 128u ? 256u : c4 > 64u ? 128u : 64u;
-    void* args[] = { &out, &a4, &residual, &n, &k32, &c4, &over };
-    const size_t sizes[] = { sizeof out, sizeof a4, sizeof residual, sizeof n, sizeof k32, sizeof c4, sizeof over };
+    void* args[] = { &out, &a4, &residual, &length, &k32, &c4, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof a4, sizeof residual, sizeof length, sizeof k32, sizeof c4, sizeof overflowed };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_rows_reduce, "nvidia_cuda12__zzprivate_rows_reduce", blocks, lanes, args,
                         sizes, 7u);
 }

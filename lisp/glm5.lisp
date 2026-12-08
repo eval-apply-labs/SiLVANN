@@ -7,9 +7,8 @@
 ;; each layer once over a chunk, `(begin (embed_rows n) (rows first n))`. An answer is `generate` (▶ generate.lisp).
 ;;
 ;; What the boot binds before this file is read (▶ glm5.py `_bindings`):
-;;   the shape       HIDDEN HIDDEN_BYTES MULT MEAN (1/MULT) VOCAB EPS RUN · HEAD_CODES HEAD_SCALES HEAD_BITS
-;;                   EMBEDDING EMB_HALVES EMB_SCALES EMB_BITS — the embedding table in RAM, a row's halves, where the
-;;                   scales start, its bits
+;;   the shape       HIDDEN HIDDEN_BYTES MULT MEAN (1/MULT) VOCAB EPSILON RUN · HEAD_CODES HEAD_SCALES HEAD_BITS
+;;                   EMBEDDING — the embedding table in RAM, a TurboQuant matrix of VOCAB rows
 ;;                   HAND HAND_PICKS_AT HAND_BYTES — a hand row, its picks' place, a position's hand to a socket
 ;;                   ROWS_HANDS_BYTES ROWS_BYTES ROWS_HALVES — a chunk's hands, and its routed rows, to and from a socket
 ;;   the settings    CARD_TIER — true where the card holds a tier of the routed experts; EXPERTS_ON_CARD — true
@@ -27,28 +26,28 @@
 
 
 ;; ── the token: its row of the embedding, un-rotated (Rᵀu = S ⊙ H·u), into every stream ──────────────────────────────
-;; EMBEDDING is a table in RAM the card reads a row of in place: every token's packed row (EMB_HALVES halves each), then
-;; every token's scale from EMB_SCALES on — the embedding stays in RAM and only a row crosses.
+;; EMBEDDING is a matrix in RAM the card reads a row of in place, `(nn__vector__matrix_row EMBEDDING tok)` — its codes and its
+;; scale, a TurboQuant vector decoded with `nn__vector__convert` — the embedding stays in RAM and only a row crosses.
 ;; With EMBED_ON_CPU the table is the first socket's (c_embedding), which decodes the row (▶ glm5_cpu.lisp `xe`) for the
-;; card to copy across, from the buffer the answer comes to, and un-rotate: where the card's family keeps mapped RAM as a
+;; card to copy across, from the buffer the answer comes to, and un-rotate — u the row decoded and still turned (tqfp16), since
+;; nn's conversion into fp16 would turn it back too: where the card's family keeps mapped RAM as a
 ;; copy of its own, the table neither crosses nor takes the card's room.
 (if EMBED_ON_CPU
     (defun (embed_e tok)                               ; the token's row into e, decoded by the first socket
       (begin (sys__node_array__set EMB_TOK 0 tok)
              (let ((emb_row (sys__scheduler__add (nth SOCKET 0) names xe)))      ; answered as the socket's c_emb
-               (nn__buffer__copy (sys__wait_for_result emb_row) u HIDDEN_BYTES))
+               (nn__buffer__copy (sys__answer__wait emb_row) u HIDDEN_BYTES))
              (nn__hadamard__rotate u ones512 hu HIDDEN)
-             (nn__vector__pointwise_mul hu signs_row e HIDDEN)))
+             (nn__vector__pointwise_multiply hu signs_row e)))
     (defun (embed_e tok)                               ; the token's row into e
-      (begin (nn__turboquant__decode (nn__vector__range EMBEDDING (* tok EMB_HALVES) EMB_HALVES)
-                                     (nn__vector__range EMBEDDING (+ EMB_SCALES tok) 1) u 1 HIDDEN EMB_BITS)
+      (begin (nn__vector__convert (nn__vector__matrix_row EMBEDDING tok) u)
              (nn__hadamard__rotate u ones512 hu HIDDEN)
-             (nn__vector__pointwise_mul hu signs_row e HIDDEN))))
+             (nn__vector__pointwise_multiply hu signs_row e))))
 
 (defun (embed tok)
   (let ((j 0))
     (embed_e tok)
-    (while '(< j MULT) '(begin (nn__vector__add e zero_h (nn__vector__range streams (* j HIDDEN) HIDDEN) HIDDEN) (set! j (+ j 1))))
+    (while '(< j MULT) '(begin (nn__vector__add e zero_h (nn__vector__view streams (* j HIDDEN) HIDDEN)) (set! j (+ j 1))))
     (type e)))
 
 ;; a prompt's row `row`, its token `tok`, into its streams in srows
@@ -56,7 +55,7 @@
   (let ((j 0))
     (embed_e tok)
     (while '(< j MULT)
-           '(begin (nn__vector__add e zero_h (nn__vector__range srows (* (+ (* row MULT) j) HIDDEN) HIDDEN) HIDDEN)
+           '(begin (nn__vector__add e zero_h (nn__vector__view srows (* (+ (* row MULT) j) HIDDEN) HIDDEN))
                    (set! j (+ j 1))))
     (type e)))
 
@@ -70,15 +69,15 @@
 ;; ── the head: the streams' mean, the final norm, the logits ─────────────────────────────────────────────────────────
 (defun (logits)
   (let ((j 2))
-    (nn__vector__add (nn__vector__range streams 0 HIDDEN) (nn__vector__range streams HIDDEN HIDDEN) hm HIDDEN)
-    (while '(< j MULT) '(begin (nn__vector__add hm (nn__vector__range streams (* j HIDDEN) HIDDEN) hm HIDDEN) (set! j (+ j 1))))
-    (nn__vector__scale hm MEAN hm HIDDEN)
-    (nn__rmsnorm__apply hm fnw hn HIDDEN EPS)
+    (nn__vector__add (nn__vector__view streams 0 HIDDEN) (nn__vector__view streams HIDDEN HIDDEN) hm)
+    (while '(< j MULT) '(begin (nn__vector__add hm (nn__vector__view streams (* j HIDDEN) HIDDEN) hm) (set! j (+ j 1))))
+    (nn__vector__scale hm MEAN hm)
+    (nn__vector__rmsnorm hm fnw EPSILON hn)
     (nn__hadamard__rotate hn signs hnr HIDDEN)
     (nn__turboquant__gemv HEAD_CODES HEAD_SCALES hnr logits_h VOCAB HIDDEN HEAD_BITS)))
 
 (defun (head)                                          ; the greedy token
-  (begin (logits) (nn__argmax__find logits_h res VOCAB) (nn__buffer__read res)))
+  (begin (logits) (nn__result__argmax logits_h res) (nn__result__read res)))
 
 (defun (head_logits)                                   ; the logits left for a sampler on the host
   (begin (logits) (type hm)))
@@ -97,13 +96,13 @@
 
 (defun (sockets_wait)
   (let ((s 0))
-    (while '(< s SOCKETS) '(begin (sys__wait_for_result (nth ASKED s)) (set! s (+ s 1))))))
+    (while '(< s SOCKETS) '(begin (sys__answer__wait (nth ASKED s)) (set! s (+ s 1))))))
 
 (defun (sockets_sum)
   (let ((s 0))
     (while '(< s SOCKETS)
-           '(begin (nn__buffer__copy (sys__wait_for_result (nth ASKED s)) (nth ROUTED_INTO s) HIDDEN_BYTES)
-                   (if (< 0 s) (nn__vector__add routed (nth ROUTED_INTO s) routed HIDDEN) 0)
+           '(begin (nn__buffer__copy (sys__answer__wait (nth ASKED s)) (nth ROUTED_INTO s) HIDDEN_BYTES)
+                   (if (< 0 s) (nn__vector__add routed (nth ROUTED_INTO s) routed) 0)
                    (set! s (+ s 1))))
     (type routed)))
 
@@ -123,29 +122,29 @@
                (sys__node_array__set ASKED 1 (sys__scheduler__add (nth SOCKET 1) names picture))
                (type hand)))
       (defun (sockets_wait)
-        (begin (sys__wait_for_result (nth ASKED 0)) (sys__wait_for_result (nth ASKED 1))))
+        (begin (sys__answer__wait (nth ASKED 0)) (sys__answer__wait (nth ASKED 1))))
       (defun (sockets_sum)
-        (begin (nn__buffer__copy (sys__wait_for_result (nth ASKED 0)) (nth ROUTED_INTO 0) HIDDEN_BYTES)
-               (nn__buffer__copy (sys__wait_for_result (nth ASKED 1)) (nth ROUTED_INTO 1) HIDDEN_BYTES)
-               (nn__vector__add routed (nth ROUTED_INTO 1) routed HIDDEN)
+        (begin (nn__buffer__copy (sys__answer__wait (nth ASKED 0)) (nth ROUTED_INTO 0) HIDDEN_BYTES)
+               (nn__buffer__copy (sys__answer__wait (nth ASKED 1)) (nth ROUTED_INTO 1) HIDDEN_BYTES)
+               (nn__vector__add routed (nth ROUTED_INTO 1) routed)
                (type routed))))
     (< 0 1))
 
-;; ⛳ A CHUNK'S SHARES ARE WAITED FOR WITHOUT A BOUND: `sys__wait_for_result` gives up after ~15 s where the computation
-;;   cannot park, and a chunk's experts read from the disk can take longer — so the card asks `sys__result` of each
+;; ⛳ A CHUNK'S SHARES ARE WAITED FOR WITHOUT A BOUND: `sys__answer__wait` gives up after ~15 s where the computation
+;;   cannot park, and a chunk's experts read from the disk can take longer — so the card asks `sys__answer__ready` of each
 ;;   socket's answer until it is filled, then collects
 (defun (sockets_sum_rows)
   (let ((s 0))
     (while '(< s SOCKETS)
-           '(begin (while '(eq? (sys__result (nth ASKED s)) (< 1 0)) '(< 0 1))
+           '(begin (while '(eq? (sys__answer__ready (nth ASKED s)) (< 1 0)) '(< 0 1))
                    (set! s (+ s 1))))
     (if CARD_TIER (nn__expert_tier__written nn__expert_tier) 0)
     (set! s 0)
     ;; ⛳ THE CHUNK'S ROWS BACK, NOT A WHOLE CHUNK'S: a draft's check is two rows, and a chunk is 256 — MEASURED 2026-10-19,
     ;;   node-01, the two rows' hand-off was 5.5 ms a layer copying 256 rows' hands out and sums back (▶ src_glm5_rows2_profile)
     (while '(< s SOCKETS)
-           '(begin (nn__buffer__copy (sys__wait_for_result (nth ASKED s)) (nth RROWS_INTO s) (* (nth nrows 0) HIDDEN_BYTES))
-                   (if (< 0 s) (nn__vector__add rrows (nth RROWS_INTO s) rrows (* (nth nrows 0) HIDDEN)) 0)
+           '(begin (nn__buffer__copy (sys__answer__wait (nth ASKED s)) (nth RROWS_INTO s) (* (nth nrows 0) HIDDEN_BYTES))
+                   (if (< 0 s) (let ((k (* (nth nrows 0) HIDDEN))) (nn__vector__add (nn__vector__view rrows 0 k) (nn__vector__view (nth RROWS_INTO s) 0 k) (nn__vector__view rrows 0 k))) 0)
                    (set! s (+ s 1))))
     (type rrows)))
 
@@ -193,7 +192,7 @@
         (sockets_wait)
         (if CARD_TIER (nn__expert_tier__written nn__expert_tier) 0)     ; the CPUs done: an exclusive tier's writes go now
         (sockets_sum)
-        (if CARD_TIER (nn__vector__add routed routed_k routed HIDDEN) 0)
+        (if CARD_TIER (nn__vector__add routed routed_k routed) 0)
         (ai_z__glm_5_3__close streams (nth MO i) routed))))
 
 (defun (layer i pos)
@@ -245,7 +244,7 @@
       ;; a seat's answers waited on
       (defun (seat_wait k)
         (let ((s 0))
-          (while '(< s SOCKETS) '(begin (sys__wait_for_result (nth (nth ASKED_OF k) s)) (set! s (+ s 1))))))
+          (while '(< s SOCKETS) '(begin (sys__answer__wait (nth (nth ASKED_OF k) s)) (set! s (+ s 1))))))
       ;; the card's shared expert on a seat's hand
       (defun (seat_shared k i)
         (let ((hand (nth HAND_OF k)) (MO (nth MO_OF k)))
@@ -254,8 +253,8 @@
       (defun (seat_sum k)
         (let ((s 0))
           (while '(< s SOCKETS)
-                 '(begin (nn__buffer__copy (sys__wait_for_result (nth (nth ASKED_OF k) s)) (nth ROUTED_INTO s) HIDDEN_BYTES)
-                         (if (< 0 s) (nn__vector__add routed (nth ROUTED_INTO s) routed HIDDEN) 0)
+                 '(begin (nn__buffer__copy (sys__answer__wait (nth (nth ASKED_OF k) s)) (nth ROUTED_INTO s) HIDDEN_BYTES)
+                         (if (< 0 s) (nn__vector__add routed (nth ROUTED_INTO s) routed) 0)
                          (set! s (+ s 1))))
           (type routed)))
       ;; a seat's experts, collected, summed and closed into its streams
@@ -335,7 +334,7 @@
              ;; the card's share computed while the CPUs compute theirs
              (if CARD_TIER (ai_z__glm_5_3__experts_rows hands (nth EXKR i) rrows_k n nn__expert_tier) 0)
              (sockets_sum_rows)
-             (if CARD_TIER (nn__vector__add rrows rrows_k rrows (* n HIDDEN)) 0)
+             (if CARD_TIER (let ((k (* n HIDDEN))) (nn__vector__add (nn__vector__view rrows 0 k) (nn__vector__view rrows_k 0 k) (nn__vector__view rrows 0 k))) 0)
              (ai_z__glm_5_3__close_rows srows (nth MO i) rrows carries n rwork))))
 
 (defun (rows_layer i first n)
@@ -365,7 +364,7 @@
         (let ((j 0))
           (embed_e tok)
           (while '(< j MULT)
-                 '(begin (nn__vector__add e zero_h (nn__vector__range SROWS_S (* (+ (* row MULT) j) HIDDEN) HIDDEN) HIDDEN)
+                 '(begin (nn__vector__add e zero_h (nn__vector__view SROWS_S (* (+ (* row MULT) j) HIDDEN) HIDDEN))
                          (set! j (+ j 1))))
           (type e)))
       (defun (embed_slice row n)
@@ -374,7 +373,7 @@
           (type SROWS_S)))
       ;; chunk `c`'s `n` rows of a part of the slice, `halves` a row
       (defun (part_rows v c n halves w)
-        (nn__vector__range v (* c (* w halves)) (* n halves)))
+        (nn__vector__view v (* c (* w halves)) (* n halves)))
       (defun (slice_layer i first k last_n w)
         (let ((c 0) (n w) (all (+ (* (- k 1) w) last_n)))
           (while '(< c k)

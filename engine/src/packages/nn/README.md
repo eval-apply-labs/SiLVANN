@@ -7,8 +7,8 @@ It is the second half of SiLVANN. The first half is the Eval-Apply Generalized I
 never the other way about: it adds kinds, objects and verbs to the language through the same three lists
 `sys` uses, and a program calls `nn__vector__add` exactly as it calls `add`.
 
-The evaluator runs on the host CPU, one runner thread per block. An `nn` verb is a call on one of those
-runners; when it has arithmetic to do on a card, it hands the work to the card through a **door**, and
+The evaluator runs on the host CPU, a thread for each worker. An `nn` verb is a call on one of those
+workers; when it has arithmetic to do on a card, it hands the work to the card through a **door**, and
 the card runs a **body** — a plain loop over raw pointers that knows nothing of the language.
 
 ## The ideas, in the order you meet them
@@ -61,43 +61,47 @@ The package's own device-wide state sits in its rows of the system register, `nn
 
 ```
 standing up         nn__package__init
-buffers             nn__buffer__getnew  nn__buffer__getnew_ram  nn__vector__range  nn__vector__zero
+buffers             nn__buffer__getnew  nn__buffer__getnew_ram  nn__vector__view  nn__vector__zero
                     nn__buffer__copy — a buffer from another worker, through RAM: `(nn__buffer__copy from to bytes)`,
                       read where its bytes are, the memory the buffer records
-                    nn__vector__widen — halves into floats, each exactly (a residual kept as floats)
-vector arithmetic   nn__vector__add  nn__vector__pointwise_mul  nn__vector__scale  nn__vector__scale_at
-                    nn__vector__exp  nn__vector__softplus  nn__vector__dot_product
-matrix arithmetic   nn__expert__multiply_fp16  nn__matrix__matvec_transposed  nn__matrix__transpose
-norms               nn__rmsnorm__apply  nn__vector__l2norm
-                    nn__rmsnorm__apply_fp32 — the norm of a vector of floats, into halves
-activations         nn__softmax__apply  nn__sigmoid__apply  nn__swiglu__combine
+                    nn__vector__convert_fp16_fp32 — halves into floats, each exactly (a residual kept as floats)
+vector arithmetic   nn__vector__add  nn__vector__pointwise_multiply  nn__vector__scale  nn__vector__scale_by_element
+                    nn__vector__exp  nn__vector__softplus  nn__result__dot_product
+matrix arithmetic   nn__expert__multiply_fp16  nn__vector__matrix_transpose_multiply_vector  nn__matrix__transpose
+                    nn__matrix__from_vectors — a list of vectors, wherever each lies, copied into a matrix's rows
+norms               nn__vector__rmsnorm  nn__vector__l2_normalize
+                    nn__vector__rmsnorm_fp32_fp16_fp16 — the norm of a vector of floats, into halves
+activations         nn__vector__softmax  nn__vector__sigmoid  nn__swiglu__combine
                     nn__swiglu__clamped — the swiglu clamped at a limit (GLM 5.3's MoE)
-a layer's MLP       nn__mlp__apply  nn__mlp__rows — a dense SwiGLU MLP, its norm and its residual, over a plane table
-attention           nn__rope__angles  nn__rope__apply  nn__attention__decode
-                    nn__attention__residual  nn__attention__merge  nn__attention__finish
-                    nn__attention__residual_tq — a residual over TurboQuant rows of a cache in tiers
-                    nn__attention__absorb  nn__attention__expand — latent attention: the query absorbed into the
+a layer's MLP       nn__vector__mlp  nn__matrix__mlp — a dense SwiGLU MLP, its norm and its residual, over a plane table
+attention           nn__vector__rope_angles  nn__vector__rope_apply  nn__vector__attention_decode
+                    nn__vector__attention_residual  nn__vector__attention_merge  nn__vector__attention_finish
+                    nn__vector__attention_residual_tq — a residual over TurboQuant rows of a cache in tiers
+                    nn__vector__attention_absorb  nn__vector__attention_expand — latent attention: the query absorbed into the
                     cached latent, the answer expanded by each head's value rows
-                    nn__attention__rows — a prompt chunk through a plain grouped-query attention, over a plane table
-                    nn__rope__interleaved — a head's part turned on adjacent pairs, and back (DeepSeek-V4's, GLM 5.3's)
-                    nn__attention__softmax_sink — the scores' softmax, its sum taking a sink a head (DeepSeek-V4's)
-hyper-connection    nn__hyper__pre  nn__hyper__post — several residual streams collapsed into a sublayer's input,
-                    and mixed again after it, the streams halves (GLM 5.3's)
-                    nn__hyper__pre_fp32  nn__hyper__post_fp32 — the same with the streams floats, past fp16's range
+                    nn__matrix__attention_layer — a prompt chunk through a plain grouped-query attention, over a plane table
+                    nn__vector__rope_interleaved — a head's part turned on adjacent pairs, and back (DeepSeek-V4's, GLM 5.3's)
+                    nn__vector__attention_softmax_sink — the scores' softmax, its sum taking a sink a head (DeepSeek-V4's)
+hyper-connection    nn__vector__attention_hyper_connection_pre  nn__vector__attention_hyper_connection_post — several residual
+                    streams collapsed into a sublayer's input, and mixed again after it, the streams halves (GLM 5.3's)
+                    nn__vector__attention_hyper_connection_pre_fp32  nn__vector__attention_hyper_connection_post_fp32 — the same
+                    with the streams floats, past fp16's range
                     (DeepSeek-V4's: a sink token's pass 300,000)
-                    nn__hyper__collapse_fp32 — the streams collapsed by the weights an earlier site computed, into
+                    nn__vector__attention_hyper_connection_collapse_fp32 — the streams collapsed by the weights an earlier site computed, into
                     floats (DeepSeek-V4's)
-n-gram memory       nn__engram__gate_fp32 — looked-up rows' value into each stream, gated by its key's match, the
+n-gram memory       nn__vector__engram_gate_fp32 — looked-up rows' value into each stream, gated by its key's match, the
                     streams floats (DeepSeek-V4's)
-deltanet            nn__deltanet__rank_1_update  nn__deltanet__readout  nn__deltanet__conv_step
-                    nn__deltanet__step — one step, every head in one launch
-                    nn__kda__step — Kimi Delta Attention's step, GLM 5.3 Flash's linear attention
-turboquant codec    nn__turboquant__decode  nn__turboquant__gemv  nn__turboquant__gemv_int8
-                    nn__turboquant__encode — a rotated row quantised as the codec would
+deltanet            nn__deltanet__rank_1_update  nn__vector__deltanet_readout  nn__deltanet__conv_step
+                    nn__vector__deltanet_step — one step, every head in one launch
+                    nn__vector__attention_kimi_delta_step — Kimi Delta Attention's step, GLM 5.3 Flash's linear attention
+turboquant codec    nn__turboquant__gemv  nn__vector__matrix_multiply_vector_int8_tqN_tqfp16_fp16
+matrix              nn__matrix__create_turboquant  nn__matrix__create_fp16  nn__vector__matrix_row
+                    nn__matrix__convert — the conversion the two datatypes name:
+                    nn__matrix__convert_tq4_tqfp16  nn__matrix__convert_tqfp16_tq4
 hadamard            nn__hadamard__rotate
                     nn__hadamard__blocks — the rotation a head at a time
-experts, weights    nn__expert__layer  nn__expert__reserve  nn__expert__assign  nn__expert__revoke
-                    nn__expert__handed  nn__expert__plane
+experts, weights    nn__element_cache__layer_create  nn__element_cache__reserve  nn__element_cache__assign_address  nn__element_cache__revoke
+                    nn__element_cache__pending  nn__element_cache__view
 the expert loader   nn__expert__request  nn__expert__prefetch — a node array of experts asked for, for a pick or
                     for a prediction, the missing ones read by the loader threads
                     nn__expert__settle — a layer's reads waited for and admitted
@@ -110,26 +114,45 @@ a card's tier       nn__expert_tier__note — a prompt chunk's picks the tier ta
 routing             nn__vector__top_k
                     nn__vector__top_k_biased — chosen by σ + bias, weighed by σ alone (GLM 5.3)
                     nn__vector__top_k_scored — the same, the score a choice: the logit, σ, or √softplus (DeepSeek-V4)
-sampling            nn__vector__penalize  nn__vector__draw — the repetition penalty in place, and one draw
+sampling            nn__vector__penalize  nn__result__draw — the repetition penalty in place, and one draw
                     from top_k's weights after the top-p cut
-tensor parallel     nn__partials__join  nn__partials__reduce — a group's partial sums added up a tree onto
+tensor parallel     nn__partials__join  nn__vector__partials_reduce — a group's partial sums added up a tree onto
                     rank 0, and the sum sent back down it
-reading values      nn__argmax__find  nn__vector__at  nn__vector__get_values_at  nn__buffer__read
+reading values      nn__result__argmax  nn__result__element_at  nn__vector__elements_at  nn__result__read
 the cartridge       nn__kv__reference
 ```
 
 A few things worth knowing before reading them:
 
 - **An arithmetic verb takes its output as an operand and answers it**, so calls chain:
-  `(nn__swiglu__combine gate up out n)` answers `out`. Passing `nn__vector__add` the same buffer as an
+  `(nn__swiglu__combine gate up out)` answers `out`. Passing `nn__vector__add` the same vector as an
   input and as the output is how a residual accumulates in place.
-- **`nn__vector__l2norm` is a sum of squares, not a mean.** `nn__rmsnorm__apply` divides by `n`; this does
+- **A verb is named for what it answers.** ⚖ 2026-12-07 *"if the result is a vector i can call nn__vector__gemv_tq8_tq8
+  ... when i read a method i can just see what it will return at a glance"*: its object is the type of the operand it
+  answers — `vector` one position's values, all its heads; `matrix` many positions, a row each; `result` a number in a
+  result buffer — so `(nn__vector__add (nn__vector__matrix_multiply_vector weights x hidden) bias hidden)` says what
+  each call hands the next. One position or many is the object: `nn__vector__mlp` one position's, `nn__matrix__mlp`
+  every row's. A verb that answers a plain value or a sys object — a count, a name, a list, a node array of picks — keeps
+  the nn object it reads (`nn__vector__top_k`).
+- **A matrix and a vector together: the matrix first.** ⚖ 2026-12-07 *"explain in the docs that vector to matrix
+  operations are done with the matrix as the first operand then, and we rationalize it by saying it is more compact when
+  reasoning about it on paper"*: `(nn__vector__matrix_multiply_vector weights in out)` is `W·x` as it is written on
+  paper. A list of vectors becomes a matrix when `(nn__matrix__from_vectors '(first second third) out)` has copied each
+  into its row of out — they may lie anywhere — and `(nn__matrix__matrix_multiply weights inputs out)` is then the
+  weights times every row in one GEMM.
+- **A typed part names every operand's datatype in their order, the out's last** —
+  `nn__vector__matrix_multiply_vector_tq4_tqfp16_fp16` the weights', the input's and the out's,
+  `nn__vector__convert_fp16_fp32` the vector's and the out's — and a word for how the arithmetic runs stands before it:
+  `nn__vector__matrix_multiply_vector_int8_tq4_tqfp16_fp16`, the same product in integers.
+- **A vector knows its length and its datatype** (`(nn__vector__getnew length nn__vector__datatype__fp16)`): a verb
+  given vectors reads the count from them, and refuses lengths that differ or another datatype.
+- **`nn__vector__l2_normalize` is a sum of squares, not a mean.** `nn__vector__rmsnorm` divides by `n`; this does
   not.
 - **Two ways to scale.** `nn__vector__scale` takes a factor the program holds, as a `sys__value_float`;
-  `nn__vector__scale_at` reads one out of a buffer something upstream computed.
+  `nn__vector__scale_by_element` reads one out of a buffer something upstream computed.
 - **A verb whose answer is a number writes it into a buffer.** `argmax`, `dot_product` and `at` store one
   stamped 64-bit word — kind, a ticket naming the call, and the value — into their `out` buffer and
-  answer the buffer; `nn__buffer__read` turns it into a `sys__value_int` or `sys__value_float` when the
+  answer the buffer; `nn__result__read` turns it into a `sys__value_int` or `sys__value_float` when the
   program needs the number. Put `out` in a `nn__buffer__getnew_ram` buffer and the read watches the word
   land in pinned RAM instead of waiting on the card (`MEASURED` on gfx906: 4.7 µs against 27 µs for a
   launch and a copy back). ▶ `contracts/objects/result.cuh`.
@@ -139,53 +162,54 @@ A few things worth knowing before reading them:
   with `(sys__node_array__get picks j)`. The boot registers the heap with the worker's card so the card
   writes the nodes itself; a family that cannot (OpenCL on the MI50) has the verb copy them in.
 - **A weight is loaded once and read where it lies.** The host loads a matrix with
-  `reserve` → `nn.write` → `assign` (`python/nn_load_bundle.py`); `nn__expert__plane` then mints an
+  `reserve` → `nn.write` → `assign` (`python/nn_load_bundle.py`); `nn__element_cache__view` then mints an
   `nn__weights` for a span of that slot, bounds-checked against the slot, and every arithmetic verb takes
-  it as it takes a buffer. `nn__vector__range` mints the same kind as a view into a buffer, which is how
+  it as it takes a buffer. `nn__vector__view` mints the same kind as a view into a buffer, which is how
   a program cuts one wide projection into heads. ▶ `src/docs/design/weight_load.md` (`src/docs/` is in the
   development repository).
 - **The codec's verbs are rows of their own.** `nn__turboquant__gemv` multiplies by a quantised matrix
-  without expanding it; `nn__turboquant__decode` expands it to fp16. `nn__hadamard__rotate` is the
+  without expanding it; `nn__matrix__convert` expands a matrix to fp16 (a matrix records its rows, columns
+  and datatype — TurboQuant's codes and scales, or fp16 — so a verb reads its shape there). `nn__hadamard__rotate` is the
   rotation the Gaussian family depends on, with the sign flip fused in so half a transform cannot be
   applied. ▶ `src/docs/design/quant_families.md`.
-- **Two gemvs, and the program picks.** `nn__turboquant__gemv` is exact in fp32; `nn__turboquant__gemv_int8`
+- **Two gemvs, and the program picks.** `nn__turboquant__gemv` is exact in fp32; `nn__vector__matrix_multiply_vector_int8_tqN_tqfp16_fp16`
   quantises `x` to int8 in blocks of 32 and multiplies against the levels in int8 (a generated table beside the
   fp16 one), ~0.5–0.7% of the rows' rms away from it. They are two verbs so a boot program writes its layer
   `defun` with the one it wants. The generic body defines the arithmetic; a family's faster body for a door
   goes in its `overrides/`.
-- **DeltaNet at one token is one verb, every head in one launch.** `nn__deltanet__step` reads and updates each
+- **DeltaNet at one token is one verb, every head in one launch.** `nn__vector__deltanet_step` reads and updates each
   head's fp32 state in place and writes its gated, normed readout — gated by silu(z), Qwen 3.5's, or with its `gate`
-  argument 1 by σ(z), Flash-Next's (the `deltanet_steps_gate` door). The three verbs it was built from
+  argument 1 by σ(z), Flash-Next's (the `nn__matrix__delta_update_readout_rmsnorm_gate` door). The three verbs it was built from
   (`rank_1_update`, `readout`, `conv_step`) remain, and `conv_step` still runs before it. ▶ `cpu/deltanet__header.cuh`.
-- **A chunk's router picks go straight into its hand rows.** `nn__vector__top_k_rows` is `top_k` over rows, each row's
+- **A chunk's router picks go straight into its hand rows.** `nn__matrix__top_k` is `top_k` over rows, each row's
   picks written as words and its weights as halves into a buffer of rows, so a CPU worker reads a chunk's hands in one
   copy (ai_qwen_3's `experts_rows`).
-- **A position's n-gram rows are read in the program.** `nn__ngram__rows` hashes the n-grams ending at a token — the
+- **A position's n-gram rows are read in the program.** `nn__matrix__engram_lookup` hashes the n-grams ending at a token — the
   token and the ones before it in a buffer of the conversation's, each times its multiplier, xored, each length's value
   modulo each head's size and offset into one table — reads their FP8 rows from the table's file through the system's
   cache, several at once, and writes them dequantised as halves, the buffer of tokens moved on: Flash-Next's n-gram
   embedding and DeepSeek V4's engram, which the host read between tokens. ▶ `contracts/objects/ngram.cuh`.
-- **A position's attention is one query.** `nn__rope__angles` writes a position's cos and sin (fp32) on the
-  card, once for every layer, and `nn__rope__apply` rotates every head by them; `nn__attention__decode` is one query's
+- **A position's attention is one query.** `nn__vector__rope_angles` writes a position's cos and sin (fp32) on the
+  card, once for every layer, and `nn__vector__rope_apply` rotates every head by them; `nn__vector__attention_decode` is one query's
   attention over positions `from` to `to` of a `[position][kv_head][head_dim]` cache, grouped-query — so a
   sentence is a range of the one cache and needs no pages of its own. Several ranges — a conversation
-  with a sentence evicted from its middle — are one `nn__attention__residual` each (per head the largest
-  score, the sum of weights and the unnormalised weighted `v`), folded by `nn__attention__merge` and
-  turned into halves by `nn__attention__finish`: the same softmax as one call over all of them. A prompt's
-  rows through a plain grouped-query attention are one `nn__attention__rows`, the many-row form of these words.
+  with a sentence evicted from its middle — are one `nn__vector__attention_residual` each (per head the largest
+  score, the sum of weights and the unnormalised weighted `v`), folded by `nn__vector__attention_merge` and
+  turned into halves by `nn__vector__attention_finish`: the same softmax as one call over all of them. A prompt's
+  rows through a plain grouped-query attention are one `nn__matrix__attention_layer`, the many-row form of these words.
   There is no cache-writer verb: a program points `v_proj`'s output, and RoPE's output for `k`, at the
   cache's row for the position. These shapes are proposals awaiting a ruling. ▶ `cpu/opcodes/attention__abi.cuh`.
 
 ## How a verb reaches a card
 
 ```
-a program             (nn__vector__add x y out n)
-the evaluator         finds the verb's row and calls it on the runner that holds the form
+a program             (nn__vector__add x y out)
+the evaluator         finds the verb's row and calls it on the worker that holds the form
 the verb              checks arity, kinds and bounds (nn__primitives__room, nn__primitives__fits)
                       finds the calling worker's doors (cpu/doors.cuh) — none: refuses with "NPND"
-the door              nn__vector__zzabi_launch_add: packs a pointer to each argument and calls
+the door              nn_base__vector__add_fp16_fp16_fp16: packs a pointer to each argument and calls
                       nn__silicon__launch on the family the worker's card belongs to
-the card              runs the body, nn__vector__zzabi_body_add, and returns; nothing waits for it
+the card              runs the body, nn_base__vector__add_fp16_fp16_fp16_body, and returns; nothing waits for it
 ```
 
 The verbs that touch a card's bytes are written in the evaluator's verb shape and reach it through
@@ -194,7 +218,7 @@ The verbs that touch a card's bytes are written in the evaluator's verb shape an
 
 **The doors are one list.** `nn__CONTRACT__DOORS` in `contracts/abi/gpu.cuh` has one row per door: its
 name, its function and its parameters, type for type with its kernel's. From that list come the table a
-family fills (`nn__doors`), the program's calls through it, and — in `gpu/doors.cuh` — one `__global__`
+family fills (`nn__dispatcher`), the program's calls through it, and — in `gpu/doors.cuh` — one `__global__`
 kernel and one `extern "C"` door per row. A row is only ever appended; the table carries its size, and a
 program never reads past the size it was built with.
 
@@ -224,8 +248,10 @@ refuses with `NN__PRIMITIVES__FAULT_NO_DEVICE`.
 
 ## What `nn` asks of a silicon family
 
-A family answers these, beside its `sys` doors, in `silicon_families/<family>/nn.cuh` (`x86_avx2`'s is
-`primitives/nn.cuh`):
+A body calls each primitive by its door, `nn__silicon__<p>`. nn answers every one itself (`gpu/silicon.cuh`, its base:
+one lane of one block, libm's arithmetic), and a family answers one where its silicon does it its own way —
+`nn_<family>__silicon__<p>` in `silicon_families/<family>/nn.cuh` (`x86_avx2`'s is `primitives/nn.cuh`), named by
+`#define NN__SILICON__<P>__ANSWER`. Launch has no base where the doors are kernels: a card family answers it.
 
 ```
 nn__silicon__launch           start a kernel: blocks, lanes, a pointer to each argument and its width
@@ -288,11 +314,12 @@ checked against the host. ⭐ **Move it, then make it parallel — never both in
 ```
 nn__expert__multiply_fp16       18944 x 3584   237 µs   573 GB/s
                                 3584 x 18944   217 µs   626 GB/s
-nn__matrix__matvec_transposed   18944 x 3584   6.9 ms    20 GB/s   14 blocks, one per 256 columns
+nn__vector__matrix_transpose_multiply_vector
+                                18944 x 3584   6.9 ms    20 GB/s   14 blocks, one per 256 columns
                                 3584 x 18944   1.2 ms   112 GB/s
-nn__rmsnorm__apply              3584            40 µs             serial it was 1.8 ms
-nn__softmax__apply              152064         740 µs             serial it was 96 ms
-nn__argmax__find                152064         295 µs             serial it was 20 ms
+nn__vector__rmsnorm             3584            40 µs             serial it was 1.8 ms
+nn__vector__softmax              152064         740 µs             serial it was 96 ms
+nn__result__argmax              152064         295 µs             serial it was 20 ms
 ```
 
 ⭐ **And the whole of Qwen2.5-7B, fp16 on one MI50**, a position at a time through all 28 layers and each
@@ -325,7 +352,7 @@ positions in fp16, older ones in `tq8` and then `tq4` — is its attention table
 (`ai_qwen_3__attention_tiered`), not the cartridge's, and the runtimes size the cartridge's tiers at one
 token; evicting the cold tail is not built.
 
-⚠ The evaluator's runners are real threads. A worker's free lists take no lock, on the premise that only
+⚠ The workers' evaluators are real threads. A worker's free lists take no lock, on the premise that only
 threads running as that worker reach them, and each worker writes its own expert index; whether any test drives
 two threads into one free list at once is unchecked.
 
@@ -375,8 +402,12 @@ A buffer's address comes from its heap node: `e.sys.peek(e.sys.full_address(ref)
 ## Conventions
 
 `nn` follows `sys`'s — names as package, type and rest with a visibility marker after the type
-(`zzpackage`, `zzabi`, `zzprivate`), three kinds of comment, headers as description then contract, and
-`AI TEMPORARY COMMENT` blocks at the top of a file. ▶ `../sys/README.md`. One difference: this package's
+(`zzpackage`, `zzprivate`), three kinds of comment, headers as description then contract, and
+`AI TEMPORARY COMMENT` blocks at the top of a file. ⚖ 2026-12-07 its own names say their role:
+`nn__<object>__<method>` a verb and its door; `nn_abi__<object>__<method>` the verb's C entry, the Lisp side — its
+arguments read, the door called (the bridge makes the adapter the evaluator dispatches, ▶ `SYS__ENGINE__ABI__ENTRY`);
+`nn_base__<object>__<method>` nn's own answer to the door, `…_body` its kernel body, and the definitions a family
+reuses; `nn_<family>__<object>__<method>` a family's answer. ▶ `../sys/README.md`. One difference: this package's
 prose is gated. `scripts/src_rot_scan.py` fails on any comment here that names a file or a symbol the tree
 does not have, or tells the story of how the code got this way.
 

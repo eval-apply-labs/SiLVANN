@@ -79,6 +79,11 @@ SLICE_OF_ROWS = dict(stream_rows="stream", states_rows="states", pass_states_row
 SLICE_PARTS = ("stream", "loop_start", "states", "pass_states", "hands", "routed")   # the slice's parts the program reads whole
 
 
+
+# the buffers the boot leaves untyped (▶ `_buffers`): the signs, the fp32 scores and mixes, and the scratch
+RAW_BUFFERS = frozenset(("signs", "ones512", "res", "mix_scores", "bias", "scores", "work_scratch", "experts_scratch",
+                         "rows_scratch", "scores_rows"))
+
 class Inkling2(Generates):
     PROGRAM = ("inkling2", "inkling2_tp", "inkling2_cpu", "sampling", "generate")   # the pack's lisp/ files (▶ `ModelFolder.program`)
     BINDINGS = 1024
@@ -95,7 +100,7 @@ class Inkling2(Generates):
         return int(config.get("text_config", config).get("model_max_length", 1024))
 
     def __init__(self, folder, machine, max_context=1024, experts_from="auto", experts_dir=None, experts_ram_gb=None,
-                 experts_int8=False, experts_on=None, embed_on="auto", prompt_rows=ROWS_MAX, card_experts_gb=0,
+                 experts_int8=None, experts_on=None, embed_on="auto", prompt_rows=ROWS_MAX, card_experts_gb=0,
                  card_line=None, card_landing=1, lend_cache=True, tensor_parallel=1, kv="tiered", tiers=None, stream=False):
         if folder.architecture not in ARCHITECTURES:
             raise Refused("%s is a %r model, not one of %s" % (folder.path, folder.architecture, ARCHITECTURES))
@@ -108,7 +113,7 @@ class Inkling2(Generates):
         loop = c["loop_config"]
         self.LOOP_FROM, self.LOOP_TO, self.PASSES, self.RANK = loop["core_start"], loop["core_end"], loop["num_passes"], loop["gate_rank"]
         self.EXPERTS, self.TOPK, self.INTER = c["n_routed_experts"], c["num_experts_per_tok"], c["intermediate_size"]
-        self.EPS, self.VOCAB = float(c["rms_norm_eps"]), int(c["unpadded_vocab_size"])
+        self.EPSILON, self.VOCAB = float(c["rms_norm_eps"]), int(c["unpadded_vocab_size"])
         self.FULL = [l for l in range(self.LAYERS) if l not in c["local_layer_ids"]]
         if max_context > int(c["model_max_length"]):
             raise Refused("max_context %d is past the model's own %d" % (max_context, c["model_max_length"]))
@@ -129,7 +134,6 @@ class Inkling2(Generates):
         span = self.LOOP_TO - self.LOOP_FROM
         self.APPLICATIONS = self.LOOP_FROM + self.PASSES * span + (self.LAYERS - self.LOOP_TO)
         self.global_ = pickle.load(open(os.path.join(folder.path, "global.pkl"), "rb"))
-        self.EXPERTS_INT8 = bool(experts_int8)
         self.MOE = True                            # routed experts: what the boot's setup places (▶ autotune)
         # ⭐ WHERE THE ROUTED EXPERTS ARE (`experts_on`): "cpu" — in the CPU worker's memory (or a file's, `experts_from`),
         #   a layer's handed it by the card; "card" — every expert on the card beside the matrices, the whole model there,
@@ -143,6 +147,9 @@ class Inkling2(Generates):
         if experts_on not in ("cpu", "card"):
             raise Refused("experts_on is \"cpu\" or \"card\", not %r" % (experts_on,))
         self.EXPERTS_ON = experts_on
+        # a position's experts on the CPU in integers (`experts_int8`); unnamed, where the CPU multiplies with AVX or AVX2 (▶
+        #   `experts_file.int8`)
+        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, experts_on == "cpu")
         # ⭐ OVER SEVERAL CARDS (`tensor_parallel`, ⚖ 2026-11-27 *"add tensor parallelism to inkling then"* — its experts
         #   split across the cards): each card its share of every layer's heads — its query heads' rows of the attention's
         #   products, the key and value heads they read with their cache and their short convolutions, those heads'
@@ -261,6 +268,8 @@ class Inkling2(Generates):
             if self.SLOTS < 4 * self.TOPK:
                 raise NoRoom("%d experts is too few for a cache of them" % self.SLOTS)
         self.cpu_arena = (self.SLOTS if self.SLOTS is not None else self.EXPERTS * self.LAYERS) * self.EPLAN.slot_bytes
+        # the CPU worker's device: the whole machine (▶ `experts_file.cpu_device`)
+        self.CPU_DEVICE = experts_file.cpu_device(machine, self.cpu_arena if experts_on == "cpu" else 0)
 
     # ── what goes where ─────────────────────────────────────────────────────────────────────────────────────────────
     def loops(self, l):
@@ -631,7 +640,7 @@ class Inkling2(Generates):
 
     def workers(self):
         """The card — a group's cards, worker `k` device `k` — then the CPU."""
-        return [(self.m.silicon, k) for k in range(self.CARDS)] + [(self.m.cpu, 0)]
+        return [(self.m.silicon, k) for k in range(self.CARDS)] + [(self.m.cpu, self.CPU_DEVICE)]
 
     # ── the load ────────────────────────────────────────────────────────────────────────────────────────────────────
     def load(self, progress=None):
@@ -676,9 +685,12 @@ class Inkling2(Generates):
             raise Refused("%d slots were reserved and never published" % loader.handed())
         if self.EMBED_CPU:                         # the CPU worker's own (▶ `__init__`)
             m.act_as(self.CPU)
-        self.EMB_AT = m.buffer(self.TABLE_BYTES, "c_embedding" if self.EMBED_CPU else "EMBEDDING", ram=True)
+        table = "c_embedding" if self.EMBED_CPU else "EMBEDDING"
+        self.EMB_AT = m.buffer(self.TABLE_BYTES, table + "_planes", ram=True)
         m.write(self.EMB_AT, self.emb_data)
         m.write(self.EMB_AT + self.EMB_DATA_BYTES, self.emb_lut)
+        # the table as the matrix a program reads a row of: its codes, then one scale a row
+        m.matrix_turboquant(table, table + "_planes", self.EMB_DATA_BYTES // 2, self.EMB_DATA_BYTES // 2, self.VOCAB, self.H, self.EMB_BITS)
         m.act_as(CARD)
         self.emb_data = self.emb_lut = None
         self._buffers()
@@ -733,9 +745,12 @@ class Inkling2(Generates):
         m.join_group(self.GROUP, P)
         m.act_as(CARD)
         self.GLOBAL = {key: v[2] for key, v in self.GLOBAL.items()}   # their bytes the engine's now
-        self.EMB_AT = m.buffer(self.TABLE_BYTES, "EMBEDDING", ram=True)
+        table = "EMBEDDING"
+        self.EMB_AT = m.buffer(self.TABLE_BYTES, table + "_planes", ram=True)
         m.write(self.EMB_AT, self.emb_data)
         m.write(self.EMB_AT + self.EMB_DATA_BYTES, self.emb_lut)
+        # the table as the matrix a program reads a row of: its codes, then one scale a row
+        m.matrix_turboquant(table, table + "_planes", self.EMB_DATA_BYTES // 2, self.EMB_DATA_BYTES // 2, self.VOCAB, self.H, self.EMB_BITS)
         self.emb_data = self.emb_lut = None
         self.reset()
         self._cpu_experts(progress)
@@ -764,8 +779,17 @@ class Inkling2(Generates):
             at = np.arange(1, self.max_context + 1, dtype=np.float64)
             given["POSITION_SCALE"] = _half(1.0 + self.TAU_ALPHA * np.log(np.maximum(at / self.TAU_FLOOR, 1.0)))
         at_of = {}
+        # ⭐ EACH A VECTOR OF ITS VALUES WHERE nn's VERBS READ IT: nn's typed verbs refuse a buffer nobody typed, so the
+        #   buffers of halves are fp16 vectors and embedding_rotated, the embedding's row decoded and still turned — the
+        #   program turns it back itself — a tqfp16 one; the signs, the fp32 scores and mixes and the scratch stay buffers,
+        #   which the package's verbs read raw (RAW_BUFFERS)
         for name, n in self.BUFS.items():
-            at_of[name] = m.buffer(n, nm(name), given.get(name))
+            if name == "embedding_rotated":
+                at_of[name] = m.vector(n // 2, "tqfp16", nm(name), given.get(name))
+            elif name in RAW_BUFFERS:
+                at_of[name] = m.buffer(n, nm(name), given.get(name))
+            else:
+                at_of[name] = m.vector(n // 2, "fp16", nm(name), given.get(name))
         made = self._made(card)
         if {k: len(v) for k, v in made.items()} != self.MADE_BYTES:
             raise Refused("the pack's exact records are not the sizes this program was booted for")
@@ -796,10 +820,10 @@ class Inkling2(Generates):
             j, at_d, d_n, at_l, l_n = self.MEMBER[n]
             p = self.PLAN[j]
             at, size = (p.at_up_data + at_d, d_n) if which == "data" else (p.at_down_lut + at_l, l_n)
-            return "(nn__expert__plane %d %d 0 %d %d)" % (l, self.TYPE[j], at, size)
+            return "(nn__element_cache__view %d %d 0 %d %d)" % (l, self.TYPE[j], at, size)
         p = self.PLAN[n]
         at, size = (p.at_up_data, p.up_data) if which == "data" else (p.at_down_lut, p.down_lut)
-        return "(nn__expert__plane %d %d 0 %d %d)" % (l, self.TYPE[n], at, size)
+        return "(nn__element_cache__view %d %d 0 %d %d)" % (l, self.TYPE[n], at, size)
 
     def _matrix(self, l, n):
         return [self.plane(l, n, "data"), self.plane(l, n, "lut"), int(self.b.record(l, n).d)]
@@ -842,8 +866,8 @@ class Inkling2(Generates):
                 cells += [self.FIRST_N, self.HOT, self.TIER_BITS]
             if a in self.KV_APPS:                  # with a tier, its keys and values — or their codes — a slot of the arena's
                 i, p, kv = self.KV_APPS.index(a), self.KVPLAN, self.KVPLAN.up_data
-                planes = ["(nn__expert__plane 0 %d %d %d %d)" % (self.T_KV, i, p.at_up_data, kv),
-                          "(nn__expert__plane 0 %d %d %d %d)" % (self.T_KV, i, p.at_down_data, kv)]
+                planes = ["(nn__element_cache__view 0 %d %d %d %d)" % (self.T_KV, i, p.at_up_data, kv),
+                          "(nn__element_cache__view 0 %d %d %d %d)" % (self.T_KV, i, p.at_down_data, kv)]
                 if tiered:
                     cells[6], cells[8] = planes
                 else:
@@ -854,13 +878,13 @@ class Inkling2(Generates):
         m.table(nm("WORK"), [nm(b) for b in WORK_BUFFERS] + [
             H, self.QHC, self.KVHC, self.AD, self.DREL, self.RANK, self.EXPERTS, self.TOPK, self.CONV_K, self.WINDOW,
             self.max_context, scaled_from,
-            float(self.EPS), float(self.QK_CLIP), float(self.REL_CLIP), float(self.ROUTE_SCALE), float(math.sqrt(self.DREL)),
+            float(self.EPSILON), float(self.QK_CLIP), float(self.REL_CLIP), float(self.ROUTE_SCALE), float(math.sqrt(self.DREL)),
             float(1.0 / math.sqrt(self.CONV_K + 1)), float(1.0 / math.sqrt(2 * self.CONV_K + 1))])
         if card == 0:
             m.array("RING_POWERS", self.RING_POW or [0])
         shape = [H, self.QHC, self.KVHC, self.AD, self.DREL, self.RANK, self.EXPERTS, self.TOPK, self.CONV_K, self.WINDOW,
                  self.max_context, scaled_from,
-                 float(self.EPS), float(self.QK_CLIP), float(self.REL_CLIP), float(self.ROUTE_SCALE), float(math.sqrt(self.DREL)),
+                 float(self.EPSILON), float(self.QK_CLIP), float(self.REL_CLIP), float(self.ROUTE_SCALE), float(math.sqrt(self.DREL)),
                  float(1.0 / math.sqrt(self.CONV_K + 1)), float(1.0 / math.sqrt(2 * self.CONV_K + 1))]
         m.table(nm("WORK_ROWS"), [nm(b) for b in WORK_ROWS_BUFFERS] + shape)      # the chunk's work, laid as WORK
         if self.T_SLICE is not None:               # a slice's chunk's work: its rows of the slice, the rest WORK_ROWS's
@@ -875,7 +899,12 @@ class Inkling2(Generates):
         if chunk is not None:
             size //= self.SLICE_CHUNKS
             at += chunk * size
-        return "(nn__expert__plane 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
+        return "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
+
+    def _slice_vector(self, name):
+        """A part of the slice the program reads whole, as a vector of its halves (▶ `_buffers`: nn's typed verbs refuse a
+        buffer nobody typed) — every part of Inkling's holds halves."""
+        return "(nn__vector__view %s 0 %d nn__vector__datatype__fp16)" % (self._slice_plane(name), self.SLICE[name][1] // 2)
 
     def _expert_pieces(self, view, l, x, part):
         """Expert `x` of layer `l` as its slot's four pieces (▶ `experts_file`), the runs of the layer `view` it lies in."""
@@ -920,7 +949,7 @@ class Inkling2(Generates):
                 self._experts_table(nm("exs%d" % l), l, nm("signs"), nm("zeros"), self._slice_plane("scratch"), self.T_EXPERTS,
                                     held=(first, self.EC))
             m.array(nm("EXPERTS_SLICE"), [nm("exs%d" % l) for l in layers])
-            m.bind_values({nm(name.upper() + "_S"): self._slice_plane(name) for name in SLICE_PARTS})
+            m.bind_values({nm(name.upper() + "_S"): self._slice_vector(name) for name in SLICE_PARTS})
 
     def _cpu_experts(self, progress):
         """The CPU worker: every layer's experts in its memory, or a cache of them read from their file; the
@@ -947,8 +976,9 @@ class Inkling2(Generates):
         m.act_as(self.CPU)
         given = dict(cpu_signs=_half(self._signs()[:512]), cpu_zeros=_half(np.zeros(H)))
         self.CPU_AT = {}
-        for name, n in self.CPU_BUFS.items():
-            self.CPU_AT[name] = m.buffer(n, name, given.get(name))
+        for name, n in self.CPU_BUFS.items():          # c_emb the embedding's row, decoded and still turned: a vector
+            self.CPU_AT[name] = (m.vector(n // 2, "tqfp16", name, given.get(name)) if name == "c_emb"
+                                 else m.buffer(n, name, given.get(name)))
         for l in layers:
             self._experts_table("exc%d" % l, l, "cpu_signs", "cpu_zeros", "cpu_scratch", 0, backing.get((self.CPU, l), 0))
         m.array("EXPERTS_CPU", ["exc%d" % l for l in layers])
@@ -989,16 +1019,16 @@ class Inkling2(Generates):
                 lambda n: "(ai_thinkingmachines__inkling_2__experts_rows cpu_hands %d exc%d cpu_routed_rows)" % (n, layers[0]),
                 self.ROWS, fixed=self.CARD_LINE)
         else:                                      # no prompt as rows: no chunk is noted
-            m.must("(sys__add_bindings %d '%s %d)" % (m.env, expert_tier.THRESHOLD, 1), "the promotion threshold",
+            m.must("(sys__bindings__add %d '%s %d)" % (m.env, expert_tier.THRESHOLD, 1), "the promotion threshold",
                    "sys__value_true")
         m.act_as(CARD)
 
     def _bindings(self):
         H = self.H
-        plane = lambda at, n: "(nn__expert__plane 0 %d 0 %d %d)" % (self.T_GLOBAL["head"], at, n)
+        plane = lambda at, n: "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_GLOBAL["head"], at, n)
         hp = self.GLOBAL["head"]
         values = dict(
-            HIDDEN=H, VOCAB=self.VOCAB, EPSILON=self.EPS, LAYERS=self.LAYERS, LOOP_FROM=self.LOOP_FROM,
+            HIDDEN=H, VOCAB=self.VOCAB, EPSILON=self.EPSILON, LAYERS=self.LAYERS, LOOP_FROM=self.LOOP_FROM,
             LOOP_TO=self.LOOP_TO, HIDDEN_BYTES=2 * H, HAND_BYTES=2 * (H + 16), RING_STEPS=len(self.RING_POW),
             STOPS=STOPS_MOST, SEEN=sampling.SEEN, EXPERTS_ON_CARD=self.EXPERTS_ON == "card", CARD=CARD, CPU=self.CPU,
             LOGIT_CAP=self.LOGIT_CAP, LOGIT_CAP_INVERSE=1.0 / self.LOGIT_CAP, EMBEDDING_HALVES=self.EMB_ROW_BYTES // 2,
@@ -1008,7 +1038,7 @@ class Inkling2(Generates):
             STATES_HALVES=STATES_ROWS * H, HAND_ROW_BYTES=self.HAND_ROW, CARD_TIER=self.CARD_TIER,
             HAND_PICKS_AT=(2 * (H + 16) + 7) & ~7, STREAM=self.T_SLICE is not None, NOTE_STREAM=expert_tier.NOTE_STREAM)
         if self.T_SLICE is not None and self.CARDS == 1:   # the slice's parts the program reads whole (▶ inkling2.lisp
-            values.update(**{name.upper() + "_S": self._slice_plane(name) for name in SLICE_PARTS})   # `rows_slice`)
+            values.update(**{name.upper() + "_S": self._slice_vector(name) for name in SLICE_PARTS})  # `rows_slice`)
         self.m.bind_values(values)
         if self.EMBED_CPU:
             self.m.node_array("EMB_TOK", 1)       # the token whose row the CPU decodes
@@ -1138,7 +1168,7 @@ class Inkling2(Generates):
             m.must("(begin %s (< 0 1))" % " ".join("(sys__node_array__set lend_ends %d %d)" % (i, v)
                                                      for i, v in enumerate(ends[at:at + 100], at)),
                    "the array lend_ends", "sys__value_true")
-        m.must("(nn__expert__lend %d %d lend_ends)" % (self.T_CEXP, depth), "the cache's rows lent to the tier")
+        m.must("(nn__element_cache__borrow %d %d lend_ends)" % (self.T_CEXP, depth), "the cache's rows lent to the tier")
         m.act_as(was)
         self.LENT_GB = depth * len(ends) * b / 2 ** 30
         L.update(starts=starts, ends=ends, depth=depth, live=0, until=-1)
@@ -1158,7 +1188,7 @@ class Inkling2(Generates):
         if live != L["live"]:
             was = self.m.worker
             self.m.act_as(CARD)
-            got = self.m.must("(nn__expert__lent %d %d %s)" % (self.T_CEXP, live, expert_tier.BINDING), "the tier's lent slots")
+            got = self.m.must("(nn__element_cache__borrowed_in_use %d %d %s)" % (self.T_CEXP, live, expert_tier.BINDING), "the tier's lent slots")
             self.m.act_as(was)
             if got != live:
                 raise Refused("the tier holds %d lent slots, not %d" % (got, live))
@@ -1191,8 +1221,8 @@ class Inkling2(Generates):
         return Generates.generate(self, token, pos, n, stop, sampler, lag)
 
     def _run(self, text, what):
-        """A program's answer, run with every block standing: a layer's experts are handed the CPU
-        (`sys__scheduler__add`), and a program that does not stand them would find its block never started."""
+        """A program's answer, run with every worker standing: a layer's experts are handed the CPU
+        (`sys__scheduler__add`), and a program that does not stand them would find its worker never started."""
         return self.m.grid(text)[1]
 
     def _prompt(self, tokens):

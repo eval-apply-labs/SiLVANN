@@ -31,8 +31,8 @@
 #define SYS__PAD__FAULT_MOVE  0x5350414Dull   /* "SPAM" — no pad on this card, or a copy through it failed */
 
 /* A region of a chunk, claimed: the way, the chunk, where in it, how long. */
-typedef struct sys__pad__hold { unsigned way, chunk; uint64_t offset, bytes; } sys__pad__hold;
+typedef struct sys__pinned_ram_pad__hold { unsigned way, chunk; uint64_t offset, bytes; } sys__pinned_ram_pad__hold;
 /* A send's or a fetch's place in its way: reached when the way's copies are past it. */
-typedef struct sys__pad__ticket { unsigned way; uint64_t number; } sys__pad__ticket;
+typedef struct sys__pinned_ram_pad__ticket { unsigned way; uint64_t number; } sys__pinned_ram_pad__ticket;
 
 #endif /* SILVANN__PACKAGES_SYS_CONTRACTS_OBJECTS_PAD_CUH */

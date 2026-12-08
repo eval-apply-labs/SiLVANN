@@ -38,7 +38,7 @@
 #define AI_QWEN_3__MOE__TABLE          25u   /* the table's length                                          */
 /* ⭐ AND FOR A PROMPT'S ROWS (`ai_qwen_3__moe_rows`), where its routed experts come from — ▶ `prefill__abi.cuh`:
  * the integer 0 in STORE for the collection; or the layer's experts in RAM, a card STAGING buffer of two halves
- * of `NN__EXPERT__GROUPS_MAX` slots, and one expert's SLOT_BYTES. The one-position verbs read no further. */
+ * of `NN__EXPERT_GROUPS__MAX` slots, and one expert's SLOT_BYTES. The one-position verbs read no further. */
 #define AI_QWEN_3__MOE__STORE          25u
 #define AI_QWEN_3__MOE__STAGING        26u
 #define AI_QWEN_3__MOE__SLOT_BYTES     27u
@@ -53,10 +53,12 @@
  * sum. `ai_qwen_3__moe` stays as the three fused on one card. ───────────────────────────────────────── */
 
 /* The hand-off buffer, in halves: [ hm rotated · H ][ weights · 16 ][ the shared activation, rotated · I ]. The
- * weights are the router's K and, at K, the shared expert's sigmoid gate. */
+ * weights are the router's K and, at K, the shared expert's sigmoid gate. A shared expert with no gate has no weight
+ * here (▶ AI_QWEN_3__POST__SHARED_ONE), so its router may fill all sixteen. */
 #define AI_QWEN_3__HAND__WEIGHTS       16u
-/* The most experts a position picks — the router's `k`: the 35B and the 122B pick eight, the 397B ten. Under nn's own
- * top-k bound, which a sampler's longer lists set. */
+/* The most experts a position picks — the router's `k`: the 35B and the 122B pick eight, the 397B ten, MiniCPM5 sixteen.
+ * Under nn's own top-k bound, which a sampler's longer lists set; a position's experts on the CPU take them as nn's
+ * routine does (▶ NN__ROUTED__PICKS_MAX), the card's fused verbs and its tier no more than a grouped launch's. */
 #define AI_QWEN_3__TOP_K_MAX           16u
 #define AI_QWEN_3__HAND__HALVES(H, I)  ((H) + AI_QWEN_3__HAND__WEIGHTS + (I))
 /* ⭐ A PROMPT'S HAND ROWS — a row a position, each the hand above and then its `k` picks as words, so the CPU is handed
@@ -86,6 +88,13 @@
 #define AI_QWEN_3__PRE__SHARED_D         16u
 #define AI_QWEN_3__PRE__TABLE            17u
 #define AI_QWEN_3__PRE__RESIDUAL_ROTATED 17u   /* ⭐ optional: the input normed and read unrotated — ▶ mixer.cuh */
+/* ⭐ optional, after it — THE ROUTER'S FORM AND THE SHARED EXPERT'S GATE. A table that stops short of them, or an integer 0
+ * for the bias, routes as Qwen 3.5 does: the softmax over the logits, the shared expert weighted by its sigmoid gate.
+ * MiniCPM5's: the experts whose σ(logit) + bias is largest, their σ(logit) normalised and times the scale (nn's
+ * `top_k_biased`); and the shared expert with no gate, weighted 1 — its logit plane then not read. */
+#define AI_QWEN_3__PRE__ROUTER_BIAS      18u   /* the router's bias, E halves; or the integer 0                 */
+#define AI_QWEN_3__PRE__ROUTER_SCALE     19u   /* with a bias: the weights' scale, a real                       */
+#define AI_QWEN_3__PRE__SHARED_UNGATED   20u   /* 1: the shared expert has no gate — no weight in the hand      */
 
 /* `(ai_qwen_3__experts hand picks planes routed)` — the routed experts, where they live */
 #define AI_QWEN_3__EXP__SIGNS            0u
@@ -130,10 +139,13 @@
 #define AI_QWEN_3__MOE__SHARED_MASK    32u
 #define AI_QWEN_3__EXP__MASK           16u   /* past the parts' cells */
 #define AI_QWEN_3__POST__MASK          6u    /* the shared expert's */
+/* ⭐ optional, past the mask's three — A SHARED EXPERT WITH NO GATE (MiniCPM5's): a half 1 on the card, by which its down is
+ * weighted where the hand holds no gate for it (▶ AI_QWEN_3__PRE__SHARED_UNGATED). Not with a mask. */
+#define AI_QWEN_3__POST__SHARED_ONE    9u
 /* ⭐ optional, past the mask's cells: 1 where the routed experts' products are in integers — nn's int8 gemvs, the
- * activation quantised in blocks of 32 (`turboquant_gemv_groups_int8` / `…_sum_int8`) — 0 where they are exact. A
+ * activation quantised in blocks of 32 (`nn__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16` / `…_sum_int8`) — 0 where they are exact. A
  * position's experts on the CPU are exact where the cell is absent; a prompt's rows there (`experts_rows`, nn's expert-major
- * `expert_groups_int8` / `expert_rows_sum_int8`, in blocks of 256) are in integers where it is absent. */
+ * `nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16` / `nn__expert__rows_sum_int8`, in blocks of 256) are in integers where it is absent. */
 #define AI_QWEN_3__EXP__INT8           19u
 
 

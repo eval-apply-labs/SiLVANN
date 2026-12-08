@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include "kernels.cuh"      /* what the overrides share */
 
-/* ⭐ THE POOLS' SCORES, A HALF-WAVE A POOL — nn's `index_scores` and `index_scores_rows` (DeepSeek's indexer, pooled as
+/* ⭐ THE POOLS' SCORES, A HALF-WAVE A POOL — nn's `nn__vector__attention_index_scores` and `nn__matrix__attention_index_scores` (DeepSeek's indexer, pooled as
  *   GLM 5.3 Flash pools it): nn's body gives a pool a block of 64 lanes, lane `h` a head's 128-long chain of products
  *   and the 32 lanes past the heads zeros, then the fold. Here each half of a wave takes a pool, lane `h` of it the same
  *   chain over the same products in the same order, its head's query held in registers for 16 pools of one row; the
@@ -16,7 +16,7 @@
  *   zeros — so every score is nn's to the bit, and a row's pools a few dozen waves rather than a block each. */
 #define AMD_ROCM_BASE__ZZPRIVATE_INDEX_POOLS  8u       /* pool pairs a wave walks with one query */
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_index_scores(float* scores, uint64_t scores_row,
-                                                                                                   const uint16_t* q, const uint16_t* w,
+                                                                                                   const uint16_t* query, const uint16_t* weight,
                                                                                                    const uint16_t* pooled, uint64_t heads,
                                                                                                    uint64_t len0, uint64_t kpool,
                                                                                                    uint64_t rows, float scale) {
@@ -31,10 +31,10 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
         const uint64_t u = x / groups, base = (x - u * groups) * 2u * G, pools = (len0 + u) / kpool;
         const bool head = h < heads;
         uint32_t qv[64];
-        const uint32_t* qw = (const uint32_t*)(const void*)(q + u * heads * D + (head ? h : 0u) * D);
+        const uint32_t* qw = (const uint32_t*)(const void*)(query + u * heads * D + (head ? h : 0u) * D);
 #pragma unroll
         for (uint32_t i = 0u; i < 64u; ++i) qv[i] = qw[i];
-        const float wh = head ? nn__silicon__half_to_float(w[u * heads + h]) : 0.0f;
+        const float wh = head ? nn__silicon__half_to_float(weight[u * heads + h]) : 0.0f;
         for (uint32_t i = 0u; i < G; ++i) {
             const uint64_t p = base + 2u * i + half;
             const bool real = p < pools;
@@ -59,40 +59,40 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     }
 }
 /* Heads of 128, at most 32 of them, queries and pools on 4 bytes; anything else is nn's. */
-static bool amd_rocm_base__zzprivate_index_scores_fit(const uint16_t* q, const uint16_t* pooled, uint64_t heads, uint64_t dim) {
-    return dim == 128u && heads != 0u && heads <= AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u && ((uint64_t)(uintptr_t)q) % 4u == 0u
+static bool amd_rocm_base__zzprivate_index_scores_fit(const uint16_t* query, const uint16_t* pooled, uint64_t heads, uint64_t dim) {
+    return dim == 128u && heads != 0u && heads <= AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u && ((uint64_t)(uintptr_t)query) % 4u == 0u
         && ((uint64_t)(uintptr_t)pooled) % 4u == 0u;
 }
-static void amd_rocm_base__zzprivate_index_scores_launch(float* scores, uint64_t scores_row, const uint16_t* q, const uint16_t* w,
+static void amd_rocm_base__zzprivate_index_scores_launch(float* scores, uint64_t scores_row, const uint16_t* query, const uint16_t* weight,
                                                             const uint16_t* pooled, uint64_t heads, uint64_t len0, uint64_t kpool,
                                                             uint64_t rows, float scale) {
     const uint64_t G2 = 2u * AMD_ROCM_BASE__ZZPRIVATE_INDEX_POOLS;
     const uint64_t items = rows * (((len0 + rows - 1u) / kpool + G2 - 1u) / G2);
     const uint64_t want = (items + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_ROWS;
     const uint32_t blocks = want == 0u ? 1u : want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &scores, &scores_row, &q, &w, &pooled, &heads, &len0, &kpool, &rows, &scale };
-    const size_t sizes[] = { sizeof scores, sizeof scores_row, sizeof q, sizeof w, sizeof pooled, sizeof heads, sizeof len0, sizeof kpool,
+    void* args[] = { &scores, &scores_row, &query, &weight, &pooled, &heads, &len0, &kpool, &rows, &scale };
+    const size_t sizes[] = { sizeof scores, sizeof scores_row, sizeof query, sizeof weight, sizeof pooled, sizeof heads, sizeof len0, sizeof kpool,
                              sizeof rows, sizeof scale };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_index_scores, "amd_rocm_base__zzprivate_index_scores", blocks,
                         AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 10u);
 }
-static void amd_rocm_base__override_index_scores(float* scores, const uint16_t* q, const uint16_t* w, const uint16_t* pooled,
+static void nn_amd_rocm_base__vector__attention_index_scores(float* scores, const uint16_t* query, const uint16_t* weight, const uint16_t* pooled,
                                                     uint64_t heads, uint64_t dim, uint64_t pools, float scale) {
-    if (pools == 0u || !amd_rocm_base__zzprivate_index_scores_fit(q, pooled, heads, dim)) {
-        nn__index__zzabi_launch_scores(scores, q, w, pooled, heads, dim, pools, scale);
+    if (pools == 0u || !amd_rocm_base__zzprivate_index_scores_fit(query, pooled, heads, dim)) {
+        nn_base__vector__attention_index_scores(scores, query, weight, pooled, heads, dim, pools, scale);
         return;
     }
-    amd_rocm_base__zzprivate_index_scores_launch(scores, 0u, q, w, pooled, heads, pools, 1u, 1u, scale);
+    amd_rocm_base__zzprivate_index_scores_launch(scores, 0u, query, weight, pooled, heads, pools, 1u, 1u, scale);
 }
-static void amd_rocm_base__override_index_scores_rows(float* scores, uint64_t scores_row, const uint16_t* q, const uint16_t* w,
+static void nn_amd_rocm_base__matrix__attention_index_scores(float* scores, uint64_t scores_row, const uint16_t* query, const uint16_t* weight,
                                                          const uint16_t* pooled, uint64_t heads, uint64_t dim, uint64_t len0,
                                                          uint64_t kpool, uint64_t rows, float scale) {
     if (rows == 0u || kpool == 0u || (len0 + rows - 1u) / kpool == 0u
-        || !amd_rocm_base__zzprivate_index_scores_fit(q, pooled, heads, dim)) {
-        nn__index__zzabi_launch_scores_rows(scores, scores_row, q, w, pooled, heads, dim, len0, kpool, rows, scale);
+        || !amd_rocm_base__zzprivate_index_scores_fit(query, pooled, heads, dim)) {
+        nn_base__matrix__attention_index_scores(scores, scores_row, query, weight, pooled, heads, dim, len0, kpool, rows, scale);
         return;
     }
-    amd_rocm_base__zzprivate_index_scores_launch(scores, scores_row, q, w, pooled, heads, len0, kpool, rows, scale);
+    amd_rocm_base__zzprivate_index_scores_launch(scores, scores_row, query, weight, pooled, heads, len0, kpool, rows, scale);
 }
 
 /* A score as a key that orders as the score does: larger floats, larger keys — nn's. */
@@ -102,7 +102,7 @@ static __device__ inline uint32_t amd_rocm_base__zzprivate_index_key(float f) {
     return (cast.u & 0x80000000u) != 0u ? ~cast.u : (cast.u | 0x80000000u);
 }
 
-/* ⭐ THE TOP `k` OF `pools` SCORES, AS POSITIONS — nn's `index_select`: the `k`-th largest key found a bit at a time across
+/* ⭐ THE TOP `k` OF `pools` SCORES, AS POSITIONS — nn's `nn__vector__attention_index_select`: the `k`-th largest key found a bit at a time across
  *   the block, as nn's body finds it, then the pools above it and those equal to it by lowest index, in index order. nn's
  *   body walks every pool twice on one lane for that last part: `MEASURED` with rocprof on DeepSeek's chunk (node03), 257
  *   us a call over ~700 latents. Here the first wave walks them 64 at a time: a pool's place among the chosen is the count
@@ -112,20 +112,20 @@ static __device__ inline void amd_rocm_base__zzprivate_index_select_one(uint32_t
                                                                            uint64_t pools, uint64_t k, uint64_t kpool, uint64_t tail_first,
                                                                            uint64_t tail);
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_index_select(uint32_t* index, uint32_t* count, const float* scores,
-                                                                                                   uint64_t pools, uint64_t k, uint64_t kpool,
+                                                                                                   uint64_t pools, uint64_t key, uint64_t kpool,
                                                                                                    uint64_t tail_first, uint64_t tail) {
     if (nn__silicon__block() != 0u) return;
-    amd_rocm_base__zzprivate_index_select_one(index, count, scores, pools, k, kpool, tail_first, tail);
+    amd_rocm_base__zzprivate_index_select_one(index, count, scores, pools, key, kpool, tail_first, tail);
 }
 /* ⭐ THE SAME FOR `rows` ROWS AT ONCE (NN-115 ③) — nn's `select_rows`: a block a row, each the kernel above's to the bit. */
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_index_select_rows(uint32_t* index, uint64_t index_row,
                                                                                                         uint32_t* counts, const float* scores,
-                                                                                                        uint64_t scores_row, uint64_t k,
+                                                                                                        uint64_t scores_row, uint64_t key,
                                                                                                         uint64_t kpool, uint64_t len0,
                                                                                                         uint64_t rows) {
     for (uint64_t u = nn__silicon__block(); u < rows; u += nn__silicon__blocks()) {
         const uint64_t len = len0 + u, pools = len / kpool;
-        amd_rocm_base__zzprivate_index_select_one(index + u * index_row, counts + u, scores + u * scores_row, pools, k, kpool,
+        amd_rocm_base__zzprivate_index_select_one(index + u * index_row, counts + u, scores + u * scores_row, pools, key, kpool,
                                                      pools * kpool, len - pools * kpool);
     }
 }
@@ -174,35 +174,35 @@ static __device__ inline void amd_rocm_base__zzprivate_index_select_one(uint32_t
     if (lane == 0u) count[0] = (uint32_t)(n * kpool + tail);
 }
 
-static void amd_rocm_base__override_index_select(uint32_t* index, uint32_t* count, const float* scores, uint64_t pools, uint64_t k,
+static void nn_amd_rocm_base__vector__attention_index_select(uint32_t* index, uint32_t* count, const float* scores, uint64_t pools, uint64_t keys,
                                                     uint64_t kpool, uint64_t tail_first, uint64_t tail) {
-    void* args[] = { &index, &count, &scores, &pools, &k, &kpool, &tail_first, &tail };
-    const size_t sizes[] = { sizeof index, sizeof count, sizeof scores, sizeof pools, sizeof k, sizeof kpool, sizeof tail_first, sizeof tail };
+    void* args[] = { &index, &count, &scores, &pools, &keys, &kpool, &tail_first, &tail };
+    const size_t sizes[] = { sizeof index, sizeof count, sizeof scores, sizeof pools, sizeof keys, sizeof kpool, sizeof tail_first, sizeof tail };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_index_select, "amd_rocm_base__zzprivate_index_select", 1u,
                         NN__SILICON__LANES_MAX, args, sizes, 8u);
 }
-static void amd_rocm_base__override_index_select_rows(uint32_t* index, uint64_t index_row, uint32_t* counts, const float* scores,
-                                                         uint64_t scores_row, uint64_t k, uint64_t kpool, uint64_t len0, uint64_t rows) {
+static void nn_amd_rocm_base__matrix__attention_index_select(uint32_t* index, uint64_t index_row, uint32_t* counts, const float* scores,
+                                                         uint64_t scores_row, uint64_t keys, uint64_t kpool, uint64_t len0, uint64_t rows) {
     if (rows == 0u || kpool == 0u) {
-        nn__index__zzabi_launch_select_rows(index, index_row, counts, scores, scores_row, k, kpool, len0, rows);
+        nn_base__matrix__attention_index_select(index, index_row, counts, scores, scores_row, keys, kpool, len0, rows);
         return;
     }
     const uint32_t blocks = rows < NN__KERNELS__BLOCKS_MAX ? (uint32_t)rows : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &index, &index_row, &counts, &scores, &scores_row, &k, &kpool, &len0, &rows };
-    const size_t sizes[] = { sizeof index, sizeof index_row, sizeof counts, sizeof scores, sizeof scores_row, sizeof k, sizeof kpool,
+    void* args[] = { &index, &index_row, &counts, &scores, &scores_row, &keys, &kpool, &len0, &rows };
+    const size_t sizes[] = { sizeof index, sizeof index_row, sizeof counts, sizeof scores, sizeof scores_row, sizeof keys, sizeof kpool,
                              sizeof len0, sizeof rows };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_index_select_rows, "amd_rocm_base__zzprivate_index_select_rows",
                         blocks, NN__SILICON__LANES_MAX, args, sizes, 9u);
 }
 
-/* ⭐ A SPARSE ATTENTION'S CHOSEN ROWS GATHERED, A WAVE A ROW (NN-239) — nn's `index_gather_rows` gives a lane one half and
+/* ⭐ A SPARSE ATTENTION'S CHOSEN ROWS GATHERED, A WAVE A ROW (NN-239) — nn's `nn__matrix__attention_index_gather` gives a lane one half and
  *   finds its row, its position and its column by three divisions of 64 bits: `MEASURED` (rocprof, node03's MI50) Flash-Next's
  *   20k prompt 27,000 launches, 9.75 s of the card's 78.4 busy (measurements/2026-12-01_push_reduce_node03.md ②) — a call
  *   of 16 rows of 2,051 chosen key rows of 1 KB at ~93 GB/s. Here a wave takes one chosen row: its count and its index read
  *   once for the wave, through the scalar unit, its halves moved sixteen bytes a lane. A copy, so the bytes are nn's; a
  *   position past its row's count is left as nn's leaves it. */
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_index_gather_rows(uint16_t* out, uint64_t out_row,
-                                                                                                   const uint16_t* src, const uint32_t* index,
+                                                                                                   const uint16_t* source, const uint32_t* index,
                                                                                                    uint64_t index_row, const uint32_t* counts,
                                                                                                    uint64_t most, uint64_t row, uint64_t rows) {
     const uint32_t lane = (uint32_t)nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE;
@@ -212,27 +212,27 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     for (uint64_t item = nn__silicon__block() * waves + wave; item < rows * most; item += nn__silicon__blocks() * waves) {
         const uint64_t u = item / most, i = item - u * most;
         if (i >= (uint64_t)counts[u]) continue;
-        const uint4* from = (const uint4*)(const void*)(src + (uint64_t)index[u * index_row + i] * row);
+        const uint4* from = (const uint4*)(const void*)(source + (uint64_t)index[u * index_row + i] * row);
         uint4* to = (uint4*)(void*)(out + u * out_row + i * row);
         for (uint64_t k = lane; k < units; k += AMD_ROCM_BASE__ZZPRIVATE_WAVE) to[k] = from[k];
     }
 }
 /* Through the waves where a row is whole runs of sixteen bytes and the source and every row of the output start on sixteen;
  * else nn's. */
-static void amd_rocm_base__override_index_gather_rows(uint16_t* out, uint64_t out_row, const uint16_t* src, const uint32_t* index,
+static void nn_amd_rocm_base__matrix__attention_index_gather(uint16_t* out, uint64_t out_row, const uint16_t* source, const uint32_t* index,
                                                          uint64_t index_row, const uint32_t* counts, uint64_t most, uint64_t row,
                                                          uint64_t rows) {
     if (rows == 0u || most == 0u || row == 0u || row % 8u != 0u || out_row % 8u != 0u || ((uint64_t)(uintptr_t)out) % 16u != 0u
-        || ((uint64_t)(uintptr_t)src) % 16u != 0u) {
-        nn__index__zzabi_launch_gather_rows(out, out_row, src, index, index_row, counts, most, row, rows);
+        || ((uint64_t)(uintptr_t)source) % 16u != 0u) {
+        nn_base__matrix__attention_index_gather(out, out_row, source, index, index_row, counts, most, row, rows);
         return;
     }
     const uint32_t threads = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint64_t want = (rows * most + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_ROWS;
     const uint32_t most_blocks = amd_rocm_base__zzpackage_resident((const void*)amd_rocm_base__zzprivate_index_gather_rows, threads, 0u);
     const uint32_t blocks = want < most_blocks ? (uint32_t)want : most_blocks;
-    void* args[] = { &out, &out_row, &src, &index, &index_row, &counts, &most, &row, &rows };
-    const size_t sizes[] = { sizeof out, sizeof out_row, sizeof src, sizeof index, sizeof index_row, sizeof counts, sizeof most, sizeof row,
+    void* args[] = { &out, &out_row, &source, &index, &index_row, &counts, &most, &row, &rows };
+    const size_t sizes[] = { sizeof out, sizeof out_row, sizeof source, sizeof index, sizeof index_row, sizeof counts, sizeof most, sizeof row,
                              sizeof rows };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_index_gather_rows, "amd_rocm_base__zzprivate_index_gather_rows", blocks,
                         threads, args, sizes, 9u);

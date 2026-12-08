@@ -63,7 +63,7 @@
  * carries only the word.
  * ⛔ AND THE FIRST WORD IS THREE SITUATIONS AND NOT ONE, WHICH IS WHAT TRIAGING AN "LSTN" IN A LOG HAS
  * TO KNOW. It is raised where a reference handed to a verb is not a sublist, where
- * `sys__list__create_executable` is handed no cells or a count of zero, and where
+ * `sys__list__from_cells` is handed no cells or a count of zero, and where
  * `sys__sublist__deep_copy_to_node_array` meets a quoted list naming an array — every refusal of the shape
  * "that is not what I was asked for". The other two words are one situation each. */
 #define SYS__LIST__FAULT_KIND   0x4C53544Eull   /* "LSTN" — Not one                                  */

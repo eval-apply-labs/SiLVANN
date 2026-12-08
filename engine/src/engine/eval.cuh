@@ -20,7 +20,7 @@
  *
  * ⭐⭐ AND THE STACK IS OF DATA, NOT OF CALLS. Descending is a push and finishing is a pop; nothing here
  * calls itself. A recursive evaluator is a cycle in the call graph and spends a machine frame per level
- * of nesting, so a deep program exhausts the runner's own stack; a stack of places lives on the heap,
+ * of nesting, so a deep program exhausts the worker's own stack; a stack of places lives on the heap,
  * grows by chunks, and costs one entry per level (`REASONED`). The claim gate's
  * `list_call_graph_acyclic` rule is what keeps the list machinery free of cycles.
  * ⛳ SO IT IS `sys__stack`, ALREADY BUILT: edge access only, which is this package's own rule for
@@ -92,12 +92,12 @@
  * runs, so nothing is free when the next is wanted — the pool would be empty at every take and full at
  * no put. ⇒ ★ THE TWO ARE ONE MECHANISM; measured apart, the lazy half alone is cost-neutral.
  *
- * ⛳ IT IS `BLOCK_LOCAL` RATHER THAN A HEAP NODE, WHICH IS A DEVIATION FROM THE SKETCH AND CHEAPER.
+ * ⛳ IT IS `WORKER_LOCAL` RATHER THAN A HEAP NODE, WHICH IS A DEVIATION FROM THE SKETCH AND CHEAPER.
  * A heap node would be one more object to make, hold and tear down — the very cost this removes — and
- * it would have to be found through a pointer on every take. `BLOCK_LOCAL` is one copy per runner
- * (`static __thread` on the host), which is the scope wanted when each runner evaluates its own program,
+ * it would have to be found through a pointer on every take. `WORKER_LOCAL` is one copy per worker
+ * (`static __thread` on the host), which is the scope wanted when each worker evaluates its own program,
  * and it costs no allocation at all.
- * ⛔ IT IS EMPTIED ON EVERY CALL, so the drain at the bottom of `eng__eval` is not tidiness: a list left
+ * ⛔ IT IS EMPTIED ON EVERY CALL, so the drain at the bottom of `engine__eval` is not tidiness: a list left
  * in a slot when the loop ends is leaked, and nothing else holds it.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 #ifndef SILVANN_LIST_POOL_SLOTS
@@ -105,7 +105,7 @@
 #endif
 
 /* The lowest occupied slot, emptied — or 0 when every slot is. */
-static __device__ inline uint64_t eng__eval__zzprivate_pool_take(uint64_t* pool) {
+static __device__ inline uint64_t engine__eval__zzprivate_pool_take(uint64_t* pool) {
     for (unsigned int i = 0u; i < (unsigned int)SILVANN_LIST_POOL_SLOTS; ++i) {
         if (pool[i] != 0ull) { const uint64_t got = pool[i]; pool[i] = 0ull; return got; }
     }
@@ -114,7 +114,7 @@ static __device__ inline uint64_t eng__eval__zzprivate_pool_take(uint64_t* pool)
 
 /* Into the lowest free slot. ⛔ ANSWERS FALSE WHEN THERE IS NO ROOM, and the caller must then release
  * what it was handing over — this takes ownership only when it answers true. */
-static __device__ inline bool eng__eval__zzprivate_pool_put(uint64_t* pool, uint64_t list) {
+static __device__ inline bool engine__eval__zzprivate_pool_put(uint64_t* pool, uint64_t list) {
     for (unsigned int i = 0u; i < (unsigned int)SILVANN_LIST_POOL_SLOTS; ++i) {
         if (pool[i] == 0ull) { pool[i] = list; return true; }
     }
@@ -122,12 +122,12 @@ static __device__ inline bool eng__eval__zzprivate_pool_put(uint64_t* pool, uint
 }
 #endif
 
-/* A list the evaluator fills: a recycled one from the runner's pool where a slot holds one (▶ "THE LIST POOL"), else one
+/* A list the evaluator fills: a recycled one from the worker's pool where a slot holds one (▶ "THE LIST POOL"), else one
  * made — empty either way, held once, the caller's. `pool` is 0 where there is no pool. */
-static __device__ inline uint64_t eng__eval__zzprivate_list(uint64_t* pool) {
+static __device__ inline uint64_t engine__eval__zzprivate_list(uint64_t* pool) {
 #if SILVANN_LIST_POOL
     if (pool != 0) {
-        const uint64_t got = eng__eval__zzprivate_pool_take(pool);
+        const uint64_t got = engine__eval__zzprivate_pool_take(pool);
         if (got != 0ull) return got;
     }
 #else
@@ -136,9 +136,9 @@ static __device__ inline uint64_t eng__eval__zzprivate_list(uint64_t* pool) {
     return sys__list__create();
 }
 
-#define ENG__EVAL__FAULT_NOT_A_VERB 0x45564156ull   /* "EVAV" — a form whose head is not a verb        */
-#define ENG__EVAL__FAULT_DEPTH      0x45564144ull   /* "EVAD" — a descent the stack could not record  */
-#define ENG__EVAL__FAULT_NO_ROOM    0x45564E52ull   /* "EVNR" — a form there was No Room to make       */
+#define ENGINE__EVAL__FAULT_NOT_A_VERB 0x45564156ull   /* "EVAV" — a head not a verb, a call not makeable */
+#define ENGINE__EVAL__FAULT_DEPTH      0x45564144ull   /* "EVAD" — a descent the stack could not record  */
+#define ENGINE__EVAL__FAULT_NO_ROOM    0x45564E52ull   /* "EVNR" — a form there was No Room to make       */
 /* ⛳ EVNR IS A FORM THE EVALUATOR COULD NOT MAKE AS IT ENTERED IT — a frozen form thawed, a procedure's body
  * copied for a call: the heap had no room for the list. A picture that is not one is refused the same way, and
  * says so first in its own word (`NARN`); the stop is the evaluator's either way. */
@@ -150,39 +150,40 @@ static __device__ inline uint64_t eng__eval__zzprivate_list(uint64_t* pool) {
  * ⚖ ARCHITECT 2026-11-03: *"i'd make EVAV a blocking error that resets the heap... the danger of not doing
  * that is to keep zombie values in the heap, and an evaluator fault is serious enough to warrant a panic"*
  * · *"all four panic, verbs keep refusing"*.
- * The loop has four stops — a descent it has no room to record (`EVAD`), a form it has no room to make
- * (`EVNR`: a thaw, or a call's body), a call it cannot make and a head that is not a verb (`EVAV`) — and each
+ * The loop has three stops — a descent it has no room to record (`EVAD`), a form it has no room to make
+ * (`EVNR`: a thaw, or a call's body), a call it cannot make (`EVAV`) — and each
  * abandons the evaluation where it stands: what the
  * program bound is still bound, and the forms it was in the middle of are let go of with nobody to say what
  * they meant. So the machine stops with it. The first stop's word is kept; no evaluation starts and every
- * door refuses (▶ `eng__abi__zzpackage_free_to_launch`) until the heap is published again — a shutdown and
+ * door refuses (▶ `engine__machine__zzpackage_free_to_launch`) until the heap is published again — a shutdown and
  * a boot — which forgets it, the word remembering the publish it was raised under.
  * ⛳ A VERB THAT REFUSES IS NOT A STOP: it leaves an error value in its form and the program goes on, its
- * enclosing forms — an unbinding among them — still running. */
-static uint32_t eng__eval__zzprivate_panic_word  = 0u;   /* the first stop's word, or 0                */
-static uint32_t eng__eval__zzprivate_panic_under = 0u;   /* the publish of the heap it was raised under */
+ * enclosing forms — an unbinding among them — still running. A head that is not a verb is refused the same way
+ * (`EVAV` in an error, ⚖ 2026-12-04), where the form was before anything of it was bound. */
+static uint32_t engine__eval__zzprivate_panic_word  = 0u;   /* the first stop's word, or 0                */
+static uint32_t engine__eval__zzprivate_panic_under = 0u;   /* the publish of the heap it was raised under */
 
 /* The word the machine panicked with under this publish of the heap, or 0. */
-static __device__ inline uint32_t eng__eval__panicked(void) {
-    if (sys__silicon__read_u32(&eng__eval__zzprivate_panic_under) != sys__heap__zzengine_generation()) return 0u;
-    return sys__silicon__read_u32(&eng__eval__zzprivate_panic_word);
+static __device__ inline uint32_t engine__eval__panicked(void) {
+    if (sys__silicon__read_u32(&engine__eval__zzprivate_panic_under) != sys__heap__zzengine_generation()) return 0u;
+    return sys__silicon__read_u32(&engine__eval__zzprivate_panic_word);
 }
 
 /* A stop: its word raised on the fault channel, and the machine panicked with it — the first stop's word
- * kept, whichever runner reaches one first. */
-static __device__ SYS__NOINLINE void eng__eval__zzprivate_stop(uint64_t word) {
+ * kept, whichever worker reaches one first. */
+static __device__ SYS__NOINLINE void engine__eval__zzprivate_stop(uint64_t word) {
     sys__fault__raise(0ull, word);
     const uint32_t now = sys__heap__zzengine_generation();
-    if (eng__eval__zzprivate_panic_under != now) {        /* a word from an earlier publish names nothing */
-        eng__eval__zzprivate_panic_word  = 0u;
-        eng__eval__zzprivate_panic_under = now;
+    if (engine__eval__zzprivate_panic_under != now) {        /* a word from an earlier publish names nothing */
+        engine__eval__zzprivate_panic_word  = 0u;
+        engine__eval__zzprivate_panic_under = now;
     }
-    (void)sys__silicon__cas_u32(&eng__eval__zzprivate_panic_word, 0u, (uint32_t)word);
+    (void)sys__silicon__cas_u32(&engine__eval__zzprivate_panic_word, 0u, (uint32_t)word);
 }
 
 /* Resolve every name in a form to what it means now. A QUOTED name is left exactly as it is, which is the
  * whole of why `set!` needs no special treatment. */
-static __device__ inline void eng__eval__zzprivate_resolve_bindings(uint64_t bindings, uint64_t form) {
+static __device__ inline void engine__eval__zzprivate_resolve_bindings(uint64_t bindings, uint64_t form) {
     const uint64_t n = sys__sublist__length(form);
     /* ⭐⭐ ONE WALK, AND IT IS WORTH TWICE WHAT IT LOOKS LIKE: finding a cell with `nth` to read it and
      * again inside `replace` to write it back would locate each cell TWICE. A walk hands back the SLOT,
@@ -221,7 +222,7 @@ static __device__ inline void eng__eval__zzprivate_resolve_bindings(uint64_t bin
 
 /* Whether a value names a procedure — a picture of two things, the parameters and the body. The tag is the
  * answer; nothing about the shape is asked. */
-static __device__ inline bool eng__eval__zzprivate_is_procedure(sys__heap_node v) {
+static __device__ inline bool engine__eval__zzprivate_is_procedure(sys__heap_node v) {
     return v.dtype == SYS__KIND__PROCEDURE_REFERENCE;
 }
 
@@ -243,7 +244,7 @@ static __device__ inline bool eng__eval__zzprivate_is_procedure(sys__heap_node v
  * exposure rather than an inelegance: any two-element list whose first element was a quoted list would
  * have been read as a procedure and silently refused entry. The tag is one word and nothing can satisfy
  * it by accident. */
-static __device__ inline uint64_t eng__eval__zzprivate_first_form(uint64_t form, uint64_t from, sys__list_walk* w,
+static __device__ inline uint64_t engine__eval__zzprivate_first_form(uint64_t form, uint64_t from, sys__list_walk* w,
                                                                  bool standing) {
     const uint64_t n = sys__sublist__length(form);
     /* ⭐ `from` MADE THE SCAN RESUME AND THE WALK IS WHAT MAKES RESUMING FREE. The index said "everything
@@ -278,7 +279,7 @@ static __device__ inline uint64_t eng__eval__zzprivate_first_form(uint64_t form,
  * program that runs the body and unbinds again, and the scan meets that program the way it meets any
  * other. Nothing recurses and no frame is spent.
  * ```
- *   (<proc> a b)  ->  (prog1 <body> (remove_bindings env 'p 'q))
+ *   (<proc> a b)  ->  (prog1 <body> (sys__bindings__remove env 'p 'q))
  *                     with p and q bound to a and b before the rewrite lands
  * ```
  * ⭐ THE PARAMETER'S SHADOW STACK IS THE CALL STACK. An inner call pushes its own `n` and the pop puts the
@@ -289,7 +290,7 @@ static __device__ inline uint64_t eng__eval__zzprivate_first_form(uint64_t form,
  * ⭐⭐ THE ARGUMENTS ARE ALREADY VALUES WHEN THIS RUNS, SO THE BINDING IS MADE HERE RATHER THAN WRITTEN
  * DOWN TO BE PERFORMED LATER. The scan reduces every sub-form before it applies the form containing it,
  * so by the time a call is expanded its arguments are values and there is nothing left to evaluate about
- * them. Laying down an `(add_bindings env 'p a)` for the scan to descend into, apply and pop would build a
+ * them. Laying down a `(sys__bindings__add env 'p a)` for the scan to descend into, apply and pop would build a
  * list per parameter and spend a full cycle of the loop to call the one function this line calls.
  * ⛳ IT IS THE SAME FUNCTION THE OPCODE CALLS, WHICH IS WHY THE SEMANTICS CANNOT DRIFT: a failed push
  * raises here exactly as it would have there, and the body then meets an unbound name either way.
@@ -311,24 +312,24 @@ static __device__ inline uint64_t eng__eval__zzprivate_first_form(uint64_t form,
  * first one left. Every call therefore fills a list of its own from the body's picture first, and that is
  * a real cost on the hottest thing a program does, not a detail.
  * ⭐ AND THE PICTURE IS NEVER WRITTEN, SO READING IT COSTS NOBODY ANYTHING. The copy takes no hold on the
- * picture or on any array inside it — the procedure holds all of them — so any number of blocks can expand
+ * picture or on any array inside it — the procedure holds all of them — so any number of workers can expand
  * one procedure at once, and the only counts they touch are those of the objects the body names.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 
 /* Turn a call into the program that performs it, in place. Answers 0, or the stop it could not: `EVNR` where the
  * heap had no room for the body's copy or its unbinding, `EVAV` for a call it cannot make at all. `pool` is the
- * runner's list pool, or 0: both lists a call makes are taken from it where it has them — they finish inside the
+ * worker's list pool, or 0: both lists a call makes are taken from it where it has them — they finish inside the
  * call, so the pool has them back by the call's end. */
-static __device__ SYS__NOINLINE uint64_t eng__eval__zzprivate_expand(uint64_t bindings, uint64_t form, sys__heap_node proc,
+static __device__ SYS__NOINLINE uint64_t engine__eval__zzprivate_expand(uint64_t bindings, uint64_t form, sys__heap_node proc,
                                                                     uint64_t* pool) {
     /* Both halves are read without a hold: the form holds the procedure and the procedure holds them. A
      * procedure of no parameters has nil where their names would be. */
     sys__heap_node names; sys__heap_node body_cell;
-    if (!sys__procedure__zzengine_halves(proc.args[0], &names, &body_cell)) return ENG__EVAL__FAULT_NOT_A_VERB;
+    if (!sys__procedure__zzengine_halves(proc.args[0], &names, &body_cell)) return ENGINE__EVAL__FAULT_NOT_A_VERB;
     const uint64_t params = (names.dtype == SYS__KIND__QUOTED_LIST) ? names.args[0] : 0ull;
     const uint64_t body   = body_cell.args[0];
     const uint64_t arity  = (params == 0ull) ? 0ull : sys__node_array__length(params);
-    if (sys__sublist__length(form) != arity + 1ull) return ENG__EVAL__FAULT_NOT_A_VERB;
+    if (sys__sublist__length(form) != arity + 1ull) return ENGINE__EVAL__FAULT_NOT_A_VERB;
 
     sys__heap_node verb;
     verb.dtype = SYS__KIND__STANDARD; verb.num_args = 0u; verb.args[0] = 0ull;
@@ -340,7 +341,7 @@ static __device__ SYS__NOINLINE uint64_t eng__eval__zzprivate_expand(uint64_t bi
     uint64_t run = 0ull;
 #if SILVANN_LIST_POOL
     if (pool != 0) {
-        run = eng__eval__zzprivate_pool_take(pool);
+        run = engine__eval__zzprivate_pool_take(pool);
         if (run != 0ull && !sys__list__thaw_running_into(body, run)) {
             (void)sys__heap_object__release(run);
             run = 0ull;
@@ -348,14 +349,14 @@ static __device__ SYS__NOINLINE uint64_t eng__eval__zzprivate_expand(uint64_t bi
     }
 #endif
     if (run == 0ull) run = sys__list__thaw_running(body);
-    if (run == 0ull) return ENG__EVAL__FAULT_NO_ROOM;
+    if (run == 0ull) return ENGINE__EVAL__FAULT_NO_ROOM;
 
     /* ONE unbinding form for every parameter, and it goes on the end where it cannot disturb the
      * arguments still standing in the cells this is about to read. */
     if (arity > 0ull) {
-        const uint64_t drop = eng__eval__zzprivate_list(pool);
-        if (drop == 0ull) { (void)sys__heap_object__release(run); return ENG__EVAL__FAULT_NO_ROOM; }
-        sys__heap_node v = verb; v.op_code = SYS__OPCODES__REMOVE_BINDINGS; (void)sys__sublist__append(drop, &v);
+        const uint64_t drop = engine__eval__zzprivate_list(pool);
+        if (drop == 0ull) { (void)sys__heap_object__release(run); return ENGINE__EVAL__FAULT_NO_ROOM; }
+        sys__heap_node v = verb; v.op_code = SYS__BINDINGS__REMOVE; (void)sys__sublist__append(drop, &v);
         sys__heap_node e; e.dtype = SYS__KIND__VALUE_INT; e.num_args = 0u; e.args[0] = bindings;
         (void)sys__sublist__append(drop, &e);
         sys__node_array_walk pw;
@@ -405,23 +406,23 @@ static __device__ SYS__NOINLINE uint64_t eng__eval__zzprivate_expand(uint64_t bi
  * level above it, up to that program — so a descent costs no reference operation at all, and the
  * invariant it rests on is the one below. The answer comes back BORROWED in the same sense every read is —
  * good while the program that produced it is. */
-static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t program, sys__heap_node* computing_base) {
-    /* The loop-carried state is BLOCK_LOCAL: one copy per runner, because `cpu/silicon/environment.cuh`
-     * defines the word `static __thread`, and every runner evaluates with its own.
-     * ⛔ THAT IS WHY IT IS SPELLED `SYS__SILICON__BLOCK_LOCAL` AND NOT `static`. These declarations are
-     * the evaluator's whole loop-carried state, and plain `static` would hand every runner one shared
-     * copy of it, silently. ▶ `silicon__header.cuh`'s BLOCK_LOCAL note for the blast radius.
-     * ⚠ One copy per runner also means one evaluation per runner at a time: nothing may call `eng__eval`
+static __device__ inline sys__heap_node engine__eval(uint64_t bindings, uint64_t program, sys__heap_node* computing_base) {
+    /* The loop-carried state is WORKER_LOCAL: one copy per worker, because `cpu/silicon/environment.cuh`
+     * defines the word `static __thread`, and every worker evaluates with its own.
+     * ⛔ THAT IS WHY IT IS SPELLED `SYS__SILICON__WORKER_LOCAL` AND NOT `static`. These declarations are
+     * the evaluator's whole loop-carried state, and plain `static` would hand every worker one shared
+     * copy of it, silently. ▶ `silicon__header.cuh`'s WORKER_LOCAL note for the blast radius.
+     * ⚠ One copy per worker also means one evaluation per worker at a time: nothing may call `engine__eval`
      * from inside a verb it is applying — and none can, because the packages are included before the
      * engine and cannot name it (`REASONED`, from `engine/manifest.cuh`'s include order). */
-    SYS__SILICON__BLOCK_LOCAL sys__heap_node zzhot_places;
-    SYS__SILICON__BLOCK_LOCAL sys__heap_node zzhot_answer;
-    SYS__SILICON__BLOCK_LOCAL uint64_t       zzhot_current;
-    SYS__SILICON__BLOCK_LOCAL bool           zzhot_entering;
-    SYS__SILICON__BLOCK_LOCAL uint64_t       zzhot_resume;
+    SYS__SILICON__WORKER_LOCAL sys__heap_node zzhot_places;
+    SYS__SILICON__WORKER_LOCAL sys__heap_node zzhot_answer;
+    SYS__SILICON__WORKER_LOCAL uint64_t       zzhot_current;
+    SYS__SILICON__WORKER_LOCAL bool           zzhot_entering;
+    SYS__SILICON__WORKER_LOCAL uint64_t       zzhot_resume;
 #if SILVANN_LIST_POOL
-    /* ⛳ Six words beside the five above; ▶ the pool's own header for why block-local and why six. */
-    SYS__SILICON__BLOCK_LOCAL uint64_t       zzhot_pool[SILVANN_LIST_POOL_SLOTS];
+    /* ⛳ Six words beside the five above; ▶ the pool's own header for why worker-local and why six. */
+    SYS__SILICON__WORKER_LOCAL uint64_t       zzhot_pool[SILVANN_LIST_POOL_SLOTS];
     for (unsigned int i = 0u; i < (unsigned int)SILVANN_LIST_POOL_SLOTS; ++i) zzhot_pool[i] = 0ull;
 #endif
     sys__heap_node& places   = zzhot_places;
@@ -430,9 +431,9 @@ static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t pr
     bool&           entering = zzhot_entering;
     uint64_t&       resume   = zzhot_resume;
 
-    /* ⛔ A PANICKED MACHINE STARTS NOTHING (▶ "A STOP IS A PANIC", above): a computation handed to a runner
-     * after another runner stopped answers nothing, and the door that asked refuses after it. */
-    if (eng__eval__panicked() != 0u) return sys__heap_node__nothing();
+    /* ⛔ A PANICKED MACHINE STARTS NOTHING (▶ "A STOP IS A PANIC", above): a computation handed to a worker
+     * after another worker stopped answers nothing, and the door that asked refuses after it. */
+    if (engine__eval__panicked() != 0u) return sys__heap_node__nothing();
     /* ⭐ A COMPUTATION THAT MOVED HERE GOES ON WHERE IT STOOD (▶ `sys__scheduler__continue_on`): its places, the path
      *   from the program to the form it stopped at, and that form — whose verb has answered, so the loop arrives
      *   coming back to it, as it would have where it was. The places' hold is this loop's, as a new stack's is. */
@@ -440,7 +441,7 @@ static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t pr
     const bool resumed = sys__scheduler__zzengine_resumed(&moved_places, &moved_current);
     places = resumed ? sys__heap_object__reference_to(moved_places) : sys__stack__create();
     if (places.dtype != SYS__KIND__OBJECT_REFERENCE) return sys__heap_node__nothing();
-    bool moved = false;       /* handed on to another block: what it holds is the next step's, and not let go of */
+    bool moved = false;       /* handed on to another worker: what it holds is the next step's, and not let go of */
 
     /* Where the scan of `current` stands, when a return put it back there: a walk stood up from the place,
      * so the next scan starts at the cell just written rather than finding it again. */
@@ -508,7 +509,7 @@ static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t pr
                 else (void)sys__sublist__replace(current, place.args[1], &only);
                 standing = (back != 0);
                 (void)sys__sublist__discard(finished, 0ull, sys__sublist__length(finished));
-                if (!eng__eval__zzprivate_pool_put(zzhot_pool, finished))
+                if (!engine__eval__zzprivate_pool_put(zzhot_pool, finished))
                     (void)sys__heap_object__release(finished);   /* no room: the ordinary end */
 #else
                 current = place.args[0];                    /* borrowed: the chain above still holds it */
@@ -523,19 +524,19 @@ static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t pr
             }
         }
 
-        const uint64_t at = eng__eval__zzprivate_first_form(current, resume, &scan, standing);
+        const uint64_t at = engine__eval__zzprivate_first_form(current, resume, &scan, standing);
         standing = false;
         if (at < sys__sublist__length(current)) {
             /* Descend. The place is the list and the position in it, and the push is a bare transfer:
              * ⛔ IT TAKES NO HOLD OF THAT LIST. What we came back to is kept by the cell of ITS parent
              * that names it, and that cell is written only by the pop that returns to it — the next
-             * block is the whole of the argument. */
+             * worker is the whole of the argument. */
             sys__heap_node place;
             place.dtype = SYS__KIND__OBJECT_REFERENCE; place.num_args = 0u;
             place.args[0] = current; place.args[1] = at;
             sys__list__zzengine_walk_park(&scan, &place);     /* and where the scan stands, to come back to */
             if (!sys__stack__zzengine_compute_stack_push(&places, &place)) {
-                eng__eval__zzprivate_stop(ENG__EVAL__FAULT_DEPTH);
+                engine__eval__zzprivate_stop(ENGINE__EVAL__FAULT_DEPTH);
                 answer = sys__heap_node__nothing();
                 break;
             }
@@ -562,7 +563,7 @@ static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t pr
                 uint64_t made = 0ull;
 #if SILVANN_LIST_POOL
                 /* ⭐ A RECYCLED LIST IS FILLED, NOT MADE. Only if every slot is empty is one carved. */
-                made = eng__eval__zzprivate_pool_take(zzhot_pool);
+                made = engine__eval__zzprivate_pool_take(zzhot_pool);
                 if (made != 0ull && !sys__list__thaw_running_into(into.args[0], made)) {
                     (void)sys__heap_object__release(made);
                     made = 0ull;
@@ -571,7 +572,7 @@ static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t pr
 #endif
                 made = sys__list__thaw_running(into.args[0]);
                 if (made == 0ull) {
-                    eng__eval__zzprivate_stop(ENG__EVAL__FAULT_NO_ROOM);
+                    engine__eval__zzprivate_stop(ENGINE__EVAL__FAULT_NO_ROOM);
                     answer = sys__heap_node__nothing();
                     break;
                 }
@@ -595,19 +596,19 @@ static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t pr
          * never reaches this line; it resolves its own names when its turn comes. Resolving at the top
          * meant every enclosing form was re-swept on every pass through its children — which is O(N) per
          * step over a list of N forms, and the reason a flat program cost N². */
-        eng__eval__zzprivate_resolve_bindings(bindings, current);
+        engine__eval__zzprivate_resolve_bindings(bindings, current);
 
         const sys__heap_node head = sys__sublist__nth(current, 0ull);
         /* ⭐ A NAME THAT MEANT A PROCEDURE IS A CALL, and a call is a rewrite rather than a step this loop
          * takes: the form becomes the program that performs it and the scan carries on. */
-        if (eng__eval__zzprivate_is_procedure(head)) {
+        if (engine__eval__zzprivate_is_procedure(head)) {
 #if SILVANN_LIST_POOL
-            const uint64_t refused = eng__eval__zzprivate_expand(bindings, current, head, zzhot_pool);
+            const uint64_t refused = engine__eval__zzprivate_expand(bindings, current, head, zzhot_pool);
 #else
-            const uint64_t refused = eng__eval__zzprivate_expand(bindings, current, head, 0);
+            const uint64_t refused = engine__eval__zzprivate_expand(bindings, current, head, 0);
 #endif
             if (refused != 0ull) {
-                eng__eval__zzprivate_stop(refused);
+                engine__eval__zzprivate_stop(refused);
                 answer = sys__heap_node__nothing();
                 break;
             }
@@ -619,18 +620,26 @@ static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t pr
             resume   = 0ull;        /* an expansion replaces the form; nothing before is known */
             continue;
         }
+        /* ⭐ A HEAD THAT IS NEITHER A VERB NOR A PROCEDURE IS REFUSED WHERE IT STANDS, as a verb refuses: the form becomes an
+         *   ERROR carrying `EVAV`, raised on the fault channel, and the scan goes on to the form around it. ⚖ 2026-12-04 *"yes
+         *   add funcall, the _ shorthand and the error"*: a computed head that came to a value — `((if c 'f 'g) x)`, a quoted
+         *   name where `funcall` calls one — or a name nobody bound, `(no_such_verb 1)`, is the program's mistake, and the
+         *   program sees it. Nothing has been bound for this form and nothing is let go of half-done, so the reason a stop
+         *   is a panic (⚖ 2026-11-03, above) does not reach it; a call the evaluator cannot make — a procedure given the
+         *   wrong number of arguments (`expand`) — still stops. */
         if (head.dtype != SYS__KIND__STANDARD) {
-            eng__eval__zzprivate_stop(ENG__EVAL__FAULT_NOT_A_VERB);
-            answer = sys__heap_node__nothing();
-            break;
+            sys__opcodes__fails(current, ENGINE__EVAL__FAULT_NOT_A_VERB);
+            entering = false;
+            resume   = 0ull;
+            continue;
         }
         const uint64_t verb = head.op_code;
         (void)sys__heap_object__apply(verb, computing_base, current);
 
         entering = false;                                   /* whatever it left, we wrote it */
         resume   = 0ull;            /* and a verb may have rewritten the whole form */
-        /* ⛔⛔ BUT A COMPUTATION MOVED STOPS HERE (▶ `sys__scheduler__continue_on`): the verb named a block, its form holds
-         *   its answer now, and the program, these places and the environment are handed to that block, which goes on
+        /* ⛔⛔ BUT A COMPUTATION MOVED STOPS HERE (▶ `sys__scheduler__continue_on`): the verb named a worker, its form holds
+         *   its answer now, and the program, these places and the environment are handed to that worker, which goes on
          *   from this form. Nothing of it may run here after. One word read a verb. Where it could not be handed on —
          *   no room, said by the fault raised — it goes on here. */
         const uint64_t to = sys__scheduler__zzengine_handed();
@@ -642,12 +651,12 @@ static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t pr
         /* ⛔ A MOVE REFUSED BECAUSE ITS PROCESS WAS KILLED ENDS THE STEP (▶ "THE PROCESSES", sys's scheduler): its answer
          *   SCKL already, the program let go as any step's end lets it go */
         if (to != 0ull && sys__scheduler__zzengine_killed(computing_base)) { answer = sys__heap_node__nothing(); break; }
-        /* ⛔ AND ONE WHOSE SLICE IS SPENT GOES TO THE BACK OF ITS OWN BLOCK'S QUEUE, as if it had moved there itself — when
+        /* ⛔ AND ONE WHOSE SLICE IS SPENT GOES TO THE BACK OF ITS OWN WORKER'S QUEUE, as if it had moved there itself — when
          *   something waits there and it may move; else it has a slice more here. A step of a process killed ends here. */
         if (slice != 0ull && sys__scheduler__zzengine_clock() - slice_began >= slice) {
             if (sys__scheduler__zzengine_killed(computing_base)) { answer = sys__heap_node__nothing(); break; }
             if (sys__scheduler__zzengine_should_yield(computing_base)
-             && sys__scheduler__zzengine_move(computing_base, (uint32_t)sys__silicon__block_id(), program, places.args[0], current)) {
+             && sys__scheduler__zzengine_move(computing_base, (uint32_t)sys__silicon__worker_id(), program, places.args[0], current)) {
                 moved = true;
                 answer = sys__heap_node__nothing();
                 break;
@@ -671,7 +680,7 @@ static __device__ inline sys__heap_node eng__eval(uint64_t bindings, uint64_t pr
     /* ⛔ AND A COMPUTATION MOVED KEEPS ITS PLACES: they are where it stands, and the next step's. */
     while (!moved && !sys__stack__empty(&places)) (void)sys__stack__zzengine_compute_stack_pop(&places);
 #if SILVANN_LIST_POOL
-    /* ⛔ NOT TIDINESS. The pool is one per runner and is emptied on every call, so a list still in a slot is
+    /* ⛔ NOT TIDINESS. The pool is one per worker and is emptied on every call, so a list still in a slot is
      * held by nothing and leaked. Every exit from the loop above reaches here. */
     for (unsigned int i = 0u; i < (unsigned int)SILVANN_LIST_POOL_SLOTS; ++i) {
         if (zzhot_pool[i] != 0ull) { (void)sys__heap_object__release(zzhot_pool[i]); zzhot_pool[i] = 0ull; }

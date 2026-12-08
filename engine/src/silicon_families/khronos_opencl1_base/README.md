@@ -84,7 +84,7 @@ checks and continuation (▶ `measurements/2026-10-26_nn96_embedding_cpu_precisi
   address carries its arena and offset, and every kernel is handed the arenas after its own arguments (`sys.cuh`). On
   an NVIDIA card before Ampere the GEMVs and the GEMMs are handed them twice (below).
 - **Mapped host RAM** is two copies, except on a device with unified memory (above). The family writes the host copy to the card before a launch that names it, and
-  reads it back when the card is waited for (`khronos_opencl1_base__zzpackage_launching`, `compute_completed`).
+  reads it back when the card is waited for (`khronos_opencl1_base__zzpackage_launching`, `sys__device__completed`).
 
 ## Its overrides (NN-124)
 
@@ -119,7 +119,7 @@ latent): a tile of one, two or four positions an item where nn's is eight, as ma
 short context. MLA's expand a run of 32 lanes an output (nn's fold's first three steps in a lane, its last five the
 run's), and the norm of a row of halves a lane's sixteen reads in flight (▶ `measurements/2026-10-28_opencl1_expand_norm_precision.md`:
 the expand at decode 133 → 75 us, the norm 13.5 → 7.6 us in GLM, nn's bytes). `MEASURED` on the RTX 5060 Ti, the bench:
-`hyper_pre` 39.6 → 11.8 us, `hyper_pre_fp32` 41.2 → 11.7, `hyper_logits` 18.9 → 12.0, `kda_step` 39.2 → 29.7, `top_k`
+`nn__vector__attention_hyper_connection_pre` 39.6 → 11.8 us, `nn__vector__attention_hyper_connection_pre_fp32` 41.2 → 11.7, `nn__vector__attention_hyper_connection_logits` 18.9 → 12.0, `nn__vector__attention_kimi_delta_step` 39.2 → 29.7, `top_k`
 over 248,320 logits 7.2 ms → 143 us (top 64: 86 ms → 197 us), MLA's scores at 37 positions 108 → 36 us; every output the same bytes as nn's bodies
 (▶ `measurements/2026-10-28_opencl1_glm_doors_precision.md`).
 
@@ -127,7 +127,7 @@ over 248,320 logits 7.2 ms → 143 us (top 64: 86 ms → 197 us), MLA's scores a
 sum the one-row kernel's bytes; four from 2,048 rows, two from 768. `MEASURED` on the RTX 5060 Ti: GLM's attention
 output 150 → 87 us, the 27B D4 14.6 → 17.3 tokens/s (▶ `measurements/2026-10-28_opencl1_gemv_rows_precision.md`).
 
-**The MoE's down over a prompt (NN-176, 2026-11-12).** `expert_rows_sum` — an expert's down matrix over the positions
+**The MoE's down over a prompt (NN-176, 2026-11-12).** `nn__expert__rows_sum` — an expert's down matrix over the positions
 routed to it, each sum weighted onto the running fp32 sum — is the prompt GEMM's tile (`gemm_sum4`, `gemm_sum8`), its sums
 nn's to the bit and added in nn's own expression, so the floats are nn's body's. It was nn's body, a block a matrix row,
 and held the 35B's prompt on a V100. `MEASURED` there: the 35B's routed down 280 → 71-77 µs, the 35B D8E4's prompt

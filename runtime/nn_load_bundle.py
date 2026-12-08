@@ -99,7 +99,9 @@ GAIN_EXEMPT = ("linear_attn.norm.weight",)      # the gated norm — plain `w`, 
 # prefix would take in both. `MEASURED` 2026-10-15 from transformers' modeling files: Qwen3-VL's text model read with
 # `1 + w` answered its first layer 66× too large (Qwen-Image's encoder, NN-89). Qwen3.8-Flash-Next's `qwen4_exp` is
 # Qwen 3.5's (`Qwen4ExpTextRMSNorm`: `output * (1.0 + weight)`, its weights zero at init; its gated norm plain, exempt).
-ZERO_CENTERED = ("qwen3_5", "qwen3_next", "qwen4_exp")
+# Qwen 4's `qwen4_moe` the same (`Qwen4MoeTextRMSNorm`, transformers 5.27): without it its gains load near 0, its streams'
+# norms with them, and its first layer's streams land 1.09 from HF's — `MEASURED` node03 2026-12-08.
+ZERO_CENTERED = ("qwen3_5", "qwen3_next", "qwen4_exp", "qwen4_moe")
 
 
 def is_norm(short_name):
@@ -722,7 +724,7 @@ class Loader:
         ⛔ A REFUSAL COMES BACK AS AN ERROR OBJECT AND NOT AS A ZERO, so this checks the KIND. A loader
         that read the value alone would take an error's payload for an address — and an address is the
         one thing the next call writes to."""
-        kind, at = self._run(self._L(self._vb("nn__expert__reserve"), self._num(type_id)))
+        kind, at = self._run(self._L(self._vb("nn__element_cache__reserve"), self._num(type_id)))
         if kind != self.K["sys__value_int"]:
             raise Refused("reserve(type=%d) did not answer an address — the collection is full, or "
                           "there is no such type" % (type_id,))
@@ -738,7 +740,7 @@ class Loader:
 
         ⚖ THE TYPE IS IN THE PATH — *"[layer][type][expert]"* — and `assign` checks it
         against the one the RESERVATION recorded, so a mistyped band is an error rather than a lie."""
-        kind, _ = self._run(self._L(self._vb("nn__expert__assign"), self._num(layer),
+        kind, _ = self._run(self._L(self._vb("nn__element_cache__assign_address"), self._num(layer),
                                     self._num(type_id), self._num(which), self._num(at)))
         if kind == self.K["sys__object_reference"]:
             raise Refused("assign(%d, %d, %d, %#x) was refused" % (layer, type_id, which, at))
@@ -747,7 +749,7 @@ class Loader:
 
     def handed(self):
         """How many slots are reserved and not yet published. ⭐ Zero is the whole leak check."""
-        return self._run(self._L(self._vb("nn__expert__handed")))[1]
+        return self._run(self._L(self._vb("nn__element_cache__pending")))[1]
 
     def layer_width(self, layer, type_id, count):
         """Mint the `[layer][type]` band's expert array. ⛔ Without it `assign` refuses every expert.
@@ -756,7 +758,7 @@ class Loader:
         there is no value to hand back, and `nothing` is what this language says instead of inventing
         a yes. So a caller tells the outcomes apart by KIND: null is done, an object is the refusal.
         ⇒ ★ CHECKING FOR A TRUE HERE WOULD FAIL ON SUCCESS, which is how this was first written."""
-        kind, val = self._run(self._L(self._vb("nn__expert__layer"), self._num(layer),
+        kind, val = self._run(self._L(self._vb("nn__element_cache__layer_create"), self._num(layer),
                                       self._num(type_id), self._num(count)))
         if kind != self.K["sys__value_null"]:
             raise Refused("layer(%d, %d, %d) was refused" % (layer, type_id, count))

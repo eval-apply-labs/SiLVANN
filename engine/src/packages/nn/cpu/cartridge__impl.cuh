@@ -508,7 +508,7 @@ static __device__ inline bool nn__cartridge__resolve(uint64_t layer, uint64_t to
 
 /* ── THE WORD A PROGRAM SAYS ─────────────────────────────────────────────────────────────────────────
  *
- * `(nn__kv__reference layer token plane)` — three integers in, a `nn__kv_ref` out.
+ * `(nn__kv__reference layer token plane)` — MARKED FOR RETIREMENT (→ a view of the KV cache's element cache type): three integers in, a `nn__kv_ref` out.
  *
  * ⛔⛔ THE TWO REFUSALS ARE DIFFERENT FACTS AND ARE KEPT APART, which is the thing this tree has been
  * caught collapsing four times in two days:
@@ -516,7 +516,7 @@ static __device__ inline bool nn__cartridge__resolve(uint64_t layer, uint64_t to
  *     RANGE      there is one, and it does not hold that token or that layer
  * ⇒ ★ A CALLER CAN DO SOMETHING ABOUT THE SECOND AND NOTHING ABOUT THE FIRST, so one word for both would
  * be a diagnosis thrown away at the only place it was available. */
-static __device__ SYS__NOINLINE void nn__cartridge__zzpackage_apply_reference(sys__heap_node* base,
+static __device__ SYS__NOINLINE void nn_abi__kv__reference(sys__heap_node* base,
                                                                             uint64_t form) {
     (void)base;
     if (sys__sublist__length(form) != 4ull) {
@@ -557,6 +557,7 @@ static __device__ SYS__NOINLINE void nn__cartridge__zzpackage_apply_reference(sy
     sys__opcodes__becomes(form, &ref);
     (void)sys__heap_object__release(where);
 }
+SYS__ENGINE__FORM__ENTRY(nn_abi__kv__reference)
 
 /* ── RELEASE: THERE IS NOTHING TO DO, AND THAT IS THE RULING ─────────────────────────────────────────
  * ⚖ *"the kv cache is not deallocated, at most there will be an opcode that does a rollback and resets

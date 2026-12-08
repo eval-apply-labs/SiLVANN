@@ -9,14 +9,14 @@
  *
  * ⛔⛔ AND THEY ARE WRITTEN, NOT PROMOTED FROM `test/src_host_shim.cuh`. The shim's versions look like
  * these and are NOT these: its `cas_u32` is a plain read-then-write carrying a `g_cas_interfere`
- * injection hook so a test can land a competitor inside the window on purpose, and its `block_id` is a
+ * injection hook so a test can land a competitor inside the window on purpose, and its `worker_id` is a
  * hardcoded `0`. Those are instruments. ⇒ ★★ A HARNESS STAND-IN IS WRITTEN TO BE *STEERABLE*, WHICH IS
  * THE OPPOSITE OF WHAT A SHIPPING PRIMITIVE IS FOR — lifting one into the engine would put a test's
  * back door on the shipping path and call it a backend.
  *
  * ⛳ THE ATOMICS ARE REAL BECAUSE THE HOST EVALUATOR IS NOT SINGLE-THREADED. ⚖ *"one thread
  * per gpu and one for the orchestrator at id 0."* The heap's free stack, the object counts and the
- * computing bases are shared across those threads exactly as they are across blocks on a card, so a relaxed
+ * computing bases are shared across those threads exactly as they are across workers on a card, so a relaxed
  * read-modify-write here is the same defect it would be on the card.
  * ⛳ `__atomic_*` RATHER THAN `<atomic>`: this header is included by C-subset code that must also
  * compile as C, and the builtins are what both front ends have. ▶ `src_c_subset_gate`. */
@@ -57,7 +57,7 @@ static inline void sys__silicon__wait_cycles(unsigned int n) {
 }
 
 /* ⛳ ON A CARD THESE ARE CACHE-SCOPE FENCES; ON A CPU THE SCOPES COLLAPSE INTO ONE. A host evaluator's
- * threads share one coherent memory, so "visible to my block" and "visible to the host" are the same
+ * threads share one coherent memory, so "visible to my worker" and "visible to the host" are the same
  * statement — and both are a full barrier rather than nothing, because the ORDERING still has to hold. */
 static inline void sys__silicon__publish(void)         { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 static inline void sys__silicon__publish_to_host(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }

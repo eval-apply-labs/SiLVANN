@@ -15,8 +15,8 @@
  * ⛳ AN ADDRESS INSIDE THE HEAP IS REFUSED: the heap is `sys`'s, and is looked at with `sys.peek`.
  * ⛳ ANSWERS 0 FOR A REFUSAL — no worker, a heap address, a zero length — and 1 when the bytes moved. */
 extern "C" {
-SYS__OS__EXPORT int nn_abi_read(unsigned long long address, unsigned long long bytes, void* into);
-SYS__OS__EXPORT int nn_abi_write(unsigned long long address, unsigned long long bytes, const void* from);
+SYS_OS__EXPORT int nn_abi_read(unsigned long long address, unsigned long long bytes, void* into);
+SYS_OS__EXPORT int nn_abi_write(unsigned long long address, unsigned long long bytes, const void* from);
 }
 
 extern "C" {

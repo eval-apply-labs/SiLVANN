@@ -25,30 +25,30 @@ Raspberry Pi 3) has no Arm family: the host family runs the language and answers
   cores' and the caller's. A machine whose cores are alike is as it was.
 - `overrides/nn.cuh` — the doors that run faster than nn's generic body, every one falling back to it for what it does
   not cover:
-  - the exact GEMVs (`turboquant_gemv`, `_groups`, `_groups_n`, `_groups_sum`) — at 4 bits a byte's two codes split and
+  - the exact GEMVs (`nn__vector__matrix_multiply_vector_tq_tqfp16_fp16`, `_groups`, `_groups_n`, `_groups_sum`) — at 4 bits a byte's two codes split and
     each level's half found by `tbl` in two tables of sixteen; at 8 a table of 256 floats; at 16 the code is the weight —
     eight running sums of four lanes, one order for every dot (`arm_base__zzprivate_sum8`);
-  - the expert-major GEMM (`expert_rows`, `expert_rows_sum`, `expert_groups`) — a prompt's routed experts: rows decoded
+  - the expert-major GEMM (`nn__expert__rows`, `nn__expert__rows_sum`, `nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16`) — a prompt's routed experts: rows decoded
     once to floats, three rows by four pairs in eight passes, each (row, pair) summed as the gemv sums it, so the gemv's bits;
-  - the expert-major GEMM in integers (`expert_groups_int8`, `expert_rows_sum_int8`, with `experts_int8`) — `x` quantised
+  - the expert-major GEMM in integers (`nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16`, `nn__expert__rows_sum_int8`, with `experts_int8`) — `x` quantised
     once a call as nn's definition says, a block's products through Armv8.2's `sdot`: nn's int8 body's bytes. A family's
     own rows go to the same bodies (`arm_base__int8_rows_fn`);
-  - the GEMVs in integers (`turboquant_gemv_int8`, `_groups_int8`, `_groups_sum_int8`), the same way: nn's bytes;
-  - the rotations (`hadamard_rotate`, `hadamard_ladder_rows`, `hadamard_blocks`) — `x86_avx2`'s butterfly in floats where
+  - the GEMVs in integers (`nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16`, `_groups_int8`, `_groups_sum_int8`), the same way: nn's bytes;
+  - the rotations (`nn__vector__hadamard_rotate`, `nn__matrix__hadamard_ladder`, `nn__vector__hadamard_blocks`) — `x86_avx2`'s butterfly in floats where
     nn's body sums each output over its whole block;
-  - the hyper-connections' logits (`hyper_logits_fp32`) summed in double, as `x86_avx2`'s;
+  - the hyper-connections' logits (`nn__vector__attention_hyper_connection_logits_fp32`) summed in double, as `x86_avx2`'s;
   - and, a file a verb group as nn files them, included before the door table:
-    - `attention.cuh` — the decode's weights and mix over the cache (`attention_weights`, `attention_residual_mix`, and
-      their TurboQuant tiers' `_tq`) and the prompt's (`attention_causal_scores_grouped`, `attention_causal_mix`,
-      `attention_mix`): the scores a block a (kv head, run of positions), each key row widened or decoded once for the
+    - `attention.cuh` — the decode's weights and mix over the cache (`nn__vector__attention_weights`, `nn__vector__attention_residual_mix`, and
+      their TurboQuant tiers' `_tq`) and the prompt's (`nn__matrix__attention_causal_scores_grouped`, `nn__matrix__attention_causal_mix`,
+      `nn__vector__attention_mix`): the scores a block a (kv head, run of positions), each key row widened or decoded once for the
       group's queries; every mix one body, a block a (row, kv head, 16 elements), each element's sum the positions in
       nn's order — nn's bytes;
-    - `deltanet.cuh` — the step, its rows and its gate named (`deltanet_step`, `_steps`, `_steps_gate`), a block a value
-      head, its state 32 columns at a time and read from memory once a step; the conv (`deltanet_conv_step`, `_steps`),
+    - `deltanet.cuh` — the step, its rows and its gate named (`nn__vector__delta_update_readout_rmsnorm_gate`, `_steps`, `_steps_gate`), a block a value
+      head, its state 32 columns at a time and read from memory once a step; the conv (`nn__deltanet__conv_step`, `_steps`),
       a block 64 channels — nn's arithmetic in nn's order, so nn's bytes;
     - `primitives.cuh` — the norms (`rmsnorm`, `_rows`, `_fp32`, `_fp32_rows`), the squares summed in nn's order and the
       outputs eight at a time, one body a row: nn's bytes;
-    - `vector.cuh` — the zero and the add (`vector_zero`, `vector_add`) as the memory's, `x86_avx2`'s: nn's bytes.
+    - `vector.cuh` — the zero and the add (`nn__vector__zero`, `nn__vector__add_fp16_fp16_fp16`) as the memory's, `x86_avx2`'s: nn's bytes.
 - `../arm_gb10/overrides/nn.cuh` — the GB10's own: the int8 GEMM two rows by two pairs through i8mm's `smmla`, the same
   integer sums, so the same bytes.
 
@@ -70,7 +70,7 @@ measurements/2026-11-11_nn175_arm_doors_razer_edge.md.
 
 ## Not yet
 
-The MLP's activations (`swiglu_combine`, `swiglu_pairs`), gated attention's gate (`attention_gate_rows`) and the
+The MLP's activations (`nn__vector__silu_multiply`, `nn__matrix__silu_multiply`), gated attention's gate (`nn__matrix__attention_gate`) and the
 argmax (nn's generic body here); SVE's wider vectors (the GB10's are 128 bits, as NEON's); the GB10's two kinds of core
 read and measured — its Cortex-A725 are fast by the floor where its `cpu_capacity` or clocks put them above half its
 X925's (`ASSUMED`, its clocks 2.8 against 3.9 GHz; not read there); a phone's cores the system takes out of use while it

@@ -71,7 +71,7 @@
  * A family's own butterfly is what runs fast, checked against that body by the door bench.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 
-/* `(nn__hadamard__rotate x signs out n)` — `out = H·(S⊙x)`, answering OUT.
+/* `(nn__hadamard__rotate x signs out n)` — MARKED FOR RETIREMENT (→ nn__vector__convert_fp16_tqfp16 and nn__matrix__convert_fp16_tqfp16): `out = H·(S⊙x)`, answering OUT.
  * ⛳ ALIASING `x` AND `out` IS ALLOWED and is the expected call: the transform is written to reach `out`
  * first and work there, so rotating an activation in place costs no scratch.
  * ⛔ `n` MUST BE A POWER OF TWO — refused, not rounded. A Walsh-Hadamard transform of a non-power-of-two

@@ -19,7 +19,7 @@
  * `(ai_qwen_image__out x scale prediction latents table rows first dsigma)` — the step's end over `x`'s rows `first ..`,
  *   the picture's: `prediction` = W_proj·(LayerNorm(x)·scale), rows of CHANNELS; `latents` += dsigma·prediction, the
  *   flow's Euler step.
- * Every product is nn's `expert_rows`, its rows rotated in the pack's ladder first where its codes are below 16 bits; the
+ * Every product is nn's `nn__expert__rows`, its rows rotated in the pack's ladder first where its codes are below 16 bits; the
  * latents' matrix is 64 columns wide, below the ladder's 128, so it is 16 bits — the runtime writes it decoded. */
 #define AI_QWEN_IMAGE__G__IMG          0u    /* each matrix: its codes, then its scales (a row's fp16; unread at 16 bits) */
 #define AI_QWEN_IMAGE__G__IMG_LUT      1u

@@ -21,19 +21,19 @@
 #define AMD_ROCM_BASE__ZZPRIVATE_TOP_K_MOST 1024u     /* values a wave holds, sixteen a lane */
 template <uint32_t HELD>
 static __device__ inline void amd_rocm_base__zzprivate_top_k_wave(uint64_t* values, uint64_t stride, uint16_t* weights,
-                                                                      const uint16_t* x, uint64_t n, uint64_t k) {
+                                                                      const uint16_t* x, uint64_t length, uint64_t k) {
     const uint32_t W = AMD_ROCM_BASE__ZZPRIVATE_WAVE, lane = (uint32_t)nn__silicon__lane();
     uint32_t key[HELD];
 #pragma unroll
     for (uint32_t j = 0u; j < HELD; ++j) {
         const uint32_t i = lane + j * W;
-        const uint32_t h = i < n ? (uint32_t)x[i] : 0x7E00u;              /* past `n`, as a NaN */
+        const uint32_t h = i < length ? (uint32_t)x[i] : 0x7E00u;              /* past `length`, as a NaN */
         const uint32_t z = (h & 0x7FFFu) == 0u ? 0u : h;                  /* -0 as +0 */
         const uint32_t order = (z & 0x8000u) != 0u ? (~z & 0xFFFFu) : (z | 0x8000u);
         key[j] = (h & 0x7FFFu) > 0x7C00u ? 0u : (order << 16) | (0xFFFFu - i);
     }
     float mine_v = -NN__KERNELS__INFINITY, v0 = -NN__KERNELS__INFINITY;  /* lane `r` keeps round `r`'s pick */
-    uint64_t mine_i = n;
+    uint64_t mine_i = length;
     for (uint32_t r = 0u; r < (uint32_t)k; ++r) {
         uint32_t best = 0u;
 #pragma unroll
@@ -48,7 +48,7 @@ static __device__ inline void amd_rocm_base__zzprivate_top_k_wave(uint64_t* valu
         const uint32_t h = (order & 0x8000u) != 0u ? (order & 0x7FFFu) : (~order & 0xFFFFu);
         const float v = best != 0u ? nn__silicon__half_to_float((uint16_t)h) : -NN__KERNELS__INFINITY;
         if (r == 0u) v0 = v;
-        if (lane == r) { mine_v = v; mine_i = best != 0u ? (uint64_t)(0xFFFFu - (best & 0xFFFFu)) : n; }
+        if (lane == r) { mine_v = v; mine_i = best != 0u ? (uint64_t)(0xFFFFu - (best & 0xFFFFu)) : length; }
     }
     const float e = nn__silicon__expf(mine_v - v0);
     float sum = 0.0f;
@@ -56,20 +56,20 @@ static __device__ inline void amd_rocm_base__zzprivate_top_k_wave(uint64_t* valu
     if (lane < k) {
         values[lane * stride] = mine_i;
         unsigned int unreported = 0u;                                    /* nn's top_k raises no overflow either */
-        weights[lane] = nn__kernels__zzabi_to_half(e / sum, &unreported);
+        weights[lane] = nn_base__half__from_float(e / sum, &unreported);
     }
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_top_k_4(uint64_t* values, uint64_t stride, uint16_t* weights,
-                                                                                              const uint16_t* x, uint64_t n, uint64_t k) {
-    amd_rocm_base__zzprivate_top_k_wave<4u>(values, stride, weights, x, n, k);
+                                                                                              const uint16_t* x, uint64_t length, uint64_t k) {
+    amd_rocm_base__zzprivate_top_k_wave<4u>(values, stride, weights, x, length, k);
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_top_k_8(uint64_t* values, uint64_t stride, uint16_t* weights,
-                                                                                              const uint16_t* x, uint64_t n, uint64_t k) {
-    amd_rocm_base__zzprivate_top_k_wave<8u>(values, stride, weights, x, n, k);
+                                                                                              const uint16_t* x, uint64_t length, uint64_t k) {
+    amd_rocm_base__zzprivate_top_k_wave<8u>(values, stride, weights, x, length, k);
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_top_k_16(uint64_t* values, uint64_t stride, uint16_t* weights,
-                                                                                               const uint16_t* x, uint64_t n, uint64_t k) {
-    amd_rocm_base__zzprivate_top_k_wave<16u>(values, stride, weights, x, n, k);
+                                                                                               const uint16_t* x, uint64_t length, uint64_t k) {
+    amd_rocm_base__zzprivate_top_k_wave<16u>(values, stride, weights, x, length, k);
 }
 /* ⭐ THE SCORED ROUTER IN ONE WAVE — nn's `top_k_scored`: the `k` experts whose score + bias is largest (the score the
  *   logit, its sigmoid or its √softplus), weighed by their scores alone, normalised to one (+1e-20) and scaled. nn's body
@@ -80,27 +80,27 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
  *   NaN 0, which no round takes — and a round is one max over the lane's words and six shuffles. Each pick's weight is
  *   nn's expression, on the lane numbered by its round, over a sum added in the rounds' order, so the indices and the
  *   weights are nn's to the bit. Up to 1,024 experts and `NN__VECTOR__ROUTER_K_MAX` picks; anything else is nn's. */
-static __device__ inline float amd_rocm_base__zzprivate_score(float x, uint64_t score) {   /* nn's `zzprivate_score` */
-    if (score == NN__VECTOR__SCORE_SIGMOID) return 1.0f / (1.0f + nn__silicon__expf(-x));
-    if (score == NN__VECTOR__SCORE_SQRT_SOFTPLUS) return nn__silicon__sqrtf(x > 20.0f ? x : nn__silicon__logf(1.0f + nn__silicon__expf(x)));
-    return x;
+static __device__ inline float amd_rocm_base__zzprivate_score(float values, uint64_t score) {   /* nn's `zzprivate_score` */
+    if (score == NN__VECTOR__SCORE_SIGMOID) return 1.0f / (1.0f + nn__silicon__expf(-values));
+    if (score == NN__VECTOR__SCORE_SQRT_SOFTPLUS) return nn__silicon__sqrtf(values > 20.0f ? values : nn__silicon__logf(1.0f + nn__silicon__expf(values)));
+    return values;
 }
 template <uint32_t HELD>
 static __device__ inline void amd_rocm_base__zzprivate_top_k_scored_wave(uint64_t* values, uint64_t stride, uint16_t* weights,
-                                                                             const uint16_t* x, const uint16_t* bias, uint64_t n,
+                                                                             const uint16_t* x, const uint16_t* bias, uint64_t length,
                                                                              uint64_t k, float scale, uint64_t score) {
     const uint32_t W = AMD_ROCM_BASE__ZZPRIVATE_WAVE, lane = (uint32_t)nn__silicon__lane();
     uint64_t key[HELD];
 #pragma unroll
     for (uint32_t j = 0u; j < HELD; ++j) {
         const uint32_t i = lane + j * W;
-        const float v = i < n ? amd_rocm_base__zzprivate_score(nn__silicon__half_to_float(x[i]), score) + nn__silicon__half_to_float(bias[i])
+        const float v = i < length ? amd_rocm_base__zzprivate_score(nn__silicon__half_to_float(x[i]), score) + nn__silicon__half_to_float(bias[i])
                               : __builtin_nanf("");
         const uint32_t u = v == 0.0f ? 0u : __builtin_bit_cast(uint32_t, v);   /* -0 as +0 */
         const uint32_t order = (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
         key[j] = v != v ? 0ull : ((uint64_t)order << 32) | (uint64_t)(0xFFFFFFFFu - i);
     }
-    uint64_t mine_i = n;                                                 /* lane `r` keeps round `r`'s pick */
+    uint64_t mine_i = length;                                                 /* lane `r` keeps round `r`'s pick */
     for (uint32_t r = 0u; r < (uint32_t)k; ++r) {
         uint64_t best = 0ull;
 #pragma unroll
@@ -113,49 +113,49 @@ static __device__ inline void amd_rocm_base__zzprivate_top_k_scored_wave(uint64_
         }
 #pragma unroll
         for (uint32_t j = 0u; j < HELD; ++j) key[j] = key[j] == best ? 0ull : key[j];    /* taken: a word names one item */
-        if (lane == r) mine_i = best != 0ull ? (uint64_t)(0xFFFFFFFFu - (uint32_t)best) : n;
+        if (lane == r) mine_i = best != 0ull ? (uint64_t)(0xFFFFFFFFu - (uint32_t)best) : length;
     }
-    const float mine_s = lane < k && mine_i < n ? amd_rocm_base__zzprivate_score(nn__silicon__half_to_float(x[mine_i]), score) : 0.0f;
+    const float mine_s = lane < k && mine_i < length ? amd_rocm_base__zzprivate_score(nn__silicon__half_to_float(x[mine_i]), score) : 0.0f;
     float sum = 0.0f;
     for (uint32_t r = 0u; r < (uint32_t)k; ++r) sum += AMD_ROCM_BASE__ZZPACKAGE_SHFL(mine_s, (int)r);
     if (lane < k) {
         values[lane * stride] = mine_i;
         unsigned int unreported = 0u;                                    /* nn's scored router raises no overflow either */
-        weights[lane] = nn__kernels__zzabi_to_half(mine_s / (sum + 1e-20f) * scale, &unreported);
+        weights[lane] = nn_base__half__from_float(mine_s / (sum + 1e-20f) * scale, &unreported);
     }
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_top_k_scored_4(uint64_t* values, uint64_t stride,
-    uint16_t* weights, const uint16_t* x, const uint16_t* bias, uint64_t n, uint64_t k, float scale, uint64_t score) {
-    amd_rocm_base__zzprivate_top_k_scored_wave<4u>(values, stride, weights, x, bias, n, k, scale, score);
+    uint16_t* weights, const uint16_t* x, const uint16_t* bias, uint64_t length, uint64_t k, float scale, uint64_t score) {
+    amd_rocm_base__zzprivate_top_k_scored_wave<4u>(values, stride, weights, x, bias, length, k, scale, score);
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_top_k_scored_8(uint64_t* values, uint64_t stride,
-    uint16_t* weights, const uint16_t* x, const uint16_t* bias, uint64_t n, uint64_t k, float scale, uint64_t score) {
-    amd_rocm_base__zzprivate_top_k_scored_wave<8u>(values, stride, weights, x, bias, n, k, scale, score);
+    uint16_t* weights, const uint16_t* x, const uint16_t* bias, uint64_t length, uint64_t k, float scale, uint64_t score) {
+    amd_rocm_base__zzprivate_top_k_scored_wave<8u>(values, stride, weights, x, bias, length, k, scale, score);
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_top_k_scored_16(uint64_t* values, uint64_t stride,
-    uint16_t* weights, const uint16_t* x, const uint16_t* bias, uint64_t n, uint64_t k, float scale, uint64_t score) {
-    amd_rocm_base__zzprivate_top_k_scored_wave<16u>(values, stride, weights, x, bias, n, k, scale, score);
+    uint16_t* weights, const uint16_t* x, const uint16_t* bias, uint64_t length, uint64_t k, float scale, uint64_t score) {
+    amd_rocm_base__zzprivate_top_k_scored_wave<16u>(values, stride, weights, x, bias, length, k, scale, score);
 }
 
-/* ⭐ A TENSOR-PARALLEL GROUP'S PARTS ADDED — nn's `vector_sum`: `count` vectors of halves, an address possibly another
+/* ⭐ A TENSOR-PARALLEL GROUP'S PARTS ADDED — nn's `nn__vector__sum`: `count` vectors of halves, an address possibly another
  *   device's memory, added in the order given in float and rounded once. nn's body reads a half of each part at a time, a
  *   read across the bus waited on before the next: `MEASURED` with rocprof on DeepSeek's layers over four cards
  *   (node-01), ~20 us a call. Here a lane takes eight halves, sixteen bytes a read, every part's read in flight before
  *   the first is added: the same additions in the same order, so nn's bits and nn's fault word. A block a wave, so the
  *   reads spread over the compute units. `n` whole groups of eight and every address on sixteen bytes; anything else is
  *   nn's. */
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_sum(uint16_t* out, nn__vector__parts parts, uint64_t n,
-                                                                                          unsigned int* over) {
-    const uint64_t groups = n / 8u;
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_sum(uint16_t* out, nn__vector_parts parts, uint64_t length,
+                                                                                          unsigned int* overflowed) {
+    const uint64_t groups = length / 8u;
     for (uint64_t g = (uint64_t)nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); g < groups;
          g += (uint64_t)nn__silicon__blocks() * nn__silicon__lanes()) {
-        uint4 q[NN__VECTOR__PARTS_MAX];
+        uint4 q[NN__VECTOR_PARTS__MAX];
 #pragma unroll
-        for (uint32_t k = 0u; k < NN__VECTOR__PARTS_MAX; ++k)
+        for (uint32_t k = 0u; k < NN__VECTOR_PARTS__MAX; ++k)
             if (k < parts.count) q[k] = ((const uint4*)(uintptr_t)parts.at[k])[g];
         float s[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
-        for (uint32_t k = 0u; k < NN__VECTOR__PARTS_MAX; ++k) {
+        for (uint32_t k = 0u; k < NN__VECTOR_PARTS__MAX; ++k) {
             if (k >= parts.count) continue;
             const uint32_t words[4] = { q[k].x, q[k].y, q[k].z, q[k].w };
 #pragma unroll
@@ -167,8 +167,8 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
         uint32_t o[4];
 #pragma unroll
         for (uint32_t e = 0u; e < 4u; ++e)
-            o[e] = (uint32_t)amd_rocm_base__zzpackage_to_half(s[2u * e], over)
-                 | ((uint32_t)amd_rocm_base__zzpackage_to_half(s[2u * e + 1u], over) << 16);
+            o[e] = (uint32_t)amd_rocm_base__zzpackage_to_half(s[2u * e], overflowed)
+                 | ((uint32_t)amd_rocm_base__zzpackage_to_half(s[2u * e + 1u], overflowed) << 16);
         ((uint4*)(void*)out)[g] = make_uint4(o[0], o[1], o[2], o[3]);
     }
 }
@@ -203,15 +203,15 @@ static __device__ inline float amd_rocm_base__zzprivate_top_k_value(uint64_t wor
     return nn__silicon__half_to_float((uint16_t)((order & 0x8000u) != 0u ? (order & 0x7FFFu) : (~order & 0xFFFFu)));
 }
 /* The largest of a read's eight halves — a max passes over a NaN and leaves one only when all eight are. */
-static __device__ inline float amd_rocm_base__zzprivate_top_k_most(uint4 q) {
+static __device__ inline float amd_rocm_base__zzprivate_top_k_most(uint4 query) {
     const amd_rocm_base__half2 m = __builtin_elementwise_max(
-        __builtin_elementwise_max(__builtin_bit_cast(amd_rocm_base__half2, q.x), __builtin_bit_cast(amd_rocm_base__half2, q.y)),
-        __builtin_elementwise_max(__builtin_bit_cast(amd_rocm_base__half2, q.z), __builtin_bit_cast(amd_rocm_base__half2, q.w)));
+        __builtin_elementwise_max(__builtin_bit_cast(amd_rocm_base__half2, query.x), __builtin_bit_cast(amd_rocm_base__half2, query.y)),
+        __builtin_elementwise_max(__builtin_bit_cast(amd_rocm_base__half2, query.z), __builtin_bit_cast(amd_rocm_base__half2, query.w)));
     return fmaxf((float)m.x, (float)m.y);
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_top_k_long(uint64_t* values, uint64_t stride,
                                                                                                 uint16_t* weights, const uint16_t* x,
-                                                                                                uint64_t n, uint64_t k) {
+                                                                                                uint64_t length, uint64_t k) {
     const uint32_t DEPTH = AMD_ROCM_BASE__ZZPRIVATE_TOP_K_DEPTH, HELD = AMD_ROCM_BASE__ZZPRIVATE_TOP_K_HELD;
     __shared__ uint64_t lane_word[NN__SILICON__LANES_MAX];
     __shared__ uint64_t held[AMD_ROCM_BASE__ZZPRIVATE_TOP_K_HELD];
@@ -219,7 +219,7 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     __shared__ uint64_t bar;
     __shared__ uint32_t count;
     const uint32_t t = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
-    const uint32_t groups = (uint32_t)(n / 8u);                          /* n is under 2^24 here */
+    const uint32_t groups = (uint32_t)(length / 8u);                          /* length is under 2^24 here */
     const uint4* xg = (const uint4*)(const void*)x;
     /* ① the lane's first largest: its first group holding its largest, as argmax keeps it, then that group's first half */
     uint32_t best_g = groups;
@@ -247,7 +247,7 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
             mine = word > mine ? word : mine;
         }
     }
-    for (uint32_t i = 8u * groups + t; i < (uint32_t)n; i += lanes) {   /* the last few, past the whole groups */
+    for (uint32_t i = 8u * groups + t; i < (uint32_t)length; i += lanes) {   /* the last few, past the whole groups */
         const uint64_t word = amd_rocm_base__zzprivate_top_k_word(x[i], i);
         mine = word > mine ? word : mine;
     }
@@ -286,7 +286,7 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
             }
         }
     }
-    for (uint32_t i = 8u * groups + t; i < (uint32_t)n; i += lanes) {
+    for (uint32_t i = 8u * groups + t; i < (uint32_t)length; i += lanes) {
         const uint64_t word = amd_rocm_base__zzprivate_top_k_word(x[i], i);
         if (word == 0ull || word < floor_word) continue;
         const uint32_t at = atomicAdd(&count, 1u);
@@ -295,7 +295,7 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     __syncthreads();
     const uint32_t c = count;
     if (c > HELD) {                                                      /* the same on every lane: nn's rounds */
-        nn__vector__zzabi_body_top_k(values, stride, weights, x, n, k);
+        nn_base__vector__top_k_body(values, stride, weights, x, length, k);
         return;
     }
     /* each held word's place among them; the first `k` places are the picks */
@@ -309,7 +309,7 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
         }
     }
     for (uint32_t r = c + t; r < (uint32_t)k; r += lanes) {              /* fewer valid values than picks: nn's none */
-        values[r * stride] = n;
+        values[r * stride] = length;
         picked[r] = -NN__KERNELS__INFINITY;
     }
     __syncthreads();
@@ -317,7 +317,7 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
         float sum = 0.0f;
         for (uint32_t r = 0u; r < (uint32_t)k; ++r) sum += nn__silicon__expf(picked[r] - picked[0]);
         unsigned int unreported = 0u;                                    /* nn's top_k raises no overflow either */
-        weights[t] = nn__kernels__zzabi_to_half(nn__silicon__expf(picked[t] - picked[0]) / sum, &unreported);
+        weights[t] = nn_base__half__from_float(nn__silicon__expf(picked[t] - picked[0]) / sum, &unreported);
     }
 }
 
@@ -326,70 +326,70 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
  *   crosses the bus. Here the block reads each id once, into shared memory, waits, and asks there. The same ids are
  *   penalised, once each, as nn's are. Up to `PENALIZE_HELD` ids, one block; more are nn's. */
 #define AMD_ROCM_BASE__ZZPRIVATE_PENALIZE_HELD 2048u
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_penalize(uint16_t* x, uint64_t n, const uint64_t* ids,
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_penalize(uint16_t* values, uint64_t length, const uint64_t* ids,
                                                                                               uint64_t stride, uint64_t count, float penalty,
-                                                                                              unsigned int* over) {
+                                                                                              unsigned int* overflowed) {
     __shared__ uint64_t held[AMD_ROCM_BASE__ZZPRIVATE_PENALIZE_HELD];
     const uint32_t t = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
     for (uint32_t j = t; j < (uint32_t)count; j += lanes) held[j] = ids[j * stride];
     __syncthreads();
     for (uint32_t j = t; j < (uint32_t)count; j += lanes) {
         const uint64_t id = held[j];
-        bool again = id >= n;
+        bool again = id >= length;
         for (uint32_t q = 0u; q < j; ++q) again |= held[q] == id;        /* no early exit: the reads are independent */
         if (again) continue;
-        const float v = nn__silicon__half_to_float(x[id]);
-        x[id] = nn__kernels__zzabi_to_half(v > 0.0f ? v / penalty : v * penalty, over);
+        const float v = nn__silicon__half_to_float(values[id]);
+        values[id] = nn_base__half__from_float(v > 0.0f ? v / penalty : v * penalty, overflowed);
     }
 }
-static void amd_rocm_base__override_vector_penalize(uint16_t* x, uint64_t n, const uint64_t* ids, uint64_t stride, uint64_t count,
-                                                       float penalty, unsigned int* over) {
+static void nn_amd_rocm_base__vector__penalize(uint16_t* values, uint64_t length, const uint64_t* ids, uint64_t stride, uint64_t count,
+                                                       float penalty, unsigned int* overflowed) {
     if (count == 0u || count > AMD_ROCM_BASE__ZZPRIVATE_PENALIZE_HELD) {
-        nn__vector__zzabi_launch_penalize(x, n, ids, stride, count, penalty, over);
+        nn_base__vector__penalize(values, length, ids, stride, count, penalty, overflowed);
         return;
     }
-    void* args[] = { &x, &n, &ids, &stride, &count, &penalty, &over };
-    const size_t sizes[] = { sizeof x, sizeof n, sizeof ids, sizeof stride, sizeof count, sizeof penalty, sizeof over };
+    void* args[] = { &values, &length, &ids, &stride, &count, &penalty, &overflowed };
+    const size_t sizes[] = { sizeof values, sizeof length, sizeof ids, sizeof stride, sizeof count, sizeof penalty, sizeof overflowed };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_penalize, "amd_rocm_base__zzprivate_penalize", 1u,
                         NN__SILICON__LANES_MAX, args, sizes, 7u);
 }
 /* Up to 1,024 values in one wave, more in one block with `x` on sixteen bytes; one to `NN__VECTOR__TOP_K_MAX` picks, each
  * its own word (`stride` not 0); anything else is nn's. */
-static void amd_rocm_base__override_vector_top_k(uint64_t* values, uint64_t stride, uint16_t* weights, const uint16_t* x, uint64_t n,
+static void nn_amd_rocm_base__vector__top_k(uint64_t* values, uint64_t stride, uint16_t* weights, const uint16_t* x, uint64_t length,
                                                     uint64_t k) {
-    if (n == 0u || n > NN__KERNELS__INDEX_EXACT || k == 0u || k > NN__VECTOR__TOP_K_MAX || stride == 0u
-     || (n > AMD_ROCM_BASE__ZZPRIVATE_TOP_K_MOST && ((uint64_t)(uintptr_t)x) % 16u != 0u)) {
-        nn__vector__zzabi_launch_top_k(values, stride, weights, x, n, k);
+    if (length == 0u || length > NN__KERNELS__INDEX_EXACT || k == 0u || k > NN__VECTOR__TOP_K_MAX || stride == 0u
+     || (length > AMD_ROCM_BASE__ZZPRIVATE_TOP_K_MOST && ((uint64_t)(uintptr_t)x) % 16u != 0u)) {
+        nn_base__vector__top_k(values, stride, weights, x, length, k);
         return;
     }
-    if (n > AMD_ROCM_BASE__ZZPRIVATE_TOP_K_MOST) {
-        void* args[] = { &values, &stride, &weights, &x, &n, &k };
-        const size_t sizes[] = { sizeof values, sizeof stride, sizeof weights, sizeof x, sizeof n, sizeof k };
+    if (length > AMD_ROCM_BASE__ZZPRIVATE_TOP_K_MOST) {
+        void* args[] = { &values, &stride, &weights, &x, &length, &k };
+        const size_t sizes[] = { sizeof values, sizeof stride, sizeof weights, sizeof x, sizeof length, sizeof k };
         nn__silicon__launch((const void*)amd_rocm_base__zzprivate_top_k_long, "amd_rocm_base__zzprivate_top_k_long", 1u,
                             NN__SILICON__LANES_MAX, args, sizes, 6u);
         return;
     }
-    const void* kernel = n <= 4u * AMD_ROCM_BASE__ZZPRIVATE_WAVE ? (const void*)amd_rocm_base__zzprivate_top_k_4
-                       : n <= 8u * AMD_ROCM_BASE__ZZPRIVATE_WAVE ? (const void*)amd_rocm_base__zzprivate_top_k_8
+    const void* kernel = length <= 4u * AMD_ROCM_BASE__ZZPRIVATE_WAVE ? (const void*)amd_rocm_base__zzprivate_top_k_4
+                       : length <= 8u * AMD_ROCM_BASE__ZZPRIVATE_WAVE ? (const void*)amd_rocm_base__zzprivate_top_k_8
                        :                                               (const void*)amd_rocm_base__zzprivate_top_k_16;
-    void* args[] = { &values, &stride, &weights, &x, &n, &k };
-    const size_t sizes[] = { sizeof values, sizeof stride, sizeof weights, sizeof x, sizeof n, sizeof k };
+    void* args[] = { &values, &stride, &weights, &x, &length, &k };
+    const size_t sizes[] = { sizeof values, sizeof stride, sizeof weights, sizeof x, sizeof length, sizeof k };
     nn__silicon__launch(kernel, "amd_rocm_base__zzprivate_top_k", 1u, AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 6u);
 }
 
 /* Up to 1,024 experts in one wave, one to `NN__VECTOR__ROUTER_K_MAX` picks, each its own word (`stride` not 0); anything
  * else is nn's. */
-static void amd_rocm_base__override_vector_top_k_scored(uint64_t* values, uint64_t stride, uint16_t* weights, const uint16_t* x,
-                                                           const uint16_t* bias, uint64_t n, uint64_t k, float scale, uint64_t score) {
-    if (n == 0u || n > AMD_ROCM_BASE__ZZPRIVATE_TOP_K_MOST || k == 0u || k > NN__VECTOR__ROUTER_K_MAX || stride == 0u) {
-        nn__vector__zzabi_launch_top_k_scored(values, stride, weights, x, bias, n, k, scale, score);
+static void nn_amd_rocm_base__vector__top_k_scored(uint64_t* values, uint64_t stride, uint16_t* weights, const uint16_t* x,
+                                                           const uint16_t* bias, uint64_t length, uint64_t k, float scale, uint64_t score) {
+    if (length == 0u || length > AMD_ROCM_BASE__ZZPRIVATE_TOP_K_MOST || k == 0u || k > NN__VECTOR__ROUTER_K_MAX || stride == 0u) {
+        nn_base__vector__top_k_scored(values, stride, weights, x, bias, length, k, scale, score);
         return;
     }
-    const void* kernel = n <= 4u * AMD_ROCM_BASE__ZZPRIVATE_WAVE ? (const void*)amd_rocm_base__zzprivate_top_k_scored_4
-                       : n <= 8u * AMD_ROCM_BASE__ZZPRIVATE_WAVE ? (const void*)amd_rocm_base__zzprivate_top_k_scored_8
+    const void* kernel = length <= 4u * AMD_ROCM_BASE__ZZPRIVATE_WAVE ? (const void*)amd_rocm_base__zzprivate_top_k_scored_4
+                       : length <= 8u * AMD_ROCM_BASE__ZZPRIVATE_WAVE ? (const void*)amd_rocm_base__zzprivate_top_k_scored_8
                        :                                               (const void*)amd_rocm_base__zzprivate_top_k_scored_16;
-    void* args[] = { &values, &stride, &weights, &x, &bias, &n, &k, &scale, &score };
-    const size_t sizes[] = { sizeof values, sizeof stride, sizeof weights, sizeof x, sizeof bias, sizeof n, sizeof k, sizeof scale,
+    void* args[] = { &values, &stride, &weights, &x, &bias, &length, &k, &scale, &score };
+    const size_t sizes[] = { sizeof values, sizeof stride, sizeof weights, sizeof x, sizeof bias, sizeof length, sizeof k, sizeof scale,
                              sizeof score };
     nn__silicon__launch(kernel, "amd_rocm_base__zzprivate_top_k_scored", 1u, AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 9u);
 }
@@ -399,17 +399,17 @@ static void amd_rocm_base__override_vector_top_k_scored(uint64_t* values, uint64
  *   scored wave above answers it, nn's bits. nn's body is `k` rounds of a block's two folds: `MEASURED` (rocprof on Inkling 2
  *   Mini, node03's MI50, 8 of 128) 30.4 µs a call; the door bench 7.9 µs back to back for nn's body's 28.2, its picks and
  *   weights nn's host body's to the bit. */
-static void amd_rocm_base__override_vector_top_k_biased(uint64_t* values, uint64_t stride, uint16_t* weights, const uint16_t* x,
-                                                           const uint16_t* bias, uint64_t n, uint64_t k, float scale) {
-    if (n == 0u || n > AMD_ROCM_BASE__ZZPRIVATE_TOP_K_MOST || k == 0u || k > NN__VECTOR__ROUTER_K_MAX || stride == 0u) {
-        nn__vector__zzabi_launch_top_k_biased(values, stride, weights, x, bias, n, k, scale);
+static void nn_amd_rocm_base__vector__top_k_biased(uint64_t* values, uint64_t stride, uint16_t* weights, const uint16_t* x,
+                                                           const uint16_t* bias, uint64_t length, uint64_t k, float scale) {
+    if (length == 0u || length > AMD_ROCM_BASE__ZZPRIVATE_TOP_K_MOST || k == 0u || k > NN__VECTOR__ROUTER_K_MAX || stride == 0u) {
+        nn_base__vector__top_k_biased(values, stride, weights, x, bias, length, k, scale);
         return;
     }
-    amd_rocm_base__override_vector_top_k_scored(values, stride, weights, x, bias, n, k, scale, NN__VECTOR__SCORE_SIGMOID);
+    nn_amd_rocm_base__vector__top_k_scored(values, stride, weights, x, bias, length, k, scale, NN__VECTOR__SCORE_SIGMOID);
 }
 
-/* ⭐ A MESSAGE GATE'S END IN ONE LAUNCH — nn's `vector_gate_tanh_rank` at 8 bits over a rank of 64: the rank rotated as
- *   `hadamard_blocks` rotates a block of 64 (`hadamard_at`, the block's first wave, into the block's own memory), forget's
+/* ⭐ A MESSAGE GATE'S END IN ONE LAUNCH — nn's `nn__vector__hadamard_rotate_multiply_gate_tanh` at 8 bits over a rank of 64: the rank rotated as
+ *   `nn__vector__hadamard_blocks` rotates a block of 64 (`hadamard_at`, the block's first wave, into the block's own memory), forget's
  *   and gain's rows over it as the narrow kernel sums a row (`narrow_sum8`, sixteen lanes a row), each rounded to a half as
  *   that product writes it, and the gate as nn's `gate_tanh` body takes the two. So `o` is, to the bit, the family's three
  *   doors' — one launch for three, the rank and the products never leaving the block; `rotated` and `products` are not
@@ -417,21 +417,21 @@ static void amd_rocm_base__override_vector_top_k_biased(uint64_t* values, uint64
  *   thread of the block reaching it. Forget's `n` rows then gain's, one after another, their codes on 8 bytes; anything
  *   else is nn's three doors. */
 #define AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK 64u
-static __device__ inline void amd_rocm_base__zzprivate_gate_rank_rows8(uint16_t* o, const uint16_t* x, const uint16_t* y, const uint16_t* rank,
-                                                                          const uint16_t* sign, const uint8_t* codes, const uint8_t* luts,
-                                                                          uint64_t n, unsigned int* over) {
+static __device__ inline void amd_rocm_base__zzprivate_gate_rank_rows8(uint16_t* out, const uint16_t* first, const uint16_t* second, const uint16_t* rank,
+                                                                          const uint16_t* sign, const uint8_t* codes, const uint8_t* scales,
+                                                                          uint64_t length, unsigned int* overflowed) {
     const uint32_t L = 16u, W = AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint64_t cols = AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK;
     __shared__ uint16_t rotated[AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK];
     __shared__ uint4 xs[AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK / 8u];
     __shared__ uint16_t table8[256];
     for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 256u; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * W)
-        table8[e] = nn__turboquant__zzabi_levels(8u)[e];
+        table8[e] = nn_base__turboquant__levels(8u)[e];
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % W);
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(nn__silicon__lane() / W));
-    if (wave == 0u) amd_rocm_base__zzpackage_hadamard_at<1u>(rotated, rank, 0u, sign, 0u, over);
+    if (wave == 0u) amd_rocm_base__zzpackage_hadamard_at<1u>(rotated, rank, 0u, sign, 0u, overflowed);
     __syncthreads();
-    /* the rotated rank as the narrow kernel holds an `x`, each eight as (x0,x2) (x4,x6) (x1,x3) (x5,x7) — moves, not sums */
+    /* the rotated rank as the narrow kernel holds an `first`, each eight as (x0,x2) (x4,x6) (x1,x3) (x5,x7) — moves, not sums */
     const uint32_t t = (uint32_t)nn__silicon__lane();
     if (t < cols) {
         const uint32_t p = t % 8u;
@@ -440,60 +440,60 @@ static __device__ inline void amd_rocm_base__zzprivate_gate_rank_rows8(uint16_t*
     __syncthreads();
     const uint32_t per = W / L, seat = lane / L, b = lane % L;   /* a wave's rows, this lane's */
     const bool real = b < cols / 32u;
-    for (uint64_t r0 = (nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave) * per; r0 < n;
+    for (uint64_t r0 = (nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave) * per; r0 < length;
          r0 += nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS * per) {
-        const uint64_t r = r0 + seat, mr = r < n ? r : n - 1u;
-        const float forget_scale = nn__silicon__half_to_float((uint16_t)((uint32_t)luts[mr * 2ull] | ((uint32_t)luts[mr * 2ull + 1ull] << 8)));
-        const float gain_scale = nn__silicon__half_to_float((uint16_t)((uint32_t)luts[(n + mr) * 2ull]
-                                                                       | ((uint32_t)luts[(n + mr) * 2ull + 1ull] << 8)));
+        const uint64_t r = r0 + seat, mr = r < length ? r : length - 1u;
+        const float forget_scale = nn__silicon__half_to_float((uint16_t)((uint32_t)scales[mr * 2ull] | ((uint32_t)scales[mr * 2ull + 1ull] << 8)));
+        const float gain_scale = nn__silicon__half_to_float((uint16_t)((uint32_t)scales[(length + mr) * 2ull]
+                                                                       | ((uint32_t)scales[(length + mr) * 2ull + 1ull] << 8)));
         const float forget_sum = amd_rocm_base__zzpackage_narrow_sum8<16u>(codes, xs, table8, mr, cols, b, real);
-        const float gain_sum = amd_rocm_base__zzpackage_narrow_sum8<16u>(codes, xs, table8, n + mr, cols, b, real);
-        if (b == 0u && r < n) {
-            const uint16_t forget = nn__kernels__zzabi_to_half(forget_sum * forget_scale, over);
-            const uint16_t gain = nn__kernels__zzabi_to_half(gain_sum * gain_scale, over);
+        const float gain_sum = amd_rocm_base__zzpackage_narrow_sum8<16u>(codes, xs, table8, length + mr, cols, b, real);
+        if (b == 0u && r < length) {
+            const uint16_t forget = nn_base__half__from_float(forget_sum * forget_scale, overflowed);
+            const uint16_t gain = nn_base__half__from_float(gain_sum * gain_scale, overflowed);
             const float f = 1.0f - 2.0f / (nn__silicon__expf(2.0f * nn__silicon__half_to_float(forget)) + 1.0f);
             const float g = 1.0f - 2.0f / (nn__silicon__expf(2.0f * nn__silicon__half_to_float(gain)) + 1.0f);
-            o[r] = nn__kernels__zzabi_to_half((1.0f - f) * nn__silicon__half_to_float(x[r]) + g * nn__silicon__half_to_float(y[r]), over);
+            out[r] = nn_base__half__from_float((1.0f - f) * nn__silicon__half_to_float(first[r]) + g * nn__silicon__half_to_float(second[r]), overflowed);
         }
     }
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_gate_rank(uint16_t* o, const uint16_t* x, const uint16_t* y,
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_gate_rank(uint16_t* out, const uint16_t* first, const uint16_t* second,
                                                                                                 const uint16_t* rank, const uint16_t* sign,
-                                                                                                const uint8_t* codes, const uint8_t* luts,
-                                                                                                uint64_t n, unsigned int* over) {
-    amd_rocm_base__zzprivate_gate_rank_rows8(o, x, y, rank, sign, codes, luts, n, over);
+                                                                                                const uint8_t* codes, const uint8_t* scales,
+                                                                                                uint64_t length, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_gate_rank_rows8(out, first, second, rank, sign, codes, scales, length, overflowed);
 }
-static void amd_rocm_base__override_vector_gate_tanh_rank(uint16_t* o, uint16_t* rotated, uint16_t* products, const uint16_t* x, const uint16_t* y,
+static void nn_amd_rocm_base__vector__hadamard_rotate_multiply_gate_tanh(uint16_t* out, uint16_t* rotated, uint16_t* products, const uint16_t* first, const uint16_t* second,
                                                              const uint16_t* rank, const uint16_t* sign, const uint8_t* codes, uint64_t codes_room,
-                                                             const uint8_t* scales, uint64_t scales_room, uint64_t d, uint64_t n, uint64_t width,
-                                                             unsigned int* over) {
-    const uint64_t rows = 2u * n;
-    if (d != 8u || width != AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK || n == 0u || ((uint64_t)(uintptr_t)codes) % 8u != 0u
-     || codes_room / width < rows || scales_room / 2u < rows || (o < x + n && x < o + n) || (o < y + n && y < o + n)) {
-        nn__vector__zzabi_launch_gate_tanh_rank(o, rotated, products, x, y, rank, sign, codes, codes_room, scales, scales_room, d, n, width, over);
+                                                             const uint8_t* scales, uint64_t scales_room, uint64_t d, uint64_t length, uint64_t width,
+                                                             unsigned int* overflowed) {
+    const uint64_t rows = 2u * length;
+    if (d != 8u || width != AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK || length == 0u || ((uint64_t)(uintptr_t)codes) % 8u != 0u
+     || codes_room / width < rows || scales_room / 2u < rows || (out < first + length && first < out + length) || (out < second + length && second < out + length)) {
+        nn_base__vector__hadamard_rotate_multiply_gate_tanh(out, rotated, products, first, second, rank, sign, codes, codes_room, scales, scales_room, d, length, width, overflowed);
         return;
     }
     const uint32_t threads = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint64_t per = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 16u;
     const uint32_t most = amd_rocm_base__zzpackage_resident((const void*)amd_rocm_base__zzprivate_gate_rank, threads, 0u);
-    const uint64_t want = (n + per * AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / (per * AMD_ROCM_BASE__ZZPRIVATE_ROWS);
+    const uint64_t want = (length + per * AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / (per * AMD_ROCM_BASE__ZZPRIVATE_ROWS);
     const uint32_t blocks = want < most ? (uint32_t)want : most;
-    void* args[] = { &o, &x, &y, &rank, &sign, &codes, &scales, &n, &over };
-    const size_t sizes[] = { sizeof o, sizeof x, sizeof y, sizeof rank, sizeof sign, sizeof codes, sizeof scales, sizeof n, sizeof over };
+    void* args[] = { &out, &first, &second, &rank, &sign, &codes, &scales, &length, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof first, sizeof second, sizeof rank, sizeof sign, sizeof codes, sizeof scales, sizeof length, sizeof overflowed };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_gate_rank, "amd_rocm_base__zzprivate_gate_rank", blocks, threads, args, sizes, 9u);
 }
 
-static void amd_rocm_base__override_vector_sum(uint16_t* out, nn__vector__parts parts, uint64_t n, unsigned int* over) {
-    bool fit = n != 0u && n % 8u == 0u && parts.count != 0u && parts.count <= NN__VECTOR__PARTS_MAX && ((uint64_t)(uintptr_t)out) % 16u == 0u;
+static void nn_amd_rocm_base__vector__sum(uint16_t* out, nn__vector_parts parts, uint64_t length, unsigned int* overflowed) {
+    bool fit = length != 0u && length % 8u == 0u && parts.count != 0u && parts.count <= NN__VECTOR_PARTS__MAX && ((uint64_t)(uintptr_t)out) % 16u == 0u;
     for (uint64_t k = 0u; fit && k < parts.count; ++k) fit = parts.at[k] % 16u == 0u;
     if (!fit) {
-        nn__vector__zzabi_launch_sum(out, parts, n, over);
+        nn_base__vector__sum(out, parts, length, overflowed);
         return;
     }
-    const uint64_t want = (n / 8u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    const uint64_t want = (length / 8u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &out, &parts, &n, &over };
-    const size_t sizes[] = { sizeof out, sizeof parts, sizeof n, sizeof over };
+    void* args[] = { &out, &parts, &length, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof parts, sizeof length, sizeof overflowed };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_sum, "amd_rocm_base__zzprivate_sum", blocks, AMD_ROCM_BASE__ZZPRIVATE_WAVE,
                         args, sizes, 4u);
 }

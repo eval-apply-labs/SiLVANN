@@ -25,22 +25,22 @@
  *             the picks marked held are this worker's, four experts a batch, each waited for only while its copy is on
  *             its way. `mask`, where it is not 0, is handed the picks before the rows are summed.
  * Each answers 0, or the fault to answer with. */
-static uint64_t nn__routed__top_k(sys__engine__ctx* ctx, const nn__doors* doors, uint64_t picks, uint64_t weights, uint64_t logits,
+static uint64_t nn__routed__top_k(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights, uint64_t logits,
                                   uint64_t bias, float scale, uint64_t n, uint64_t k, uint64_t* chosen);
 /* `top_k` with the router's score named (▶ `NN__VECTOR__SCORE_*`), or `NN__ROUTED__BIASED` for GLM's sigmoid door */
 #define NN__ROUTED__BIASED (~0ull)
-static uint64_t nn__routed__top_k_scored(sys__engine__ctx* ctx, const nn__doors* doors, uint64_t picks, uint64_t weights,
+static uint64_t nn__routed__top_k_scored(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights,
                                          uint64_t logits, uint64_t bias, float scale, uint64_t n, uint64_t k, uint64_t score,
                                          uint64_t* chosen);
 /* ⭐ A GUESS OF ANOTHER LAYER'S PICKS (NN-138): `top_k_scored` into `picks` — its `k` the guess's width, the likeliest
  *   first — launched and not waited for where the picks are the card's view of the heap, so the router's own pick after it
  *   waits for both; elsewhere waited for as `top_k` is. */
-static uint64_t nn__routed__guess(sys__engine__ctx* ctx, const nn__doors* doors, uint64_t picks, uint64_t weights, uint64_t logits,
+static uint64_t nn__routed__guess(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights, uint64_t logits,
                                   uint64_t bias, float scale, uint64_t n, uint64_t k, uint64_t score);
 static uint64_t nn__routed__visit(sys__engine__ctx* ctx, const nn__routed* r, uint64_t picks, const nn__expert_tier* tier);
-static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__doors* doors, const nn__routed* r, uint64_t hand,
+static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__dispatcher* nn, const nn__routed* r, uint64_t hand,
                                      uint64_t picks, const nn__expert_tier* tier, uint64_t routed, nn__routed__done* done);
-static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__doors* doors, const nn__routed* r, uint64_t hands, uint64_t n,
+static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn, const nn__routed* r, uint64_t hands, uint64_t n,
                                  const nn__expert_tier* tier, uint64_t routed, nn__routed__rows_mask mask, void* model);
 
 #endif /* SILVANN__PACKAGES_NN_CPU_ROUTED__HEADER_CUH */

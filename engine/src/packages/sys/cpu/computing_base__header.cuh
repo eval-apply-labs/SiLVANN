@@ -5,9 +5,9 @@
 #include "../contracts/defaults.cuh"
 #include "heap_node__header.cuh"   /* the node every value in this language is made of */
 #include "../contracts/objects/computing_base.cuh" /* its constants and fault words */
-/* ══ what a block is working with ════════════════════════════════════════════════════════════════════
+/* ══ what a worker is working with ════════════════════════════════════════════════════════════════════
  *
- * Everything a block needs to reach from anywhere, in one node accessible at the same address for the
+ * Everything a worker needs to reach from anywhere, in one node accessible at the same address for the
  * whole lifetime of the computation it demands.
  *
  *     the objects      the heap chunk providing memory for objects             a heap offset
@@ -53,7 +53,7 @@
  * The two providers first, then the two things carved out of them, then the status, then the result kind.
  * A provider names a CHUNK; a user names something INSIDE one — so of the first four, which half a slot
  * sits in answers what kind of offset it holds. The status follows them because it is not an offset at
- * all: it is a state, and the one word two blocks can both reach.
+ * all: it is a state, and the one word two workers can both reach.
  *
  * ── WHY IT IS ONE NODE ──────────────────────────────────────────────────────────────────────────────
  * Six slots fit in the six words a node carries, so the whole of it is one read on a line the caller is
@@ -67,19 +67,19 @@
  * first chunk.
  *
  * ── WHERE IT LIVES ──────────────────────────────────────────────────────────────────────────────────
- * ⚖ RULED: in the system register's own allocation, in an array indexed on the block id. One reference
- * reaches every block's base, and it is what gives the language an access point it can name — an opcode
+ * ⚖ RULED: in the system register's own allocation, in an array indexed on the worker id. One reference
+ * reaches every worker's base, and it is what gives the language an access point it can name — an opcode
  * written in the lisp has no argument to put a base in, so a base has to be findable rather than passed.
  *
  * ⛳ THE LOOKUP HALF IS BUILT. `SYS__SYSTEM_REGISTER__COMPUTING_BASE_ARRAY` is a row of the register, the
  * boot sets it, and `sys__heap__zzpackage_computing_base` asks the register for that offset and adds the
- * block id — so the access point is a row a program can name rather than a static somebody published.
- * ⛔ WHAT IS OUTSTANDING IS WHERE THE BASE NODE ITSELF SITS: `start_block` carves it out of the chunk the
- * block is handed and writes that offset into the array's slot. Same array, same index, different home —
+ * worker id — so the access point is a row a program can name rather than a static somebody published.
+ * ⛔ WHAT IS OUTSTANDING IS WHERE THE BASE NODE ITSELF SITS: `start_worker` carves it out of the chunk the
+ * worker is handed and writes that offset into the array's slot. Same array, same index, different home —
  * and the finder does not change when the nodes move, because it already goes through the register.
  *
  * ⭐ AND THE MOVE DISSOLVES SOMETHING RATHER THAN JUST TIDYING IT. While a base sits in a chunk it also
- * carves from, freeing it would hand the block's working memory back to the heap allocation pool — which is why the
+ * carves from, freeing it would hand the worker's working memory back to the heap allocation pool — which is why the
  * teardown row refuses it, and why that chunk has to be one that never goes home. In the system
  * register's allocation it provides for nothing, so releasing it would give up its own granule and its
  * holds and nothing else. The refusal is a fact about where it lives today, not about its shape.
@@ -98,9 +98,9 @@
  *     read_result(me)  OK | ERROR    -> FREE              hands the value over and puts the base away
  *                                                         ⛔ answers ZERO at ERROR: there is no object
  *
- * ⭐ THE THAW IS THE RUNNER'S AND NOT THE SCHEDULER'S, AND THAT IS THE ONE PRECISION WORTH WRITING DOWN.
+ * ⭐ THE THAW IS THE WORKER'S AND NOT THE SCHEDULER'S, AND THAT IS THE ONE PRECISION WORTH WRITING DOWN.
  * A thaw carves from the arena of whoever calls it. `init` is run by whoever SCHEDULES, `begin` by the
- * OWNER — so thawing in `init` would land every block's program in the scheduler's chunks. It would still
+ * OWNER — so thawing in `init` would land every worker's program in the scheduler's chunks. It would still
  * work, which is exactly the danger: the wrong choice is not an error, it is a silent loss of the locality
  * the whole arrangement exists to get.
  *
@@ -128,7 +128,7 @@
  *                   `get` answer with and what every verb below takes. NOT the head: `is` steps back for
  *                   itself, so handing it the head asks about whatever sits one node earlier. That test
  *                   runs first in every verb, so a wrong pointer is refused rather than read.
- *   its own id      `claim`, `begin`, `finish` and `read_result` all take a block id. ⛔ NOT CHECKED, AND
+ *   its own id      `claim`, `begin`, `finish` and `read_result` all take a worker id. ⛔ NOT CHECKED, AND
  *                   NOT CHECKABLE: the id is the caller's word for who it is. Passing somebody else's is
  *                   claiming or finishing work that is not yours, and every swap below will allow it.
  *   claim then init one without the other is broken in both directions. A claim with no fill leaves a
@@ -161,8 +161,8 @@
  *   It is never RELEASED. It outlives everything it names, and its row in the kind list refuses rather
  *   than freeing — see `WHERE IT LIVES` above for why that is a fact about its home and not its shape.
  *   It does not WAIT UNBOUNDED, and it waits in one place, which is not a question: `begin` backs off for
- *   `SYS__COMPUTING_BASE__POLL_CYCLES` when its swap loses, so an idle block polls instead of hammering.
- *   The lisp's `sys__wait_for_result` waits on an answer, not on a base: parked on it where the computation may move,
+ *   `SYS__COMPUTING_BASE__POLL_CYCLES` when its swap loses, so an idle worker polls instead of hammering.
+ *   The lisp's `sys__answer__wait` waits on an answer, not on a base: parked on it where the computation may move,
  *   else up to `SYS__COMPUTING_BASE__WAIT_NS` by the clock with that same back-off between its looks. Every question — `status`, `fault`, an answer's state — is a read,
  *   and a refused `claim` answers at once.
  *   It does not COPY in `init`: bindings and program are references handed over and held, not duplicated.
@@ -171,7 +171,7 @@
  *   environment with `sys__bindings__create`. Both carve, so both can come up short, which is what
  *   `SYS__COMPUTING_BASE__FAULT_NO_THAW` and `SYS__COMPUTING_BASE__FAULT_NO_ENV` say and why the life
  *   cycle above shows `begin` reaching ERROR.
- *   It does not decide WHO. A block id is data here; what makes it true is that one block passes its own.
+ *   It does not decide WHO. A worker id is data here; what makes it true is that one worker passes its own.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 /* ── THE CONTRACT, DECLARED ─────────────────────────────────────────────────────────────────────────
  * Ten verbs, in the order the life cycle above runs them. Every one is defined in
@@ -191,14 +191,14 @@ static __device__ inline bool        sys__computing_base__completed(const sys__h
 static __device__ inline uint64_t    sys__computing_base__fault(const sys__heap_node* computing_base);
 
 static __device__ inline sys__heap_node* sys__computing_base__claim (sys__heap_node* computing_base,
-                                                                 uint32_t block_id);
+                                                                 uint32_t worker_id);
 static __device__ inline bool        sys__computing_base__init  (sys__heap_node* computing_base,
-                                                                 uint32_t block_id,
+                                                                 uint32_t worker_id,
                                                                  uint64_t bindings_viewonly,
                                                                  uint64_t program_picture);
 static __device__ inline sys__heap_node* sys__computing_base__begin (sys__heap_node* computing_base,
-                                                                 uint32_t block_id);
-/* Whether the program the next `init` on this runner hands its base is a copy already under way — a computation that
+                                                                 uint32_t worker_id);
+/* Whether the program the next `init` on this worker hands its base is a copy already under way — a computation that
  * moved here (▶ `sys__scheduler__continue_on`) — which `begin` then runs as it stands instead of thawing a picture.
  * Said by the scheduler as it takes the request, and taken back by `begin`, or by the request's put-away when it never
  * began. */
@@ -208,9 +208,9 @@ static __device__ inline void        sys__computing_base__zzpackage_under_way(bo
  * invitation to collect one that is not there — and two separate verbs would leave that ordering to
  * whoever called them. Handed a value, this places it and then says so; handed nothing, it says so and
  * there is nothing to collect. Either way the running copy of the program is let go of here, which is
- * what the block that ran it owes. */
+ * what the worker that ran it owes. */
 static __device__ inline bool        sys__computing_base__finish(sys__heap_node* computing_base,
-                                                                 uint32_t block_id,
+                                                                 uint32_t worker_id,
                                                                  uint32_t outcome,
                                                                  sys__heap_node value);
 /* ⭐⭐ AND COLLECTING TRANSFERS OWNERSHIP — ⚖ ARCHITECT: *"reading the result transfers ownership, and the
@@ -220,19 +220,19 @@ static __device__ inline bool        sys__computing_base__finish(sys__heap_node*
  * the same thing. Nothing is released on the way out — what would be released is exactly what is being
  * handed over. */
 static __device__ inline sys__heap_node sys__computing_base__read_result(sys__heap_node* computing_base,
-                                                                         uint32_t block_id);
+                                                                         uint32_t worker_id);
 
-static __device__ inline sys__heap_node* sys__computing_base__get(uint32_t block_id);
+static __device__ inline sys__heap_node* sys__computing_base__get(uint32_t worker_id);
 
-/* ⭐ THE HOST'S SLOT: the last of the bases row, one past the blocks'. The caller outside the runners — the engine's
- * doors — acts as it to put work on a block's queue and read its answers, carving from a base of its own there
- * (started at its first door) (▶ `scheduler__header.cuh`). It runs no queue: `sys__scheduler__add` names the runners
+/* ⭐ THE HOST'S SLOT: the last of the bases row, one past the workers'. The caller outside the workers — the engine's
+ * doors — acts as it to put work on a worker's queue and read its answers, carving from a base of its own there
+ * (started at its first door) (▶ `scheduler__header.cuh`). It runs no queue: `sys__scheduler__add` names the workers
  * alone. 0 before the register stands. */
 static __device__ inline uint32_t sys__computing_base__host(void);
 
 /* Where a scheduled computation's value goes: the answer its request carried, held by the base while it runs — 0 for a
  * base running nothing scheduled, `SYS__SCHEDULER__CONTINUED` once its step went on (▶ the definition, and
- * `scheduler__header.cuh`). The block that owns the base writes it, while it holds it. */
+ * `scheduler__header.cuh`). The worker that owns the base writes it, while it holds it. */
 static __device__ inline uint64_t sys__computing_base__zzengine_answer(const sys__heap_node* computing_base);
 static __device__ inline void     sys__computing_base__zzengine_set_answer(sys__heap_node* computing_base, uint64_t answer);
 
@@ -252,7 +252,7 @@ static __device__ inline uint64_t sys__computing_base__zzpackage_get_heap_provid
 static __device__ inline void     sys__computing_base__zzpackage_set_heap_provider(
                                       sys__heap_node* computing_base, uint32_t which, uint64_t offset);
 static __device__ inline bool     sys__computing_base__zzpackage_start(sys__heap_node* computing_base,
-                                                                       uint32_t block_id);
+                                                                       uint32_t worker_id);
 /* What the kind list names as this kind's teardown, which refuses rather than freeing. */
 static __device__ SYS__NOINLINE void sys__computing_base__zzpackage_never_release_internal(sys__heap_node* head,
                                                                                    uint64_t* releaser_stack);

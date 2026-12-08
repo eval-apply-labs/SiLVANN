@@ -13,19 +13,19 @@
  * own: looking at the heap, and the allocator's and the fault channel's state. Python binds these as
  * `sys.<name>`.
  * ⛳ THE HEAP IS ON THE HOST, so every one of these is a plain read of this process' memory — no card, no
- * copy, and no waiting. A node read while blocks are writing it can be torn; `peek` promises a node, not
+ * copy, and no waiting. A node read while workers are writing it can be torn; `peek` promises a node, not
  * a moment. An address between two nodes is refused rather than rounded.
  * ⛳ HEAP-ONLY. An address outside the heap is refused: bytes in a package's buffers are that package's to
  * read, through its own interface (nn's `read`/`write`).
- * ⛳ ALL ANSWER 0 WHEN NOTHING IS UP, which is also what an address or a block that names nothing answers —
+ * ⛳ ALL ANSWER 0 WHEN NOTHING IS UP, which is also what an address or a worker that names nothing answers —
  * a caller checks one thing either way. */
 extern "C" {
 /* One node of the heap, by address. */
 int                sys_abi_peek(unsigned long long address, sys__heap_node* into);
 /* A heap offset as an address, or 0 for one that names nothing. */
 unsigned long long sys_abi_full_address(unsigned long long offset);
-/* Where block `block`'s computing base is, or 0 for a block the machine does not have. */
-unsigned long long sys_abi_base_address(unsigned int block);
+/* Where worker `worker`'s computing base is, or 0 for a worker the machine does not have. */
+unsigned long long sys_abi_base_address(unsigned int worker);
 /* The allocator's tallies. `counts_deallocations` says whether the third is counted at all in this build. */
 int                sys_abi_counts_deallocations(void);
 int                sys_abi_counters(unsigned int* chunk_claims, unsigned int* chunk_refusals,

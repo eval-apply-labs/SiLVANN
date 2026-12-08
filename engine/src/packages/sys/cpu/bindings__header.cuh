@@ -57,13 +57,13 @@
  * ⛔ RECYCLING A SLOT IS NOT SAFE WITH WHAT IS HERE, AND AN EMPTY SCOPE IS NOT THE SIGNAL. A name cell
  * holds the symbol's NUMBER, or its string without a hold, so nothing counts who still names a symbol — and a scope
  * with nothing in it says nothing about that. A procedure's parameter is unbound between every two calls
- * while its body still names it; a program not yet run names symbols nobody has bound; another block's
+ * while its body still names it; a program not yet run names symbols nobody has bound; another worker's
  * scopes are not these. Handing the number to a new name while any of those survives makes the old
  * program read the new name's value, and nothing raises and no count is off. `REASONED`, from
  * `sys__heap_node__carries_reference`, which lists no name kind.
  * ⛳ WHAT RECYCLING WOULD TAKE, EITHER OF TWO. COUNT THE NAME CELLS, so a symbol is free when its count
  * falls to the registering table's own hold — an atomic on every name read and every copied body, the
- * evaluator's hottest path, to be measured before anyone chooses it. OR SWEEP WHILE NO BLOCK IS
+ * evaluator's hottest path, to be measured before anyone chooses it. OR SWEEP WHILE NO WORKER IS
  * COMPUTING, marking every number a live cell or scope still holds and freeing the rest — nothing on the
  * hot path and one walk of the live heap when asked, `ASSUMED` that a chunk can be walked object by
  * object, which nobody has checked.
@@ -189,6 +189,12 @@ static __device__ inline bool sys__bindings__is(uint64_t bindings);
  * number at or past it is refused; a name that does not fit is spelled, and found through the dictionary. */
 static __device__ inline uint64_t sys__bindings__symbols(uint64_t bindings);
 
+/* A quoted name for these bytes, as the composer writes it in the environment `base` computes in: the number the machine
+ * deals the text where it fits the environment's width, else the interned string that spells it — so a name a verb makes
+ * and the same name a program wrote are the same value. False where the text could not be interned (it raised). */
+static __device__ inline bool sys__bindings__quoted_name(const sys__heap_node* base, const uint8_t* bytes, uint64_t length,
+                                                         sys__heap_node* out);
+
 /* ── READING A NAME ──────────────────────────────────────────────────────────────────────────────────
  * The two questions a reader has are what a name means and whether it means anything, and they are
  * separate because the answer to the first is a legal value in both cases. A name bound to nothing and a
@@ -302,14 +308,15 @@ static __device__ inline sys__heap_node sys__bindings__zzpackage_construct(sys__
                                                                        const sys__heap_node* parameters);
 
 /* ── A SCOPE, AS ONE WORD ────────────────────────────────────────────────────────────────────────────
- * `(let env 'name value … 'body)` — bind every name to its value, run the body, and unbind again.
+ * `(sys__let env:env 'name:name value:any … 'body:form) -> any` — each name bound to its value for the body and
+ * unbound after it, and the body's value.
  * ⚖ ARCHITECT: *"i would have preferred to maintain a let implicit so that eval can expand it by doing the
  * bindings inline without allocating new chunk lists."*
  *
  * ⭐⭐ SO IT BINDS WHEN IT RUNS AND REWRITES ITSELF INTO WHAT IS LEFT TO DO. The values are already values
  * by then — the scan reduced them before this form could be applied — so there is nothing to write down
  * for the scan to come back to and the binding is simply made. What the form becomes is
- * `(prog1 <body> (remove_bindings env 'name …))`: the body unquoted WHERE IT STANDS, and one list for the
+ * `(prog1 <body> (sys__bindings__remove env 'name …))`: the body unquoted WHERE IT STANDS, and one list for the
  * unbinding however many names there are.
  * ⭐ AND REDUCING THE VALUES FIRST IS WHAT MAKES THEM THE ENCLOSING SCOPE'S, which is what a `let`'s values
  * are: `(let env 'x (+ x 1) '…)` reads the `x` that is bound now, not the one it is about to bind.
@@ -322,7 +329,8 @@ static __device__ inline sys__heap_node sys__bindings__zzpackage_construct(sys__
  * environment exactly as it found it rather than half-entered with no unbinding written down — which is
  * the rule a call's expansion keeps for the same reason.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
-static __device__ SYS__NOINLINE void sys__bindings__zzpackage_apply_let(sys__heap_node* base,
+static __device__ SYS__NOINLINE void sys_abi__let(sys__heap_node* base,
                                                                        uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__let);
 
 #endif /* SILVANN__PACKAGES_SYS_CPU_BINDINGS__HEADER_CUH */

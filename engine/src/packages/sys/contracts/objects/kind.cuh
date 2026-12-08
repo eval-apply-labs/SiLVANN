@@ -26,7 +26,7 @@
  *
  * ⛳ AND THE PACKAGE OWNS THE WORD `kind` ALREADY, WHICH IS WHY NOTHING HERE IS INVENTED. The parameters
  * are spelled `kind` (`sys__heap__provider`, `sys__heap__object_nodes`), the C interface is
- * `eng_abi_kind_count/name/id`, and what the host binding publishes is `kinds()`. This is the type
+ * `engine_abi__kind__count/name/id`, and what the host binding publishes is `kinds()`. This is the type
  * finally being called what every caller of it already called it.
  * ⛳ THE NAME IS THE LANGUAGE'S AND NOT ONE PACKAGE'S COLLECTION. `sys` IS the language, so `sys__kind`
  * is the type a kind is held in, whoever registered it — `nn`'s kinds are values of this type exactly as

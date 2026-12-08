@@ -17,6 +17,8 @@ outside its own folder.
    establish recency"*: a family's number is also its PREFERENCE — a card goes to the highest that works —
    so where a family goes on the roster is a decision, and it is made by hand.
 
+⛳ A HELD ROW — the row inside a comment, `/* X(2, ai_qwen_3, "ai_qwen_3") */` — is listed: its id stays its own and
+   its folder is not enrolled again; the build leaves it out (the preprocessor drops the comment).
 ⛔ A LISTED FOLDER THAT IS GONE STOPS THIS, by name: its id must never be reused, and a list with a hole is a
    decision — retiring a package is done by hand.
 ⛳ TWO BRANCHES THAT EACH ADD ONE both take the next number, and git shows that as a conflict on the same line
@@ -47,12 +49,13 @@ def refuse(msg):
 
 def packages(check):
     text = open(PACKAGE_LIST_FILE).read()
-    m = re.search(r'#define PACKAGE_LIST\(X\) \\\n((?:[ \t]*X\([^\n]*\)[ \t]*\\?\n)+)', text)
+    m = re.search(r'#define PACKAGE_LIST\(X\) \\\n((?:[ \t]*(?:/\* )?X\([^\n]*\)(?: \*/)?[ \t]*\\?\n)+)', text)
     if not m:
         refuse('no PACKAGE_LIST block in %s' % PACKAGE_LIST_FILE)
-    rows = [(int(i), n, p) for i, n, p in re.findall(r'X\((\d+),\s*(\w+),\s*"([^"]+)"\)', m.group(1))]
-    listed = {p for _, _, p in rows}
-    names = {n for _, n, _ in rows}
+    rows = [(int(i), n, p, held == '/* ') for held, i, n, p
+            in re.findall(r'(/\* )?X\((\d+),\s*(\w+),\s*"([^"]+)"\)', m.group(1))]
+    listed = {p for _, _, p, _ in rows}
+    names = {n for _, n, _, _ in rows}
     present = folders(PACKAGES, 'manifest.cuh')
     gone = sorted(listed - set(present))
     if gone:
@@ -68,10 +71,10 @@ def packages(check):
         return []
     if check:
         return new
-    nxt = max(i for i, _, _ in rows) + 1
-    rows += [(nxt + k, f, f) for k, f in enumerate(new)]
-    block = ''.join('    X(%d, %s, "%s")%s\n' % (i, n, p, ' \\' if k < len(rows) - 1 else '')
-                    for k, (i, n, p) in enumerate(rows))
+    nxt = max(i for i, _, _, _ in rows) + 1
+    rows += [(nxt + k, f, f, False) for k, f in enumerate(new)]
+    block = ''.join(('    /* X(%d, %s, "%s") */%s\n' if held else '    X(%d, %s, "%s")%s\n')
+                    % (i, n, p, ' \\' if k < len(rows) - 1 else '') for k, (i, n, p, held) in enumerate(rows))
     open(PACKAGE_LIST_FILE, 'w').write(text[:m.start(1)] + block + text[m.end(1):])
     return new
 

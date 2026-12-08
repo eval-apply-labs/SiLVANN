@@ -23,9 +23,9 @@ typedef struct nn__routed {
     uint64_t first, count;                      /* the experts this worker holds: `first` to `first + count`        */
     bool     int8;                              /* the products in integers                                         */
     float    limit;                             /* the activation: SwiGLU, its gate and up clamped at `limit`, or —
-                                                 * 0 — SwiGLU as nn's `swiglu_pairs` computes it                    */
+                                                 * 0 — SwiGLU as nn's `nn__matrix__silu_multiply` computes it                    */
     float    gate_cap, up_cap;                  /* or — `gate_cap` not 0 — SwiGLU soft-capped: the gate's factor and
-                                                 * the up each `cap · tanh(· / cap)`, as `swiglu_softcapped` does  */
+                                                 * the up each `cap · tanh(· / cap)`, as `nn__vector__softcap_silu_multiply` does  */
     uint64_t signs, zero;                       /* card memory: the rotation's signs, a row of zeros (H halves)     */
     uint64_t scratch, scratch_room;             /* the verb's scratch, and its bytes                                */
     uint64_t hand_bytes, picks_at;              /* a hand row's width and where its picks are in it, in bytes       */
@@ -39,11 +39,17 @@ typedef struct nn__routed {
     uint64_t ahead_guess, ahead_count, ahead_parts;
 } nn__routed;
 
+/* ⭐ A POSITION'S PICKS, AT THE MOST — MiniCPM5's sixteen. A grouped launch takes `NN__MATRIX_GROUPS__MAX` matrices, so a
+ * position's routine launches its picks that many at a time: the gate-and-ups each into its own place, the downs each
+ * launch summed onto the last's (the sum door's `residual` its own `out`). Twelve or fewer are one launch, as before. A
+ * card's tier visit takes no more than one launch's. */
+#define NN__ROUTED__PICKS_MAX    16u
+
 /* What a position's routine leaves for a model's own addition after it — a mask over the routed downs: the picks
  * (all `top_k`, a held one marked past `experts`), the `n` it computed — pick `which[i]` the i-th — and where their
  * rotated activations are, `inter` halves each in that order. */
 typedef struct nn__routed__done {
-    uint64_t ids[NN__TURBOQUANT__GROUPS_MAX], which[NN__TURBOQUANT__GROUPS_MAX];
+    uint64_t ids[NN__ROUTED__PICKS_MAX], which[NN__ROUTED__PICKS_MAX];
     uint64_t n, actr;
 } nn__routed__done;
 

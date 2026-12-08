@@ -9,7 +9,7 @@
  * `(nn__partials__join group rank ranks fan)` — the calling worker is rank `rank` of `ranks` in group `group`, its sums
  *   taken `fan` at a time. Each rank joins on its own worker; rank 0 first, which starts the group afresh. A rank that
  *   cannot read and write every other joined rank's memory directly is refused (`NN__PARTIALS__FAULT_NO_DMA`).
- * `(nn__partials__reduce group part out n [residual])` -> `out` — every rank calls it with its own partial of `n`
+ * `(nn__vector__partials_reduce group part out n [residual])` -> `out` — every rank calls it with its own partial of `n`
  *   halves; each rank's `out` ends holding the residual (rank 0's, where it names one) plus every rank's partial.
  *   Up the tree: a rank whose place is a multiple of `fan^(k+1)` adds the partials of the `fan - 1` ranks `fan^k` apart
  *   above it onto its own, in rank order, until rank 0 adds the last onto the residual into its `out`. Down the same

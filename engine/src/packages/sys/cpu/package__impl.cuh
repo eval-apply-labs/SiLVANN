@@ -189,16 +189,16 @@ static __device__ inline bool sys__package__hatch_stands(void) {
     return sys__package__zzprivate_hatch() != 0ull;
 }
 
-static __device__ inline void sys__package__refuses(uint64_t form, uint64_t why) {
-    sys__opcodes__fails(form, why);
+static __device__ inline void sys__package__refuses(uint64_t form, uint64_t fault_reason) {
+    sys__opcodes__fails(form, fault_reason);
 }
 
-static __device__ inline uint64_t sys__package__list_of(uint64_t form, uint64_t* why) {
+static __device__ inline uint64_t sys__package__list_of(uint64_t form, uint64_t* fault_reason) {
     /* ⛳ THE ARITY IS EXACT RATHER THAN A MINIMUM. An init takes the list and nothing else, so a second
      * argument is a caller that has misunderstood what it is calling — and letting it through would mean
      * the extra was silently ignored by every package in the same way, forever. */
     if (sys__sublist__length(form) != 2ull) {
-        *why = SYS__PACKAGE__FAULT_ARITY;
+        *fault_reason = SYS__PACKAGE__FAULT_ARITY;
         return 0ull;
     }
     /* ⛳ IT ARRIVES QUOTED, because an object reference naming a list is something the scan REDUCES
@@ -206,7 +206,7 @@ static __device__ inline uint64_t sys__package__list_of(uint64_t form, uint64_t*
      * instead of handed over as an argument. */
     const sys__heap_node cell = sys__sublist__nth(form, 1ull);
     if (cell.dtype != SYS__KIND__QUOTED_LIST || cell.args[0] == 0ull) {
-        *why = SYS__PACKAGE__FAULT_LIST;
+        *fault_reason = SYS__PACKAGE__FAULT_LIST;
         return 0ull;
     }
     return cell.args[0];
@@ -270,7 +270,7 @@ static inline bool sys__package__host_init(const char* config, uint64_t length, 
 static inline void sys__package__host_teardown(sys__package_room* room) {
     if (room == 0) return;
     /* a card's pad, given back on its own worker — the packages after this one, whose threads use it, are down already */
-    sys__pad__close(room->family, sys__silicon__bound_device(room->family));
+    sys__pinned_ram_pad__close(room->family, sys__device__bound(room->family));
     room->at = 0; room->bytes = 0ull;
     sys__scheduler__zzpackage_set_slice(0ull);          /* the machine down, its slice with it */
 }

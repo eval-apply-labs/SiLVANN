@@ -7,16 +7,17 @@
 ;; `(begin (embed_rows n) (rows first n))`.
 ;;
 ;; What the boot binds before this file is read (▶ qwen3_5.py `_bindings`):
-;;   the shape       HIDDEN HIDDEN_BYTES VOCAB EPS THETA ROTARY RUN — RUN the layers this machine runs
-;;                   EMBEDDING EMB_HALVES EMB_SCALES EMB_BITS — the embedding table in RAM, a row's halves, where the
-;;                   scales begin, the rows' width
+;;   the shape       HIDDEN HIDDEN_BYTES VOCAB EPSILON THETA ROTARY RUN — RUN the layers this machine runs
+;;                   EMBEDDING — the embedding table, a TurboQuant matrix (VOCAB rows of HIDDEN) in RAM
 ;;                   PROMPT — a prompt chunk's tokens (OUT STOP STOPS SEEN, `generate`'s: ▶ generate.lisp)
 ;;                   HEAD_CODES HEAD_SCALES HEAD_BITS — the head's two planes
 ;;   the settings    ROTATED (the pack keeps its residual rotated) · TIERED (the attention cache in tiers) · ROUTED (the
-;;                   model has routed experts) · FUSED (the MoE as one word) · EXPERTS_ON_CPU · CARD_TIER — true or false;
+;;                   model has routed experts) · FUSED (the MoE as one word) · EXPERTS_ON_CPU · CARD_TIER · MIXED (dense
+;;                   layers before the routed ones, MiniCPM5's first) — true or false;
 ;;                   AHEAD — how many of the next layer's experts the CPU reads ahead from the disk, 0 as many as it starts
 ;;                   while a layer computes
-;;   a layer each    arrays indexed by the layer's place in RUN: DELTANET (true for a DeltaNet layer), LAYER (its number),
+;;   a layer each    arrays indexed by the layer's place in RUN: DELTANET (true for a DeltaNet layer), DENSE (with MIXED:
+;;                   true for a dense layer, whose MLP and MLP_ROWS hold its tables), LAYER (its number),
 ;;                   MIXER and MIXER_ROWS (its mixer's table, a position's and a chunk's), and the MLP's tables — MLP and
 ;;                   MLP_ROWS (dense), MOE (the fused MoE's), PRE POST EXPERTS (the MoE in three), EXPERTS_TIER and
 ;;                   EXPERTS_TIER_ROWS (the card's tier), AHEAD_NEXT (the next layer's place in RUN where its experts are
@@ -26,8 +27,8 @@
 
 
 ;; ── the token: its row of the embedding, decoded where it is wanted ─────────────────────────────────────────────────
-;; EMBEDDING is a table in RAM the card reads a row of in place: every token's packed row (EMB_HALVES halves each), then
-;; every token's scale from EMB_SCALES on — the embedding stays in RAM and only a row crosses. With EMBED_ON_CPU the table
+;; EMBEDDING is a matrix in RAM the card reads a row of in place, `(nn__vector__matrix_row EMBEDDING tok)` — its codes and its
+;; scale — a TurboQuant vector decoded with `nn__vector__convert`: the embedding stays in RAM and only a row crosses. With EMBED_ON_CPU the table
 ;; is the CPU worker's (c_embedding) and the CPU decodes the row (▶ qwen3_5_cpu.lisp `xe`), the card copying it across:
 ;; where the card's family keeps mapped RAM as a copy of its own, the table neither crosses nor takes the card's room.
 (if EMBED_ON_CPU
@@ -35,27 +36,25 @@
         (defun (embed_into tok into)
           (begin (sys__node_array__set EMB_TOK 0 tok)
                  (let ((emb_row (sys__scheduler__add CPU names xe)))       ; answered as the CPU's c_emb
-                   (nn__buffer__copy (sys__wait_for_result emb_row) into HIDDEN_BYTES))
+                   (nn__buffer__copy (sys__answer__wait emb_row) into HIDDEN_BYTES))
                  (type x)))
         (defun (embed_into tok into)
-          (let ((u (nn__buffer__getnew HIDDEN_BYTES)) (hu (nn__buffer__getnew HIDDEN_BYTES)))
+          (let ((u (nn__vector__getnew HIDDEN nn__vector__datatype__tqfp16)) (hu (nn__vector__getnew HIDDEN nn__vector__datatype__fp16)))
             (sys__node_array__set EMB_TOK 0 tok)
             (let ((emb_row (sys__scheduler__add CPU names xe)))
-              (nn__buffer__copy (sys__wait_for_result emb_row) u HIDDEN_BYTES))
+              (nn__buffer__copy (sys__answer__wait emb_row) u HIDDEN_BYTES))
             (nn__hadamard__rotate u ones512 hu HIDDEN)
-            (nn__vector__pointwise_mul hu signs_row into HIDDEN)
+            (nn__vector__pointwise_multiply hu signs_row into)
             (type x))))
     (if ROTATED
         (defun (embed_into tok into)                   ; the decoded row is R·e, the residual's own basis
-          (begin (nn__turboquant__decode (nn__vector__range EMBEDDING (* tok EMB_HALVES) EMB_HALVES)
-                                         (nn__vector__range EMBEDDING (+ EMB_SCALES tok) 1) into 1 HIDDEN EMB_BITS)
+          (begin (nn__vector__convert (nn__vector__matrix_row EMBEDDING tok) into)
                  (type x)))
-        (defun (embed_into tok into)                   ; un-rotated: Rᵀu = S ⊙ H·u
-          (let ((u (nn__buffer__getnew HIDDEN_BYTES)) (hu (nn__buffer__getnew HIDDEN_BYTES)))
-            (nn__turboquant__decode (nn__vector__range EMBEDDING (* tok EMB_HALVES) EMB_HALVES)
-                                    (nn__vector__range EMBEDDING (+ EMB_SCALES tok) 1) u 1 HIDDEN EMB_BITS)
+        (defun (embed_into tok into)                   ; un-rotated: Rᵀu = S ⊙ H·u, u the row decoded and still turned (tqfp16)
+          (let ((u (nn__vector__getnew HIDDEN nn__vector__datatype__tqfp16)) (hu (nn__vector__getnew HIDDEN nn__vector__datatype__fp16)))
+            (nn__vector__convert (nn__vector__matrix_row EMBEDDING tok) u)
             (nn__hadamard__rotate u ones512 hu HIDDEN)
-            (nn__vector__pointwise_mul hu signs_row into HIDDEN)
+            (nn__vector__pointwise_multiply hu signs_row into)
             (type x)))))
 
 (defun (embed tok)
@@ -66,14 +65,14 @@
 (defun (embed_rows_each n)
   (let ((i 0) (at 0))
     (while '(< i n)
-           '(begin (embed_into (nth PROMPT i) (nn__vector__range xs at HIDDEN))
+           '(begin (embed_into (nth PROMPT i) (nn__vector__view xs at HIDDEN))
                    (set! at (+ at HIDDEN)) (set! i (+ i 1))))
     (type xs)))
 (if EMBED_ROWS_ON_CPU                                   ; EMBED_ON_CPU and ROTATED
     (defun (embed_rows n)
       (begin (sys__node_array__set EMB_TOK 1 n)
              (let ((emb_rows (sys__scheduler__add CPU names xer)))     ; answered as the CPU's c_embs
-               (nn__buffer__copy (sys__wait_for_result emb_rows) xs (* n HIDDEN_BYTES)))
+               (nn__buffer__copy (sys__answer__wait emb_rows) xs (* n HIDDEN_BYTES)))
              (type xs)))
     (defun (embed_rows n)
       (embed_rows_each n)))
@@ -82,15 +81,15 @@
 ;; ── the head: the final norm, then the logits ───────────────────────────────────────────────────────────────────────
 (if ROTATED
     (defun (logits)
-      (begin (nn__rmsnorm__apply x fnw h HIDDEN EPS)
+      (begin (nn__vector__rmsnorm x fnw EPSILON h)
              (nn__turboquant__gemv HEAD_CODES HEAD_SCALES h logits_h VOCAB HIDDEN HEAD_BITS)))
     (defun (logits)
-      (begin (nn__rmsnorm__apply x fnw h HIDDEN EPS)
+      (begin (nn__vector__rmsnorm x fnw EPSILON h)
              (nn__hadamard__rotate h signs h1 HIDDEN)
              (nn__turboquant__gemv HEAD_CODES HEAD_SCALES h1 logits_h VOCAB HIDDEN HEAD_BITS))))
 
 (defun (head)                                          ; the greedy token
-  (begin (logits) (nn__argmax__find logits_h res VOCAB) (nn__buffer__read res)))
+  (begin (logits) (nn__result__argmax logits_h res) (nn__result__read res)))
 
 (defun (head_logits)                                   ; the logits left for a sampler on the host
   (begin (logits) (type x)))
@@ -120,7 +119,7 @@
 
 ;; ── a layer at a position, and a layer over a prompt's rows: the mixer, then the MLP — one of five ──────────────────
 ;; ① dense · ② the MoE as one word · ③ the MoE in three on the card · ④ the routed experts on the CPU · ⑤ and a card's
-;; tier of them beside the CPU's. With the experts on the CPU the card routes into `hand`, the CPU worker runs the
+;; tier of them beside the CPU's · ⑥ dense layers before routed ones, each layer ① or ④ as DENSE says. With the experts on the CPU the card routes into `hand`, the CPU worker runs the
 ;; picture `xq` over the layer named in HERE (▶ qwen3_5_cpu.lisp), and the card closes the layer with the routed sum:
 ;; the answer `sys__scheduler__add` returns is the buffer the CPU computed into, so the card waits on that answer, not on
 ;; the CPU, and copies from the buffer it is left holding.
@@ -130,6 +129,23 @@
   (if (< 0 (nth AHEAD_NEXT i))
       (ai_qwen_3__pre_expert h1 (nth PRE i) hand picks (nth PRE (nth AHEAD_NEXT i)) guess)
       (ai_qwen_3__pre_expert h1 (nth PRE i) hand picks)))
+(if MIXED
+    (defun (layer i pos)                               ; ⑥
+      (if (nth DENSE i)
+          (begin (mixer i pos h1) (nn__vector__mlp h1 (nth MLP i) x) (type x))
+          (if EXPERTS_ON_CPU
+              (begin (mixer i pos h1)
+                     (route i)
+                     (sys__node_array__set HERE 0 i)
+                     (let ((expert_sum (sys__scheduler__add CPU names xq)))
+                       (nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES))
+                     (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
+                     (type x))
+              (begin (mixer i pos h1)                  ; ③'s words: the experts on the card
+                     (ai_qwen_3__pre_expert h1 (nth PRE i) hand picks)
+                     (ai_qwen_3__experts hand picks (nth EXPERTS i) routed)
+                     (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
+                     (type x)))))
 (if ROUTED
     (if EXPERTS_ON_CPU
         (if CARD_TIER
@@ -141,8 +157,8 @@
                      (sys__node_array__set HERE 0 i)
                      (let ((expert_sum (sys__scheduler__add CPU names xq_ready)))
                        (ai_qwen_3__experts hand picks (nth EXPERTS_TIER i) routed_k nn__expert_tier)
-                       (nn__buffer__copy (sys__wait_for_result expert_sum) routed HIDDEN_BYTES))
-                     (nn__vector__add routed routed_k routed HIDDEN)
+                       (nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES))
+                     (nn__vector__add routed routed_k routed)
                      (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
                      (type x)))
             (defun (layer i pos)                       ; ④
@@ -150,7 +166,7 @@
                      (route i)
                      (sys__node_array__set HERE 0 i)
                      (let ((expert_sum (sys__scheduler__add CPU names xq)))
-                       (nn__buffer__copy (sys__wait_for_result expert_sum) routed HIDDEN_BYTES))
+                       (nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES))
                      (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
                      (type x))))
         (if FUSED
@@ -163,12 +179,30 @@
                      (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
                      (type x)))))
     (defun (layer i pos)                               ; ①
-      (begin (mixer i pos h) (nn__mlp__apply h (nth MLP i) x) (type x))))
+      (begin (mixer i pos h) (nn__vector__mlp h (nth MLP i) x) (type x)))))
 
 ;; a prompt's: with the experts on the CPU, the card routes every row into its hand row, the CPU runs each expert once
 ;; over the rows that picked it, the card closes every row — waited for without a bound, as a chunk's experts read from
-;; the disk can outlast `sys__wait_for_result`'s wait. A card's tier takes its share of the chunk first and computes it while
+;; the disk can outlast `sys__answer__wait`'s wait. A card's tier takes its share of the chunk first and computes it while
 ;; the CPU computes the rest.
+(if MIXED
+    (defun (rows_layer i first n)                      ; ⑥
+      (if (nth DENSE i)
+          (begin (mixer_rows i first n) (nn__matrix__mlp h1s (nth MLP_ROWS i) xs n) (type xs))
+          (if EXPERTS_ON_CPU
+              (begin (mixer_rows i first n)
+                     (ai_qwen_3__pre_expert_rows h1s (nth PRE i) hands n)
+                     (sys__node_array__set HERE 0 i) (sys__node_array__set nrows 0 n)
+                     (let ((expert_sums (sys__scheduler__add CPU names xr)))
+                       (while '(eq? (sys__answer__ready expert_sums) (< 1 0)) '(< 0 1))
+                       (nn__buffer__copy (sys__answer__wait expert_sums) rrows ROWS_BYTES))
+                     (ai_qwen_3__post_expert_rows h1s hands rrows (nth POST i) xs n)
+                     (type xs))
+              (begin (mixer_rows i first n)            ; the MoE in three on the card
+                     (ai_qwen_3__pre_expert_rows h1s (nth PRE i) hands n)
+                     (ai_qwen_3__experts_rows hands (nth EXPERTS_ROWS i) rrows n)
+                     (ai_qwen_3__post_expert_rows h1s hands rrows (nth POST i) xs n)
+                     (type xs)))))
 (if ROUTED
     (if EXPERTS_ON_CPU
         (if CARD_TIER
@@ -180,9 +214,9 @@
                      (sys__node_array__set HERE 0 i) (sys__node_array__set nrows 0 n)
                      (let ((expert_sums (sys__scheduler__add CPU names xr)))
                        (ai_qwen_3__experts_rows hands (nth EXPERTS_TIER_ROWS i) rrows_k n nn__expert_tier)
-                       (while '(eq? (sys__result expert_sums) (< 1 0)) '(< 0 1))
-                       (nn__buffer__copy (sys__wait_for_result expert_sums) rrows ROWS_BYTES))
-                     (nn__vector__add rrows rrows_k rrows ROWS_HALVES)
+                       (while '(eq? (sys__answer__ready expert_sums) (< 1 0)) '(< 0 1))
+                       (nn__buffer__copy (sys__answer__wait expert_sums) rrows ROWS_BYTES))
+                     (nn__vector__add rrows rrows_k rrows)
                      (ai_qwen_3__post_expert_rows h1s hands rrows (nth POST i) xs n)
                      (type xs)))
             (defun (rows_layer i first n)              ; ④
@@ -190,14 +224,14 @@
                      (ai_qwen_3__pre_expert_rows h1s (nth PRE i) hands n)
                      (sys__node_array__set HERE 0 i) (sys__node_array__set nrows 0 n)
                      (let ((expert_sums (sys__scheduler__add CPU names xr)))
-                       (while '(eq? (sys__result expert_sums) (< 1 0)) '(< 0 1))
-                       (nn__buffer__copy (sys__wait_for_result expert_sums) rrows ROWS_BYTES))
+                       (while '(eq? (sys__answer__ready expert_sums) (< 1 0)) '(< 0 1))
+                       (nn__buffer__copy (sys__answer__wait expert_sums) rrows ROWS_BYTES))
                      (ai_qwen_3__post_expert_rows h1s hands rrows (nth POST i) xs n)
                      (type xs))))
         (defun (rows_layer i first n)                  ; ② ③ — a chunk's MoE is one word either way
           (begin (mixer_rows i first n) (ai_qwen_3__moe_rows h1s (nth MOE i) xs n) (type xs))))
     (defun (rows_layer i first n)                      ; ①
-      (begin (mixer_rows i first n) (nn__mlp__rows h1s (nth MLP_ROWS i) xs n) (type xs))))
+      (begin (mixer_rows i first n) (nn__matrix__mlp h1s (nth MLP_ROWS i) xs n) (type xs)))))
 
 
 ;; ── every layer this machine runs ───────────────────────────────────────────────────────────────────────────────────
@@ -225,12 +259,12 @@
       (defun (embed_slice row n w)
         (let ((i 0) (at (* row HIDDEN)))
           (while '(< i n)
-                 '(begin (embed_into (nth PROMPT i) (nn__vector__range XS_S at HIDDEN))
+                 '(begin (embed_into (nth PROMPT i) (nn__vector__view XS_S at HIDDEN))
                          (set! at (+ at HIDDEN)) (set! i (+ i 1))))
           (type XS_S)))
       ;; chunk `c`'s `n` rows of a part of the slice, `halves` a row
       (defun (part_rows v c n halves w)
-        (nn__vector__range v (* c (* w halves)) (* n halves)))
+        (nn__vector__view v (* c (* w halves)) (* n halves)))
       (if TIERED
           (defun (slice_mixer i first xs_v h1s_v n)
             (if (nth DELTANET i)
@@ -268,7 +302,7 @@
 
 ;; a token's position: its embedding, the angles, the layers
 (defun (position tok pos)
-  (begin (embed tok) (nn__rope__angles cs pos THETA ROTARY) (layers pos)))
+  (begin (embed tok) (nn__vector__rope_angles cs pos THETA ROTARY) (layers pos)))
 
 
 ;; ── a seat's position as a chain of steps, a layer's experts between two (CHAIN: the model holds seats) ──────────────
@@ -310,7 +344,7 @@
             (defun (chain_close)
               (let ((i (nth HERE 0)))
                 (nn__buffer__copy expert_sum routed HIDDEN_BYTES)
-                (nn__vector__add routed routed_k routed HIDDEN)
+                (nn__vector__add routed routed_k routed)
                 (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
                 (if (< (+ i 1) RUN) (chain_ask (+ i 1)) (ends (nth HERE 2))))))
           (< 0 1))
@@ -319,7 +353,7 @@
         (begin (sys__node_array__set HERE 1 pos)
                (sys__node_array__set HERE 2 ending)
                (embed tok)
-               (nn__rope__angles cs rpos THETA ROTARY)
+               (nn__vector__rope_angles cs rpos THETA ROTARY)
                (chain_ask 0))))
     (< 0 1))
 

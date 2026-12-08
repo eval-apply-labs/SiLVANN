@@ -82,7 +82,7 @@
  * ⚖ ARCHITECT: *"we do need to have a readonly dictionary too so we dont have to lock when reading, it is
  * necessary for the async compute function so let's add the deep copy and a flag to the head to be read
  * as readonly."* A flag in the head, set once by `seal`, and every write refuses while it is set. Readers
- * never look at it. A sealed dictionary is safe to read from sixty blocks at once because nobody writes it;
+ * never look at it. A sealed dictionary is safe to read from sixty workers at once because nobody writes it;
  * with two trees an unsealed one is too, its writer writing the tree nobody reads (▶ TWO TREES below).
  * ⛳ THE COPY IS A WALK AND NOT A CLONE OF THE SHAPE: every key in order, put into a new dictionary. It
  * reuses the one verb that builds a tree, and keys arriving in order leave every leaf but the last full.

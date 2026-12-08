@@ -61,56 +61,62 @@ PARSE_ONLY = ('typedef unsigned long ulong; typedef unsigned int uint; typedef u
 SPELLINGS = ('#define constexpr const\n#define static_assert _Static_assert\n'
              '#define alignas(n) __attribute__((aligned(n)))\n#define alignof(t) _Alignof(t)\n'
              '#define __device__\n#define SYS__NOINLINE _Noreturn\n')
+# ⛳ THE FAMILY'S ANSWERS ARE `nn_khronos_opencl1_base__silicon__<p>`, named to nn's doors by `NN__SILICON__<P>__ANSWER` before
+#   nn's `gpu/silicon.cuh` is read, so the bodies reach the parser calling them; the kernels this writes call them too.
+PRIMITIVES = ('expf', 'sqrtf', 'logf', 'cosf', 'sinf', 'lane', 'lanes', 'block', 'blocks', 'lanes_sum', 'lanes_max',
+              'lanes_sums', 'half_to_float', 'dot2', 'gemm_tile')
+ANSWERS = ''.join('#define NN__SILICON__%s__ANSWER nn_khronos_opencl1_base__silicon__%s\n' % (p.upper(), p) for p in PRIMITIVES)
+FIRST = two.FIRST.replace('nn__silicon__', 'nn_khronos_opencl1_base__silicon__')
 # what the bodies call of the family, as the parser sees it; the definitions are written in their place
 SILICON = {
-    'nn__silicon__expf':  'float nn__silicon__expf(float x);',
-    'nn__silicon__sqrtf': 'float nn__silicon__sqrtf(float x);',
-    'nn__silicon__logf':  'float nn__silicon__logf(float x);',
-    'nn__silicon__cosf':  'float nn__silicon__cosf(float x);',
-    'nn__silicon__sinf':  'float nn__silicon__sinf(float x);',
-    'nn__silicon__lane':  'uint nn__silicon__lane(void);',
-    'nn__silicon__lanes': 'uint nn__silicon__lanes(void);',
-    'nn__silicon__block':  'uint nn__silicon__block(void);',
-    'nn__silicon__blocks': 'uint nn__silicon__blocks(void);',
-    'nn__silicon__lanes_sum':  'float nn__silicon__lanes_sum(float part);',
-    'nn__silicon__lanes_max':  'float nn__silicon__lanes_max(float part);',
-    'nn__silicon__lanes_sums': 'void nn__silicon__lanes_sums(float* parts, uint n);',
+    'nn_khronos_opencl1_base__silicon__expf':  'float nn_khronos_opencl1_base__silicon__expf(float x);',
+    'nn_khronos_opencl1_base__silicon__sqrtf': 'float nn_khronos_opencl1_base__silicon__sqrtf(float x);',
+    'nn_khronos_opencl1_base__silicon__logf':  'float nn_khronos_opencl1_base__silicon__logf(float x);',
+    'nn_khronos_opencl1_base__silicon__cosf':  'float nn_khronos_opencl1_base__silicon__cosf(float x);',
+    'nn_khronos_opencl1_base__silicon__sinf':  'float nn_khronos_opencl1_base__silicon__sinf(float x);',
+    'nn_khronos_opencl1_base__silicon__lane':  'uint nn_khronos_opencl1_base__silicon__lane(void);',
+    'nn_khronos_opencl1_base__silicon__lanes': 'uint nn_khronos_opencl1_base__silicon__lanes(void);',
+    'nn_khronos_opencl1_base__silicon__block':  'uint nn_khronos_opencl1_base__silicon__block(void);',
+    'nn_khronos_opencl1_base__silicon__blocks': 'uint nn_khronos_opencl1_base__silicon__blocks(void);',
+    'nn_khronos_opencl1_base__silicon__lanes_sum':  'float nn_khronos_opencl1_base__silicon__lanes_sum(float part);',
+    'nn_khronos_opencl1_base__silicon__lanes_max':  'float nn_khronos_opencl1_base__silicon__lanes_max(float part);',
+    'nn_khronos_opencl1_base__silicon__lanes_sums': 'void nn_khronos_opencl1_base__silicon__lanes_sums(float* parts, uint n);',
     'khronos_opencl1_base__zzpackage_lanes_sum_each': 'float khronos_opencl1_base__zzpackage_lanes_sum_each(float part, uint width);',
     'khronos_opencl1_base__zzpackage_lanes_hadamard': 'float khronos_opencl1_base__zzpackage_lanes_hadamard(float v, uint width);',
     'khronos_opencl1_base__zzpackage_levels_stage': 'void khronos_opencl1_base__zzpackage_levels_stage(const float* table);',
     'khronos_opencl1_base__zzpackage_level4': 'float khronos_opencl1_base__zzpackage_level4(const float* table, uint e);',
     'khronos_opencl1_base__zzpackage_level8': 'float khronos_opencl1_base__zzpackage_level8(const float* table, uint e);',
-    'nn__silicon__half_to_float': 'float nn__silicon__half_to_float(ushort h);',
-    'nn__silicon__dot2': 'float nn__silicon__dot2(uint a, uint b, float c);',
+    'nn_khronos_opencl1_base__silicon__half_to_float': 'float nn_khronos_opencl1_base__silicon__half_to_float(ushort h);',
+    'nn_khronos_opencl1_base__silicon__dot2': 'float nn_khronos_opencl1_base__silicon__dot2(uint a, uint b, float c);',
 }
-FOLDS = ('nn__silicon__lanes_sum', 'nn__silicon__lanes_max', 'nn__silicon__lanes_sums', 'khronos_opencl1_base__zzpackage_lanes_sum_each',
+FOLDS = ('nn_khronos_opencl1_base__silicon__lanes_sum', 'nn_khronos_opencl1_base__silicon__lanes_max', 'nn_khronos_opencl1_base__silicon__lanes_sums', 'khronos_opencl1_base__zzpackage_lanes_sum_each',
          'khronos_opencl1_base__zzpackage_lanes_hadamard', 'khronos_opencl1_base__zzpackage_levels_stage',
          'khronos_opencl1_base__zzpackage_level4', 'khronos_opencl1_base__zzpackage_level8')
 # ⛳ THE FOLDS WAIT FOR THE WHOLE BLOCK, as `work_group_reduce_add` does in the 2.0 family: every lane of the block reaches
 #   each one, which nn's bodies already promise. The order of the sum is a tree over the lanes, the same every run.
 DEFINITIONS = r'''
-static inline float nn__silicon__expf(float x) {
+static inline float nn_khronos_opencl1_base__silicon__expf(float x) {
 #if NN__ARITHMETIC__FAST
     return native_exp(x);
 #else
     return exp(x);
 #endif
 }
-static inline float nn__silicon__sqrtf(float x) { return sqrt(x); }
-static inline float nn__silicon__logf(float x) {
+static inline float nn_khronos_opencl1_base__silicon__sqrtf(float x) { return sqrt(x); }
+static inline float nn_khronos_opencl1_base__silicon__logf(float x) {
 #if NN__ARITHMETIC__FAST
     return native_log(x);
 #else
     return log(x);
 #endif
 }
-static inline float nn__silicon__cosf(float x) { return cos(x); }
-static inline float nn__silicon__sinf(float x) { return sin(x); }
-static inline uint nn__silicon__lane(void)  { return (uint)get_local_id(0); }
-static inline uint nn__silicon__lanes(void) { return (uint)get_local_size(0); }
-static inline uint nn__silicon__block(void)  { return (uint)get_group_id(0); }
-static inline uint nn__silicon__blocks(void) { return (uint)get_num_groups(0); }
-static inline float nn__silicon__lanes_sum(float part, __local float* zz_lanes) {
+static inline float nn_khronos_opencl1_base__silicon__cosf(float x) { return cos(x); }
+static inline float nn_khronos_opencl1_base__silicon__sinf(float x) { return sin(x); }
+static inline uint nn_khronos_opencl1_base__silicon__lane(void)  { return (uint)get_local_id(0); }
+static inline uint nn_khronos_opencl1_base__silicon__lanes(void) { return (uint)get_local_size(0); }
+static inline uint nn_khronos_opencl1_base__silicon__block(void)  { return (uint)get_group_id(0); }
+static inline uint nn_khronos_opencl1_base__silicon__blocks(void) { return (uint)get_num_groups(0); }
+static inline float nn_khronos_opencl1_base__silicon__lanes_sum(float part, __local float* zz_lanes) {
     const uint i = (uint)get_local_id(0), n = (uint)get_local_size(0);
     uint span = 1u;
     while (span < n) span <<= 1;
@@ -124,7 +130,7 @@ static inline float nn__silicon__lanes_sum(float part, __local float* zz_lanes) 
     barrier(CLK_LOCAL_MEM_FENCE);
     return all;
 }
-static inline float nn__silicon__lanes_max(float part, __local float* zz_lanes) {
+static inline float nn_khronos_opencl1_base__silicon__lanes_max(float part, __local float* zz_lanes) {
     const uint i = (uint)get_local_id(0), n = (uint)get_local_size(0);
     uint span = 1u;
     while (span < n) span <<= 1;
@@ -138,8 +144,8 @@ static inline float nn__silicon__lanes_max(float part, __local float* zz_lanes) 
     barrier(CLK_LOCAL_MEM_FENCE);
     return all;
 }
-static inline void nn__silicon__lanes_sums(float* parts, uint n, __local float* zz_lanes) {
-    for (uint k = 0u; k < n; ++k) parts[k] = nn__silicon__lanes_sum(parts[k], zz_lanes);
+static inline void nn_khronos_opencl1_base__silicon__lanes_sums(float* parts, uint n, __local float* zz_lanes) {
+    for (uint k = 0u; k < n; ++k) parts[k] = nn_khronos_opencl1_base__silicon__lanes_sum(parts[k], zz_lanes);
 }
 /* The sum over each run of `width` lanes (a power of two dividing the block), every lane of a run its run's: a fold of
  * its own a run, all of them at once — the family's overrides' many outputs a block (nn's bodies never call it). */
@@ -169,10 +175,10 @@ static inline float khronos_opencl1_base__zzpackage_lanes_hadamard(float v, uint
     }
     return v;
 }
-static inline float nn__silicon__half_to_float(ushort h) { return vload_half(0, (const half*)&h); }
-static inline float nn__silicon__dot2(uint a, uint b, float c) {
-    return (c + nn__silicon__half_to_float((ushort)(a & 0xffffu)) * nn__silicon__half_to_float((ushort)(b & 0xffffu)))
-         + nn__silicon__half_to_float((ushort)(a >> 16)) * nn__silicon__half_to_float((ushort)(b >> 16));
+static inline float nn_khronos_opencl1_base__silicon__half_to_float(ushort h) { return vload_half(0, (const half*)&h); }
+static inline float nn_khronos_opencl1_base__silicon__dot2(uint a, uint b, float c) {
+    return (c + nn_khronos_opencl1_base__silicon__half_to_float((ushort)(a & 0xffffu)) * nn_khronos_opencl1_base__silicon__half_to_float((ushort)(b & 0xffffu)))
+         + nn_khronos_opencl1_base__silicon__half_to_float((ushort)(a >> 16)) * nn_khronos_opencl1_base__silicon__half_to_float((ushort)(b >> 16));
 }
 '''
 # ⭐ EVERY FUNCTION THE PROGRAM DEFINES IS WRITTEN WITH `<FAMILY>__INLINE`, empty unless a family's build defines it
@@ -250,9 +256,9 @@ def flatten(with_doors, dial):
     top = open(os.path.join(two.PK, 'manifest__gpu.cuh'), encoding='utf-8').read()
     zero = re.findall(r'^#include "([^"]+)"', top[:top.index('/manifest__gpu.cuh"')], re.M)
     first = [s for n, s in SILICON.items()]
-    lines = [SPELLINGS, '#include "%s"' % os.path.join(two.PK, 'nn', 'contracts', 'defaults.cuh')] + first + [
+    lines = [SPELLINGS, ANSWERS, '#include "%s"' % os.path.join(two.PK, 'nn', 'contracts', 'defaults.cuh')] + first + [
         '#include "%s"' % os.path.join(two.PK, 'nn', 'contracts', 'abi', 'gpu.cuh'),
-        'nn__gemm__tile nn__silicon__gemm_tile(void);']
+        'nn__gemm_tile nn_khronos_opencl1_base__silicon__gemm_tile(void);']
     lines += ['#include "%s"' % os.path.join(two.PK, f) for f in zero if not f.endswith('/manifest__gpu.cuh')]
     for p in with_doors:
         own = open(os.path.join(two.PK, p, 'manifest__gpu.cuh'), encoding='utf-8').read()
@@ -303,12 +309,12 @@ def kernel(fn, params, run):
     call = {'NN__GPU__ZZPRIVATE_WIDE':     '(void)%s(%s);' % (body, ', '.join(names)),
             'NN__GPU__ZZPRIVATE_PLAIN':    '(void)%s(%s);' % (body, ', '.join(names)),
             'NN__GPU__ZZPRIVATE_AS_INT':   'const uint64_t answer = (uint64_t)(uint32_t)%s(%s);\n'
-                                           '    if (%s) *%s = %s | answer;' % (body, rest, two.FIRST, names[0], names[1]),
+                                           '    if (%s) *%s = %s | answer;' % (body, rest, FIRST, names[0], names[1]),
             'NN__GPU__ZZPRIVATE_AS_FLOAT': 'const uint64_t answer = (uint64_t)nn__result__zzpackage_float_bits((float)%s(%s));\n'
-                                           '    if (%s) *%s = %s | answer;' % (body, rest, two.FIRST, names[0], names[1])}.get(form)
+                                           '    if (%s) *%s = %s | answer;' % (body, rest, FIRST, names[0], names[1])}.get(form)
     if call is None:
         sys.exit('⛔ %s: its __RUNS form %s is not one this generator knows' % (fn, form))
-    guard = '    if (!(%s)) return;\n' % two.FIRST if form == 'NN__GPU__ZZPRIVATE_PLAIN' else ''
+    guard = '    if (!(%s)) return;\n' % FIRST if form == 'NN__GPU__ZZPRIVATE_PLAIN' else ''
     return 'void %s__kernel(%s) {\n%s\n%s    %s\n}\n' % (fn, ', '.join(kparams), '\n'.join(unpack), guard, call)
 
 
@@ -508,7 +514,7 @@ class Program:
                 return self.ret.get(name)
             if name in FOLDS:
                 self.folds.add(fn)
-                if name == 'nn__silicon__lanes_sums' and got and got[0]:
+                if name == 'nn_khronos_opencl1_base__silicon__lanes_sums' and got and got[0]:
                     unify(got[0], [Space(P, 'the folds\' parts')], '%s, calling %s' % (fn, name))
             return None
         if isinstance(e, c_ast.ArrayRef):
@@ -798,13 +804,13 @@ def write(prog, roots, ext_skip, raw_typedefs, definitions):
         if i < ext_skip:
             continue
         if isinstance(e, c_ast.Decl) and isinstance(e.type, c_ast.FuncDecl):
-            if e.name in SILICON or e.name == 'nn__silicon__gemm_tile':
+            if e.name in SILICON or e.name == 'nn_khronos_opencl1_base__silicon__gemm_tile':
                 if e.name not in written:
                     written.add(e.name)
-                    if e.name == 'nn__silicon__expf':
+                    if e.name == 'nn_khronos_opencl1_base__silicon__expf':
                         out.append(INLINE_DEFINITION + definitions + AT_DEFINITION + RO_AT_DEFINITION + LEVELS_DEFINITION)
-                    if e.name == 'nn__silicon__gemm_tile':
-                        out.append('static inline nn__gemm__tile nn__silicon__gemm_tile(void) { nn__gemm__tile t = {1u, 4u}; return t; }\n')
+                    if e.name == 'nn_khronos_opencl1_base__silicon__gemm_tile':
+                        out.append('static inline nn__gemm_tile nn_khronos_opencl1_base__silicon__gemm_tile(void) { nn__gemm_tile t = {1u, 4u}; return t; }\n')
                 continue
             # ⛳ A PROTOTYPE IS WRITTEN FROM ITS DEFINITION, which carries the spaces and the hidden parameters
             if e.name in prog.funcs and e.name in prog.reached:

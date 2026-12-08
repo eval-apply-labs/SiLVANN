@@ -1,11 +1,12 @@
 #ifndef SILVANN__PACKAGES_AI_Z__GLM_5_3_CPU_OPCODES_LAYER__ABI_CUH
 #define SILVANN__PACKAGES_AI_Z__GLM_5_3_CPU_OPCODES_LAYER__ABI_CUH
-/* ══ GLM 5.3 FLASH'S LAYER, A VERB A DEVICE SEAM ═════════════════════════════════════════════════════════════
- * The four residual streams go in and come out in place. A site's verb collapses them into its input
- * (`nn__hyper__pre`), norms it, runs the sublayer and mixes the streams again with its output (`nn__hyper__post`) —
- * the attention site whole in one verb, the MLP site whole when it is dense, and cut in three where the routed
- * experts run on another worker. Every matrix is a TurboQuant record rotated along its input, so each is handed its
- * input rotated; the router is lossless and reads it as it is. ▶ `contracts/objects/layer.cuh` for the tables. */
+/* ══ GLM 5.3 FLASH'S LAYER, A VERB A DEVICE SEAM ═════════════════════════════════════════════════════════════ The four
+ * residual streams go in and come out in place. A site's verb collapses them into its input
+ * (`nn__vector__attention_hyper_connection_pre`), norms it, runs the sublayer and mixes the streams again with its output
+ * (`nn__vector__attention_hyper_connection_post`) — the attention site whole in one verb, the MLP site whole when it is dense,
+ * and cut in three where the routed experts run on another worker. Every matrix is a TurboQuant record rotated along
+ * its input, so each is handed its input rotated; the router is lossless and reads it as it is. ▶
+ * `contracts/objects/layer.cuh` for the tables. */
 
 #include <math.h>
 #include <stdlib.h>                       /* the attention's lever, read from the environment: getenv */
@@ -35,36 +36,36 @@ static inline uint64_t ai_z__glm_5_3__layer__zzprivate_width(uint64_t M, uint64_
 
 /* The site's input: the streams collapsed by the site's map (its weights into the scratch's carry), then normed — or, with
  * `M` 0, the one residual, normed. */
-static inline void ai_z__glm_5_3__layer__zzprivate_collapse(const nn__doors* doors, unsigned int* over, const uint64_t* at,
+static inline void ai_z__glm_5_3__layer__zzprivate_collapse(const nn__dispatcher* nn, unsigned int* over, const uint64_t* at,
                                                          uint64_t scratch, uint64_t streams, uint64_t xin, uint64_t h,
                                                          uint64_t H, uint64_t M, uint64_t iters, float eps, float hc_eps) {
     if (M == 0u) {
-        doors->vector_copy((uint16_t*)(uintptr_t)(xin), (const uint16_t*)(uintptr_t)(streams), H);
-        doors->rmsnorm((uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(xin), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__NORM]), H, eps, over);
+        nn->nn__vector__copy((uint16_t*)(uintptr_t)(xin), (const uint16_t*)(uintptr_t)(streams), H);
+        nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(xin), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__NORM]), H, eps, over);
         return;
     }
-    doors->hyper_logits((float*)(uintptr_t)scratch + NN__HYPER__MIX(M), (const uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__HC_FN]),
+    nn->nn__vector__attention_hyper_connection_logits((float*)(uintptr_t)scratch + NN__HYPER__MIX(M), (const uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__HC_FN]),
                         H, M, eps);
-    doors->hyper_pre((uint16_t*)(uintptr_t)(xin), (float*)(uintptr_t)scratch, (const uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__HC_BASE]),
+    nn->nn__vector__attention_hyper_connection_pre((uint16_t*)(uintptr_t)(xin), (float*)(uintptr_t)scratch, (const uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__HC_BASE]),
                      (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__HC_SCALE]), H, M, iters, hc_eps, over);
-    doors->rmsnorm((uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(xin), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__NORM]), H, eps, over);
+    nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(xin), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__NORM]), H, eps, over);
 }
 
 /* The streams mixed again with the sublayer's output `y`, by the weights the collapse left in the carry — or, with `M` 0,
  * `y` added onto the one residual. */
-static inline void ai_z__glm_5_3__layer__zzprivate_place(const nn__doors* doors, unsigned int* over, uint64_t scratch,
+static inline void ai_z__glm_5_3__layer__zzprivate_place(const nn__dispatcher* nn, unsigned int* over, uint64_t scratch,
                                                       uint64_t streams, uint64_t y, uint64_t H, uint64_t M) {
     if (M == 0u) {
-        doors->vector_add((uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(y), H, over);
+        nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(y), H, over);
         return;
     }
-    doors->hyper_post((uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(y), (const float*)(uintptr_t)scratch, H, M, over);
+    nn->nn__vector__attention_hyper_connection_post((uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(streams), (const uint16_t*)(uintptr_t)(y), (const float*)(uintptr_t)scratch, H, M, over);
 }
 
-static inline void ai_z__glm_5_3__layer__zzprivate_gemv(const nn__doors* doors, unsigned int* over, const uint64_t* at,
+static inline void ai_z__glm_5_3__layer__zzprivate_gemv(const nn__dispatcher* nn, unsigned int* over, const uint64_t* at,
                                                      const uint64_t* room, unsigned plane, uint64_t out, uint64_t x,
                                                      uint64_t d, uint64_t rows, uint64_t cols) {
-    doors->turboquant_gemv((uint16_t*)(uintptr_t)(out), (const uint8_t*)(uintptr_t)(at[plane]), room[plane], (const uint8_t*)(uintptr_t)(at[plane + 1u]), room[plane + 1u],
+    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16((uint16_t*)(uintptr_t)(out), (const uint8_t*)(uintptr_t)(at[plane]), room[plane], (const uint8_t*)(uintptr_t)(at[plane + 1u]), room[plane + 1u],
                            (const uint16_t*)(uintptr_t)(x), d, rows, cols, over);
 }
 
@@ -86,16 +87,16 @@ static inline bool ai_z__glm_5_3__layer__zzprivate_tp(const sys__heap_node* argv
 }
 
 /* The sublayer's output `y` placed — under a group (`tp`), the group's sum of every card's `y`. 0, or the fault. */
-static inline uint64_t ai_z__glm_5_3__layer__zzprivate_place_group(sys__engine__ctx* ctx, const nn__doors* doors, unsigned int* over,
+static inline uint64_t ai_z__glm_5_3__layer__zzprivate_place_group(sys__engine__ctx* ctx, const nn__dispatcher* nn, unsigned int* over,
                                                                   uint64_t scratch, uint64_t streams, uint64_t y, uint64_t H,
                                                                   uint64_t M, const uint64_t* tp) {
     if (tp != 0) {
         if (!nn__primitives__fits(H, tp[2])) return AI_Z__GLM_5_3__LAYER__FAULT_TABLE;
-        const uint64_t f = nn__partials__reduce_onto(ctx, doors, tp[0], y, tp[1], H, 0u);
+        const uint64_t f = nn__partials__reduce_onto(ctx, nn, tp[0], y, tp[1], H, 0u);
         if (f != 0u) return f;
         y = tp[1];
     }
-    ai_z__glm_5_3__layer__zzprivate_place(doors, over, scratch, streams, y, H, M);
+    ai_z__glm_5_3__layer__zzprivate_place(nn, over, scratch, streams, y, H, M);
     return 0u;
 }
 
@@ -127,14 +128,14 @@ static uint64_t ai_z__glm_5_3__kda__zzprivate_row(const sys__heap_node* argv, sy
     const uint64_t fa = proj + 2u * 3u * KW, ga = fa + 2u * hd, fb = ga + 2u * hd, b = fb + 2u * KW;
     const uint64_t conved = proj + 2u * proj_n, far = conved + 2u * 3u * KW, gar = far + 2u * hd, gate = gar + 2u * hd;
     const uint64_t ko = gate + 2u * KW, kor = ko + 2u * KW, y = kor + 2u * KW;
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return NN__PRIMITIVES__FAULT_NO_DEVICE;
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return NN__PRIMITIVES__FAULT_NO_DEVICE;
     unsigned int* over = ctx->fault_word;
 
-    ai_z__glm_5_3__layer__zzprivate_collapse(doors, over, at, scratch, streams, xin, h, H, M, v[AI_Z__GLM_5_3__KDA__ITERS],
+    ai_z__glm_5_3__layer__zzprivate_collapse(nn, over, at, scratch, streams, xin, h, H, M, v[AI_Z__GLM_5_3__KDA__ITERS],
                                           r[AI_Z__GLM_5_3__KDA__EPS], r[AI_Z__GLM_5_3__KDA__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(hr), (const uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(signs), H, over);
-    nn__turboquant__groups g = {};
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(hr), (const uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(signs), H, over);
+    nn__matrix_groups g = {};
     ai_z__glm_5_3__table__zzpackage_group(&g, 0u, at, AI_Z__GLM_5_3__KDA__Q, KW, d[0], 0u);
     ai_z__glm_5_3__table__zzpackage_group(&g, 1u, at, AI_Z__GLM_5_3__KDA__K, KW, d[1], KW);
     ai_z__glm_5_3__table__zzpackage_group(&g, 2u, at, AI_Z__GLM_5_3__KDA__V, KW, d[2], 2u * KW);
@@ -142,25 +143,25 @@ static uint64_t ai_z__glm_5_3__kda__zzprivate_row(const sys__heap_node* argv, sy
     ai_z__glm_5_3__table__zzpackage_group(&g, 4u, at, AI_Z__GLM_5_3__KDA__GA, hd, d[4], 3u * KW + hd);
     ai_z__glm_5_3__table__zzpackage_group(&g, 5u, at, AI_Z__GLM_5_3__KDA__B, heads, d[5], 4u * KW + 2u * hd);
     g.count = 6u;
-    doors->turboquant_gemv_groups((uint16_t*)(uintptr_t)(proj), g, (const uint16_t*)(uintptr_t)(hr), H, over);
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)(proj), g, (const uint16_t*)(uintptr_t)(hr), H, over);
     const unsigned conv[3] = {AI_Z__GLM_5_3__KDA__Q_CONV, AI_Z__GLM_5_3__KDA__K_CONV, AI_Z__GLM_5_3__KDA__V_CONV};
     for (unsigned i = 0u; i < 3u; ++i)
-        doors->deltanet_conv_step((uint16_t*)(uintptr_t)(conved + 2u * i * KW), (uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__KDA__WINDOW] + 2u * 3u * i * KW),
+        nn->nn__deltanet__conv_step((uint16_t*)(uintptr_t)(conved + 2u * i * KW), (uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__KDA__WINDOW] + 2u * 3u * i * KW),
                                   (const uint16_t*)(uintptr_t)(at[conv[i]]), (const uint16_t*)(uintptr_t)(proj + 2u * i * KW), KW, over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(far), (const uint16_t*)(uintptr_t)(fa), (const uint16_t*)(uintptr_t)(signs), hd, over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(gar), (const uint16_t*)(uintptr_t)(ga), (const uint16_t*)(uintptr_t)(signs), hd, over);
-    ai_z__glm_5_3__layer__zzprivate_gemv(doors, over, at, room, AI_Z__GLM_5_3__KDA__FB, fb, far, d[6], KW, hd);
-    ai_z__glm_5_3__layer__zzprivate_gemv(doors, over, at, room, AI_Z__GLM_5_3__KDA__GB, gate, gar, d[7], KW, hd);
-    doors->kda_step((float*)(uintptr_t)at[AI_Z__GLM_5_3__KDA__STATE], (const uint16_t*)(uintptr_t)(conved), (const uint16_t*)(uintptr_t)(fb), (const uint16_t*)(uintptr_t)(b),
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(far), (const uint16_t*)(uintptr_t)(fa), (const uint16_t*)(uintptr_t)(signs), hd, over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(gar), (const uint16_t*)(uintptr_t)(ga), (const uint16_t*)(uintptr_t)(signs), hd, over);
+    ai_z__glm_5_3__layer__zzprivate_gemv(nn, over, at, room, AI_Z__GLM_5_3__KDA__FB, fb, far, d[6], KW, hd);
+    ai_z__glm_5_3__layer__zzprivate_gemv(nn, over, at, room, AI_Z__GLM_5_3__KDA__GB, gate, gar, d[7], KW, hd);
+    nn->nn__vector__attention_kimi_delta_step((float*)(uintptr_t)at[AI_Z__GLM_5_3__KDA__STATE], (const uint16_t*)(uintptr_t)(conved), (const uint16_t*)(uintptr_t)(fb), (const uint16_t*)(uintptr_t)(b),
                     (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__KDA__DT_BIAS]), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__KDA__A_LOG]), (const uint16_t*)(uintptr_t)(gate),
                     (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__KDA__O_NORM]), (uint16_t*)(uintptr_t)(ko), heads, hd, r[AI_Z__GLM_5_3__KDA__LOWER],
                     r[AI_Z__GLM_5_3__KDA__EPS], over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(kor), (const uint16_t*)(uintptr_t)(ko), (const uint16_t*)(uintptr_t)(signs), KW, over);
-    ai_z__glm_5_3__layer__zzprivate_gemv(doors, over, at, room, AI_Z__GLM_5_3__KDA__O, y, kor, d[8], H, KW);
-    const uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(doors, over, argv[1].args[0], AI_Z__GLM_5_3__KDA__MASK, y, kor, 1u, H, KW,
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(kor), (const uint16_t*)(uintptr_t)(ko), (const uint16_t*)(uintptr_t)(signs), KW, over);
+    ai_z__glm_5_3__layer__zzprivate_gemv(nn, over, at, room, AI_Z__GLM_5_3__KDA__O, y, kor, d[8], H, KW);
+    const uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(nn, over, argv[1].args[0], AI_Z__GLM_5_3__KDA__MASK, y, kor, 1u, H, KW,
                                                            AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     if (f != 0u) return f;
-    return ai_z__glm_5_3__layer__zzprivate_place_group(ctx, doors, over, scratch, streams, y, H, M, tp);
+    return ai_z__glm_5_3__layer__zzprivate_place_group(ctx, nn, over, scratch, streams, y, H, M, tp);
 }
 
 /* `(ai_z__glm_5_3__mla streams table pos)` -> `streams`. The attention site of an MLA layer at position `pos`: q through its
@@ -226,25 +227,25 @@ static uint64_t ai_z__glm_5_3__mla__zzprivate_row(const sys__heap_node* argv, sy
     const uint64_t qabs = q + 2u * heads * NOPE, olat = qabs + 2u * heads * LAT, vh = olat + 2u * heads * LAT;
     const uint64_t vhr = vh + 2u * heads * VD, y = vhr + 2u * heads * VD;
     const uint64_t cache = at[AI_Z__GLM_5_3__MLA__CACHE], kvb = at[AI_Z__GLM_5_3__MLA__KVB];
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return NN__PRIMITIVES__FAULT_NO_DEVICE;
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return NN__PRIMITIVES__FAULT_NO_DEVICE;
     unsigned int* over = ctx->fault_word;
 
-    ai_z__glm_5_3__layer__zzprivate_collapse(doors, over, at, scratch, streams, xin, h, H, M, v[AI_Z__GLM_5_3__MLA__ITERS],
+    ai_z__glm_5_3__layer__zzprivate_collapse(nn, over, at, scratch, streams, xin, h, H, M, v[AI_Z__GLM_5_3__MLA__ITERS],
                                           r[AI_Z__GLM_5_3__MLA__EPS], r[AI_Z__GLM_5_3__MLA__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(hr), (const uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(signs), H, over);
-    nn__turboquant__groups g = {};
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(hr), (const uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(signs), H, over);
+    nn__matrix_groups g = {};
     ai_z__glm_5_3__table__zzpackage_group(&g, 0u, at, AI_Z__GLM_5_3__MLA__QA, QR, d[0], 0u);
     ai_z__glm_5_3__table__zzpackage_group(&g, 1u, at, AI_Z__GLM_5_3__MLA__KVA, LAT, d[1], QR);
     g.count = 2u;
-    doors->turboquant_gemv_groups((uint16_t*)(uintptr_t)(qa), g, (const uint16_t*)(uintptr_t)(hr), H, over);
-    doors->rmsnorm((uint16_t*)(uintptr_t)(qn), (const uint16_t*)(uintptr_t)(qa), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__MLA__QA_NORM]), QR, r[AI_Z__GLM_5_3__MLA__EPS], over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(qnr), (const uint16_t*)(uintptr_t)(qn), (const uint16_t*)(uintptr_t)(signs), QR, over);
-    ai_z__glm_5_3__layer__zzprivate_gemv(doors, over, at, room, AI_Z__GLM_5_3__MLA__QB, q, qnr, d[2], heads * NOPE, QR);
-    doors->rmsnorm((uint16_t*)(uintptr_t)(ckn), (const uint16_t*)(uintptr_t)(kv), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__MLA__KVA_NORM]), LAT, r[AI_Z__GLM_5_3__MLA__EPS], over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(cache + 2u * pos * LAT), (const uint16_t*)(uintptr_t)(ckn), (const uint16_t*)(uintptr_t)(signs), LAT, over);
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)(qa), g, (const uint16_t*)(uintptr_t)(hr), H, over);
+    nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(qn), (const uint16_t*)(uintptr_t)(qa), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__MLA__QA_NORM]), QR, r[AI_Z__GLM_5_3__MLA__EPS], over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(qnr), (const uint16_t*)(uintptr_t)(qn), (const uint16_t*)(uintptr_t)(signs), QR, over);
+    ai_z__glm_5_3__layer__zzprivate_gemv(nn, over, at, room, AI_Z__GLM_5_3__MLA__QB, q, qnr, d[2], heads * NOPE, QR);
+    nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(ckn), (const uint16_t*)(uintptr_t)(kv), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__MLA__KVA_NORM]), LAT, r[AI_Z__GLM_5_3__MLA__EPS], over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(cache + 2u * pos * LAT), (const uint16_t*)(uintptr_t)(ckn), (const uint16_t*)(uintptr_t)(signs), LAT, over);
     /* ⛳ the attention's own scale is 1/√latent and the model's 1/√head, so the absorbed query carries their ratio */
-    doors->attention_absorb((uint16_t*)(uintptr_t)(qabs), (const uint16_t*)(uintptr_t)(q), (const uint16_t*)(uintptr_t)(kvb), heads, NOPE, LAT, stride,
+    nn->nn__vector__attention_absorb((uint16_t*)(uintptr_t)(qabs), (const uint16_t*)(uintptr_t)(q), (const uint16_t*)(uintptr_t)(kvb), heads, NOPE, LAT, stride,
                             sqrtf((float)LAT / (float)NOPE), over);
     uint64_t src = cache;
     if (indexed) {
@@ -254,63 +255,63 @@ static uint64_t ai_z__glm_5_3__mla__zzprivate_row(const sys__heap_node* argv, sy
            attention reads the latents — so they are kept in a ring of `kpool` rows, the pooled keys a row a pool */
         const uint64_t iq = y + 2u * H, iw = iq + 2u * IH * ID, ik = iw + 2u * IH;
         const uint64_t keys = at[AI_Z__GLM_5_3__IDX__KEYS], gates = at[AI_Z__GLM_5_3__IDX__GATES], pooled = at[AI_Z__GLM_5_3__IDX__POOLED];
-        ai_z__glm_5_3__layer__zzprivate_gemv(doors, over, at, room, AI_Z__GLM_5_3__IDX__WQB, iq, qnr, id_[0], IH * ID, QR);
-        ai_z__glm_5_3__layer__zzprivate_gemv(doors, over, at, room, AI_Z__GLM_5_3__IDX__WK, ik, hr, id_[1], ID, H);
-        ai_z__glm_5_3__layer__zzprivate_gemv(doors, over, at, room, AI_Z__GLM_5_3__IDX__WP, iw, hr, id_[2], IH, H);
+        ai_z__glm_5_3__layer__zzprivate_gemv(nn, over, at, room, AI_Z__GLM_5_3__IDX__WQB, iq, qnr, id_[0], IH * ID, QR);
+        ai_z__glm_5_3__layer__zzprivate_gemv(nn, over, at, room, AI_Z__GLM_5_3__IDX__WK, ik, hr, id_[1], ID, H);
+        ai_z__glm_5_3__layer__zzprivate_gemv(nn, over, at, room, AI_Z__GLM_5_3__IDX__WP, iw, hr, id_[2], IH, H);
         const uint64_t ring = 2u * (pos % KP) * ID;
-        ai_z__glm_5_3__layer__zzprivate_gemv(doors, over, at, room, AI_Z__GLM_5_3__IDX__GATE, gates + ring, hr, id_[3], ID, H);
-        doors->index_layernorm((uint16_t*)(uintptr_t)(keys + ring), (const uint16_t*)(uintptr_t)(ik),
+        ai_z__glm_5_3__layer__zzprivate_gemv(nn, over, at, room, AI_Z__GLM_5_3__IDX__GATE, gates + ring, hr, id_[3], ID, H);
+        nn->nn__vector__layernorm((uint16_t*)(uintptr_t)(keys + ring), (const uint16_t*)(uintptr_t)(ik),
                                (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__IDX__KNORM_W]), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__IDX__KNORM_B]),
                                ID, 1e-6f, over);
         if (tail == 0u)
-            doors->index_pool((uint16_t*)(uintptr_t)(pooled + 2u * (pools - 1u) * ID), (const uint16_t*)(uintptr_t)(keys),
+            nn->nn__vector__attention_index_pool((uint16_t*)(uintptr_t)(pooled + 2u * (pools - 1u) * ID), (const uint16_t*)(uintptr_t)(keys),
                               (const uint16_t*)(uintptr_t)(gates), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__IDX__APE]), 0u, 1u, ID, KP, over);
         if (sparse) {
             const uint64_t index = at[AI_Z__GLM_5_3__IDX__INDEX];
-            doors->index_scores((float*)(uintptr_t)(at[AI_Z__GLM_5_3__IDX__SCORES]), (const uint16_t*)(uintptr_t)(iq), (const uint16_t*)(uintptr_t)(iw),
+            nn->nn__vector__attention_index_scores((float*)(uintptr_t)(at[AI_Z__GLM_5_3__IDX__SCORES]), (const uint16_t*)(uintptr_t)(iq), (const uint16_t*)(uintptr_t)(iw),
                                 (const uint16_t*)(uintptr_t)(pooled), IH, ID, pools, 1.0f / sqrtf((float)ID));
-            doors->index_select((uint32_t*)(uintptr_t)(index), (uint32_t*)(uintptr_t)(index + 4u * (TOPK + KP)),
+            nn->nn__vector__attention_index_select((uint32_t*)(uintptr_t)(index), (uint32_t*)(uintptr_t)(index + 4u * (TOPK + KP)),
                                 (const float*)(uintptr_t)(at[AI_Z__GLM_5_3__IDX__SCORES]), pools, chosen_pools, KP, pools * KP, tail);
-            doors->index_gather((uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__IDX__GATHER]), (const uint16_t*)(uintptr_t)(cache),
+            nn->nn__vector__attention_index_gather((uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__IDX__GATHER]), (const uint16_t*)(uintptr_t)(cache),
                                 (const uint32_t*)(uintptr_t)(index), alen, LAT);
             src = at[AI_Z__GLM_5_3__IDX__GATHER];
         }
     }
-    /* ⭐ the 64 heads' scores together, the latents read once for all of them (`attention_scores_grouped`), then each
-     *   head's softmax — `attention_scores`' answer, ~6-14x sooner on the MI50 (▶ nn's body) */
+    /* ⭐ the 64 heads' scores together, the latents read once for all of them (`nn__vector__attention_score`), then each
+     *   head's softmax — `nn__vector__attention_scores`' answer, ~6-14x sooner on the MI50 (▶ nn's body) */
     bool grouped = true;
     if (grouped) {
-        doors->attention_scores_grouped((float*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__SCORES], (const uint16_t*)(uintptr_t)(qabs),
+        nn->nn__vector__attention_score((float*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__SCORES], (const uint16_t*)(uintptr_t)(qabs),
                                         (const uint16_t*)(uintptr_t)(src), heads, 1u, LAT, alen);
-        doors->attention_softmax_rows((float*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__SCORES], heads, alen);
+        nn->nn__matrix__attention_softmax((float*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__SCORES], heads, alen);
     } else
-        doors->attention_scores((float*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__SCORES], (const uint16_t*)(uintptr_t)(qabs),
+        nn->nn__vector__attention_scores((float*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__SCORES], (const uint16_t*)(uintptr_t)(qabs),
                                 (const uint16_t*)(uintptr_t)(src), heads, 1u, LAT, alen);
-    doors->attention_mix((uint16_t*)(uintptr_t)(olat), (const float*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__SCORES], (const uint16_t*)(uintptr_t)(src), heads, 1u,
+    nn->nn__vector__attention_mix((uint16_t*)(uintptr_t)(olat), (const float*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__SCORES], (const uint16_t*)(uintptr_t)(src), heads, 1u,
                          LAT, alen, over);
-    doors->attention_expand((uint16_t*)(uintptr_t)(vh), (const uint16_t*)(uintptr_t)(olat), (const uint16_t*)(uintptr_t)(kvb), heads, VD, LAT, stride, NOPE, over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(vhr), (const uint16_t*)(uintptr_t)(vh), (const uint16_t*)(uintptr_t)(signs), heads * VD, over);
-    ai_z__glm_5_3__layer__zzprivate_gemv(doors, over, at, room, AI_Z__GLM_5_3__MLA__O, y, vhr, d[3], H, heads * VD);
-    const uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(doors, over, table, AI_Z__GLM_5_3__MLA__MASK, y, vhr, 1u, H, heads * VD,
+    nn->nn__vector__attention_expand((uint16_t*)(uintptr_t)(vh), (const uint16_t*)(uintptr_t)(olat), (const uint16_t*)(uintptr_t)(kvb), heads, VD, LAT, stride, NOPE, over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(vhr), (const uint16_t*)(uintptr_t)(vh), (const uint16_t*)(uintptr_t)(signs), heads * VD, over);
+    ai_z__glm_5_3__layer__zzprivate_gemv(nn, over, at, room, AI_Z__GLM_5_3__MLA__O, y, vhr, d[3], H, heads * VD);
+    const uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(nn, over, table, AI_Z__GLM_5_3__MLA__MASK, y, vhr, 1u, H, heads * VD,
                                                            AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     if (f != 0u) return f;
-    return ai_z__glm_5_3__layer__zzprivate_place_group(ctx, doors, over, scratch, streams, y, H, M, tp);
+    return ai_z__glm_5_3__layer__zzprivate_place_group(ctx, nn, over, scratch, streams, y, H, M, tp);
 }
 
 /* A swiglu on the card: gate and up in one grouped launch on `x` (rotated), clamped, rotated, down into `out`. */
-static inline void ai_z__glm_5_3__layer__zzprivate_swiglu(const nn__doors* doors, unsigned int* over, const uint64_t* at,
+static inline void ai_z__glm_5_3__layer__zzprivate_swiglu(const nn__dispatcher* nn, unsigned int* over, const uint64_t* at,
                                                        const uint64_t* room, unsigned gate, unsigned up, unsigned down,
                                                        const uint64_t* d, uint64_t x, uint64_t gu, uint64_t signs, uint64_t out,
                                                        uint64_t H, uint64_t I, float limit) {
-    nn__turboquant__groups g = {};
+    nn__matrix_groups g = {};
     ai_z__glm_5_3__table__zzpackage_group(&g, 0u, at, gate, I, d[0], 0u);
     ai_z__glm_5_3__table__zzpackage_group(&g, 1u, at, up, I, d[1], I);
     g.count = 2u;
     const uint64_t act = gu + 4u * I, actr = act + 2u * I;
-    doors->turboquant_gemv_groups((uint16_t*)(uintptr_t)(gu), g, (const uint16_t*)(uintptr_t)(x), H, over);
-    doors->swiglu_clamped((uint16_t*)(uintptr_t)(act), (const uint16_t*)(uintptr_t)(gu), 1u, I, limit, over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(actr), (const uint16_t*)(uintptr_t)(act), (const uint16_t*)(uintptr_t)(signs), I, over);
-    ai_z__glm_5_3__layer__zzprivate_gemv(doors, over, at, room, down, out, actr, d[2], H, I);
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)(gu), g, (const uint16_t*)(uintptr_t)(x), H, over);
+    nn->nn__vector__clamp_silu_multiply((uint16_t*)(uintptr_t)(act), (const uint16_t*)(uintptr_t)(gu), 1u, I, limit, over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(actr), (const uint16_t*)(uintptr_t)(act), (const uint16_t*)(uintptr_t)(signs), I, over);
+    ai_z__glm_5_3__layer__zzprivate_gemv(nn, over, at, room, down, out, actr, d[2], H, I);
 }
 
 /* `(ai_z__glm_5_3__mlp streams table)` -> `streams`. The MLP site of a dense layer. */
@@ -331,15 +332,15 @@ static uint64_t ai_z__glm_5_3__mlp__zzprivate_row(const sys__heap_node* argv, sy
         return AI_Z__GLM_5_3__LAYER__FAULT_ROOM;
     const uint64_t scratch = at[AI_Z__GLM_5_3__MLP__SCRATCH], signs = at[AI_Z__GLM_5_3__MLP__SIGNS];
     const uint64_t xin = scratch + AI_Z__GLM_5_3__CARRY(H), h = xin + 2u * H, hr = h + 2u * H, gu = hr + 2u * H, y = gu + 2u * 4u * I;
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return NN__PRIMITIVES__FAULT_NO_DEVICE;
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return NN__PRIMITIVES__FAULT_NO_DEVICE;
     unsigned int* over = ctx->fault_word;
-    ai_z__glm_5_3__layer__zzprivate_collapse(doors, over, at, scratch, streams, xin, h, H, M, v[AI_Z__GLM_5_3__MLP__ITERS],
+    ai_z__glm_5_3__layer__zzprivate_collapse(nn, over, at, scratch, streams, xin, h, H, M, v[AI_Z__GLM_5_3__MLP__ITERS],
                                           r[AI_Z__GLM_5_3__MLP__EPS], r[AI_Z__GLM_5_3__MLP__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(hr), (const uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(signs), H, over);
-    ai_z__glm_5_3__layer__zzprivate_swiglu(doors, over, at, room, AI_Z__GLM_5_3__MLP__GATE, AI_Z__GLM_5_3__MLP__UP, AI_Z__GLM_5_3__MLP__DOWN,
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(hr), (const uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(signs), H, over);
+    ai_z__glm_5_3__layer__zzprivate_swiglu(nn, over, at, room, AI_Z__GLM_5_3__MLP__GATE, AI_Z__GLM_5_3__MLP__UP, AI_Z__GLM_5_3__MLP__DOWN,
                                         &v[AI_Z__GLM_5_3__MLP__D], hr, gu, signs, y, H, I, r[AI_Z__GLM_5_3__MLP__LIMIT]);
-    return ai_z__glm_5_3__layer__zzprivate_place_group(ctx, doors, over, scratch, streams, y, H, M, tp);
+    return ai_z__glm_5_3__layer__zzprivate_place_group(ctx, nn, over, scratch, streams, y, H, M, tp);
 }
 
 /* The MoE site's table, for its three card verbs. */
@@ -372,8 +373,8 @@ static sys__heap_node ai_z__glm_5_3__route__zzabi_apply(const sys__heap_node* ar
      || !nn__primitives__fits(E * H, room[AI_Z__GLM_5_3__MOE__ROUTER]))
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     const uint64_t scratch = at[AI_Z__GLM_5_3__MOE__SCRATCH], xin = scratch + AI_Z__GLM_5_3__CARRY(H), h = xin + 2u * H, logits = h + 2u * H;
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
     /* WITH THE NEXT MoE LAYER'S TABLE AND A GUESS AFTER THE PICKS (NN-138): that layer's router on this one's input, its
      *   likeliest picks into the guess, the likeliest first — launched before this layer's own, whose wait covers both */
@@ -392,22 +393,22 @@ static sys__heap_node ai_z__glm_5_3__route__zzabi_apply(const sys__heap_node* ar
          || gweights + 2u * G > at[AI_Z__GLM_5_3__MOE__SCRATCH] + room[AI_Z__GLM_5_3__MOE__SCRATCH])
             return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     }
-    ai_z__glm_5_3__layer__zzprivate_collapse(doors, over, at, scratch, streams, xin, h, H, M, v[AI_Z__GLM_5_3__MOE__ITERS],
+    ai_z__glm_5_3__layer__zzprivate_collapse(nn, over, at, scratch, streams, xin, h, H, M, v[AI_Z__GLM_5_3__MOE__ITERS],
                                           r[AI_Z__GLM_5_3__MOE__EPS], r[AI_Z__GLM_5_3__MOE__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(hand), (const uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__MOE__SIGNS]), H, over);
-    doors->expert_multiply_fp16((uint16_t*)(uintptr_t)(logits), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__MOE__ROUTER]), (const uint16_t*)(uintptr_t)(h), E, H, over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(hand), (const uint16_t*)(uintptr_t)(h), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__MOE__SIGNS]), H, over);
+    nn->nn__expert__multiply_fp16((uint16_t*)(uintptr_t)(logits), (const uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__MOE__ROUTER]), (const uint16_t*)(uintptr_t)(h), E, H, over);
     if (guess) {
-        doors->expert_multiply_fp16((uint16_t*)(uintptr_t)glogits, (const uint16_t*)(uintptr_t)gat[AI_Z__GLM_5_3__MOE__ROUTER],
+        nn->nn__expert__multiply_fp16((uint16_t*)(uintptr_t)glogits, (const uint16_t*)(uintptr_t)gat[AI_Z__GLM_5_3__MOE__ROUTER],
                                     (const uint16_t*)(uintptr_t)h, E, H, over);
-        const uint64_t gf = nn__routed__guess(ctx, doors, argv[5].args[0], gweights, glogits, gat[AI_Z__GLM_5_3__MOE__BIAS],
+        const uint64_t gf = nn__routed__guess(ctx, nn, argv[5].args[0], gweights, glogits, gat[AI_Z__GLM_5_3__MOE__BIAS],
                                               gr[AI_Z__GLM_5_3__MOE__SCALE], E, sys__node_array__length(argv[5].args[0]),
                                               NN__ROUTED__BIASED);
         if (gf != 0u) return sys__engine__abi__error(gf);
     }
-    const uint64_t landed = nn__routed__top_k(ctx, doors, argv[3].args[0], hand + 2u * H, logits, at[AI_Z__GLM_5_3__MOE__BIAS],
+    const uint64_t landed = nn__routed__top_k(ctx, nn, argv[3].args[0], hand + 2u * H, logits, at[AI_Z__GLM_5_3__MOE__BIAS],
                                               r[AI_Z__GLM_5_3__MOE__SCALE], E, K, 0);
     if (landed != 0u) return sys__engine__abi__error(landed);
-    return nn__doors_answer(&argv[2]);
+    return nn_abi__answer__operand(&argv[2]);
 }
 
 /* `(ai_z__glm_5_3__shared hand table)` -> `hand`. The shared expert on the hand's input, its answer into the carry — what
@@ -425,16 +426,16 @@ static sys__heap_node ai_z__glm_5_3__shared__zzabi_apply(const sys__heap_node* a
     if (!nn__primitives__fits(H, h_room)) return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     const uint64_t scratch = at[AI_Z__GLM_5_3__MOE__SCRATCH], sh = scratch + AI_Z__GLM_5_3__CARRY_MIX;
     const uint64_t gu = scratch + AI_Z__GLM_5_3__CARRY(H) + 2u * (2u * H + v[AI_Z__GLM_5_3__MOE__EXPERTS]);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    ai_z__glm_5_3__layer__zzprivate_swiglu(doors, ctx->fault_word, at, room, AI_Z__GLM_5_3__MOE__GATE, AI_Z__GLM_5_3__MOE__UP,
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    ai_z__glm_5_3__layer__zzprivate_swiglu(nn, ctx->fault_word, at, room, AI_Z__GLM_5_3__MOE__GATE, AI_Z__GLM_5_3__MOE__UP,
                                         AI_Z__GLM_5_3__MOE__DOWN, &v[AI_Z__GLM_5_3__MOE__D], hand, gu, at[AI_Z__GLM_5_3__MOE__SIGNS], sh, H, I,
                                         r[AI_Z__GLM_5_3__MOE__LIMIT]);
     /* the mask on the shared expert's down, on the rotated activation the swiglu left after its gate-up and activation */
-    const uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(doors, ctx->fault_word, argv[1].args[0], AI_Z__GLM_5_3__MOE__MASK, sh,
+    const uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(nn, ctx->fault_word, argv[1].args[0], AI_Z__GLM_5_3__MOE__MASK, sh,
                                                            gu + 6u * I, 1u, H, I, AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     if (f != 0u) return sys__engine__abi__error(f);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* `(ai_z__glm_5_3__close streams table routed [group sum])` -> `streams`. The routed experts' sum added to the shared
@@ -452,15 +453,15 @@ static sys__heap_node ai_z__glm_5_3__close__zzabi_apply(const sys__heap_node* ar
     if (!nn__primitives__fits(ai_z__glm_5_3__layer__zzprivate_width(M, H), s_room) || !nn__primitives__fits(H, r_room))
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     const uint64_t scratch = at[AI_Z__GLM_5_3__MOE__SCRATCH], sh = scratch + AI_Z__GLM_5_3__CARRY_MIX, y = scratch + AI_Z__GLM_5_3__CARRY(H);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     uint64_t tp[3] = {0u, 0u, 0u};
     if (argc == 5u && !ai_z__glm_5_3__layer__zzprivate_tp(argv, 3u, H, tp)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    doors->vector_add((uint16_t*)(uintptr_t)(y), (const uint16_t*)(uintptr_t)(sh), (const uint16_t*)(uintptr_t)(routed), H, ctx->fault_word);
-    const uint64_t f = ai_z__glm_5_3__layer__zzprivate_place_group(ctx, doors, ctx->fault_word, scratch, streams, y, H, M,
+    nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)(y), (const uint16_t*)(uintptr_t)(sh), (const uint16_t*)(uintptr_t)(routed), H, ctx->fault_word);
+    const uint64_t f = ai_z__glm_5_3__layer__zzprivate_place_group(ctx, nn, ctx->fault_word, scratch, streams, y, H, M,
                                                                  argc == 5u ? tp : 0);
     if (f != 0u) return sys__engine__abi__error(f);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* A card's tier (▶ nn's `nn__expert_tier`): true with `tier` read as layer `layer` reads it where the verb was handed the
@@ -508,7 +509,7 @@ static bool ai_z__glm_5_3__experts__zzprivate_routed(uint64_t table, const uint6
  * `which[i]`, expert `ids[which[i]]`, a number of the layer's): `routed += r · Σ_i w_i (V[expert] · actr_i)`, `w` the hand's
  * weights. The experts and the weights' places go to the mask's scratch — `2n` words — and the dots after them. 0, or the
  * fault to answer with. */
-static uint64_t ai_z__glm_5_3__experts__zzprivate_mask_picks(sys__engine__ctx* ctx, const nn__doors* doors, const uint64_t* mk,
+static uint64_t ai_z__glm_5_3__experts__zzprivate_mask_picks(sys__engine__ctx* ctx, const nn__dispatcher* nn, const uint64_t* mk,
                                                           const uint64_t* mroom, const nn__routed* rt, uint64_t hand,
                                                           uint64_t routed, const nn__routed__done* done) {
     const uint64_t H = rt->hidden, I = rt->inter, E = rt->experts, n = done->n;
@@ -521,11 +522,11 @@ static uint64_t ai_z__glm_5_3__experts__zzprivate_mask_picks(sys__engine__ctx* c
         idx[i] = (uint32_t)done->ids[done->which[i]];
         idx[n + i] = (uint32_t)done->which[i];
     }
-    if (!sys__gpu__memory_write(ctx->family, (void*)(uintptr_t)mk[2], idx, 8u * n)) return NN__PRIMITIVES__FAULT_NO_DEVICE;
-    doors->rank1_dots((float*)(uintptr_t)s, (const uint16_t*)(uintptr_t)mk[1], (const uint32_t*)(uintptr_t)mk[2],
+    if (!sys__memory__write(ctx->family, (void*)(uintptr_t)mk[2], idx, 8u * n)) return NN__PRIMITIVES__FAULT_NO_DEVICE;
+    nn->nn__vector__rank_1_dots((float*)(uintptr_t)s, (const uint16_t*)(uintptr_t)mk[1], (const uint32_t*)(uintptr_t)mk[2],
                       (const uint16_t*)(uintptr_t)done->actr, (const uint16_t*)(uintptr_t)w, (const uint32_t*)(uintptr_t)(mk[2] + 4u * n),
                       n, I, I, 0u);
-    doors->rank1_add((uint16_t*)(uintptr_t)routed, (const uint16_t*)(uintptr_t)mk[0], (const float*)(uintptr_t)s, 1u, n, H, 0u,
+    nn->nn__matrix__rank_1_add((uint16_t*)(uintptr_t)routed, (const uint16_t*)(uintptr_t)mk[0], (const float*)(uintptr_t)s, 1u, n, H, 0u,
                      ctx->fault_word);
     return 0u;
 }
@@ -537,16 +538,16 @@ typedef struct ai_z__glm_5_3__experts__rows_mask { uint64_t mk[3], mroom[3], H, 
 static uint64_t ai_z__glm_5_3__experts__zzprivate_rows_mask(void* model, sys__engine__ctx* ctx, uint64_t P, const uint32_t* expert_of,
                                                          uint64_t actr, uint64_t weights, uint64_t down_pairs, uint64_t sums) {
     const ai_z__glm_5_3__experts__rows_mask* m = (const ai_z__glm_5_3__experts__rows_mask*)model;
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return NN__PRIMITIVES__FAULT_NO_DEVICE;
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return NN__PRIMITIVES__FAULT_NO_DEVICE;
     if (m->first >= m->E || !nn__primitives__fits(m->H, m->mroom[0]) || !nn__primitives__fits(m->E * m->I, m->mroom[1])
      || m->mroom[2] < 8u * P)
         return AI_Z__GLM_5_3__LAYER__FAULT_TABLE;
-    if (!sys__gpu__memory_write(ctx->family, (void*)(uintptr_t)m->mk[2], expert_of, 4u * P)) return NN__PRIMITIVES__FAULT_NO_DEVICE;
+    if (!sys__memory__write(ctx->family, (void*)(uintptr_t)m->mk[2], expert_of, 4u * P)) return NN__PRIMITIVES__FAULT_NO_DEVICE;
     const uint64_t s = m->mk[2] + 4u * P, V = m->mk[1] + 2u * m->first * m->I;
-    doors->rank1_dots((float*)(uintptr_t)s, (const uint16_t*)(uintptr_t)V, (const uint32_t*)(uintptr_t)m->mk[2],
+    nn->nn__vector__rank_1_dots((float*)(uintptr_t)s, (const uint16_t*)(uintptr_t)V, (const uint32_t*)(uintptr_t)m->mk[2],
                       (const uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)weights, 0, P, m->I, m->I, 1u);
-    doors->rank1_spread((float*)(uintptr_t)sums, (const uint16_t*)(uintptr_t)m->mk[0], (const float*)(uintptr_t)s,
+    nn->nn__matrix__rank_1_spread((float*)(uintptr_t)sums, (const uint16_t*)(uintptr_t)m->mk[0], (const float*)(uintptr_t)s,
                         (const uint32_t*)(uintptr_t)(down_pairs + 4u), P, m->H, 2u);
     return 0u;
 }
@@ -599,11 +600,11 @@ static sys__heap_node ai_z__glm_5_3__experts__zzabi_apply(const sys__heap_node* 
         if (!holds) return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
         const uint64_t f = nn__routed__visit(ctx, &rt, argv[1].args[0], &tier);
         if (f != 0u) return sys__engine__abi__error(f);
-        if (!sys__gpu__compute_completed(ctx->family)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-        return nn__doors_answer(&argv[3]);
+        if (!sys__device__completed(ctx->family)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+        return nn_abi__answer__operand(&argv[3]);
     }
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     nn__routed next;
     if (ahead) {
         uint64_t nat[AI_Z__GLM_5_3__EXP__TABLE], nroom[AI_Z__GLM_5_3__EXP__TABLE], nv[AI_Z__GLM_5_3__EXP__TABLE];
@@ -616,17 +617,17 @@ static sys__heap_node ai_z__glm_5_3__experts__zzabi_apply(const sys__heap_node* 
         rt.ahead_count = argv[6].args[0]; rt.ahead_parts = argv[7].args[0];
     }
     nn__routed__done done;
-    uint64_t f = nn__routed__position(ctx, doors, &rt, hand, argv[1].args[0], holds ? &tier : 0, routed, &done);
+    uint64_t f = nn__routed__position(ctx, nn, &rt, hand, argv[1].args[0], holds ? &tier : 0, routed, &done);
     if (f == 0u && masked && done.n != 0u)
-        f = ai_z__glm_5_3__experts__zzprivate_mask_picks(ctx, doors, mk, mroom, &rt, hand, routed, &done);
-    return f != 0u ? sys__engine__abi__error(f) : nn__doors_answer(&argv[3]);
+        f = ai_z__glm_5_3__experts__zzprivate_mask_picks(ctx, nn, mk, mroom, &rt, hand, routed, &done);
+    return f != 0u ? sys__engine__abi__error(f) : nn_abi__answer__operand(&argv[3]);
 }
 
 /* ══ THE SITES AT ONE POSITION, AND AS ROWS ═════════════════════════════════════════════════════════════════════════
  * A site verb takes the streams of one position; its `_rows` form takes `n` rows of them, a position each, in order, and
  * runs the same body on each — the attention in position order, since each row's reads the rows before it. */
 static sys__heap_node ai_z__glm_5_3__layer__zzprivate_answer(const sys__heap_node* argv, uint64_t fault) {
-    return fault != 0u ? sys__engine__abi__error(fault) : nn__doors_answer(&argv[0]);
+    return fault != 0u ? sys__engine__abi__error(fault) : nn_abi__answer__operand(&argv[0]);
 }
 static bool ai_z__glm_5_3__layer__zzprivate_rows(const sys__heap_node* n, uint64_t* rows) {
     if (n->dtype != SYS__KIND__VALUE_INT || n->args[0] == 0u || n->args[0] > AI_Z__GLM_5_3__ROWS_MAX) return false;
@@ -667,7 +668,7 @@ static sys__heap_node ai_z__glm_5_3__mlp__zzabi_apply(const sys__heap_node* argv
 }
 /* ══ ⭐⭐ A PROMPT AS ROWS — each site over `n` positions at once ═══════════════════════════════════════════════
  * Row `t` of `streams` is position `first + t`. Every matrix runs ONCE over the chunk, through nn's expert-major GEMM
- * (`expert_groups`, `expert_rows`) with each row its own pair, so its weights are read once a chunk and not once a row;
+ * (`nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16`, `nn__expert__rows`) with each row its own pair, so its weights are read once a chunk and not once a row;
  * the collapse, the norms, the rotations, the convolutions and KDA's recurrence are one launch each over every row.
  * What stays a row at a time is MLA's attention — a row attends the rows before it, and the indexer's ring and pools
  * fill in order — and the router's picks, a row's own hand.
@@ -686,63 +687,63 @@ static inline uint64_t ai_z__glm_5_3__rows__zzprivate_take(uint64_t* next, uint6
 
 /* The chunk's pairs, a row of `x` and a row of `out` each: `n` of `(t, t)`, then `n` of `(t, 2t)` and `n` of `(t, 2t + 1)` —
  * a gate's answer and an up's side by side for each row, as the clamped swiglu reads them. Written on the worker (nn's
- * `expert_pairs_rows`), queued like the site's launches: a copy from the host would wait for every launch before it,
+ * `nn__expert__pairs_rows`), queued like the site's launches: a copy from the host would wait for every launch before it,
  * at each site of each chunk, and a group's hosts would wait on their cards (NN-115 ④). */
 static bool ai_z__glm_5_3__rows__zzprivate_pairs(sys__engine__ctx* ctx, uint64_t pairs, uint64_t n) {
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return false;
-    doors->expert_pairs_rows((uint32_t*)(uintptr_t)pairs, n, 1u, 0u, 1u, 0u);
-    doors->expert_pairs_rows((uint32_t*)(uintptr_t)(pairs + 8u * n), n, 1u, 0u, 2u, 0u);
-    doors->expert_pairs_rows((uint32_t*)(uintptr_t)(pairs + 16u * n), n, 1u, 0u, 2u, 1u);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return false;
+    nn->nn__expert__pairs_rows((uint32_t*)(uintptr_t)pairs, n, 1u, 0u, 1u, 0u);
+    nn->nn__expert__pairs_rows((uint32_t*)(uintptr_t)(pairs + 8u * n), n, 1u, 0u, 2u, 0u);
+    nn->nn__expert__pairs_rows((uint32_t*)(uintptr_t)(pairs + 16u * n), n, 1u, 0u, 2u, 1u);
     return true;
 }
 
 /* Every row's site input: its streams collapsed by the site's map — the weights into its record of `mixes` — and normed. */
-static inline void ai_z__glm_5_3__rows__zzprivate_collapse(const nn__doors* doors, unsigned int* over, const uint64_t* at,
+static inline void ai_z__glm_5_3__rows__zzprivate_collapse(const nn__dispatcher* nn, unsigned int* over, const uint64_t* at,
                                                         uint64_t mixes, uint64_t streams, uint64_t xin, uint64_t h, uint64_t H,
                                                         uint64_t M, uint64_t n, uint64_t iters, float eps, float hc_eps) {
-    doors->hyper_logits_rows((float*)(uintptr_t)mixes + NN__HYPER__MIX(M), (const uint16_t*)(uintptr_t)streams,
+    nn->nn__matrix__attention_hyper_connection_logits((float*)(uintptr_t)mixes + NN__HYPER__MIX(M), (const uint16_t*)(uintptr_t)streams,
                              (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__HC_FN], H, M, eps, n, AI_Z__GLM_5_3__ROWS__MIX_FLOATS);
-    doors->hyper_pre_rows((uint16_t*)(uintptr_t)xin, (float*)(uintptr_t)mixes, (const uint16_t*)(uintptr_t)streams,
+    nn->nn__matrix__attention_hyper_connection_pre((uint16_t*)(uintptr_t)xin, (float*)(uintptr_t)mixes, (const uint16_t*)(uintptr_t)streams,
                           (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__HC_BASE], (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__HC_SCALE],
                           H, M, iters, hc_eps, n, AI_Z__GLM_5_3__ROWS__MIX_FLOATS, over);
-    doors->rmsnorm_rows((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)xin, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__NORM],
+    nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)xin, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__NORM],
                         H, n, H, H, eps, over);
 }
 
 /* Every row's streams mixed again with its output, a row of `y`, by the weights in its record of `mixes`. */
-static inline void ai_z__glm_5_3__rows__zzprivate_place(const nn__doors* doors, unsigned int* over, uint64_t mixes, uint64_t streams,
+static inline void ai_z__glm_5_3__rows__zzprivate_place(const nn__dispatcher* nn, unsigned int* over, uint64_t mixes, uint64_t streams,
                                                      uint64_t y, uint64_t H, uint64_t M, uint64_t n) {
-    doors->hyper_post_rows((uint16_t*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)y,
+    nn->nn__matrix__attention_hyper_connection_post((uint16_t*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)y,
                            (const float*)(uintptr_t)mixes, H, M, n, AI_Z__GLM_5_3__ROWS__MIX_FLOATS, over);
 }
 
 /* The rows' sublayer outputs `y` placed — under a group (`tp`), the group's sum of every card's `n` rows of them, one
  * reduce, as a position's site takes its own (▶ `..._layer__zzprivate_place_group`). 0, or the fault. */
-static inline uint64_t ai_z__glm_5_3__rows__zzprivate_place_group(sys__engine__ctx* ctx, const nn__doors* doors, unsigned int* over,
+static inline uint64_t ai_z__glm_5_3__rows__zzprivate_place_group(sys__engine__ctx* ctx, const nn__dispatcher* nn, unsigned int* over,
                                                                  uint64_t mixes, uint64_t streams, uint64_t y, uint64_t H,
                                                                  uint64_t M, uint64_t n, const uint64_t* tp) {
     if (tp != 0) {
         if (!nn__primitives__fits(n * H, tp[2])) return AI_Z__GLM_5_3__LAYER__FAULT_TABLE;
-        const uint64_t f = nn__partials__reduce_onto(ctx, doors, tp[0], y, tp[1], n * H, 0u);
+        const uint64_t f = nn__partials__reduce_onto(ctx, nn, tp[0], y, tp[1], n * H, 0u);
         if (f != 0u) return f;
         y = tp[1];
     }
-    ai_z__glm_5_3__rows__zzprivate_place(doors, over, mixes, streams, y, H, M, n);
+    ai_z__glm_5_3__rows__zzprivate_place(nn, over, mixes, streams, y, H, M, n);
     return 0u;
 }
 
 /* `out = W x` for every row: a matrix of the table (codes, then scales) over the rows of `x`, `cols` wide. */
-static inline void ai_z__glm_5_3__rows__zzprivate_gemm(const nn__doors* doors, unsigned int* over, const uint64_t* at,
+static inline void ai_z__glm_5_3__rows__zzprivate_gemm(const nn__dispatcher* nn, unsigned int* over, const uint64_t* at,
                                                     const uint64_t* room, unsigned plane, uint64_t out, uint64_t x, uint64_t pairs,
                                                     uint64_t n, uint64_t d, uint64_t rows, uint64_t cols) {
-    doors->expert_rows((uint16_t*)(uintptr_t)out, (const uint8_t*)(uintptr_t)at[plane], room[plane],
+    nn->nn__expert__rows((uint16_t*)(uintptr_t)out, (const uint8_t*)(uintptr_t)at[plane], room[plane],
                        (const uint8_t*)(uintptr_t)at[plane + 1u], room[plane + 1u], (const uint16_t*)(uintptr_t)x,
                        (const uint32_t*)(uintptr_t)pairs, n, d, rows, cols, over);
 }
 
 /* A matrix of the table as entry `i` of a grouped launch over the rows its pairs name. */
-static inline void ai_z__glm_5_3__rows__zzprivate_group(nn__expert__groups* g, unsigned i, const uint64_t* at, unsigned plane,
+static inline void ai_z__glm_5_3__rows__zzprivate_group(nn__expert_groups* g, unsigned i, const uint64_t* at, unsigned plane,
                                                      uint64_t rows, uint64_t d, uint64_t out_at, uint64_t pairs_at, uint64_t pairs) {
     g->codes[i] = at[plane]; g->luts[i] = at[plane + 1u]; g->out_rows[i] = rows; g->d[i] = d;
     g->out_at[i] = out_at; g->pairs_at[i] = pairs_at; g->pairs[i] = pairs;
@@ -750,19 +751,19 @@ static inline void ai_z__glm_5_3__rows__zzprivate_group(nn__expert__groups* g, u
 
 /* A swiglu over every row: gate and up in one grouped launch on `x` (rotated), side by side a row, clamped, rotated, down
  * into `out`. `gu` is `n · 2I` halves, `act` and `actr` `n · I`. */
-static inline void ai_z__glm_5_3__rows__zzprivate_swiglu(const nn__doors* doors, unsigned int* over, const uint64_t* at,
+static inline void ai_z__glm_5_3__rows__zzprivate_swiglu(const nn__dispatcher* nn, unsigned int* over, const uint64_t* at,
                                                       const uint64_t* room, unsigned gate, unsigned up, unsigned down,
                                                       const uint64_t* d, uint64_t x, uint64_t pairs, uint64_t gu, uint64_t act,
                                                       uint64_t actr, uint64_t signs, uint64_t out, uint64_t H, uint64_t I,
                                                       uint64_t n, float limit) {
-    nn__expert__groups g = {};
+    nn__expert_groups g = {};
     ai_z__glm_5_3__rows__zzprivate_group(&g, 0u, at, gate, I, d[0], 0u, n, n);
     ai_z__glm_5_3__rows__zzprivate_group(&g, 1u, at, up, I, d[1], 0u, 2u * n, n);
     g.count = 2u;
-    doors->expert_groups((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)x, (const uint32_t*)(uintptr_t)pairs, H, over);
-    doors->swiglu_clamped((uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)gu, n, I, limit, over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)signs, n * I, over);
-    ai_z__glm_5_3__rows__zzprivate_gemm(doors, over, at, room, down, out, actr, pairs, n, d[2], H, I);
+    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)x, (const uint32_t*)(uintptr_t)pairs, H, over);
+    nn->nn__vector__clamp_silu_multiply((uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)gu, n, I, limit, over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)signs, n * I, over);
+    ai_z__glm_5_3__rows__zzprivate_gemm(nn, over, at, room, down, out, actr, pairs, n, d[2], H, I);
 }
 
 /* The operands every rows verb shares: the streams, the table, the count and the work buffer at `w`. */
@@ -817,15 +818,15 @@ static sys__heap_node ai_z__glm_5_3__kda_rows__zzabi_apply(const sys__heap_node*
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_ROOM);
     const uint64_t fa = proj + 2u * n * 3u * KW, ga = fa + 2u * n * hd, b = ga + 2u * n * hd;
     const uint64_t signs = at[AI_Z__GLM_5_3__KDA__SIGNS];
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     if (!ai_z__glm_5_3__rows__zzprivate_pairs(ctx, pairs, n)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
 
-    ai_z__glm_5_3__rows__zzprivate_collapse(doors, over, at, mixes, streams, xin, h, H, M, n, v[AI_Z__GLM_5_3__KDA__ITERS],
+    ai_z__glm_5_3__rows__zzprivate_collapse(nn, over, at, mixes, streams, xin, h, H, M, n, v[AI_Z__GLM_5_3__KDA__ITERS],
                                          r[AI_Z__GLM_5_3__KDA__EPS], r[AI_Z__GLM_5_3__KDA__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, n * H, over);
-    nn__expert__groups g = {};
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, n * H, over);
+    nn__expert_groups g = {};
     ai_z__glm_5_3__rows__zzprivate_group(&g, 0u, at, AI_Z__GLM_5_3__KDA__Q, KW, d[0], 0u, 0u, n);
     ai_z__glm_5_3__rows__zzprivate_group(&g, 1u, at, AI_Z__GLM_5_3__KDA__K, KW, d[1], n * KW, 0u, n);
     ai_z__glm_5_3__rows__zzprivate_group(&g, 2u, at, AI_Z__GLM_5_3__KDA__V, KW, d[2], 2u * n * KW, 0u, n);
@@ -833,29 +834,29 @@ static sys__heap_node ai_z__glm_5_3__kda_rows__zzabi_apply(const sys__heap_node*
     ai_z__glm_5_3__rows__zzprivate_group(&g, 4u, at, AI_Z__GLM_5_3__KDA__GA, hd, d[4], 3u * n * KW + n * hd, 0u, n);
     ai_z__glm_5_3__rows__zzprivate_group(&g, 5u, at, AI_Z__GLM_5_3__KDA__B, heads, d[5], 3u * n * KW + 2u * n * hd, 0u, n);
     g.count = 6u;
-    doors->expert_groups((uint16_t*)(uintptr_t)proj, g, (const uint16_t*)(uintptr_t)hr, (const uint32_t*)(uintptr_t)pairs, H, over);
+    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16((uint16_t*)(uintptr_t)proj, g, (const uint16_t*)(uintptr_t)hr, (const uint32_t*)(uintptr_t)pairs, H, over);
     const unsigned conv[3] = {AI_Z__GLM_5_3__KDA__Q_CONV, AI_Z__GLM_5_3__KDA__K_CONV, AI_Z__GLM_5_3__KDA__V_CONV};
     for (unsigned i = 0u; i < 3u; ++i)
-        doors->deltanet_conv_steps((uint16_t*)(uintptr_t)(conved + 2u * i * n * KW), (uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__KDA__WINDOW] + 2u * 3u * i * KW),
+        nn->nn__deltanet__conv_step_rows((uint16_t*)(uintptr_t)(conved + 2u * i * n * KW), (uint16_t*)(uintptr_t)(at[AI_Z__GLM_5_3__KDA__WINDOW] + 2u * 3u * i * KW),
                                    (const uint16_t*)(uintptr_t)at[conv[i]], (const uint16_t*)(uintptr_t)(proj + 2u * i * n * KW), KW, n, over);
-    doors->hadamard_blocks((uint16_t*)(uintptr_t)far, (const uint16_t*)(uintptr_t)fa, (const uint16_t*)(uintptr_t)signs, n * hd, hd, 0u, over);
-    doors->hadamard_blocks((uint16_t*)(uintptr_t)gar, (const uint16_t*)(uintptr_t)ga, (const uint16_t*)(uintptr_t)signs, n * hd, hd, 0u, over);
-    ai_z__glm_5_3__rows__zzprivate_gemm(doors, over, at, room, AI_Z__GLM_5_3__KDA__FB, fb, far, pairs, n, d[6], KW, hd);
-    ai_z__glm_5_3__rows__zzprivate_gemm(doors, over, at, room, AI_Z__GLM_5_3__KDA__GB, gate, gar, pairs, n, d[7], KW, hd);
+    nn->nn__vector__hadamard_blocks((uint16_t*)(uintptr_t)far, (const uint16_t*)(uintptr_t)fa, (const uint16_t*)(uintptr_t)signs, n * hd, hd, 0u, over);
+    nn->nn__vector__hadamard_blocks((uint16_t*)(uintptr_t)gar, (const uint16_t*)(uintptr_t)ga, (const uint16_t*)(uintptr_t)signs, n * hd, hd, 0u, over);
+    ai_z__glm_5_3__rows__zzprivate_gemm(nn, over, at, room, AI_Z__GLM_5_3__KDA__FB, fb, far, pairs, n, d[6], KW, hd);
+    ai_z__glm_5_3__rows__zzprivate_gemm(nn, over, at, room, AI_Z__GLM_5_3__KDA__GB, gate, gar, pairs, n, d[7], KW, hd);
     /* every row's decays made once, then the recurrence, which reads each of them at every column of its state */
-    doors->kda_decays((float*)(uintptr_t)decays, (const uint16_t*)(uintptr_t)fb, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__KDA__DT_BIAS],
+    nn->nn__matrix__attention_kimi_delta_decays((float*)(uintptr_t)decays, (const uint16_t*)(uintptr_t)fb, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__KDA__DT_BIAS],
                       (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__KDA__A_LOG], heads, hd, r[AI_Z__GLM_5_3__KDA__LOWER], n);
-    doors->kda_steps_decayed((float*)(uintptr_t)at[AI_Z__GLM_5_3__KDA__STATE], (const uint16_t*)(uintptr_t)conved,
+    nn->nn__matrix__attention_kimi_delta_step_decayed((float*)(uintptr_t)at[AI_Z__GLM_5_3__KDA__STATE], (const uint16_t*)(uintptr_t)conved,
                              (const float*)(uintptr_t)decays, (const uint16_t*)(uintptr_t)b, (const uint16_t*)(uintptr_t)gate,
                              (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__KDA__O_NORM], (uint16_t*)(uintptr_t)ko, heads, hd,
                              r[AI_Z__GLM_5_3__KDA__EPS], n, over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)kor, (const uint16_t*)(uintptr_t)ko, (const uint16_t*)(uintptr_t)signs, n * KW, over);
-    ai_z__glm_5_3__rows__zzprivate_gemm(doors, over, at, room, AI_Z__GLM_5_3__KDA__O, y, kor, pairs, n, d[8], H, KW);
-    uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(doors, over, argv[1].args[0], AI_Z__GLM_5_3__KDA__MASK, y, kor, n, H, KW,
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)kor, (const uint16_t*)(uintptr_t)ko, (const uint16_t*)(uintptr_t)signs, n * KW, over);
+    ai_z__glm_5_3__rows__zzprivate_gemm(nn, over, at, room, AI_Z__GLM_5_3__KDA__O, y, kor, pairs, n, d[8], H, KW);
+    uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(nn, over, argv[1].args[0], AI_Z__GLM_5_3__KDA__MASK, y, kor, n, H, KW,
                                                      AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
-    if (f == 0u) f = ai_z__glm_5_3__rows__zzprivate_place_group(ctx, doors, over, mixes, streams, y, H, M, n, group);
+    if (f == 0u) f = ai_z__glm_5_3__rows__zzprivate_place_group(ctx, nn, over, mixes, streams, y, H, M, n, group);
     if (f != 0u) return sys__engine__abi__error(f);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* `(ai_z__glm_5_3__mla_rows streams table first n work [group sums])` -> `streams`: row `t` is position `first + t`. Every
@@ -934,32 +935,32 @@ static sys__heap_node ai_z__glm_5_3__mla_rows__zzabi_apply(const sys__heap_node*
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_ROOM);
     const uint64_t kv = qa + 2u * n * QR;
     const uint64_t cache = at[AI_Z__GLM_5_3__MLA__CACHE], kvb = at[AI_Z__GLM_5_3__MLA__KVB], signs = at[AI_Z__GLM_5_3__MLA__SIGNS];
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     if (!ai_z__glm_5_3__rows__zzprivate_pairs(ctx, pairs, n)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
 
-    ai_z__glm_5_3__rows__zzprivate_collapse(doors, over, at, mixes, streams, xin, h, H, M, n, v[AI_Z__GLM_5_3__MLA__ITERS],
+    ai_z__glm_5_3__rows__zzprivate_collapse(nn, over, at, mixes, streams, xin, h, H, M, n, v[AI_Z__GLM_5_3__MLA__ITERS],
                                          r[AI_Z__GLM_5_3__MLA__EPS], r[AI_Z__GLM_5_3__MLA__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, n * H, over);
-    nn__expert__groups g = {};
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, n * H, over);
+    nn__expert_groups g = {};
     ai_z__glm_5_3__rows__zzprivate_group(&g, 0u, at, AI_Z__GLM_5_3__MLA__QA, QR, d[0], 0u, 0u, n);
     ai_z__glm_5_3__rows__zzprivate_group(&g, 1u, at, AI_Z__GLM_5_3__MLA__KVA, LAT, d[1], n * QR, 0u, n);
     g.count = 2u;
-    doors->expert_groups((uint16_t*)(uintptr_t)qa, g, (const uint16_t*)(uintptr_t)hr, (const uint32_t*)(uintptr_t)pairs, H, over);
-    doors->rmsnorm_rows((uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)qa, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__QA_NORM],
+    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16((uint16_t*)(uintptr_t)qa, g, (const uint16_t*)(uintptr_t)hr, (const uint32_t*)(uintptr_t)pairs, H, over);
+    nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)qa, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__QA_NORM],
                         QR, n, QR, QR, r[AI_Z__GLM_5_3__MLA__EPS], over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)qnr, (const uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)signs, n * QR, over);
-    ai_z__glm_5_3__rows__zzprivate_gemm(doors, over, at, room, AI_Z__GLM_5_3__MLA__QB, q, qnr, pairs, n, d[2], heads * NOPE, QR);
-    doors->rmsnorm_rows((uint16_t*)(uintptr_t)ckn, (const uint16_t*)(uintptr_t)kv, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__KVA_NORM],
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)qnr, (const uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)signs, n * QR, over);
+    ai_z__glm_5_3__rows__zzprivate_gemm(nn, over, at, room, AI_Z__GLM_5_3__MLA__QB, q, qnr, pairs, n, d[2], heads * NOPE, QR);
+    nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)ckn, (const uint16_t*)(uintptr_t)kv, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__MLA__KVA_NORM],
                         LAT, n, LAT, LAT, r[AI_Z__GLM_5_3__MLA__EPS], over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)(cache + 2u * first * LAT), (const uint16_t*)(uintptr_t)ckn,
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(cache + 2u * first * LAT), (const uint16_t*)(uintptr_t)ckn,
                            (const uint16_t*)(uintptr_t)signs, n * LAT, over);
     if (indexed) {
-        ai_z__glm_5_3__rows__zzprivate_gemm(doors, over, at, room, AI_Z__GLM_5_3__IDX__WQB, iq, qnr, pairs, n, id_[0], IH * ID, QR);
-        ai_z__glm_5_3__rows__zzprivate_gemm(doors, over, at, room, AI_Z__GLM_5_3__IDX__WK, ik, hr, pairs, n, id_[1], ID, H);
-        ai_z__glm_5_3__rows__zzprivate_gemm(doors, over, at, room, AI_Z__GLM_5_3__IDX__WP, iw, hr, pairs, n, id_[2], IH, H);
-        ai_z__glm_5_3__rows__zzprivate_gemm(doors, over, at, room, AI_Z__GLM_5_3__IDX__GATE, ig, hr, pairs, n, id_[3], ID, H);
+        ai_z__glm_5_3__rows__zzprivate_gemm(nn, over, at, room, AI_Z__GLM_5_3__IDX__WQB, iq, qnr, pairs, n, id_[0], IH * ID, QR);
+        ai_z__glm_5_3__rows__zzprivate_gemm(nn, over, at, room, AI_Z__GLM_5_3__IDX__WK, ik, hr, pairs, n, id_[1], ID, H);
+        ai_z__glm_5_3__rows__zzprivate_gemm(nn, over, at, room, AI_Z__GLM_5_3__IDX__WP, iw, hr, pairs, n, id_[2], IH, H);
+        ai_z__glm_5_3__rows__zzprivate_gemm(nn, over, at, room, AI_Z__GLM_5_3__IDX__GATE, ig, hr, pairs, n, id_[3], ID, H);
     }
     /* ⭐ THE ROWS THAT ATTEND EVERY POSITION BEFORE THEM, AND THE ROWS THAT DO NOT. Up to the indexer's `topk` positions
      *   a row attends the whole cache up to itself, which the latents already written make a causal attention over
@@ -990,67 +991,67 @@ static sys__heap_node ai_z__glm_5_3__mla_rows__zzabi_apply(const sys__heap_node*
     for (uint64_t t = 0u; t < dense && indexed; ++t) {
         /* ⛳ A POSITION'S KEY AND GATE ARE READ ONLY TO FINISH ITS POOL, so they are kept in a ring of `kpool` rows */
         const uint64_t pos = first + t, len = pos + 1u, ring = 2u * (pos % KP) * ID;
-        doors->vector_copy((uint16_t*)(uintptr_t)(gates + ring), (const uint16_t*)(uintptr_t)(ig + 2u * t * ID), ID);
-        doors->index_layernorm((uint16_t*)(uintptr_t)(keys + ring), (const uint16_t*)(uintptr_t)(ik + 2u * t * ID),
+        nn->nn__vector__copy((uint16_t*)(uintptr_t)(gates + ring), (const uint16_t*)(uintptr_t)(ig + 2u * t * ID), ID);
+        nn->nn__vector__layernorm((uint16_t*)(uintptr_t)(keys + ring), (const uint16_t*)(uintptr_t)(ik + 2u * t * ID),
                                (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__IDX__KNORM_W], (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__IDX__KNORM_B],
                                ID, 1e-6f, over);
         if (len % KP == 0u)
-            doors->index_pool((uint16_t*)(uintptr_t)(pooled + 2u * (len / KP - 1u) * ID), (const uint16_t*)(uintptr_t)keys,
+            nn->nn__vector__attention_index_pool((uint16_t*)(uintptr_t)(pooled + 2u * (len / KP - 1u) * ID), (const uint16_t*)(uintptr_t)keys,
                               (const uint16_t*)(uintptr_t)gates, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__IDX__APE], 0u, 1u, ID, KP, over);
     }
     for (uint64_t b0 = 0u; b0 < dense; b0 += block) {
         const uint64_t rows = dense - b0 < block ? dense - b0 : block;
         /* ⛳ the attention's own scale is 1/√latent and the model's 1/√head, so the absorbed query carries their ratio */
-        doors->attention_absorb_rows((uint16_t*)(uintptr_t)qabs_rows, (const uint16_t*)(uintptr_t)(q + 2u * b0 * heads * NOPE),
+        nn->nn__matrix__attention_absorb((uint16_t*)(uintptr_t)qabs_rows, (const uint16_t*)(uintptr_t)(q + 2u * b0 * heads * NOPE),
                                      (const uint16_t*)(uintptr_t)kvb, heads, NOPE, LAT, stride, sqrtf((float)LAT / (float)NOPE), rows, over);
-        doors->attention_causal_scores_grouped((float*)(uintptr_t)p_rows, (const uint16_t*)(uintptr_t)qabs_rows, (const uint16_t*)(uintptr_t)cache,
+        nn->nn__matrix__attention_causal_scores_grouped((float*)(uintptr_t)p_rows, (const uint16_t*)(uintptr_t)qabs_rows, (const uint16_t*)(uintptr_t)cache,
                                                        heads, 1u, LAT, first + b0, rows);
-        doors->attention_causal_softmax((float*)(uintptr_t)p_rows, heads, first + b0, rows);
-        doors->attention_causal_mix((uint16_t*)(uintptr_t)olat_rows, (const float*)(uintptr_t)p_rows, (const uint16_t*)(uintptr_t)cache,
+        nn->nn__matrix__attention_causal_softmax((float*)(uintptr_t)p_rows, heads, first + b0, rows);
+        nn->nn__matrix__attention_causal_mix((uint16_t*)(uintptr_t)olat_rows, (const float*)(uintptr_t)p_rows, (const uint16_t*)(uintptr_t)cache,
                                     heads, 1u, LAT, first + b0, rows, over);
-        doors->attention_expand_rows((uint16_t*)(uintptr_t)(vh + 2u * b0 * heads * VD), (const uint16_t*)(uintptr_t)olat_rows,
+        nn->nn__matrix__attention_expand((uint16_t*)(uintptr_t)(vh + 2u * b0 * heads * VD), (const uint16_t*)(uintptr_t)olat_rows,
                                      (const uint16_t*)(uintptr_t)kvb, heads, VD, LAT, stride, NOPE, rows, over);
     }
     for (uint64_t b0 = dense; b0 < n; b0 += block) {
         const uint64_t rows = n - b0 < block ? n - b0 : block, len0 = first + b0 + 1u;
-        doors->attention_absorb_rows((uint16_t*)(uintptr_t)qabs_rows, (const uint16_t*)(uintptr_t)(q + 2u * b0 * heads * NOPE),
+        nn->nn__matrix__attention_absorb((uint16_t*)(uintptr_t)qabs_rows, (const uint16_t*)(uintptr_t)(q + 2u * b0 * heads * NOPE),
                                      (const uint16_t*)(uintptr_t)kvb, heads, NOPE, LAT, stride, sqrtf((float)LAT / (float)NOPE), rows, over);
         for (uint64_t u = 0u; u < rows; ++u) {
             /* ⛳ A POSITION'S KEY AND GATE ARE READ ONLY TO FINISH ITS POOL, so they are kept in a ring of `kpool` rows */
             const uint64_t t = b0 + u, pos = first + t, len = pos + 1u, ring = 2u * (pos % KP) * ID;
-            doors->vector_copy((uint16_t*)(uintptr_t)(gates + ring), (const uint16_t*)(uintptr_t)(ig + 2u * t * ID), ID);
-            doors->index_layernorm((uint16_t*)(uintptr_t)(keys + ring), (const uint16_t*)(uintptr_t)(ik + 2u * t * ID),
+            nn->nn__vector__copy((uint16_t*)(uintptr_t)(gates + ring), (const uint16_t*)(uintptr_t)(ig + 2u * t * ID), ID);
+            nn->nn__vector__layernorm((uint16_t*)(uintptr_t)(keys + ring), (const uint16_t*)(uintptr_t)(ik + 2u * t * ID),
                                    (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__IDX__KNORM_W], (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__IDX__KNORM_B],
                                    ID, 1e-6f, over);
             if (len % KP == 0u)
-                doors->index_pool((uint16_t*)(uintptr_t)(pooled + 2u * (len / KP - 1u) * ID), (const uint16_t*)(uintptr_t)keys,
+                nn->nn__vector__attention_index_pool((uint16_t*)(uintptr_t)(pooled + 2u * (len / KP - 1u) * ID), (const uint16_t*)(uintptr_t)keys,
                                   (const uint16_t*)(uintptr_t)gates, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__IDX__APE], 0u, 1u, ID, KP, over);
         }
         /* every pool a row reads is finished by a row before it or by itself, so the block's rows choose and attend at once */
-        doors->index_scores_rows((float*)(uintptr_t)iscores, pmost, (const uint16_t*)(uintptr_t)(iq + 2u * b0 * IH * ID),
+        nn->nn__matrix__attention_index_scores((float*)(uintptr_t)iscores, pmost, (const uint16_t*)(uintptr_t)(iq + 2u * b0 * IH * ID),
                                  (const uint16_t*)(uintptr_t)(iw + 2u * b0 * IH), (const uint16_t*)(uintptr_t)pooled, IH, ID, len0, KP, rows,
                                  1.0f / sqrtf((float)ID));
-        doors->index_select_rows((uint32_t*)(uintptr_t)irows, most, (uint32_t*)(uintptr_t)icounts, (const float*)(uintptr_t)iscores, pmost,
+        nn->nn__matrix__attention_index_select((uint32_t*)(uintptr_t)irows, most, (uint32_t*)(uintptr_t)icounts, (const float*)(uintptr_t)iscores, pmost,
                                  TOPK / KP, KP, len0, rows);
-        doors->index_gather_rows((uint16_t*)(uintptr_t)gathered, most * LAT, (const uint16_t*)(uintptr_t)cache, (const uint32_t*)(uintptr_t)irows,
+        nn->nn__matrix__attention_index_gather((uint16_t*)(uintptr_t)gathered, most * LAT, (const uint16_t*)(uintptr_t)cache, (const uint32_t*)(uintptr_t)irows,
                                  most, (const uint32_t*)(uintptr_t)icounts, most, LAT, rows);
-        doors->attention_scores_grouped_rows((float*)(uintptr_t)s_rows, heads * most, (const uint16_t*)(uintptr_t)qabs_rows, heads * LAT,
+        nn->nn__matrix__attention_score((float*)(uintptr_t)s_rows, heads * most, (const uint16_t*)(uintptr_t)qabs_rows, heads * LAT,
                                              (const uint16_t*)(uintptr_t)gathered, most * LAT, (const uint32_t*)(uintptr_t)icounts, heads, 1u,
                                              LAT, most, rows);
-        doors->attention_softmax_lens((float*)(uintptr_t)s_rows, heads * most, (const uint32_t*)(uintptr_t)icounts, heads, rows);
-        doors->attention_mix_rows((uint16_t*)(uintptr_t)olat_rows, heads * LAT, (const float*)(uintptr_t)s_rows, heads * most,
+        nn->nn__matrix__attention_softmax_lengths((float*)(uintptr_t)s_rows, heads * most, (const uint32_t*)(uintptr_t)icounts, heads, rows);
+        nn->nn__matrix__attention_mix((uint16_t*)(uintptr_t)olat_rows, heads * LAT, (const float*)(uintptr_t)s_rows, heads * most,
                                   (const uint16_t*)(uintptr_t)gathered, most * LAT, (const uint32_t*)(uintptr_t)icounts, heads, 1u, LAT, rows,
                                   over);
-        doors->attention_expand_rows((uint16_t*)(uintptr_t)(vh + 2u * b0 * heads * VD), (const uint16_t*)(uintptr_t)olat_rows,
+        nn->nn__matrix__attention_expand((uint16_t*)(uintptr_t)(vh + 2u * b0 * heads * VD), (const uint16_t*)(uintptr_t)olat_rows,
                                      (const uint16_t*)(uintptr_t)kvb, heads, VD, LAT, stride, NOPE, rows, over);
     }
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)vhr, (const uint16_t*)(uintptr_t)vh, (const uint16_t*)(uintptr_t)signs, n * heads * VD, over);
-    ai_z__glm_5_3__rows__zzprivate_gemm(doors, over, at, room, AI_Z__GLM_5_3__MLA__O, y, vhr, pairs, n, d[3], H, heads * VD);
-    uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(doors, over, argv[1].args[0], AI_Z__GLM_5_3__MLA__MASK, y, vhr, n, H,
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)vhr, (const uint16_t*)(uintptr_t)vh, (const uint16_t*)(uintptr_t)signs, n * heads * VD, over);
+    ai_z__glm_5_3__rows__zzprivate_gemm(nn, over, at, room, AI_Z__GLM_5_3__MLA__O, y, vhr, pairs, n, d[3], H, heads * VD);
+    uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(nn, over, argv[1].args[0], AI_Z__GLM_5_3__MLA__MASK, y, vhr, n, H,
                                                      heads * VD, AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
-    if (f == 0u) f = ai_z__glm_5_3__rows__zzprivate_place_group(ctx, doors, over, mixes, streams, y, H, M, n, group);
+    if (f == 0u) f = ai_z__glm_5_3__rows__zzprivate_place_group(ctx, nn, over, mixes, streams, y, H, M, n, group);
     if (f != 0u) return sys__engine__abi__error(f);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* `(ai_z__glm_5_3__mlp_rows streams table n work [group sums])` -> `streams`. The dense MLP site over `n` rows — under a
@@ -1084,18 +1085,18 @@ static sys__heap_node ai_z__glm_5_3__mlp_rows__zzabi_apply(const sys__heap_node*
     if (pairs == 0u || mixes == 0u || xin == 0u || h == 0u || hr == 0u || gu == 0u || act == 0u || actr == 0u)
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_ROOM);
     const uint64_t signs = at[AI_Z__GLM_5_3__MLP__SIGNS];
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     if (!ai_z__glm_5_3__rows__zzprivate_pairs(ctx, pairs, n)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
-    ai_z__glm_5_3__rows__zzprivate_collapse(doors, over, at, mixes, streams, xin, h, H, M, n, v[AI_Z__GLM_5_3__MLP__ITERS],
+    ai_z__glm_5_3__rows__zzprivate_collapse(nn, over, at, mixes, streams, xin, h, H, M, n, v[AI_Z__GLM_5_3__MLP__ITERS],
                                          r[AI_Z__GLM_5_3__MLP__EPS], r[AI_Z__GLM_5_3__MLP__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, n * H, over);
-    ai_z__glm_5_3__rows__zzprivate_swiglu(doors, over, at, room, AI_Z__GLM_5_3__MLP__GATE, AI_Z__GLM_5_3__MLP__UP, AI_Z__GLM_5_3__MLP__DOWN,
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, n * H, over);
+    ai_z__glm_5_3__rows__zzprivate_swiglu(nn, over, at, room, AI_Z__GLM_5_3__MLP__GATE, AI_Z__GLM_5_3__MLP__UP, AI_Z__GLM_5_3__MLP__DOWN,
                                        &v[AI_Z__GLM_5_3__MLP__D], hr, pairs, gu, act, actr, signs, y, H, I, n, r[AI_Z__GLM_5_3__MLP__LIMIT]);
-    const uint64_t f = ai_z__glm_5_3__rows__zzprivate_place_group(ctx, doors, over, mixes, streams, y, H, M, n, group);
+    const uint64_t f = ai_z__glm_5_3__rows__zzprivate_place_group(ctx, nn, over, mixes, streams, y, H, M, n, group);
     if (f != 0u) return sys__engine__abi__error(f);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* `(ai_z__glm_5_3__route_rows streams table hands carries n work)` -> `hands`. The MoE site to the router for `n` rows:
@@ -1133,27 +1134,27 @@ static sys__heap_node ai_z__glm_5_3__route_rows__zzabi_apply(const sys__heap_nod
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_ROOM);
     const uint64_t mixes = carries, shared = carries + AI_Z__GLM_5_3__CARRY_MIX * n;
     const uint64_t signs = at[AI_Z__GLM_5_3__MOE__SIGNS];
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     if (!ai_z__glm_5_3__rows__zzprivate_pairs(ctx, pairs, n)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
-    ai_z__glm_5_3__rows__zzprivate_collapse(doors, over, at, mixes, streams, xin, h, H, M, n, v[AI_Z__GLM_5_3__MOE__ITERS],
+    ai_z__glm_5_3__rows__zzprivate_collapse(nn, over, at, mixes, streams, xin, h, H, M, n, v[AI_Z__GLM_5_3__MOE__ITERS],
                                          r[AI_Z__GLM_5_3__MOE__EPS], r[AI_Z__GLM_5_3__MOE__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, n * H, over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, n * H, over);
     /* every row into its hand, the router over every row, every row's picks — a launch each for the chunk, each row the
      *   one-row doors' to the bit */
-    doors->vector_copy_rows((uint16_t*)(uintptr_t)hands, hand_bytes / 2u, (const uint16_t*)(uintptr_t)hr, H, H, n);
-    doors->expert_multiply_fp16_rows((uint16_t*)(uintptr_t)logits_rows, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__MOE__ROUTER],
+    nn->nn__matrix__copy((uint16_t*)(uintptr_t)hands, hand_bytes / 2u, (const uint16_t*)(uintptr_t)hr, H, H, n);
+    nn->nn__expert__multiply_fp16_rows((uint16_t*)(uintptr_t)logits_rows, (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__MOE__ROUTER],
                                      (const uint16_t*)(uintptr_t)h, E, H, n, over);
-    doors->vector_top_k_biased_rows((uint64_t*)(uintptr_t)(hands + AI_Z__GLM_5_3__HAND_PICKS(H, K)), 1ull, hand_bytes / 8u,
+    nn->nn__matrix__top_k_biased((uint64_t*)(uintptr_t)(hands + AI_Z__GLM_5_3__HAND_PICKS(H, K)), 1ull, hand_bytes / 8u,
                                     (uint16_t*)(uintptr_t)(hands + 2u * H), hand_bytes / 2u, (const uint16_t*)(uintptr_t)logits_rows,
                                     (const uint16_t*)(uintptr_t)at[AI_Z__GLM_5_3__MOE__BIAS], E, K, r[AI_Z__GLM_5_3__MOE__SCALE], n);
-    ai_z__glm_5_3__rows__zzprivate_swiglu(doors, over, at, room, AI_Z__GLM_5_3__MOE__GATE, AI_Z__GLM_5_3__MOE__UP, AI_Z__GLM_5_3__MOE__DOWN,
+    ai_z__glm_5_3__rows__zzprivate_swiglu(nn, over, at, room, AI_Z__GLM_5_3__MOE__GATE, AI_Z__GLM_5_3__MOE__UP, AI_Z__GLM_5_3__MOE__DOWN,
                                        &v[AI_Z__GLM_5_3__MOE__D], hr, pairs, gu, act, actr, signs, shared, H, I, n, r[AI_Z__GLM_5_3__MOE__LIMIT]);
-    const uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(doors, over, argv[1].args[0], AI_Z__GLM_5_3__MOE__MASK, shared, actr, n, H, I,
+    const uint64_t f = ai_z__glm_5_3__table__zzpackage_masked(nn, over, argv[1].args[0], AI_Z__GLM_5_3__MOE__MASK, shared, actr, n, H, I,
                                                            AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     if (f != 0u) return sys__engine__abi__error(f);
-    return nn__doors_answer(&argv[2]);
+    return nn_abi__answer__operand(&argv[2]);
 }
 
 /* `(ai_z__glm_5_3__close_rows streams table routed carries n work [group sums])` -> `streams`. Every row's routed sum (a row
@@ -1175,14 +1176,14 @@ static sys__heap_node ai_z__glm_5_3__close_rows__zzabi_apply(const sys__heap_nod
     if (M == 0u || !nn__primitives__fits(n * M * H, s_room) || !nn__primitives__fits(n * H, r_room) || c_room / AI_Z__GLM_5_3__CARRY(H) < n
      || !nn__primitives__fits(n * H, w_room))
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     const uint64_t y = work;
-    doors->vector_add((uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)(carries + AI_Z__GLM_5_3__CARRY_MIX * n),
+    nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)(carries + AI_Z__GLM_5_3__CARRY_MIX * n),
                       (const uint16_t*)(uintptr_t)routed, n * H, ctx->fault_word);
-    const uint64_t f = ai_z__glm_5_3__rows__zzprivate_place_group(ctx, doors, ctx->fault_word, carries, streams, y, H, M, n, group);
+    const uint64_t f = ai_z__glm_5_3__rows__zzprivate_place_group(ctx, nn, ctx->fault_word, carries, streams, y, H, M, n, group);
     if (f != 0u) return sys__engine__abi__error(f);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* `(ai_z__glm_5_3__experts_rows hands table routed n [nn__expert_tier])` -> `routed`: for each of `n` hand rows, Σ w_j · down_j(swiglu(
@@ -1216,11 +1217,11 @@ static sys__heap_node ai_z__glm_5_3__experts_rows__zzabi_apply(const sys__heap_n
     bool tier_ok = true;
     const bool holds = ai_z__glm_5_3__experts__zzprivate_tier(argv, argc, 4u, rt.layer, &tier, &tier_ok);
     if (!tier_ok) return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    const uint64_t f = nn__routed__rows(ctx, doors, &rt, hands, n, holds ? &tier : 0, routed,
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const uint64_t f = nn__routed__rows(ctx, nn, &rt, hands, n, holds ? &tier : 0, routed,
                                         masked ? ai_z__glm_5_3__experts__zzprivate_rows_mask : 0, &mask);
-    return f != 0u ? sys__engine__abi__error(f) : nn__doors_answer(&argv[2]);
+    return f != 0u ? sys__engine__abi__error(f) : nn_abi__answer__operand(&argv[2]);
 }
 
 SYS__ENGINE__ABI__BRIDGE(ai_z__glm_5_3__kda__zzabi_adapter,     ai_z__glm_5_3__kda__zzabi_apply)

@@ -324,7 +324,7 @@ static __device__ inline uint64_t sys__list__create(void) {
     return view;
 }
 
-static __device__ inline uint64_t sys__list__create_executable(const sys__heap_node* cells, uint64_t count) {
+static __device__ inline uint64_t sys__list__from_cells(const sys__heap_node* cells, uint64_t count) {
     if (cells == 0 || count == 0ull) {
         sys__fault__raise(0ull, SYS__LIST__FAULT_KIND);
         return 0ull;
@@ -904,9 +904,9 @@ static __device__ inline uint64_t sys__sublist__deep_copy_to_node_array(uint64_t
  *
  * ⛔⛔ THE TWO DOORS ARE NOT INTERCHANGEABLE AND THE HOST'S MUST STAY EAGER.
  * ```
- *   eng_abi_thaw              the HOST asks for a list and must get a whole one   EAGER, always
- *   sys__computing_base__begin  a block's private running copy                    lazy
- *   eng__eval__zzprivate_expand a procedure body, copied once PER CALL            lazy
+ *   engine_abi__picture__thaw              the HOST asks for a list and must get a whole one   EAGER, always
+ *   sys__computing_base__begin  a worker's private running copy                    lazy
+ *   engine__eval__zzprivate_expand a procedure body, copied once PER CALL            lazy
  * ```
  * ⇒ ★ A LAZY COPY IS ONLY SAFE WHERE THE EVALUATOR IS THE READER, because the evaluator is the one
  * thing that knows how to meet a `FROZEN_LIST`. Anything else handed one would see a tag it has no arm
@@ -978,15 +978,15 @@ static __device__ inline uint64_t sys__list__zzprivate_thaw(uint64_t array_base,
     return answer;
 }
 
-/* The host's door, and it is EAGER. `eng_abi_thaw` answers a list somebody outside the evaluator
+/* The host's door, and it is EAGER. `engine_abi__picture__thaw` answers a list somebody outside the evaluator
  * will read, and nothing out there has an arm for a `FROZEN_LIST`. ⛔ Do not "optimise" this one. */
 static __device__ inline uint64_t sys__list__deep_copy_from_node_array(uint64_t array_base) {
     return sys__list__zzprivate_thaw(array_base, false);
 }
 
-/* The evaluator's door. A running copy is read by `eng__eval` and by nothing else: `first_form` finds a
- * frozen cell and `eng__eval` turns it into a list at the moment it descends into one. ⛳ Its callers are
- * the block's private copy of a scheduled program, a procedure body — copied ONCE PER CALL — and that
+/* The evaluator's door. A running copy is read by `engine__eval` and by nothing else: `first_form` finds a
+ * frozen cell and `engine__eval` turns it into a list at the moment it descends into one. ⛳ Its callers are
+ * the worker's private copy of a scheduled program, a procedure body — copied ONCE PER CALL — and that
  * descent. */
 static __device__ inline uint64_t sys__list__thaw_running(uint64_t array_base) {
 #if SILVANN_LAZY_THAW
@@ -1160,7 +1160,7 @@ static __device__ inline sys__heap_node sys__list__zzpackage_construct(sys__heap
 }
 
 /* ▶ `list__header.cuh` for why this adapter exists and what it is for. It is the SUBLIST row's clone
- * column: the `sys__clone` verb's route to the deep copy. */
+ * column: the `sys__list__clone` verb's route to the deep copy. */
 static __device__ inline uint64_t sys__list__zzpackage_clone_object(sys__heap_node* head,
                                                                      sys__heap_node* computing_base) {
     (void)computing_base;                 /* the copy carves from the CALLER's arena — see the header */
@@ -1168,7 +1168,7 @@ static __device__ inline uint64_t sys__list__zzpackage_clone_object(sys__heap_no
     return sys__sublist__deep_clone(sys__heap__offset(head + 1));
 }
 
-/* ── A LIST SEVERAL BLOCKS SHARE (▶ the header) ── each verb the list's lock around one ordinary verb. ── */
+/* ── A LIST SEVERAL WORKERS SHARE (▶ the header) ── each verb the list's lock around one ordinary verb. ── */
 static __device__ inline bool sys__list__shared_append(uint64_t list, const sys__heap_node* value) {
     if (!sys__heap_object__zzpackage_lock_shared(list)) return false;
     const bool went = sys__sublist__append(list, value);

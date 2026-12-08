@@ -9,6 +9,8 @@
  * evaluator can change during the execution"* — a layer's application is two verbs around its experts', the one place
  * it hands the evaluator a choice: where they run (▶ `contracts/objects/layer.cuh`). Each of the three has a form over a
  * chunk of a prompt's positions as rows. */
+/* The function the dispatch runs for one of these rows: the adapter the row names. */
+#define ai_thinkingmachines__inkling_2__LANGUAGE_CONTRACT__ADAPTER(ADAPTER)  ADAPTER
 #define ai_thinkingmachines__inkling_2__LANGUAGE_CONTRACT__VERBS(X, PKG)                                                      \
     X(PKG, 0, "ai_thinkingmachines__inkling_2__experts", ai_thinkingmachines__inkling_2__experts__zzabi_adapter, AI_THINKINGMACHINES__INKLING_2__EXPERTS) \
     X(PKG, 1, "ai_thinkingmachines__inkling_2__before_experts", ai_thinkingmachines__inkling_2__before_experts__zzabi_adapter, AI_THINKINGMACHINES__INKLING_2__BEFORE_EXPERTS) \

@@ -13,10 +13,10 @@ a loop over the layers; a token is one short program, `(begin (position tok pos)
 reads a row of: only a row crosses — or, `embed_on` "cpu", the CPU worker's table, the CPU decoding the row.
 
 ⭐ YaRN, WORKED OUT BY THE HOST AT BOOT: the rotary's frequencies are YaRN's (the 14B: factor 16 over an original 16,384,
-θ 10⁹), which `nn__rope__angles` does not compute — so the boot writes every position's 64 cosines and 64 sines, 512
-bytes a position, into a table on the card the RoPE reads a row of (`CS_K`; the cache is ~160 KB a position). ⭐ And past
+θ 10⁹), which `nn__vector__rope_angles` does not compute — so the boot writes every position's 64 cosines and 64 sines, 512
+bytes a position, into a table on the card the RoPE reads a row of (`KEY_ANGLES`; the cache is ~83 KB a position at tq8). ⭐ And past
 the original 16,384 positions Mistral 3 scales its queries — Llama 4's `1 + β log(1 + ⌊pos / 16384⌋)`, β 0.1 — which
-the queries' table carries in its angles (`CS_Q`): a rotation and a scale commute, and where the scale is 1 the two
+the queries' table carries in its angles (`QUERY_ANGLES`): a rotation and a scale commute, and where the scale is 1 the two
 tables are the same bytes.
 
 The cache is every layer's keys and values in halves, `[position][kv head][head dim]`, up to `max_context`.
@@ -81,7 +81,7 @@ class Ministral3(Generates):
         self.QH, self.KVH = c["num_attention_heads"], c["num_key_value_heads"]
         self.AH = c.get("head_dim") or self.H // self.QH
         self.QW, self.KVW = self.QH * self.AH, self.KVH * self.AH
-        self.EPS = float(c["rms_norm_eps"])
+        self.EPSILON = float(c["rms_norm_eps"])
         rope = c.get("rope_parameters") or c.get("rope_scaling") or {}
         if (rope.get("rope_type") or rope.get("type")) == "yarn":
             self.INV_FREQ, self.ROPE_SCALE = yarn_inv_freq(self.AH, rope)
@@ -95,7 +95,7 @@ class Ministral3(Generates):
         if max_context > c.get("max_position_embeddings", max_context):
             raise Refused("max_context %d is past the model's %d" % (max_context, c["max_position_embeddings"]))
         self.max_context = int(max_context)
-        # a prompt's rows a call (▶ nn's `nn__attention__rows`, `nn__mlp__rows`): nn's 256, or the context if shorter; the
+        # a prompt's rows a call (▶ nn's `nn__matrix__attention_layer`, `nn__matrix__mlp`): nn's 256, or the context if shorter; the
         # attention's scores hold as many of them as fit 32 MiB — a row's are query heads × the context, fp32 — and the verb
         # attends the chunk that many rows at a time
         self.CHUNK = min(256, self.max_context)
@@ -146,8 +146,15 @@ class Ministral3(Generates):
         self.EMB_ROW_BYTES, self.EMB_BITS = int(self.emb_rec["row_bytes"]), int(self.emb_rec["d"])
         self.EMB_DATA_BYTES, self.HEAD_BITS = len(self.emb_data), int(self.head_rec["d"])
         self.TABLE_BYTES = (len(self.emb_data) + len(self.emb_lut) + 255) // 256 * 256      # the rows, then the scales
-        # the cache, a slot a layer: its keys in the up half, its values in the down
-        kv = self.max_context * self.KVW * 2
+        # the cache, a slot a layer: its keys in the up half, its values in the down — each a tq8 matrix of a row a position
+        # and key-value head (row `position · KV_HEADS + head`, the HEAD_DIM codes of a tq8 row), its codes then its rows'
+        # scales, each row turned as nn turns a row of HEAD_DIM (⚖ 2026-12-08 NN-262: *"all of the kv cache should be in
+        # tq8"*) — the rows nn's attention over TurboQuant rows reads (`nn__vector__attention_residual_tq`)
+        if self.AH % 2:
+            raise Refused("a head of %d: a tq8 row is whole containers of two" % self.AH)
+        self.KV_ROWS = self.max_context * self.KVH
+        self.STATE_LAYOUT = 2                      # a conversation's state these rows (▶ session.py's `adopt`): 1.x's halves 1
+        kv = self.KV_ROWS * (self.AH + 2)
         self.KVPLAN = NL.SlotPlan(kv, 0, 0, kv)
         plan_of_type = {self.TYPE[n]: self.PLAN[n] for n in names}
         slots = {tt: len(run) * self.WIDTH[tt] for tt in self.WIDTH}
@@ -160,7 +167,10 @@ class Ministral3(Generates):
         # the largest class holds a prompt's three large buffers too — the MLP's and the attention's scratch, the scores
         T = self.CHUNK
         self.MLP_SCRATCH = max(2 * (2 * self.H + 4 * self.INTER), 8 * 256 + 2 * T * (3 * self.H + 4 * self.INTER))
-        self.ATT_SCRATCH = 16 * 256 + 2 * T * (3 * self.H + 3 * self.QW + self.KVW)
+        # the attention's: its rows' pairs, then their halves — and over the tq8 cache the chunk's values, its queries, keys
+        # and values turned, its answers turned, and two residuals a row and query head (▶ nn's `nn__matrix__attention_layer`)
+        self.ATT_SCRATCH = (16 * 256 + 2 * T * (3 * self.H + 3 * self.QW + self.KVW)
+                            + 2 * T * (3 * self.KVW + 2 * self.QW) + 2 * 4 * T * self.QH * (self.AH + 2))
         big = max(8 << 20, self.QH * self.max_context * 4, self.VOCAB * 2, self.MLP_SCRATCH, self.ATT_SCRATCH, self.SCORES_ROWS)
         types = "".join("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:%d\n"
                         % (t, p.up_bytes, t, p.down_bytes, t, n) for t, p, n in self.collections)
@@ -245,12 +255,17 @@ class Ministral3(Generates):
         loader.load_bytes(self.HPLAN, self.T_HEAD, 0, self.head_data, self.head_lut)
         if self.EMBED_CPU:                          # the CPU worker's own (▶ `__init__`), with a token's row and a chunk's
             m.act_as(CPU)
-        self.EMB_AT = m.buffer(self.TABLE_BYTES, "c_embedding" if self.EMBED_CPU else "EMBEDDING", ram=True)
+        table = "cpu_embedding" if self.EMBED_CPU else "EMBEDDING"
+        self.EMB_AT = m.buffer(self.TABLE_BYTES, table + "_planes", ram=True)
         m.write(self.EMB_AT, self.emb_data)
         m.write(self.EMB_AT + self.EMB_DATA_BYTES, self.emb_lut)
+        # the table as the matrix a program reads a row of: its codes, then one scale a row
+        m.matrix_turboquant(table, table + "_planes", self.EMB_DATA_BYTES // 2, self.EMB_DATA_BYTES // 2, self.VOCAB, self.H, self.EMB_BITS)
         if self.EMBED_CPU:
-            m.buffer(self.H * 2, "c_emb")
-            m.buffer(self.CHUNK * self.H * 2, "c_embs")
+            # tqfp16, the rows as the codec left them: nn's conversion into fp16 would turn them back too, and the program
+            # turns them back itself (▶ lisp/mistral3.lisp's `embed_into`)
+            m.vector(self.H, "tqfp16", "cpu_embedding_row")
+            m.vector(self.CHUNK * self.H, "tqfp16", "cpu_embedding_rows")
             m.act_as(CARD)
         for name in ("lm_head.weight", "model.language_model.embed_tokens.weight"):
             del self.global_[name]
@@ -264,26 +279,45 @@ class Ministral3(Generates):
         final_w = np.frombuffer(np.asarray(self.global_["model.language_model.norm.weight"]["vbr_data"]).tobytes(),
                                 dtype="<f2").astype(np.float64)[:H]
         m.buffer(1024, "signs", _half(signs[:512]))
-        m.buffer(1024, "ones512", _half(np.ones(512)))
-        m.buffer(H * 2, "signs_row", _half(np.tile(signs[:512], H // 512)))
-        m.buffer(H * 2, "fnw", _half(final_w))                  # Mistral's norm is a plain gain
-        m.buffer(H * 2, "zero_h", _half(np.zeros(H)))
+        m.vector(512, "fp16", "nn__rotation__signs", _half(signs[:512]))   # what nn's tqfp16 conversions read (▶ nn's init.lisp)
+        m.buffer(1024, "ones", _half(np.ones(512)))
+        m.vector(H, "fp16", "signs_across_hidden", _half(np.tile(signs[:512], H // 512)))
+        m.vector(H, "fp16", "final_norm", _half(final_w))       # Mistral's norm is a plain gain
+        m.vector(H, "fp16", "zeros", _half(np.zeros(H)))
         m.buffer(64, "one", _half(np.ones(32)))                 # the MLP's down's one weight (▶ nn's mlp.cuh)
         T = self.CHUNK
         # the MLP's scratch, a position's or a chunk's: the rows' pairs, then h · hrot · [gates · ups] · act · actr · ao
         m.buffer(self.MLP_SCRATCH, "mlp_scratch")
         # a chunk's: its rows in and out, the attention's scratch — two lists of pairs, then
         # h · hrot · [q · k] · att · attr · ao (▶ nn's attention.cuh) — its scores, its tokens
-        m.buffer(T * H * 2, "xs")
-        m.buffer(T * H * 2, "h1s")
+        m.vector(T * H, "fp16", "residual_rows")
+        m.vector(T * H, "fp16", "residual_attended_rows")
         m.buffer(self.ATT_SCRATCH, "att_scratch")
         m.buffer(self.SCORES_ROWS, "scores_rows")
         m.node_array("PROMPT", T)
-        self.X_AT = m.buffer(H * 2, "x")
-        for nm, n in (("h1", H), ("u", H), ("hu", H), ("h", H), ("hr", H), ("y", H), ("hn", H), ("hnr", H),
-                      ("qq", self.QW), ("kk", self.KVW), ("att", self.QW), ("attr", self.QW),
-                      ("g", self.INTER), ("up", self.INTER), ("gr", self.INTER)):
-            m.buffer(n * 2, nm)
+        self.X_AT = m.vector(H, "fp16", "residual")
+        for nm, n in (("residual_attended", H), ("embedding_row", H), ("embedding_hadamard", H), ("normed", H),
+                      ("normed_rotated", H), ("projected", H), ("final_normed", H), ("final_normed_rotated", H),
+                      ("queries", self.QW), ("keys", self.KVW), ("values", self.KVW), ("answers", self.QW),
+                      ("answers_rotated", self.QW), ("queries_turned", self.QW), ("answers_turned", self.QW),
+                      ("gate", self.INTER), ("up", self.INTER), ("activation_rotated", self.INTER)):
+            turned = nm in ("embedding_row", "queries_turned", "answers_turned")
+            m.vector(n, "tqfp16" if turned else "fp16", nm)        # each a vector of its length, which nn's vector verbs
+            #   read; embedding_row the embedding's row decoded and still turned, which the program turns back (▶
+            #   cpu_embedding_row above); the queries turned a head at a time, and the heads' answers as they come, turned
+        # ⭐ THE ATTENTION OVER THE CACHE'S tq8 ROWS (NN-262): every query head's scores over the context, fp32, and the
+        #   residual each head's mix gathers in before it is finished
+        m.buffer(self.QH * self.max_context * 4, "attention_scores")
+        m.buffer(self.QH * (self.AH + 2) * 4, "attention_residual")
+        # the matrices over them: a position's keys and values a head a row, as they go into the cache; the queries a head
+        #   a row, and turned; the heads' mixes turned, and turned back
+        for name, text in (("keys_by_head", "(nn__matrix__create_fp16 keys %d %d)" % (self.KVH, self.AH)),
+                           ("values_by_head", "(nn__matrix__create_fp16 values %d %d)" % (self.KVH, self.AH)),
+                           ("queries_by_head", "(nn__matrix__create_fp16 queries %d %d)" % (self.QH, self.AH)),
+                           ("queries_by_head_turned", "(nn__matrix__create_tqfp16 queries_turned %d %d)" % (self.QH, self.AH)),
+                           ("answers_by_head_turned", "(nn__matrix__create_tqfp16 answers_turned %d %d)" % (self.QH, self.AH)),
+                           ("answers_by_head", "(nn__matrix__create_fp16 answers %d %d)" % (self.QH, self.AH))):
+            m.must("(sys__bindings__add %d '%s %s)" % (m.env, name, text), "the matrix %r" % name, "sys__value_true")
         # every position's cosines then sines, fp32, a row each: the keys', and the queries' with their scale in them
         keys, queries = [], []
         for pos in range(self.max_context):
@@ -291,11 +325,10 @@ class Ministral3(Generates):
             cs = np.concatenate([np.cos(ang), np.sin(ang)]) * self.ROPE_SCALE
             keys.append(cs.astype("<f4").tobytes())
             queries.append((cs * self.query_scale(pos)).astype("<f4").tobytes())
-        m.buffer(self.max_context * self.AH * 4, "CS_K", b"".join(keys))
-        m.buffer(self.max_context * self.AH * 4, "CS_Q", b"".join(queries))
-        m.buffer(self.QH * self.max_context * 4, "scores")
+        m.buffer(self.max_context * self.AH * 4, "KEY_ANGLES", b"".join(keys))
+        m.buffer(self.max_context * self.AH * 4, "QUERY_ANGLES", b"".join(queries))
         self._answer_buffers()                      # what `generate` made, the end tokens it watches for
-        self.LOGITS_AT = m.buffer(self.VOCAB * 2, "logits_h")
+        self.LOGITS_AT = m.vector(self.VOCAB, "fp16", "logits_h")
         m.buffer(64, "res")
         sampling.buffers(m)
 
@@ -303,7 +336,7 @@ class Ministral3(Generates):
     def plane(self, l, n, which):
         p = self.PLAN[n]
         at, size = (p.at_up_data, p.up_data) if which == "data" else (p.at_down_lut, p.down_lut)
-        return "(nn__expert__plane %d %d %d %d %d)" % (l, self.TYPE[n], self.WHICH[n], at, size)
+        return "(nn__element_cache__view %d %d %d %d %d)" % (l, self.TYPE[n], self.WHICH[n], at, size)
 
     MATRICES = (("Q", "self_attn.q_proj.weight"), ("K", "self_attn.k_proj.weight"), ("V", "self_attn.v_proj.weight"),
                 ("O", "self_attn.o_proj.weight"), ("GATE", "mlp.gate_proj.weight"), ("UP", "mlp.up_proj.weight"),
@@ -313,15 +346,14 @@ class Ministral3(Generates):
         """What `lisp/mistral3.lisp` reads: the shape, each matrix's width, and a layer's planes gathered into arrays
         indexed by its place in the layers this machine runs."""
         m, H, run, b = self.m, self.H, self.run_layers, self.b
-        head = lambda at, size: "(nn__expert__plane 0 %d 0 %d %d)" % (self.T_HEAD, at, size)
-        values = dict(HIDDEN=H, INTER=self.INTER, EPS=self.EPS, VOCAB=self.VOCAB, RUN=len(run), Q_HEADS=self.QH,
+        head = lambda at, size: "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_HEAD, at, size)
+        values = dict(HIDDEN=H, INTERMEDIATE=self.INTER, EPSILON=self.EPSILON, VOCAB=self.VOCAB, RUN=len(run), Q_HEADS=self.QH,
                       KV_HEADS=self.KVH, HEAD_DIM=self.AH, Q_WIDTH=self.QW, KV_WIDTH=self.KVW,
-                      EMB_HALVES=self.EMB_ROW_BYTES // 2, EMB_SCALES=self.EMB_DATA_BYTES // 2,
-                      EMB_BITS=self.EMB_BITS, CS_HALVES=self.AH * 2, STOPS=STOPS_MOST, SEEN=sampling.SEEN,
+                      ANGLES_ROW_HALVES=self.AH * 2, STOPS=STOPS_MOST, SEEN=sampling.SEEN,
                       HEAD_CODES=head(self.HPLAN.at_up_data, self.HPLAN.up_data),
                       HEAD_SCALES=head(self.HPLAN.at_down_lut, self.HPLAN.down_lut), HEAD_BITS=self.HEAD_BITS,
                       KV_TYPE=self.T_KV, KEYS_AT=self.KVPLAN.at_up_data, VALUES_AT=self.KVPLAN.at_down_data,
-                      KV_ROW_BYTES=self.KVW * 2, CACHE_BYTES=self.max_context * self.KVW * 2,
+                      KV_SCALES_AT=self.KV_ROWS * self.AH,
                       EMBED_ON_CPU=bool(self.EMBED_CPU), CARD=CARD, CPU=CPU, HIDDEN_BYTES=2 * H)
         for short, n in self.MATRICES:
             bits = {int(b.record(l, n).d) for l in run}
@@ -331,10 +363,12 @@ class Ministral3(Generates):
         values["MLP_WORDS"] = 16 in (values["GATE_BITS"], values["UP_BITS"], values["DOWN_BITS"])
         m.bind_values(values)
         if self.EMBED_CPU:
-            m.node_array("EMB_TOK", 2)          # the token the CPU decodes the row of, and a prompt chunk's count
+            m.node_array("EMBEDDING_TOKENS", 2)  # the token whose row the CPU decodes, and a prompt chunk's count
         m.array("LAYER", list(run))
-        m.array("INPUT_NORM", [self.plane(l, "input_layernorm.weight", "data") for l in run])
-        m.array("POST_NORM", [self.plane(l, "post_attention_layernorm.weight", "data") for l in run])
+        # a layer's gains as fp16 vectors of the hidden width, the rmsnorm's weight (▶ nn's `nn__vector__rmsnorm`)
+        gain = lambda l, n: "(nn__vector__view %s 0 %d nn__vector__datatype__fp16)" % (self.plane(l, n, "data"), H)
+        m.array("INPUT_NORM", [gain(l, "input_layernorm.weight") for l in run])
+        m.array("POST_NORM", [gain(l, "post_attention_layernorm.weight") for l in run])
         for short, n in self.MATRICES:
             m.array(short + "_CODES", [self.plane(l, n, "data") for l in run])
             m.array(short + "_SCALES", [self.plane(l, n, "lut") for l in run])
@@ -344,20 +378,24 @@ class Ministral3(Generates):
             m.table("ml%d" % l, [self.plane(l, "post_attention_layernorm.weight", "data")]
                     + [c for n in ms for c in (self.plane(l, n, "data"), self.plane(l, n, "lut"))]
                     + ["signs", "one", "mlp_scratch", H, self.INTER] + [values[s + "_BITS"] for s in ("GATE", "UP", "DOWN")]
-                    + [self.EPS])
+                    + [self.EPSILON])
         m.array("MLP", ["ml%d" % l for l in run])
         # ⭐ A PROMPT AS ROWS: each layer's attention as nn's table (▶ nn's `contracts/objects/attention.cuh`), where every
-        # matrix is TurboQuant's and the widths are whole blocks of 512; otherwise a prompt is read a position at a time
+        # matrix is TurboQuant's and the widths are whole blocks of 512; otherwise a prompt is read a position at a time. The
+        # cache's tq8 rows a cell for their codes and one for their scales, the cache's width 8 (NN-262)
         self.ROWS = (16 not in [values[s + "_BITS"] for s, _ in self.MATRICES] and H % 512 == 0 and self.QW % 512 == 0)
         if self.ROWS:
-            cache = lambda l, at: "(nn__expert__plane %d %d 0 %d %d)" % (l, self.T_KV, at, values["CACHE_BYTES"])
+            codes = lambda l, at: "(nn__element_cache__view %d %d 0 %d %d)" % (l, self.T_KV, at, self.KV_ROWS * self.AH)
+            scales = lambda l, at: ("(nn__element_cache__view %d %d 0 %d %d)"
+                                    % (l, self.T_KV, at + self.KV_ROWS * self.AH, self.KV_ROWS * 2))
             ats = [n for short, n in self.MATRICES if short in ("Q", "K", "V", "O")]
             for l in run:
                 m.table("at%d" % l, [self.plane(l, "input_layernorm.weight", "data")]
                         + [c for n in ats for c in (self.plane(l, n, "data"), self.plane(l, n, "lut"))]
-                        + [cache(l, self.KVPLAN.at_up_data), cache(l, self.KVPLAN.at_down_data), "CS_Q", "CS_K", "signs",
-                           "att_scratch", "scores_rows", H, self.QH, self.KVH, self.AH]
-                        + [values[s + "_BITS"] for s in ("Q", "K", "V", "O")] + [self.EPS])
+                        + [codes(l, self.KVPLAN.at_up_data), codes(l, self.KVPLAN.at_down_data), "QUERY_ANGLES", "KEY_ANGLES", "signs",
+                           "att_scratch", "scores_rows", scales(l, self.KVPLAN.at_up_data), scales(l, self.KVPLAN.at_down_data),
+                           H, self.QH, self.KVH, self.AH]
+                        + [values[s + "_BITS"] for s in ("Q", "K", "V", "O")] + [8, self.EPSILON])
             m.array("ATTENTION", ["at%d" % l for l in run])
 
     def _procedures(self):
@@ -386,8 +424,8 @@ class Ministral3(Generates):
         return got if greedy or sample else None
 
     def _run(self, text, what):
-        """A program's answer. ⛳ With the embedding on the CPU it runs with every block standing — it hands the CPU's work
-        (`sys__scheduler__add`) — and a program that does not would find the CPU's block never started."""
+        """A program's answer. ⛳ With the embedding on the CPU it runs with every worker standing — it hands the CPU's work
+        (`sys__scheduler__add`) — and a program that does not would find the CPU's worker never started."""
         if self.EMBED_CPU:
             return self.m.grid(text)[1]
         return self.m.must(text, what)
@@ -407,18 +445,18 @@ class Ministral3(Generates):
             raise Refused("positions to %d are past the context of %d" % (first + len(tokens), self.max_context))
         if not self.ROWS:
             for i, t in enumerate(tokens[:-1]):
-                self.step(t, first + i, head="(type x)")
+                self.step(t, first + i, head="(type residual)")
             return self.step(tokens[-1], first + len(tokens) - 1, greedy, sample)
         for at in range(0, len(tokens), self.CHUNK):
             chunk = tokens[at:at + self.CHUNK]
             self._prompt(chunk)
-            self._run("(begin (embed_rows %d) (rows %d %d) (type xs))" % (len(chunk), first + at, len(chunk)),
+            self._run("(begin (embed_rows %d) (rows %d %d) (type residual_rows))" % (len(chunk), first + at, len(chunk)),
                       "the rows from %d" % (first + at))
             progress.read(at + len(chunk))
             last = len(chunk) - 1
         head = sample or ("(head)" if greedy else "(head_logits)")
-        got = self.m.must("(begin (nn__vector__add (nn__vector__range xs %d %d) zero_h x %d) %s)"
-                          % (last * self.H, self.H, self.H, head), "the prompt's last row")
+        got = self.m.must("(begin (nn__vector__add (nn__vector__view residual_rows %d %d) zeros residual) %s)"
+                          % (last * self.H, self.H, head), "the prompt's last row")
         return got if greedy or sample else None
 
     def logits(self):
@@ -441,5 +479,7 @@ class Ministral3(Generates):
     def state_regions(self, length, where=None):
         """(address, bytes) of everything a conversation of `length` positions has written: each layer's keys and values.
         `where`: each layer's address — the load's by default; a table of zeros answers the sizes before the boot."""
-        p, n, kv = self.KVPLAN, length * self.KVW * 2, self.kv_at if where is None else where
-        return [r for l in self.run_layers for r in ((kv[l] + p.at_up_data, n), (kv[l] + p.at_down_data, n))]
+        p, kv = self.KVPLAN, self.kv_at if where is None else where
+        codes, scales = length * self.KVW, length * self.KVH * 2  # the rows of positions `0 .. length`: codes, scales
+        return [(kv[l] + half + at, n) for l in self.run_layers for half in (p.at_up_data, p.at_down_data)
+                for at, n in ((0, codes), (self.KV_ROWS * self.AH, scales))]

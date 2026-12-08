@@ -7,9 +7,9 @@
  * in each family. */
 #define ai_deepseek_4__CONTRACT__DOORS(X, PKG)
 #ifndef __OPENCL_C_VERSION__
-typedef struct ai_deepseek_4__doors {
+typedef struct ai_deepseek_4__dispatcher {
     uint32_t size;                                   /* sizeof this table as the family built it */
-} ai_deepseek_4__doors;
+} ai_deepseek_4__dispatcher;
 #endif
 
 #endif /* SILVANN__PACKAGES_AI_DEEPSEEK_4_CONTRACTS_ABI_GPU_CUH */

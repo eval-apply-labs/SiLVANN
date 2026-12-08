@@ -5,6 +5,8 @@
  * ⚖ *"lets add the ai_z__glm_5_3__ package for the fused steps"*. Each verb is one of the layer's blocks over a plane
  * table, launching nn's doors directly — the words a layer program was written in before, as one form each. The four
  * streams go in and come out in place. ▶ `contracts/objects/layer.cuh` for the tables. */
+/* The function the dispatch runs for one of these rows: the adapter the row names. */
+#define ai_z__glm_5_3__LANGUAGE_CONTRACT__ADAPTER(ADAPTER)  ADAPTER
 #define ai_z__glm_5_3__LANGUAGE_CONTRACT__VERBS(X, PKG)                                                   \
     /* ⭐ THE ATTENTION SITE: the hyper-connection's collapse, the norm, the mixer, and the streams mixed again */ \
     X(PKG, 0, "ai_z__glm_5_3__kda",      ai_z__glm_5_3__kda__zzabi_adapter,              AI_Z__GLM_5_3__KDA)       \

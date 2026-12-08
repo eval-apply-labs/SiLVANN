@@ -24,8 +24,8 @@
 ;;                   · CARD_TIER (true where the card keeps a tier of them, the rest the CPU's) EXPERTS_TIER (then a layer's
 ;;                   experts table over the tier's slots) nn__expert_tier HAND_PICKS_AT routed_tier routed_rows_tier
 ;;   the floats      LOGIT_CAP LOGIT_CAP_INVERSE
-;;   the ends        EMBEDDING EMBEDDING_HALVES EMBEDDING_SCALES EMBEDDING_BITS — the embedding, a table in RAM a row of
-;;                   which the card reads; or, EMBED_ON_CPU, the CPU worker's (c_embedding), EMB_TOK the token it decodes
+;;   the ends        EMBEDDING — the embedding, a TurboQuant matrix in RAM a row of which the card reads
+;;                   (`nn__vector__matrix_row`); or, EMBED_ON_CPU, the CPU worker's (c_embedding), EMB_TOK the token it decodes
 ;;                   · HEAD_CODES HEAD_SCALES HEAD_BITS
 ;;   the tables      LAYER_TABLES (a layer's weights) · APPLICATION_TABLES (an application's cache and its convolutions'
 ;;                   inputs) · WORK (what every application shares) — the verbs' three, ▶ the package's
@@ -37,7 +37,7 @@
 
 ;; the `index`-th run of `width` halves of a buffer: a row of several
 (defun (part buffer index width)
-  (nn__vector__range buffer (* index width) width))
+  (nn__vector__view buffer (* index width) width))
 
 
 ;; ── the experts: this program's choice ──────────────────────────────────────────────────────────────────────────────
@@ -56,15 +56,15 @@
           (begin (sys__node_array__set HERE 0 layer_number)
                  (let ((expert_sum (sys__scheduler__add CPU names experts_picture)))
                    (ai_thinkingmachines__inkling_2__experts hand picks (nth EXPERTS_TIER layer_number) routed_tier nn__expert_tier)
-                   (nn__buffer__copy (sys__wait_for_result expert_sum) routed HIDDEN_BYTES))
-                 (nn__vector__add routed routed_tier routed HIDDEN))
+                   (nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES))
+                 (nn__vector__add routed routed_tier routed))
           (ai_thinkingmachines__inkling_2__experts hand picks (nth EXPERTS_TIER layer_number) routed nn__expert_tier)))
     (defun (experts layer_number)
       (if EXPERTS_ON_CARD
           (ai_thinkingmachines__inkling_2__experts hand picks (nth EXPERTS_CARD layer_number) routed)
           (begin (sys__node_array__set HERE 0 layer_number)
                  (let ((expert_sum (sys__scheduler__add CPU names experts_picture)))
-                   (nn__buffer__copy (sys__wait_for_result expert_sum) routed HIDDEN_BYTES))))))
+                   (nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES))))))
 
 
 ;; ── a layer's application ───────────────────────────────────────────────────────────────────────────────────────────
@@ -81,8 +81,8 @@
 ;; ── the loop: layers 6 to 17 three times, each pass from the same start ─────────────────────────────────────────────
 ;; what a pass leaves the next: its third block state — `states`'s row 2, made at layer 12 — and its last state, normed
 (defun (pass_end)
-  (begin (nn__vector__copy (part states 2 HIDDEN) (part pass_states 0 HIDDEN) HIDDEN)
-         (nn__rmsnorm__apply stream ones (part pass_states 1 HIDDEN) HIDDEN EPSILON)))
+  (begin (nn__vector__copy (part states 2 HIDDEN) (part pass_states 0 HIDDEN))
+         (nn__vector__rmsnorm (nn__vector__view stream 0 HIDDEN nn__vector__datatype__fp16) (nn__vector__view ones 0 HIDDEN nn__vector__datatype__fp16) EPSILON (nn__vector__view (part pass_states 1 HIDDEN) 0 HIDDEN nn__vector__datatype__fp16))))
 
 ;; layers `from` up to `to`, the first's application `application`, no messages
 (defun (run from to application pos ring_row)
@@ -95,7 +95,7 @@
 ;; a second or third pass: from the loop's start again, each layer told what the pass before saw
 (defun (pass application pos ring_row)
   (begin (pass_end)
-         (nn__vector__copy loop_start stream HIDDEN)
+         (nn__vector__copy loop_start stream)
          (let ((layer_number LOOP_FROM))
            (while '(< layer_number LOOP_TO)
                   '(begin (layer layer_number (+ application (- layer_number LOOP_FROM)) 1 pos ring_row)
@@ -121,23 +121,21 @@
     (defun (embed tok)
       (begin (sys__node_array__set EMB_TOK 0 tok)
              (let ((row (sys__scheduler__add CPU names embedding_picture)))     ; answered as the CPU's c_emb
-               (nn__buffer__copy (sys__wait_for_result row) embedding_rotated HIDDEN_BYTES))
+               (nn__buffer__copy (sys__answer__wait row) embedding_rotated HIDDEN_BYTES))
              (nn__hadamard__rotate embedding_rotated ones512 embedding_unsigned HIDDEN)
-             (nn__vector__pointwise_mul embedding_unsigned signs_row embedding HIDDEN)
-             (nn__rmsnorm__apply embedding embedding_norm stream HIDDEN EPSILON)))
+             (nn__vector__pointwise_multiply embedding_unsigned signs_row embedding)
+             (nn__vector__rmsnorm (nn__vector__view embedding 0 HIDDEN nn__vector__datatype__fp16) (nn__vector__view embedding_norm 0 HIDDEN nn__vector__datatype__fp16) EPSILON (nn__vector__view stream 0 HIDDEN nn__vector__datatype__fp16))))
     (defun (embed tok)
-      (begin (nn__turboquant__decode (nn__vector__range EMBEDDING (* tok EMBEDDING_HALVES) EMBEDDING_HALVES)
-                                     (nn__vector__range EMBEDDING (+ EMBEDDING_SCALES tok) 1)
-                                     embedding_rotated 1 HIDDEN EMBEDDING_BITS)
+      (begin (nn__vector__convert (nn__vector__matrix_row EMBEDDING tok) embedding_rotated)
              (nn__hadamard__rotate embedding_rotated ones512 embedding_unsigned HIDDEN)
-             (nn__vector__pointwise_mul embedding_unsigned signs_row embedding HIDDEN)
-             (nn__rmsnorm__apply embedding embedding_norm stream HIDDEN EPSILON))))
+             (nn__vector__pointwise_multiply embedding_unsigned signs_row embedding)
+             (nn__vector__rmsnorm (nn__vector__view embedding 0 HIDDEN nn__vector__datatype__fp16) (nn__vector__view embedding_norm 0 HIDDEN nn__vector__datatype__fp16) EPSILON (nn__vector__view stream 0 HIDDEN nn__vector__datatype__fp16)))))
 
 (defun (position tok pos)
   (let ((ring_row (ring pos)))
     (embed tok)
     (run 0 LOOP_FROM 0 pos ring_row)
-    (nn__vector__copy stream loop_start HIDDEN)
+    (nn__vector__copy stream loop_start)
     (run LOOP_FROM LOOP_TO LOOP_FROM pos ring_row)
     (pass (+ LOOP_FROM (- LOOP_TO LOOP_FROM)) pos ring_row)
     (pass (+ LOOP_FROM (* 2 (- LOOP_TO LOOP_FROM))) pos ring_row)
@@ -153,14 +151,14 @@
 (defun (cpu_experts_rows layer_number row_count)
   (begin (sys__node_array__set HERE 0 layer_number)
          (sys__node_array__set HERE 1 row_count)
-         ;; waited for without a bound: a chunk's experts read from a file can outlast `sys__wait_for_result`'s wait
+         ;; waited for without a bound: a chunk's experts read from a file can outlast `sys__answer__wait`'s wait
          (let ((expert_sums (sys__scheduler__add CPU names experts_rows_picture)))
            (if CARD_TIER                           ; the card's share computed while the CPU computes its own
                (ai_thinkingmachines__inkling_2__experts_rows hands row_count (nth EXPERTS_TIER layer_number) routed_rows_tier
                                                              nn__expert_tier)
                0)
-           (while '(eq? (sys__result expert_sums) (< 1 0)) '(< 0 1))
-           (nn__buffer__copy (sys__wait_for_result expert_sums) routed_rows (* row_count HIDDEN_BYTES)))))
+           (while '(eq? (sys__answer__ready expert_sums) (< 1 0)) '(< 0 1))
+           (nn__buffer__copy (sys__answer__wait expert_sums) routed_rows (* row_count HIDDEN_BYTES)))))
 ;; with a card's tier (CARD_TIER): the chunk's picks noted for it — the ones it holds marked held in the hands, which the
 ;; CPU then leaves, and the experts the chunk picks most promoted past the threshold the boot measured — then both shares
 (defun (experts_rows layer_number row_count)
@@ -170,7 +168,7 @@
           (begin (nn__expert_tier__note hands nn__expert_tier layer_number row_count HAND_ROW_BYTES HAND_PICKS_AT
                                         nn__expert_major__vram_promotion_threshold_picks)
                  (cpu_experts_rows layer_number row_count)
-                 (nn__vector__add routed_rows routed_rows_tier routed_rows (* row_count HIDDEN)))
+                 (nn__vector__add (nn__vector__view routed_rows 0 (* row_count HIDDEN)) (nn__vector__view routed_rows_tier 0 (* row_count HIDDEN)) (nn__vector__view routed_rows 0 (* row_count HIDDEN))))
           (cpu_experts_rows layer_number row_count))))
 
 (defun (layer_rows layer_number application with_messages from_position row_count)
@@ -191,16 +189,14 @@
 (defun (pass_end_rows row_count)
   (let ((chunk_row 0))
     (while '(< chunk_row row_count)
-           '(begin (nn__vector__copy (part states_rows (+ (* chunk_row STATES_ROWS) 2) HIDDEN) (part pass_states_rows (* chunk_row 2) HIDDEN)
-                                     HIDDEN)
-                   (nn__rmsnorm__apply (part stream_rows chunk_row HIDDEN) ones (part pass_states_rows (+ (* chunk_row 2) 1) HIDDEN)
-                                       HIDDEN EPSILON)
+           '(begin (nn__vector__copy (part states_rows (+ (* chunk_row STATES_ROWS) 2) HIDDEN) (part pass_states_rows (* chunk_row 2) HIDDEN))
+                   (nn__vector__rmsnorm (nn__vector__view (part stream_rows chunk_row HIDDEN) 0 HIDDEN nn__vector__datatype__fp16) (nn__vector__view ones 0 HIDDEN nn__vector__datatype__fp16) EPSILON (nn__vector__view (part pass_states_rows (+ (* chunk_row 2) 1) HIDDEN) 0 HIDDEN nn__vector__datatype__fp16))
                    (set! chunk_row (+ chunk_row 1))))
     (type pass_states_rows)))
 
 (defun (pass_rows application from_position row_count)
   (begin (pass_end_rows row_count)
-         (nn__vector__copy loop_start_rows stream_rows (* row_count HIDDEN))
+         (nn__vector__copy loop_start_rows stream_rows)
          (let ((layer_number LOOP_FROM))
            (while '(< layer_number LOOP_TO)
                   '(begin (layer_rows layer_number (+ application (- layer_number LOOP_FROM)) 1 from_position row_count)
@@ -212,20 +208,20 @@
   (let ((chunk_row 0))
     (while '(< chunk_row row_count)
            '(begin (embed (nth PROMPT chunk_row))
-                   (nn__vector__copy stream (part stream_rows chunk_row HIDDEN) HIDDEN)
+                   (nn__vector__copy stream (part stream_rows chunk_row HIDDEN))
                    (set! chunk_row (+ chunk_row 1))))
     (type stream_rows)))
 
 (defun (rows from_position row_count)
   (begin (embed_rows row_count)
          (run_rows 0 LOOP_FROM 0 from_position row_count)
-         (nn__vector__copy stream_rows loop_start_rows (* row_count HIDDEN))
+         (nn__vector__copy stream_rows loop_start_rows)
          (run_rows LOOP_FROM LOOP_TO LOOP_FROM from_position row_count)
          (pass_rows (+ LOOP_FROM (- LOOP_TO LOOP_FROM)) from_position row_count)
          (pass_rows (+ LOOP_FROM (* 2 (- LOOP_TO LOOP_FROM))) from_position row_count)
          (run_rows LOOP_TO LAYERS (+ LOOP_FROM (* 3 (- LOOP_TO LOOP_FROM))) from_position row_count)
-         (nn__vector__copy (part stream_rows (- row_count 1) HIDDEN) stream HIDDEN)
-         (nn__vector__copy (part states_rows (- row_count 1) STATES_HALVES) states STATES_HALVES)))
+         (nn__vector__copy (part stream_rows (- row_count 1) HIDDEN) stream)
+         (nn__vector__copy (part states_rows (- row_count 1) STATES_HALVES) states)))
 ;; ── a prompt read layer-major: a slice of chunks, every application once over all of it (NN-226) ────────────────────
 ;; With STREAM (▶ inkling2.py `_prefill_streamed`) a slice of chunks is held on the card — STREAM_S its streams,
 ;; LOOP_START_S the loop's start, STATES_S and PASS_STATES_S their states, HANDS_S their hands, ROUTED_S the experts' sums,
@@ -240,12 +236,12 @@
         (let ((chunk_row 0))
           (while '(< chunk_row n)
                  '(begin (embed (nth PROMPT chunk_row))
-                         (nn__vector__copy stream (part STREAM_S (+ row chunk_row) HIDDEN) HIDDEN)
+                         (nn__vector__copy stream (part STREAM_S (+ row chunk_row) HIDDEN))
                          (set! chunk_row (+ chunk_row 1))))
           (type STREAM_S)))
       ;; chunk `c`'s `n` rows of a part of the slice, `halves` a row
       (defun (part_rows v c n halves w)
-        (nn__vector__range v (* c (* w halves)) (* n halves)))
+        (nn__vector__view v (* c (* w halves)) (* n halves)))
       (defun (slice_layer layer_number application with_messages first k last_n w)
         (let ((c 0) (n w) (all (+ (* (- k 1) w) last_n)))
           (while '(< c k)
@@ -275,23 +271,21 @@
       (defun (pass_slice application first k last_n w)
         (let ((row 0) (all (+ (* (- k 1) w) last_n)))
           (while '(< row all)
-                 '(begin (nn__vector__copy (part STATES_S (+ (* row STATES_ROWS) 2) HIDDEN) (part PASS_STATES_S (* row 2) HIDDEN)
-                                           HIDDEN)
-                         (nn__rmsnorm__apply (part STREAM_S row HIDDEN) ones (part PASS_STATES_S (+ (* row 2) 1) HIDDEN)
-                                             HIDDEN EPSILON)
+                 '(begin (nn__vector__copy (part STATES_S (+ (* row STATES_ROWS) 2) HIDDEN) (part PASS_STATES_S (* row 2) HIDDEN))
+                         (nn__vector__rmsnorm (nn__vector__view (part STREAM_S row HIDDEN) 0 HIDDEN nn__vector__datatype__fp16) (nn__vector__view ones 0 HIDDEN nn__vector__datatype__fp16) EPSILON (nn__vector__view (part PASS_STATES_S (+ (* row 2) 1) HIDDEN) 0 HIDDEN nn__vector__datatype__fp16))
                          (set! row (+ row 1))))
-          (nn__vector__copy LOOP_START_S STREAM_S (* all HIDDEN))
+          (nn__vector__copy LOOP_START_S STREAM_S)
           (run_slice LOOP_FROM LOOP_TO application 1 first k last_n w)))
       (defun (rows_slice first k last_n w)
         (let ((all (+ (* (- k 1) w) last_n)))
           (run_slice 0 LOOP_FROM 0 0 first k last_n w)
-          (nn__vector__copy STREAM_S LOOP_START_S (* all HIDDEN))
+          (nn__vector__copy STREAM_S LOOP_START_S)
           (run_slice LOOP_FROM LOOP_TO LOOP_FROM 0 first k last_n w)
           (pass_slice (+ LOOP_FROM (- LOOP_TO LOOP_FROM)) first k last_n w)
           (pass_slice (+ LOOP_FROM (* 2 (- LOOP_TO LOOP_FROM))) first k last_n w)
           (run_slice LOOP_TO LAYERS (+ LOOP_FROM (* 3 (- LOOP_TO LOOP_FROM))) 0 first k last_n w)
-          (nn__vector__copy (part STREAM_S (- all 1) HIDDEN) stream HIDDEN)
-          (nn__vector__copy (part STATES_S (- all 1) STATES_HALVES) states STATES_HALVES))))
+          (nn__vector__copy (part STREAM_S (- all 1) HIDDEN) stream)
+          (nn__vector__copy (part STATES_S (- all 1) STATES_HALVES) states))))
     (defun (rows_slice first k last_n w)               ; no slice: the prompt is read a chunk at a time
       (type stream)))
 
@@ -302,17 +296,17 @@
 ;; The logits soft-capped, LOGIT_CAP·tanh(x / LOGIT_CAP), as the model gives them: what a sampler draws from
 ;; (▶ sampling.lisp)
 (defun (logits)
-  (begin (nn__rmsnorm__apply stream ones (part states 4 HIDDEN) HIDDEN EPSILON)
-         (nn__attention__decode final_query states states mix_scores final_mix 1 1 HIDDEN 0 5)
-         (nn__rmsnorm__apply final_mix final_norm final_normed HIDDEN EPSILON)
+  (begin (nn__vector__rmsnorm (nn__vector__view stream 0 HIDDEN nn__vector__datatype__fp16) (nn__vector__view ones 0 HIDDEN nn__vector__datatype__fp16) EPSILON (nn__vector__view (part states 4 HIDDEN) 0 HIDDEN nn__vector__datatype__fp16))
+         (nn__vector__attention_decode final_query states states mix_scores final_mix 1 1 HIDDEN 0 5)
+         (nn__vector__rmsnorm (nn__vector__view final_mix 0 HIDDEN nn__vector__datatype__fp16) (nn__vector__view final_norm 0 HIDDEN nn__vector__datatype__fp16) EPSILON (nn__vector__view final_normed 0 HIDDEN nn__vector__datatype__fp16))
          (nn__hadamard__rotate final_normed signs final_normed_rotated HIDDEN)
          (nn__turboquant__gemv HEAD_CODES HEAD_SCALES final_normed_rotated logits_h VOCAB HIDDEN HEAD_BITS)
-         (nn__vector__scale logits_h LOGIT_CAP_INVERSE logits_h VOCAB)
-         (nn__vector__tanh logits_h logits_h VOCAB)
-         (nn__vector__scale logits_h LOGIT_CAP logits_h VOCAB)))
+         (nn__vector__scale logits_h LOGIT_CAP_INVERSE logits_h)
+         (nn__vector__tanh logits_h logits_h)
+         (nn__vector__scale logits_h LOGIT_CAP logits_h)))
 
 (defun (head)                                          ; the greedy token
-  (begin (logits) (nn__argmax__find logits_h res VOCAB) (nn__buffer__read res)))
+  (begin (logits) (nn__result__argmax logits_h res) (nn__result__read res)))
 
 (defun (head_logits)                                   ; the logits left for a sampler on the host
   (begin (logits) (type stream)))

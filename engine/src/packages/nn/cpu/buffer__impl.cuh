@@ -11,6 +11,7 @@
 #include "../../sys/cpu/heap_object__header.cuh" /* holds taken and given back */
 #include "../../sys/cpu/settings.cuh"          /* the sizes, read on the card this time */
 #include "../contracts/objects/result.cuh"        /* the refusal the evaluator's read gives */
+#include "../contracts/objects/primitives.cuh"    /* a vector's element types and its shape */
 #include "../../sys/cpu/opcodes/opcodes.cuh"           /* how a verb answers, and how it refuses */
 #include "../../sys/cpu/opcodes/verb_abi.cuh"          /* the worker's context: which family its card is on */
 #include "../../sys/cpu/silicon/silicon_family.cuh"          /* reaching that card */
@@ -145,6 +146,7 @@ static __device__ inline bool nn__buffer__zzpackage_carve(uint64_t span_at, uint
                                                       : host_base + (at + i * bytes - run_base);          \
                     made[1].args[NN__BUFFER__STAMP]   = 0ull;                                              \
                     made[1].args[NN__BUFFER__OWNER]   = (uint64_t)sys__silicon__worker() + 1ull;             \
+                    made[1].args[NN__BUFFER__SHAPE]   = 0ull;                                              \
                     const uint64_t where = sys__heap__offset(made + 1);                                  \
                     const sys__heap_node ref = sys__heap_object__reference_to(where);                    \
                     /* The list takes its own hold; the one `make` left is this loop's and goes back, so \
@@ -199,7 +201,7 @@ static __device__ inline bool nn__buffer__zzpackage_carve(uint64_t span_at, uint
  * node is the head plus one, and its offset is what every other holder of this buffer has been using.
  * ⭐ HOME IS THE WORKER THAT CARVED IT (NN-181): the free list is the running worker's, written by its thread alone
  *   with no lock, so a buffer whose last hold goes on another worker's thread — an answer of the CPU's let go of on a
- *   card's block — is handed to its owner's block (`sys__scheduler__decommission_on`), whose runner lets go of it on
+ *   card's worker — is handed to its owner's worker (`sys__scheduler__decommission_on`), whose thread lets go of it on
  *   its own thread between its computations, and this release runs again there and files it. The handing over takes a
  *   hold, so the buffer outlives this release as the filing's append makes it; where the scheduler cannot take it (not
  *   up, or coming down) it is filed here, as a buffer let go of at home is.
@@ -234,18 +236,16 @@ static __device__ SYS__NOINLINE void nn__buffer__zzpackage_release_internal(sys_
 /* ⛳ ONE CHOICE FOR BOTH ASKS, over the classes each may choose among — the card's for `getnew`, the RAM's
  * for `getnew_ram` — so the two cannot come to refuse differently. It reads the form and answers the
  * buffer taken, or the fault; writing the form is each verb's own last act, where it can be seen. */
-static __device__ inline uint64_t nn__buffer__zzprivate_take(uint64_t form, uint64_t first, uint64_t last,
-                                                             sys__heap_node* got) {
-    if (sys__sublist__length(form) != 2ull) return SYS__OPCODES__FAULT_ARITY;
-    const sys__heap_node want = sys__sublist__nth(form, 1ull);
-    if (want.dtype != SYS__KIND__VALUE_INT) return SYS__OPCODES__FAULT_TYPE;
-
+/* ⛳ THE TAKE WRITES THE SHAPE, both ways: a vector's, or 0 for a buffer asked for by bytes — a buffer
+ * goes back to its list as it was, and the next to take it must not inherit what the last one made of it. */
+static __device__ inline uint64_t nn__buffer__zzprivate_take_shaped(uint64_t want, uint64_t shape, uint64_t first,
+                                                                    uint64_t last, sys__heap_node* got) {
     uint64_t chosen = last;
     uint64_t chosen_bytes = 0ull;
     for (uint64_t k = first; k < last; ++k) {
         const uint64_t bytes = nn__buffer__sizeof(k);
         if (bytes == 0ull) return NN__BUFFER__FAULT_NO_POOL;
-        if (bytes < want.args[0]) continue;
+        if (bytes < want) continue;
         if (chosen == last || bytes < chosen_bytes) { chosen = k; chosen_bytes = bytes; }
     }
     if (chosen == last) return NN__BUFFER__FAULT_SIZE;
@@ -255,37 +255,153 @@ static __device__ inline uint64_t nn__buffer__zzprivate_take(uint64_t form, uint
     if (sys__sublist__empty(list)) return NN__BUFFER__FAULT_EXHAUSTED;
     *got = sys__sublist__extract(list, 0ull);
     if (got->dtype != SYS__KIND__OBJECT_REFERENCE) return NN__BUFFER__FAULT_EXHAUSTED;
+    sys__heap__object_full_address(got->args[0])->args[NN__BUFFER__SHAPE] = shape;
     return 0ull;
 }
 
-static __device__ SYS__NOINLINE void nn__buffer__zzpackage_apply_getnew(sys__heap_node* base, uint64_t form) {
-    (void)base;
-    sys__heap_node got;
-    const uint64_t why = nn__buffer__zzprivate_take(form, 0ull, (uint64_t)NN__BUFFER__CLASSES, &got);
-    if (why != 0ull) { sys__opcodes__fails(form, why); return; }
-    sys__opcodes__becomes(form, &got);
-    (void)sys__heap_object__release(got.args[0]);
+static __device__ inline uint64_t nn__buffer__zzprivate_take(uint64_t form, uint64_t first, uint64_t last,
+                                                             sys__heap_node* got) {
+    if (sys__sublist__length(form) != 2ull) return SYS__OPCODES__FAULT_ARITY;
+    const sys__heap_node want = sys__sublist__nth(form, 1ull);
+    if (want.dtype != SYS__KIND__VALUE_INT) return SYS__OPCODES__FAULT_TYPE;
+    return nn__buffer__zzprivate_take_shaped(want.args[0], 0ull, first, last, got);
 }
 
-static __device__ SYS__NOINLINE void nn__buffer__zzpackage_apply_getnew_ram(sys__heap_node* base, uint64_t form) {
+/* `(nn__vector__getnew length datatype)` and `_ram`'s: `length` elements of `datatype`, from the smallest class that
+ * holds their bytes. A length of 0, a datatype that is not one, or bytes past what a shape records, are refused. A
+ * TurboQuant datatype takes its codes and its scale, one after the other in one buffer, and answers the vector object
+ * over them (the matrix's layout, ▶ `contracts/objects/matrix.cuh`). */
+static __device__ inline uint64_t nn__buffer__zzprivate_take_vector(uint64_t form, uint64_t first, uint64_t last,
+                                                                    sys__heap_node* got) {
+    if (sys__sublist__length(form) != 3ull) return SYS__OPCODES__FAULT_ARITY;
+    const sys__heap_node length = sys__sublist__nth(form, 1ull);
+    const sys__heap_node datatype = sys__sublist__nth(form, 2ull);
+    if (length.dtype != SYS__KIND__VALUE_INT || datatype.dtype != SYS__KIND__VALUE_INT) return SYS__OPCODES__FAULT_TYPE;
+    if (NN__DATATYPE_IS_TURBOQUANT(datatype.args[0])) {
+        if (length.args[0] == 0ull || length.args[0] > 0xFFFFFFFFull) return NN__BUFFER__FAULT_SIZE;
+        const uint64_t codes = nn__turboquant__row_bytes(NN__DATATYPE_TURBOQUANT_BITS(datatype.args[0]), length.args[0]);
+        sys__heap_node buffer;
+        const uint64_t fault_reason = nn__buffer__zzprivate_take_shaped(codes + 2ull, 0ull, first, last, &buffer);
+        if (fault_reason != 0ull) return fault_reason;
+        return nn__matrix__zzpackage_vector_over(&buffer, codes, length.args[0], datatype.args[0], got);
+    }
+    if (!NN__DATATYPE_IS_ELEMENT(datatype.args[0])) return NN__PRIMITIVES__FAULT_DATATYPE;   /* a vector's elements */
+    const uint64_t width = NN__DATATYPE_WIDTH(datatype.args[0]);
+    if (length.args[0] == 0ull || length.args[0] > NN__SHAPE__BYTES_MASK / width) return NN__BUFFER__FAULT_SIZE;
+    const uint64_t bytes = length.args[0] * width;
+    return nn__buffer__zzprivate_take_shaped(bytes, NN__SHAPE_OF_VECTOR(datatype.args[0], bytes), first, last, got);
+}
+
+static __device__ inline uint64_t nn__buffer__zzpackage_take_scratch(uint64_t bytes, sys__heap_node* got) {
+    uint64_t chosen = (uint64_t)NN__BUFFER__CLASSES, chosen_bytes = 0ull;
+    for (uint64_t k = 0ull; k < (uint64_t)NN__BUFFER__CLASSES; ++k) {
+        const uint64_t size = nn__buffer__sizeof(k);
+        const uint64_t list = nn__buffer__zzpackage_freelist(k);
+        if (size < bytes || list == 0ull || sys__sublist__empty(list)) continue;
+        if (chosen == (uint64_t)NN__BUFFER__CLASSES || size < chosen_bytes) { chosen = k; chosen_bytes = size; }
+    }
+    if (chosen == (uint64_t)NN__BUFFER__CLASSES) return NN__BUFFER__FAULT_EXHAUSTED;
+    return nn__buffer__zzprivate_take_shaped(bytes, 0ull, chosen, chosen + 1ull, got);
+}
+
+/* `(nn__matrix__getnew rows columns datatype)` and `_ram`'s: one buffer of the matrix's values and scales, and the matrix
+ * over views of it (the matrix's layout, ▶ `contracts/objects/matrix.cuh`). */
+static __device__ inline uint64_t nn__buffer__zzprivate_take_matrix(uint64_t form, uint64_t first, uint64_t last,
+                                                                    sys__heap_node* got) {
+    if (sys__sublist__length(form) != 4ull) return SYS__OPCODES__FAULT_ARITY;
+    const sys__heap_node rows = sys__sublist__nth(form, 1ull), cols = sys__sublist__nth(form, 2ull);
+    const sys__heap_node datatype = sys__sublist__nth(form, 3ull);
+    if (rows.dtype != SYS__KIND__VALUE_INT || cols.dtype != SYS__KIND__VALUE_INT || datatype.dtype != SYS__KIND__VALUE_INT)
+        return SYS__OPCODES__FAULT_TYPE;
+    const uint64_t r = rows.args[0], c = cols.args[0], dt = datatype.args[0];
+    if (dt != NN__DATATYPE_FP16 && dt != NN__DATATYPE_TQFP16 && dt != NN__DATATYPE_FP32 && !NN__DATATYPE_IS_TURBOQUANT(dt))
+        return NN__MATRIX__FAULT_DATATYPE;
+    if (r == 0ull || c == 0ull || r > 0xFFFFFFFFull || c > (1ull << 24)) return NN__MATRIX__FAULT_SHAPE;
+    const uint64_t row = nn__matrix__row_bytes(dt, c), scale = NN__DATATYPE_IS_TURBOQUANT(dt) ? 2ull : 0ull;
+    if (r > NN__SHAPE__BYTES_MASK / (row + scale)) return NN__BUFFER__FAULT_SIZE;
+    sys__heap_node buffer;
+    const uint64_t fault_reason = nn__buffer__zzprivate_take_shaped(r * (row + scale), 0ull, first, last, &buffer);
+    if (fault_reason != 0ull) return fault_reason;
+    const uint64_t where = nn__matrix__zzpackage_over(&buffer, r * row, r * scale, r, c, dt, false);
+    /* ⛳ THE TAKE'S HOLD GOES BACK: the matrix's views hold the buffer now — and with no matrix, it was the last. */
+    (void)sys__heap_object__release(buffer.args[0]);
+    if (where == 0ull) return SYS__OPCODES__FAULT_TYPE;
+    *got = sys__heap_object__reference_to(where);
+    return 0ull;
+}
+
+static __device__ SYS__NOINLINE void nn_abi__matrix__getnew(sys__heap_node* base, uint64_t form) {
     (void)base;
     sys__heap_node got;
-    const uint64_t why = nn__buffer__zzprivate_take(form, (uint64_t)NN__BUFFER__CLASSES,
-                                                    (uint64_t)NN__BUFFER__ALL_CLASSES, &got);
-    if (why != 0ull) { sys__opcodes__fails(form, why); return; }
+    const uint64_t fault_reason = nn__buffer__zzprivate_take_matrix(form, 0ull, (uint64_t)NN__BUFFER__CLASSES, &got);
+    if (fault_reason != 0ull) { sys__opcodes__fails(form, fault_reason); return; }
     sys__opcodes__becomes(form, &got);
     (void)sys__heap_object__release(got.args[0]);
 }
+SYS__ENGINE__FORM__ENTRY(nn_abi__matrix__getnew)
+
+static __device__ SYS__NOINLINE void nn_abi__matrix__getnew_ram(sys__heap_node* base, uint64_t form) {
+    (void)base;
+    sys__heap_node got;
+    const uint64_t fault_reason = nn__buffer__zzprivate_take_matrix(form, (uint64_t)NN__BUFFER__CLASSES,
+                                                                    (uint64_t)NN__BUFFER__ALL_CLASSES, &got);
+    if (fault_reason != 0ull) { sys__opcodes__fails(form, fault_reason); return; }
+    sys__opcodes__becomes(form, &got);
+    (void)sys__heap_object__release(got.args[0]);
+}
+SYS__ENGINE__FORM__ENTRY(nn_abi__matrix__getnew_ram)
+
+static __device__ SYS__NOINLINE void nn_abi__buffer__getnew(sys__heap_node* base, uint64_t form) {
+    (void)base;
+    sys__heap_node got;
+    const uint64_t fault_reason = nn__buffer__zzprivate_take(form, 0ull, (uint64_t)NN__BUFFER__CLASSES, &got);
+    if (fault_reason != 0ull) { sys__opcodes__fails(form, fault_reason); return; }
+    sys__opcodes__becomes(form, &got);
+    (void)sys__heap_object__release(got.args[0]);
+}
+SYS__ENGINE__FORM__ENTRY(nn_abi__buffer__getnew)
+
+static __device__ SYS__NOINLINE void nn_abi__buffer__getnew_ram(sys__heap_node* base, uint64_t form) {
+    (void)base;
+    sys__heap_node got;
+    const uint64_t fault_reason = nn__buffer__zzprivate_take(form, (uint64_t)NN__BUFFER__CLASSES,
+                                                             (uint64_t)NN__BUFFER__ALL_CLASSES, &got);
+    if (fault_reason != 0ull) { sys__opcodes__fails(form, fault_reason); return; }
+    sys__opcodes__becomes(form, &got);
+    (void)sys__heap_object__release(got.args[0]);
+}
+SYS__ENGINE__FORM__ENTRY(nn_abi__buffer__getnew_ram)
+
+static __device__ SYS__NOINLINE void nn_abi__vector__getnew(sys__heap_node* base, uint64_t form) {
+    (void)base;
+    sys__heap_node got;
+    const uint64_t fault_reason = nn__buffer__zzprivate_take_vector(form, 0ull, (uint64_t)NN__BUFFER__CLASSES, &got);
+    if (fault_reason != 0ull) { sys__opcodes__fails(form, fault_reason); return; }
+    sys__opcodes__becomes(form, &got);
+    (void)sys__heap_object__release(got.args[0]);
+}
+SYS__ENGINE__FORM__ENTRY(nn_abi__vector__getnew)
+
+static __device__ SYS__NOINLINE void nn_abi__vector__getnew_ram(sys__heap_node* base, uint64_t form) {
+    (void)base;
+    sys__heap_node got;
+    const uint64_t fault_reason = nn__buffer__zzprivate_take_vector(form, (uint64_t)NN__BUFFER__CLASSES,
+                                                                    (uint64_t)NN__BUFFER__ALL_CLASSES, &got);
+    if (fault_reason != 0ull) { sys__opcodes__fails(form, fault_reason); return; }
+    sys__opcodes__becomes(form, &got);
+    (void)sys__heap_object__release(got.args[0]);
+}
+SYS__ENGINE__FORM__ENTRY(nn_abi__vector__getnew_ram)
 
 /* ── nn's C INTERFACE — THE ORACLE'S TWO ENDS ── ▶ `contracts/abi/cpu.cuh`. ──────────────────────────────
  * ⛳ THROUGH THE WORKER'S FAMILY, AFTER ITS WORK HAS COMPLETED. The worker is the verb context the boot
  * bound; with none there is no card to read, and the answer is a refusal.
- * ⛳ THE WAIT IS KEPT ON THE WRITE TOO, and it is a claim about the seam and not about HIP: `memory_write`
+ * ⛳ THE WAIT IS KEPT ON THE WRITE TOO, and it is a claim about the seam and not about HIP: `sys__memory__write`
  * promises the copy QUEUES behind the work — an ordering, not a completion — so a family whose write
  * returned early would satisfy the seam and break this door's promise that the bytes are there. `MEASURED`
  * that removing it leaves the suite passing, because this family's write blocks.
- * ⚠ `REASONED`: a read while resident blocks are running can race the verbs writing that buffer — the card
- * work is waited for, the runners are not. A caller reads a buffer after the program that wrote it. */
+ * ⚠ `REASONED`: a read while resident workers are running can race the verbs writing that buffer — the card
+ * work is waited for, the workers are not. A caller reads a buffer after the program that wrote it. */
 #ifndef SYS__SILICON__HARNESS   /* a real build, not a test harness that brings its own silicon */
 #include "../contracts/abi/cpu.cuh"
 extern "C" {
@@ -293,16 +409,16 @@ int nn_abi_read(unsigned long long address, unsigned long long bytes, void* into
     const sys__engine__ctx* ctx = sys__engine__ctx_current();
     if (into == 0 || address == 0ull || bytes == 0ull || ctx == 0 || ctx->family == SYS__SILICON_FAMILY__NONE) return 0;
     if (sys__heap__holds((uint64_t)address, (uint64_t)bytes)) return 0;   /* the heap is sys's: `sys.peek` */
-    if (!sys__gpu__compute_completed(ctx->family)) return 0;              /* the work that wrote them */
-    return sys__gpu__memory_read(ctx->family, into, (const void*)(uintptr_t)address, (size_t)bytes) ? 1 : 0;
+    if (!sys__device__completed(ctx->family)) return 0;              /* the work that wrote them */
+    return sys__memory__read(ctx->family, into, (const void*)(uintptr_t)address, (size_t)bytes) ? 1 : 0;
 }
 
 int nn_abi_write(unsigned long long address, unsigned long long bytes, const void* from) {
     const sys__engine__ctx* ctx = sys__engine__ctx_current();
     if (from == 0 || address == 0ull || bytes == 0ull || ctx == 0 || ctx->family == SYS__SILICON_FAMILY__NONE) return 0;
     if (sys__heap__holds((uint64_t)address, (uint64_t)bytes)) return 0;
-    if (!sys__gpu__memory_write(ctx->family, (void*)(uintptr_t)address, from, (size_t)bytes)) return 0;
-    return sys__gpu__compute_completed(ctx->family) ? 1 : 0;
+    if (!sys__memory__write(ctx->family, (void*)(uintptr_t)address, from, (size_t)bytes)) return 0;
+    return sys__device__completed(ctx->family) ? 1 : 0;
 }
 }
 #endif

@@ -12,7 +12,7 @@
 /* ══ ⭐⭐ THE POOL — ONE THREAD A FREE CORE, AND A LAUNCH IS THEIR BLOCKS ══════════════════════════════
  * A launch of `blocks` blocks is those blocks spread over the pool's threads and the caller's own: each
  * takes the next block number, runs it, and takes another, and the launch returns when every block is
- * done. So the doors are synchronous here — there is no queue to wait on, and `compute_completed` has
+ * done. So the doors are synchronous here — there is no queue to wait on, and `sys__device__completed` has
  * nothing left to do.
  *
  * ⚖ *"your setup imagines the cpus threads as available, on a consumer pc it might not be the case… if we
@@ -20,7 +20,7 @@
  * (`measurements/2026-09-27_avx2_expert_gemv.md`): with 28 of 56 logical CPUs busy, taking all 56 cost 3x
  * against taking the 28 free ones, because a layer ends at a barrier and one preempted thread stalls all
  * of them. So the pool is sized to what is FREE, once, when the family binds its device:
- *     allowed   the CPUs this process may run on (`sys__os__cpus_of_thread` — `taskset`, a cgroup's cpuset)
+ *     allowed   the CPUs this process may run on (`sys_os__cpus__of_thread` — `taskset`, a cgroup's cpuset)
  *     cores     one per physical core among them, a sibling hyperthread never counted twice
  *     free      a core whose every CPU was idle more than half of a 50 ms sample of its ticks (`/proc/stat`)
  *     minus     one: the caller's own core — it runs blocks too, and it is the evaluator's runner
@@ -51,10 +51,10 @@
 typedef struct x86_avx2__pool {
     uint32_t          workers;                 /* threads beside the caller */
     int               cpu[X86_AVX2__THREADS_MAX];
-    sys__os__thread   thread[X86_AVX2__THREADS_MAX];
-    sys__os__lock     lock;
-    sys__os__condition wake;
-    sys__os__lock     caller;                  /* held from a launch's job written to its last block done (▶ run_body) */
+    sys_os__thread   thread[X86_AVX2__THREADS_MAX];
+    sys_os__lock     lock;
+    sys_os__condition wake;
+    sys_os__lock     caller;                  /* held from a launch's job written to its last block done (▶ run_body) */
     /* the launch in flight */
     void            (*fn)(void*);
     void*             arg;
@@ -64,12 +64,12 @@ typedef struct x86_avx2__pool {
     uint32_t          generation;              /* one a launch, so a thread knows there is new work */
     int               started;
     int               node;                    /* the NUMA node it and its memory are on, or -1: every one */
-    sys__os__cpus     own;                     /* the whole machine's: the CPUs of the caller's core, left free for it */
-    sys__os__cpus     worked;                  /* ...and the CPUs of the cores the threads are on, siblings included */
+    sys_os__cpus     own;                     /* the whole machine's: the CPUs of the caller's core, left free for it */
+    sys_os__cpus     worked;                  /* ...and the CPUs of the cores the threads are on, siblings included */
 } x86_avx2__pool;
 
 static x86_avx2__pool x86_avx2__zzprivate_pools[X86_AVX2__DEVICES_MAX];
-static sys__os__lock x86_avx2__zzprivate_pools_lock = SYS__OS__LOCK_INIT;
+static sys_os__lock x86_avx2__zzprivate_pools_lock = SYS_OS__LOCK_INIT;
 /* the device the calling thread has bound — whose pool its launches run on, and whose node its memory is on */
 static __thread uint32_t x86_avx2__zzpackage_device = 0u;
 /* the block a thread is running, and how many the launch has — what nn's `block()` / `blocks()` answer */
@@ -82,28 +82,28 @@ static __thread uint32_t x86_avx2__zzpackage_blocks = 1u;
  *   counter being reset under it, and a block could run twice — which for an in-place door (a residual
  *   `add` into its own input) is a wrong answer, not wasted work. A claim is a compare-and-swap on
  *   (generation, block), so it succeeds only for the launch the worker woke for. */
-static inline void x86_avx2__zzprivate_take(x86_avx2__pool* p, uint32_t generation) {
+static inline void x86_avx2__zzprivate_take(x86_avx2__pool* scores, uint32_t generation) {
     /* ⭐ A RUN OF BLOCKS A CLAIM, NOT ONE: a small door launches hundreds of blocks of a few elements each, and a
      *   claim is a compare-and-swap on one line every thread wants. `MEASURED`: zeroing 8192 halves cost
      *   58-91 us that way, most of it the claims. Four runs a thread keep a slow thread from holding the rest. */
-    const uint32_t threads = p->workers + 1u;
+    const uint32_t threads = scores->workers + 1u;
     for (;;) {
-        uint64_t v = __atomic_load_n(&p->next, __ATOMIC_ACQUIRE);
+        uint64_t v = __atomic_load_n(&scores->next, __ATOMIC_ACQUIRE);
         uint32_t b, blocks, run;
         do {
             if ((uint32_t)(v >> 32) != generation) return;
             /* read only once the counter names this launch: the caller writes it before the launch's size */
-            blocks = __atomic_load_n(&p->blocks, __ATOMIC_ACQUIRE);
+            blocks = __atomic_load_n(&scores->blocks, __ATOMIC_ACQUIRE);
             run = blocks / (4u * threads) > 1u ? blocks / (4u * threads) : 1u;
             b = (uint32_t)v;
             if (b >= blocks) return;
-        } while (!__atomic_compare_exchange_n(&p->next, &v, v + (uint64_t)run, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+        } while (!__atomic_compare_exchange_n(&scores->next, &v, v + (uint64_t)run, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
         const uint32_t end = b + run < blocks ? b + run : blocks;
         for (uint32_t k = b; k < end; ++k) {
             x86_avx2__zzpackage_block = k; x86_avx2__zzpackage_blocks = blocks;
-            p->fn(p->arg);
+            scores->fn(scores->arg);
         }
-        __atomic_fetch_add(&p->done, end - b, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&scores->done, end - b, __ATOMIC_RELEASE);
     }
 }
 
@@ -117,7 +117,7 @@ static inline void x86_avx2__zzprivate_take(x86_avx2__pool* p, uint32_t generati
  *   sleeps, so an idle engine still costs no core. */
 static inline uint64_t x86_avx2__zzprivate_now_ns(void) {
     struct timespec t;
-    sys__os__clock(&t);
+    sys_os__clock__read(&t);
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 static inline uint64_t x86_avx2__zzprivate_spin_ns(void) {
@@ -135,7 +135,7 @@ static inline uint64_t x86_avx2__zzprivate_spin_ns(void) {
 static void* x86_avx2__zzprivate_worker(void* a) {
     x86_avx2__pool* p = &x86_avx2__zzprivate_pools[(uintptr_t)a >> 16];
     const int i = (int)((uintptr_t)a & 0xFFFFu);
-    sys__os__cpu_pin_thread(p->cpu[i]);
+    sys_os__cpu__pin_thread(p->cpu[i]);
     const uint64_t window = x86_avx2__zzprivate_spin_ns();
     uint32_t seen = 0u;
     for (;;) {
@@ -147,9 +147,9 @@ static void* x86_avx2__zzprivate_worker(void* a) {
             if ((spin & 255u) == 0u && x86_avx2__zzprivate_now_ns() - since > window) break;   /* the clock, now and then */
         }
         if (g == seen) {
-            sys__os__lock_take(&p->lock);
-            while ((g = __atomic_load_n(&p->generation, __ATOMIC_ACQUIRE)) == seen) sys__os__condition_wait(&p->wake, &p->lock);
-            sys__os__lock_give(&p->lock);
+            sys_os__lock__take(&p->lock);
+            while ((g = __atomic_load_n(&p->generation, __ATOMIC_ACQUIRE)) == seen) sys_os__condition__wait(&p->wake, &p->lock);
+            sys_os__lock__give(&p->lock);
         }
         seen = g;
         x86_avx2__zzprivate_take(p, g);
@@ -160,20 +160,20 @@ static void* x86_avx2__zzprivate_worker(void* a) {
 /* ── WHERE: the CPUs this process may use, and the nodes they are on ───────────────────────────────── */
 enum { X86_AVX2__ZZPRIVATE_CPUS = 1024, X86_AVX2__ZZPRIVATE_NODES = 64 };
 /* ⛳ READ ONCE, BEFORE ANY THREAD IS PINNED: binding a socket device pins the thread that binds it, and a thread's
- *   affinity is what `sys__os__cpus_of_thread` answers — so a later read on a pinned thread would see one core. */
-static sys__os__cpus x86_avx2__zzprivate_allowed;
+ *   affinity is what `sys_os__cpus__of_thread` answers — so a later read on a pinned thread would see one core. */
+static sys_os__cpus x86_avx2__zzprivate_allowed;
 static int       x86_avx2__zzprivate_cpu_node[X86_AVX2__ZZPRIVATE_CPUS];
 static int       x86_avx2__zzprivate_node[X86_AVX2__DEVICES_MAX - 1u];   /* socket device 1 + s is node [s] */
 static uint32_t  x86_avx2__zzprivate_nodes = 0u;
-static sys__os__once x86_avx2__zzprivate_where_once = SYS__OS__ONCE_INIT;
+static sys_os__once x86_avx2__zzprivate_where_once = SYS_OS__ONCE_INIT;
 static void x86_avx2__zzprivate_where(void) {
-    sys__os__cpus_clear(&x86_avx2__zzprivate_allowed);
-    if (!sys__os__cpus_of_thread(&x86_avx2__zzprivate_allowed)) return;
+    sys_os__cpus__clear(&x86_avx2__zzprivate_allowed);
+    if (!sys_os__cpus__of_thread(&x86_avx2__zzprivate_allowed)) return;
     int seen[X86_AVX2__ZZPRIVATE_NODES] = {0};
-    for (int cpu = 0; cpu < X86_AVX2__ZZPRIVATE_CPUS && cpu < SYS__OS__CPUS_MOST; ++cpu) {
+    for (int cpu = 0; cpu < X86_AVX2__ZZPRIVATE_CPUS && cpu < SYS_OS__CPUS_MOST; ++cpu) {
         x86_avx2__zzprivate_cpu_node[cpu] = -1;
-        if (!sys__os__cpus_has(&x86_avx2__zzprivate_allowed, cpu)) continue;
-        const int n = sys__os__cpu_node(cpu);
+        if (!sys_os__cpus__has(&x86_avx2__zzprivate_allowed, cpu)) continue;
+        const int n = sys_os__cpu__node(cpu);
         if (n >= 0 && n < X86_AVX2__ZZPRIVATE_NODES) { x86_avx2__zzprivate_cpu_node[cpu] = n; seen[n] = 1; }
     }
     for (int n = 0; n < X86_AVX2__ZZPRIVATE_NODES && x86_avx2__zzprivate_nodes < X86_AVX2__DEVICES_MAX - 1u; ++n)
@@ -183,38 +183,38 @@ static void x86_avx2__zzprivate_where(void) {
 }
 /* How many devices: the whole machine, and a socket device a node when there is more than one. */
 static inline uint32_t x86_avx2__zzpackage_devices(void) {
-    sys__os__once_run(&x86_avx2__zzprivate_where_once, x86_avx2__zzprivate_where);
+    sys_os__once__run(&x86_avx2__zzprivate_where_once, x86_avx2__zzprivate_where);
     return 1u + x86_avx2__zzprivate_nodes;
 }
 /* The node device `index` is on, or -1 for the whole machine. */
 static inline int x86_avx2__zzpackage_node_of(uint32_t index) {
-    sys__os__once_run(&x86_avx2__zzprivate_where_once, x86_avx2__zzprivate_where);
+    sys_os__once__run(&x86_avx2__zzprivate_where_once, x86_avx2__zzprivate_where);
     return index == 0u || index > x86_avx2__zzprivate_nodes ? -1 : x86_avx2__zzprivate_node[index - 1u];
 }
 
 /* ── HOW MANY: the free physical cores of the device ───────────────────────────────────────────────── */
-/* ⛳ THE TOPOLOGY IN ONE PLACE: a CPU's package and physical core, the system's (`sys__os__cpu_core`). Where they cannot
+/* ⛳ THE TOPOLOGY IN ONE PLACE: a CPU's package and physical core, the system's (`sys_os__cpu__core`). Where they cannot
  *   be read — a container without `/sys` — the CPU counts as a core of its own on package 0, so the pool has a thread
  *   a free CPU; unread, every CPU would match one unknown core and the pool would be the caller alone. */
 static inline void x86_avx2__zzprivate_core_of(int cpu, int* pkg, int* id) {
-    sys__os__cpu_core(cpu, pkg, id);
+    sys_os__cpu__core(cpu, pkg, id);
     if (*pkg < 0 || *id < 0) { *pkg = 0; *id = X86_AVX2__ZZPRIVATE_CPUS + cpu; }
 }
 /* The pool's threads' CPUs into `cpus_out`, and their count. On the whole machine the caller's own core is left
  * out, as it always was — it runs blocks too; on a node every free core has a thread, and the caller runs none. */
-static inline uint32_t x86_avx2__zzprivate_size(int* cpus_out, int node, sys__os__cpus* own, sys__os__cpus* worked) {
+static inline uint32_t x86_avx2__zzprivate_size(int* cpus_out, int node, sys_os__cpus* own, sys_os__cpus* worked) {
     enum { MOST = X86_AVX2__ZZPRIVATE_CPUS };
     static unsigned long long b0[MOST], t0[MOST], b1[MOST], t1[MOST];
     memset(b0, 0, sizeof b0); memset(t0, 0, sizeof t0); memset(b1, 0, sizeof b1); memset(t1, 0, sizeof t1);
-    sys__os__cpu_ticks(b0, t0, MOST);
+    sys_os__cpu__ticks(b0, t0, MOST);
     const struct timespec nap = { 0, 50 * 1000 * 1000 };
-    sys__os__sleep(&nap);
-    sys__os__cpu_ticks(b1, t1, MOST);
+    sys_os__thread__sleep(&nap);
+    sys_os__cpu__ticks(b1, t1, MOST);
     /* per physical core (package, core id): its first allowed CPU, and whether every CPU of it is idle */
     int core_cpu[MOST], core_pkg[MOST], core_id[MOST], core_busy[MOST], core_of[MOST], cores = 0;
     for (int cpu = 0; cpu < MOST; ++cpu) core_of[cpu] = -1;
-    for (int cpu = 0; cpu < MOST && cpu < SYS__OS__CPUS_MOST; ++cpu) {
-        if (!sys__os__cpus_has(&x86_avx2__zzprivate_allowed, cpu)) continue;
+    for (int cpu = 0; cpu < MOST && cpu < SYS_OS__CPUS_MOST; ++cpu) {
+        if (!sys_os__cpus__has(&x86_avx2__zzprivate_allowed, cpu)) continue;
         if (node >= 0 && x86_avx2__zzprivate_cpu_node[cpu] != node) continue;
         int pkg, id;
         x86_avx2__zzprivate_core_of(cpu, &pkg, &id);
@@ -236,7 +236,7 @@ static inline uint32_t x86_avx2__zzprivate_size(int* cpus_out, int node, sys__os
                 if (core_pkg[k] == pkg && !core_busy[k] && seen++ == round) order[n++] = core_cpu[k];
         }
     /* on the whole machine, minus the caller's own core; capped by the setting */
-    const int self = node >= 0 ? -1 : sys__os__cpu_now();
+    const int self = node >= 0 ? -1 : sys_os__cpu__now();
     const uint32_t caller = node >= 0 ? 0u : 1u;             /* whether the caller is one of the threads */
     uint32_t workers = 0u;
     const char* cap_s = getenv("SILVANN_CPU_THREADS");
@@ -254,13 +254,13 @@ static inline uint32_t x86_avx2__zzprivate_size(int* cpus_out, int node, sys__os
     }
     if (caller == 1u && n > 0 && workers + 1u > (uint32_t)n) workers = (uint32_t)n - 1u;
     /* the CPUs of the threads' cores, and on the whole machine those of the caller's own core when it is free */
-    sys__os__cpus_clear(own); sys__os__cpus_clear(worked);
+    sys_os__cpus__clear(own); sys_os__cpus__clear(worked);
     for (uint32_t w = 0u; w < workers; ++w)
-        for (int cpu = 0; cpu < MOST && cpu < SYS__OS__CPUS_MOST; ++cpu)
-            if (core_of[cpu] >= 0 && core_of[cpu] == core_of[cpus_out[w]]) sys__os__cpus_add(worked, cpu);
-    if (self >= 0 && self < MOST && core_of[self] >= 0 && !core_busy[core_of[self]] && !sys__os__cpus_has(worked, self))
-        for (int cpu = 0; cpu < MOST && cpu < SYS__OS__CPUS_MOST; ++cpu)
-            if (core_of[cpu] == core_of[self]) sys__os__cpus_add(own, cpu);
+        for (int cpu = 0; cpu < MOST && cpu < SYS_OS__CPUS_MOST; ++cpu)
+            if (core_of[cpu] >= 0 && core_of[cpu] == core_of[cpus_out[w]]) sys_os__cpus__add(worked, cpu);
+    if (self >= 0 && self < MOST && core_of[self] >= 0 && !core_busy[core_of[self]] && !sys_os__cpus__has(worked, self))
+        for (int cpu = 0; cpu < MOST && cpu < SYS_OS__CPUS_MOST; ++cpu)
+            if (core_of[cpu] == core_of[self]) sys_os__cpus__add(own, cpu);
     return workers;
 }
 
@@ -270,15 +270,15 @@ static inline x86_avx2__pool* x86_avx2__zzpackage_start(void) {
     const uint32_t device = x86_avx2__zzpackage_device < x86_avx2__zzpackage_devices() ? x86_avx2__zzpackage_device : 0u;
     x86_avx2__pool* p = &x86_avx2__zzprivate_pools[device];
     if (__atomic_load_n(&p->started, __ATOMIC_ACQUIRE)) return p;
-    sys__os__lock_take(&x86_avx2__zzprivate_pools_lock);
+    sys_os__lock__take(&x86_avx2__zzprivate_pools_lock);
     if (!p->started) {
-        sys__os__lock_init(&p->lock);
-        sys__os__lock_init(&p->caller);
-        sys__os__condition_init(&p->wake);
+        sys_os__lock__init(&p->lock);
+        sys_os__lock__init(&p->caller);
+        sys_os__condition__init(&p->wake);
         p->node = x86_avx2__zzpackage_node_of(device);
         p->workers = x86_avx2__zzprivate_size(p->cpu, p->node, &p->own, &p->worked);
         for (uint32_t i = 0u; i < p->workers; ++i)
-            if (!sys__os__thread_start(&p->thread[i], x86_avx2__zzprivate_worker, (void*)(uintptr_t)((device << 16) | i))) { p->workers = i; break; }
+            if (!sys_os__thread__start(&p->thread[i], x86_avx2__zzprivate_worker, (void*)(uintptr_t)((device << 16) | i))) { p->workers = i; break; }
         /* ⛳ `SILVANN_CPU_POOL_REPORT=1` says what was chosen: the size is decided from the machine's load at
          *   the moment of binding, so the one way to know it is to be told. */
         if (getenv("SILVANN_CPU_POOL_REPORT") != 0) {
@@ -289,7 +289,7 @@ static inline x86_avx2__pool* x86_avx2__zzpackage_start(void) {
         }
         __atomic_store_n(&p->started, 1, __ATOMIC_RELEASE);
     }
-    sys__os__lock_give(&x86_avx2__zzprivate_pools_lock);
+    sys_os__lock__give(&x86_avx2__zzprivate_pools_lock);
     return p;
 }
 
@@ -319,13 +319,13 @@ static inline void x86_avx2__zzpackage_run(uint32_t blocks, void (*fn)(void*), v
  *   later onto a sibling of a pool thread's core, where two of a launch's runners share a core while another idles: the
  *   placement a bad sizing gave, 131 against 110 ms a 35B token on the CPU alone (`MEASURED`, ▶ the sizing). So a launch
  *   that finds its caller on a pool thread's core moves it to its own for the launch and hands its affinity back after: a
- *   `sys__os__cpu_now` a launch, and a move only when the caller was misplaced (`REASONED`; the case after a good sizing is not
+ *   `sys_os__cpu__now` a launch, and a move only when the caller was misplaced (`REASONED`; the case after a good sizing is not
  *   one this box has been seen to produce). */
-static inline bool x86_avx2__zzprivate_caller_to_own(const x86_avx2__pool* p, sys__os__cpus* saved) {
-    if (p->node >= 0 || sys__os__cpus_count(&p->own) == 0) return false;
-    const int cpu = sys__os__cpu_now();
-    if (cpu < 0 || cpu >= SYS__OS__CPUS_MOST || !sys__os__cpus_has(&p->worked, cpu)) return false;
-    return sys__os__cpus_of_thread(saved) && sys__os__cpus_to_thread(&p->own);
+static inline bool x86_avx2__zzprivate_caller_to_own(const x86_avx2__pool* scores, sys_os__cpus* saved) {
+    if (scores->node >= 0 || sys_os__cpus__count(&scores->own) == 0) return false;
+    const int cpu = sys_os__cpu__now();
+    if (cpu < 0 || cpu >= SYS_OS__CPUS_MOST || !sys_os__cpus__has(&scores->worked, cpu)) return false;
+    return sys_os__cpus__of_thread(saved) && sys_os__cpus__to_thread(&scores->own);
 }
 /* ⛔⛔ ONE CALLER A POOL AT A TIME. A launch writes the pool's job and counters and waits for its blocks; two threads that
  *   bound the same device — two workers of one model on the CPU family's one device, DeepSeek's dense part and its experts
@@ -339,12 +339,12 @@ static inline void x86_avx2__zzprivate_run_body(uint32_t blocks, void (*fn)(void
     x86_avx2__pool* p = x86_avx2__zzpackage_start();
     if (blocks == 0u) return;
     const bool shared = p->workers != 0u && blocks > 1u;
-    if (shared) sys__os__lock_take(&p->caller);
-    sys__os__cpus saved;
+    if (shared) sys_os__lock__take(&p->caller);
+    sys_os__cpus saved;
     const bool moved = shared && x86_avx2__zzprivate_caller_to_own(p, &saved);
     x86_avx2__zzprivate_launch(p, blocks, fn, arg);
-    if (moved) (void)sys__os__cpus_to_thread(&saved);
-    if (shared) sys__os__lock_give(&p->caller);
+    if (moved) (void)sys_os__cpus__to_thread(&saved);
+    if (shared) sys_os__lock__give(&p->caller);
 }
 static inline void x86_avx2__zzprivate_launch(x86_avx2__pool* p, uint32_t blocks, void (*fn)(void*), void* arg) {
     if (p->workers == 0u || blocks == 1u) {
@@ -373,10 +373,10 @@ static inline void x86_avx2__zzprivate_launch(x86_avx2__pool* p, uint32_t blocks
     p->fn = fn; p->arg = arg;
     __atomic_store_n(&p->blocks, blocks, __ATOMIC_RELAXED);
     __atomic_store_n(&p->done, 0u, __ATOMIC_RELAXED);
-    sys__os__lock_take(&p->lock);
+    sys_os__lock__take(&p->lock);
     __atomic_store_n(&p->generation, g, __ATOMIC_RELEASE);
-    sys__os__condition_wake_all(&p->wake);
-    sys__os__lock_give(&p->lock);
+    sys_os__condition__wake_all(&p->wake);
+    sys_os__lock__give(&p->lock);
     if (p->node < 0) x86_avx2__zzprivate_take(p, g);         /* on a node the caller only waits */
     while (__atomic_load_n(&p->done, __ATOMIC_ACQUIRE) < blocks) _mm_pause();
     x86_avx2__zzpackage_block = 0u; x86_avx2__zzpackage_blocks = 1u;

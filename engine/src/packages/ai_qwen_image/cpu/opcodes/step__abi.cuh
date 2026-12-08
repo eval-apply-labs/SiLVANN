@@ -15,7 +15,7 @@
 typedef struct ai_qwen_image__step__table {
     uint64_t at[AI_QWEN_IMAGE__G__TABLE], room[AI_QWEN_IMAGE__G__TABLE], v[AI_QWEN_IMAGE__G__TABLE];
     uint64_t H, C, CH, F, R;
-    const nn__doors* doors;
+    const nn__dispatcher* nn;
 } ai_qwen_image__step__table;
 
 static bool ai_qwen_image__step__zzprivate_read(const sys__heap_node* table, sys__engine__ctx* ctx,
@@ -46,8 +46,8 @@ static bool ai_qwen_image__step__zzprivate_read(const sys__heap_node* table, sys
      || t->room[AI_QWEN_IMAGE__G__SIGNS] < 1024u
      || t->room[AI_QWEN_IMAGE__G__SCRATCH] < ai_qwen_image__rows__zzpackage_pairs_bytes(R) + 6u * R * W)
         return false;
-    t->doors = nn__doors_for(ctx);
-    if (t->doors == 0) {
+    t->nn = nn__dispatcher__for(ctx);
+    if (t->nn == 0) {
         *fault = NN__PRIMITIVES__FAULT_NO_DEVICE;
         return false;
     }
@@ -71,9 +71,9 @@ static void ai_qwen_image__step__zzprivate_regions(const ai_qwen_image__step__ta
 static void ai_qwen_image__step__zzprivate_linear(const ai_qwen_image__step__table* t, unsigned codes, unsigned d,
                                                   uint64_t o, uint64_t x, uint64_t rot, uint64_t rows, uint64_t out_rows,
                                                   uint64_t cols, unsigned int* over) {
-    const uint64_t in = ai_qwen_image__rows__zzpackage_rotated(t->doors, x, rot, t->at[AI_QWEN_IMAGE__G__SIGNS], t->v[d], cols,
+    const uint64_t in = ai_qwen_image__rows__zzpackage_rotated(t->nn, x, rot, t->at[AI_QWEN_IMAGE__G__SIGNS], t->v[d], cols,
                                                                rows, over);
-    ai_qwen_image__rows__zzpackage_product(t->doors, o, t->at, t->room, codes, t->v[d], in, t->at[AI_QWEN_IMAGE__G__SCRATCH],
+    ai_qwen_image__rows__zzpackage_product(t->nn, o, t->at, t->room, codes, t->v[d], in, t->at[AI_QWEN_IMAGE__G__SCRATCH],
                                            rows, out_rows, cols, over);
 }
 
@@ -91,7 +91,7 @@ static sys__heap_node ai_qwen_image__time__zzabi_apply(const sys__heap_node* arg
     const uint64_t step = argv[1].args[0], row = argv[3].args[0], H = t.H, F = t.F;
     if (row > 1u || step > (1ull << 20) || sn_room < 2u * F * (step + 1u) || md_room < 16u * H || sc_room < 2u * H)
         return sys__engine__abi__error(AI_QWEN_IMAGE__STEP__FAULT_ROOM);
-    const nn__doors* doors = t.doors;
+    const nn__dispatcher* nn = t.nn;
     unsigned int* over = ctx->fault_word;
     uint64_t h, hrot, m;
     ai_qwen_image__step__zzprivate_regions(&t, &h, &hrot, &m);
@@ -99,21 +99,21 @@ static sys__heap_node ai_qwen_image__time__zzabi_apply(const sys__heap_node* arg
     /* temb = W₂·silu(W₁·sinusoid), then silu(temb): what the modulation and the last norm read */
     ai_qwen_image__step__zzprivate_linear(&t, AI_QWEN_IMAGE__G__T1, AI_QWEN_IMAGE__G__D_T1, h, sn + 2u * F * step, hrot, 1u, H, F,
                                           over);
-    doors->swiglu_combine((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)ones, H, over);
+    nn->nn__vector__silu_multiply((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)ones, H, over);
     ai_qwen_image__step__zzprivate_linear(&t, AI_QWEN_IMAGE__G__T2, AI_QWEN_IMAGE__G__D_T2, m, h, hrot, 1u, H, H, over);
-    doors->swiglu_combine((uint16_t*)(uintptr_t)m, (const uint16_t*)(uintptr_t)m, (const uint16_t*)(uintptr_t)ones, H, over);
+    nn->nn__vector__silu_multiply((uint16_t*)(uintptr_t)m, (const uint16_t*)(uintptr_t)m, (const uint16_t*)(uintptr_t)ones, H, over);
     /* the modulation's row: 1 + the scales, tanh of the gates */
     ai_qwen_image__step__zzprivate_linear(&t, AI_QWEN_IMAGE__G__MOD, AI_QWEN_IMAGE__G__D_MOD, mrow, m, hrot, 1u, 4u * H, H, over);
-    doors->vector_bias_rows((uint16_t*)(uintptr_t)mrow, (const uint16_t*)(uintptr_t)mrow,
+    nn->nn__matrix__add_bias((uint16_t*)(uintptr_t)mrow, (const uint16_t*)(uintptr_t)mrow,
                             (const uint16_t*)(uintptr_t)t.at[AI_QWEN_IMAGE__G__MOD_ONE], 4u * H, 1u, over);
     for (uint64_t g = 1u; g < 4u; g += 2u)
-        doors->vector_tanh((uint16_t*)(uintptr_t)(mrow + 2u * g * H), (const uint16_t*)(uintptr_t)(mrow + 2u * g * H), H, over);
+        nn->nn__vector__tanh_fp16_fp16((uint16_t*)(uintptr_t)(mrow + 2u * g * H), (const uint16_t*)(uintptr_t)(mrow + 2u * g * H), H, over);
     /* the last norm's scale, 1 + W·silu(temb) */
     ai_qwen_image__step__zzprivate_linear(&t, AI_QWEN_IMAGE__G__NORM_OUT, AI_QWEN_IMAGE__G__D_NORM_OUT, sc, m, hrot, 1u, H, H,
                                           over);
-    doors->vector_bias_rows((uint16_t*)(uintptr_t)sc, (const uint16_t*)(uintptr_t)sc, (const uint16_t*)(uintptr_t)ones, H, 1u,
+    nn->nn__matrix__add_bias((uint16_t*)(uintptr_t)sc, (const uint16_t*)(uintptr_t)sc, (const uint16_t*)(uintptr_t)ones, H, 1u,
                             over);
-    return nn__doors_answer(&argv[2]);
+    return nn_abi__answer__operand(&argv[2]);
 }
 
 /* `(ai_qwen_image__text encoder x table rows from first)` -> `x`. */
@@ -135,14 +135,14 @@ static sys__heap_node ai_qwen_image__text__zzabi_apply(const sys__heap_node* arg
     ai_qwen_image__step__zzprivate_regions(&t, &h, &hrot, &m);
     for (uint64_t r0 = 0u; r0 < rows; r0 += t.R) {
         const uint64_t n = rows - r0 < t.R ? rows - r0 : t.R;
-        t.doors->rmsnorm_rows((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)(en + 2u * (from + r0) * C),
+        t.nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)(en + 2u * (from + r0) * C),
                               (const uint16_t*)(uintptr_t)t.at[AI_QWEN_IMAGE__G__TXT_NORM], C, n, C, C, AI_QWEN_IMAGE__EPS, over);
         ai_qwen_image__step__zzprivate_linear(&t, AI_QWEN_IMAGE__G__TXT_IN, AI_QWEN_IMAGE__G__D_TXT_IN, m, h, hrot, n, H, C, over);
-        t.doors->vector_gelu((uint16_t*)(uintptr_t)m, (const uint16_t*)(uintptr_t)m, n * H, 0u, over);
+        t.nn->nn__vector__gelu((uint16_t*)(uintptr_t)m, (const uint16_t*)(uintptr_t)m, n * H, 0u, over);
         ai_qwen_image__step__zzprivate_linear(&t, AI_QWEN_IMAGE__G__TXT_OUT, AI_QWEN_IMAGE__G__D_TXT_OUT,
                                               x + 2u * (first + r0) * H, m, hrot, n, H, H, over);
     }
-    return nn__doors_answer(&argv[1]);
+    return nn_abi__answer__operand(&argv[1]);
 }
 
 /* `(ai_qwen_image__latents latents x table rows from first)` -> `x`. */
@@ -167,7 +167,7 @@ static sys__heap_node ai_qwen_image__latents__zzabi_apply(const sys__heap_node* 
         ai_qwen_image__step__zzprivate_linear(&t, AI_QWEN_IMAGE__G__IMG, AI_QWEN_IMAGE__G__D_IMG, x + 2u * (first + r0) * H,
                                               la + 2u * (from + r0) * CH, hrot, n, H, CH, over);
     }
-    return nn__doors_answer(&argv[1]);
+    return nn_abi__answer__operand(&argv[1]);
 }
 
 /* `(ai_qwen_image__out x scale prediction latents table rows first dsigma)` -> `latents`. */
@@ -192,15 +192,15 @@ static sys__heap_node ai_qwen_image__out__zzabi_apply(const sys__heap_node* argv
     ai_qwen_image__step__zzprivate_regions(&t, &h, &hrot, &m);
     for (uint64_t r0 = 0u; r0 < rows; r0 += t.R) {
         const uint64_t n = rows - r0 < t.R ? rows - r0 : t.R, p = pr + 2u * r0 * CH, l = la + 2u * r0 * CH;
-        t.doors->layernorm_rows((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)(x + 2u * (first + r0) * H),
+        t.nn->nn__matrix__layernorm((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)(x + 2u * (first + r0) * H),
                                 (const uint16_t*)(uintptr_t)sc,
                                 (const uint16_t*)(uintptr_t)t.at[AI_QWEN_IMAGE__G__ZERO], H, n, H, H, AI_QWEN_IMAGE__EPS, over);
         ai_qwen_image__step__zzprivate_linear(&t, AI_QWEN_IMAGE__G__PROJ, AI_QWEN_IMAGE__G__D_PROJ, p, h, hrot, n, CH, H, over);
         /* the flow's step: latents + dsigma·prediction */
-        t.doors->vector_scale((uint16_t*)(uintptr_t)m, (const uint16_t*)(uintptr_t)p, n * CH, dsigma, over);
-        t.doors->vector_add((uint16_t*)(uintptr_t)l, (const uint16_t*)(uintptr_t)l, (const uint16_t*)(uintptr_t)m, n * CH, over);
+        t.nn->nn__vector__scale_fp16_fp16((uint16_t*)(uintptr_t)m, (const uint16_t*)(uintptr_t)p, n * CH, dsigma, over);
+        t.nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)l, (const uint16_t*)(uintptr_t)l, (const uint16_t*)(uintptr_t)m, n * CH, over);
     }
-    return nn__doors_answer(&argv[3]);
+    return nn_abi__answer__operand(&argv[3]);
 }
 
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_image__time__zzabi_adapter, ai_qwen_image__time__zzabi_apply)

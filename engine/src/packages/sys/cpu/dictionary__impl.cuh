@@ -2,7 +2,7 @@
 #define SILVANN__PACKAGES_SYS_CPU_DICTIONARY__IMPL_CUH
 /* ══ sys — WHY THE DICTIONARY'S PUBLISHED VERBS ARE NOT BESIDE IT ═══════════════════════════════════
  *
- * ⛔ THIS FILE DEFINES NOTHING. The three verbs' bodies are `sys__opcodes__zzabi_dict_put` / `_get` / `_remove`,
+ * ⛔ THIS FILE DEFINES NOTHING. The three verbs' bodies are `sys_abi__dictionary__put` / `_get` / `_remove`,
  * in `opcodes/opcodes_abi.cuh`, behind the bridge every ruled-shape verb uses.
  * ⛳ WHY THEY ARE NOT IN `dictionary.cuh`, WHEN THE DICTIONARY IS OTHERWISE ONE FILE. `dictionary.cuh` is a
  * HEADER-PHASE file — the settings reader, the symbol tables and the bindings all need it standing
@@ -32,7 +32,7 @@
  * EDITING A TABLE IN THE LANGUAGE rather than by touching its C — and that needs exactly these three doors:
  * an entry put, read and taken out.
  *
- * ⛳ NO `create` OF ITS OWN, BECAUSE THAT DOOR IS GENERIC: `sys__create` works on any kind and the
+ * ⛳ NO `create` OF ITS OWN, BECAUSE THAT DOOR IS GENERIC: `sys__object__create` works on any kind and the
  * dictionary's OBJECTS row names `sys__dictionary__zzpackage_construct` as its constructor, so
  * `(create <dictionary>)` needs nothing of its own. ⇒ ★ COUNTING THE DOORS A FEATURE NEEDS MEANS CHECKING
  * WHICH ARE ALREADY OPEN.

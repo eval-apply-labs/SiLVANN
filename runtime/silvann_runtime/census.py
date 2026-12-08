@@ -28,6 +28,12 @@ class Census:
         self._at += (int(nbytes) + 8191) // 4096 * 4096          # addresses apart, as the pool's are
         return at
 
+    def vector(self, length, datatype, name, payload=None, ram=False):
+        """A vector's buffer: its elements' bytes — tqfp16's halves, an element datatype as fp16's (▶ nn's
+        `nn__buffer__zzprivate_take_vector`, which adds a scale only to a TurboQuant width's codes)."""
+        nbytes = int(length) * {"fp16": 2, "fp32": 4, "byte": 1, "tqfp16": 2}[datatype]
+        return self.buffer(nbytes, name, payload, ram)
+
     def node_array(self, *args, **kwargs):
         return None
 
@@ -38,6 +44,9 @@ class Census:
         return None
 
     def act_as(self, *args, **kwargs):
+        return None
+
+    def must(self, *args, **kwargs):
         return None
 
 

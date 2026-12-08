@@ -20,7 +20,7 @@
  *   While every block is chosen — `(pos + 1) / RATIO ≤ BUDGET / RATIO` — the attention over 0 … pos; past that, over the
  *   positions of the BUDGET / RATIO blocks whose keys score best against the indexer's normed and roped query heads
  *   (Σ_h relu(q_h · k)/√ID, ties to the lower block, the chosen in position order) and the unfinished block's —
- *   nn's `index_scores`, `index_select`, `index_gather`. Gated by σ(gate), the output projection.
+ *   nn's `nn__vector__attention_index_scores`, `nn__vector__attention_index_select`, `nn__vector__attention_index_gather`. Gated by σ(gate), the output projection.
  * `(ai_qwen_4__deltanet m table s32 cwin y shape)` -> `y`: the Gated DeltaNet's layer at one position — its projections,
  *   β = σ(b) and g = −exp(A_log)·softplus(a + dt_bias), the short conv, every head's step in one launch with its output
  *   gated by σ(z), the output projection.
@@ -32,7 +32,7 @@
  *   next; the hand's copy is queued before it.
  *
  * ⭐ A PROMPT'S CHUNK, ITS `n` ROWS AT ONCE — the same sites over `n` rows a row a position, each matrix one GEMM over every
- * row (nn's `expert_rows`), the recurrence and the attention walking the rows in order inside their launches. A rows form
+ * row (nn's `nn__expert__rows`), the recurrence and the attention walking the rows in order inside their launches. A rows form
  * sums in its own order, so it is held to a position at a time's by a bound, not bits (CLAUDE.md: two forms). The shape
  * table a rows verb reads is the rows' own: its scratch sized for the chunk, its angles a row each, its scores the chunk's.
  * `(ai_qwen_4__gated_pre_rows streams table site into inj n shape)` -> `into`: `n` rows of the fp32 streams (a row S
@@ -48,7 +48,7 @@
  * `(ai_qwen_4__shared_rows x xr table out n shape)` -> `out`.
  * `(ai_qwen_4__route_rows m mr table logits hands n shape)` -> `logits`: `m` rotated into `mr`, the router over every
  *   row into `logits` (`n` rows of the experts' count), and each row's `mr` into its hand row (HAND_ROW bytes a row) — the
- *   picks are the program's (`nn__vector__top_k_rows`). */
+ *   picks are the program's (`nn__matrix__top_k`). */
 
 /* ── a layer's table — the cells `python/silvann_runtime/qwen4_exp.py` CELLS writes, in its order. A matrix is three
  *    cells (its codes, its scales, its bits), a norm or a vector one; a cell a layer does not have is the integer 0. */
@@ -114,8 +114,9 @@
 #define AI_QWEN_4__SH__EPS     26u    /* a float: the norms' epsilon                                               */
 #define AI_QWEN_4__SH__TABLE   27u
 
-#define AI_QWEN_4__RANK_FIRST  256u   /* the rank's rotation: a block of 256, then one of 128 (▶ the program's rotate_rank) */
-#define AI_QWEN_4__RANK_LAST   128u
+#define AI_QWEN_4__RANK_BLOCK  128u   /* the rank a whole number of the rotation ladder's smallest block — 512s, then a 256,
+                                       * then a 128, as the pack turned its columns: Flash-Next's 384 a 256 and a 128, Qwen
+                                       * 4's 256 one block (▶ the program's rotate_rank) */
 #define AI_QWEN_4__GATE_SIGMOID 1u    /* nn's NN__DELTANET__GATE_SIGMOID: the DeltaNet's output gated by σ(z)      */
 
 #endif /* SILVANN__PACKAGES_AI_QWEN_4_CONTRACTS_OBJECTS_LAYER_CUH */

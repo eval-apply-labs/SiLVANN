@@ -4,6 +4,8 @@
 /* ══ ai_deepseek_4's VERBS — DeepSeek-V4.1's layer, a verb a device seam ══════════════════════════════════════
  * Each verb is one of the layer's sites over a plane table, launching nn's doors. The four streams go in and come out
  * in place; each site collapses them by the weights the site before it computed. ▶ `contracts/objects/layer.cuh`. */
+/* The function the dispatch runs for one of these rows: the adapter the row names. */
+#define ai_deepseek_4__LANGUAGE_CONTRACT__ADAPTER(ADAPTER)  ADAPTER
 #define ai_deepseek_4__LANGUAGE_CONTRACT__VERBS(X, PKG)                                                   \
     /* ⭐ THE ATTENTION SITE: the collapse, the norm, the query through its rank, the key into the window's ring, every */ \
     /* head over the ring with its sink, the grouped low-rank output, the streams mixed again                     */ \

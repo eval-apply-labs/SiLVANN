@@ -78,7 +78,8 @@ class NGram:
 
     def hold(self, progress=None, say=None):
         """⭐ THE TABLE COPIED INTO RAM (`ngram_from` "ram", NN-185): its file read whole into memory this process holds,
-        and every row read from there after — here and by the program's `nn__ngram__rows` (▶ qwen4_exp's `_ngram_table`)."""
+        and every row read from there after — here and by the program's `nn__matrix__engram_lookup` (▶ qwen4_exp's
+        `_ngram_table`)."""
         if self.ram is None:
             self.ram = RamTable(self.path, 0, self.bytes, "the n-gram table", steps(progress, self.bytes), say)
         return self.ram

@@ -22,15 +22,12 @@
   ;; the embedding the CPU's (EMBED_ON_CPU, ▶ qwen3_5.lisp `embed_into`): a token's row decoded from c_embedding into
   ;; c_emb, and a prompt chunk's — EMB_TOK's count of PROMPT's tokens — into c_embs, a row each
   (picture xe (let ((tok (nth EMB_TOK 0)))
-                (nn__turboquant__decode (nn__vector__range c_embedding (* tok EMB_HALVES) EMB_HALVES)
-                                        (nn__vector__range c_embedding (+ EMB_SCALES tok) 1) c_emb 1 HIDDEN EMB_BITS)
+                (nn__vector__convert (nn__vector__matrix_row c_embedding tok) c_emb)
                 c_emb))
   (picture xer (let ((i 0) (at 0) (n (nth EMB_TOK 1)))
                  (while '(< i n)
                         '(let ((tok (nth PROMPT i)))
-                           (nn__turboquant__decode (nn__vector__range c_embedding (* tok EMB_HALVES) EMB_HALVES)
-                                                   (nn__vector__range c_embedding (+ EMB_SCALES tok) 1)
-                                                   (nn__vector__range c_embs at HIDDEN) 1 HIDDEN EMB_BITS)
+                           (nn__vector__convert (nn__vector__matrix_row c_embedding tok) (nn__vector__view c_embs at HIDDEN))
                            (set! at (+ at HIDDEN)) (set! i (+ i 1))))
                  c_embs)))
 

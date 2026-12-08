@@ -24,7 +24,7 @@
 /* One block of `E · 32` at `at`, by the whole warp: its shuffles need every lane. */
 static __device__ __forceinline__ void nvidia_cuda12__zzpackage_rotation_at(uint16_t* out, const uint16_t* in, uint64_t at,
                                                                              const uint16_t* sign, uint64_t inverse,
-                                                                             unsigned int* over, const uint32_t E) {
+                                                                             unsigned int* overflowed, const uint32_t E) {
     const uint32_t lane = (uint32_t)nn__silicon__lane() % NVIDIA_CUDA12__ZZPACKAGE_WARP;
     const uint32_t B = E * NVIDIA_CUDA12__ZZPACKAGE_WARP;
     float v[NVIDIA_CUDA12__ZZPRIVATE_ROT_E_MAX];
@@ -61,122 +61,122 @@ static __device__ __forceinline__ void nvidia_cuda12__zzpackage_rotation_at(uint
     for (uint32_t e = 0u; e < E; ++e) {
         float r = v[e] * norm;
         if (inverse != 0u) r *= nn__silicon__half_to_float(sh[e]);
-        out[at + lane + NVIDIA_CUDA12__ZZPACKAGE_WARP * e] = nn__kernels__zzabi_to_half(r, over);
+        out[at + lane + NVIDIA_CUDA12__ZZPACKAGE_WARP * e] = nn_base__half__from_float(r, overflowed);
     }
 }
 static __device__ __forceinline__ void nvidia_cuda12__zzprivate_rotation(uint16_t* out, const uint16_t* in, const uint16_t* sign,
-                                                                          uint64_t blocks, uint64_t inverse, unsigned int* over,
+                                                                          uint64_t blocks, uint64_t inverse, unsigned int* overflowed,
                                                                           const uint32_t E) {
     const uint64_t block = (uint64_t)nn__silicon__block() * NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS
                          + (uint32_t)nn__silicon__lane() / NVIDIA_CUDA12__ZZPACKAGE_WARP;
     if (block >= blocks) return;                     /* the whole warp, so its shuffles have every lane */
-    nvidia_cuda12__zzpackage_rotation_at(out, in, block * E * NVIDIA_CUDA12__ZZPACKAGE_WARP, sign, inverse, over, E);
+    nvidia_cuda12__zzpackage_rotation_at(out, in, block * E * NVIDIA_CUDA12__ZZPACKAGE_WARP, sign, inverse, overflowed, E);
 }
 
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_ROT_BOUNDS void nvidia_cuda12__zzprivate_rotation_64(uint16_t* out, const uint16_t* in, const uint16_t* sign,
-                                                                                   uint64_t blocks, uint64_t inverse, unsigned int* over) {
-    nvidia_cuda12__zzprivate_rotation(out, in, sign, blocks, inverse, over, 2u);
+                                                                                   uint64_t blocks, uint64_t inverse, unsigned int* overflowed) {
+    nvidia_cuda12__zzprivate_rotation(out, in, sign, blocks, inverse, overflowed, 2u);
 }
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_ROT_BOUNDS void nvidia_cuda12__zzprivate_rotation_128(uint16_t* out, const uint16_t* in, const uint16_t* sign,
-                                                                                    uint64_t blocks, uint64_t inverse, unsigned int* over) {
-    nvidia_cuda12__zzprivate_rotation(out, in, sign, blocks, inverse, over, 4u);
+                                                                                    uint64_t blocks, uint64_t inverse, unsigned int* overflowed) {
+    nvidia_cuda12__zzprivate_rotation(out, in, sign, blocks, inverse, overflowed, 4u);
 }
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_ROT_BOUNDS void nvidia_cuda12__zzprivate_rotation_256(uint16_t* out, const uint16_t* in, const uint16_t* sign,
-                                                                                    uint64_t blocks, uint64_t inverse, unsigned int* over) {
-    nvidia_cuda12__zzprivate_rotation(out, in, sign, blocks, inverse, over, 8u);
+                                                                                    uint64_t blocks, uint64_t inverse, unsigned int* overflowed) {
+    nvidia_cuda12__zzprivate_rotation(out, in, sign, blocks, inverse, overflowed, 8u);
 }
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_ROT_BOUNDS void nvidia_cuda12__zzprivate_rotation_512(uint16_t* out, const uint16_t* in, const uint16_t* sign,
-                                                                                    uint64_t blocks, uint64_t inverse, unsigned int* over) {
-    nvidia_cuda12__zzprivate_rotation(out, in, sign, blocks, inverse, over, 16u);
+                                                                                    uint64_t blocks, uint64_t inverse, unsigned int* overflowed) {
+    nvidia_cuda12__zzprivate_rotation(out, in, sign, blocks, inverse, overflowed, 16u);
 }
 
 /* `n / block` blocks of `block` (64, 128, 256 or 512) through the kernel for that width. */
-static inline void nvidia_cuda12__zzprivate_rotate(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t n, uint64_t block,
-                                                   uint64_t inverse, unsigned int* over) {
-    uint64_t blocks = n / block;
+static inline void nvidia_cuda12__zzprivate_rotate(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t length, uint64_t block,
+                                                   uint64_t inverse, unsigned int* overflowed) {
+    uint64_t blocks = length / block;
     const void* kernel = block == 64u ? (const void*)nvidia_cuda12__zzprivate_rotation_64
                        : block == 128u ? (const void*)nvidia_cuda12__zzprivate_rotation_128
                        : block == 256u ? (const void*)nvidia_cuda12__zzprivate_rotation_256
                        :                 (const void*)nvidia_cuda12__zzprivate_rotation_512;
     const uint64_t want = (blocks + NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS - 1u) / NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS;
     const uint32_t launch = want > 0x7FFFFFFFull ? 0x7FFFFFFFu : (uint32_t)want;
-    void* args[] = { &out, &in, &sign, &blocks, &inverse, &over };
-    const size_t sizes[] = { sizeof out, sizeof in, sizeof sign, sizeof blocks, sizeof inverse, sizeof over };
+    void* args[] = { &out, &in, &sign, &blocks, &inverse, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof in, sizeof sign, sizeof blocks, sizeof inverse, sizeof overflowed };
     nn__silicon__launch(kernel, "nvidia_cuda12__zzprivate_rotation", launch,
                         NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS * NVIDIA_CUDA12__ZZPACKAGE_WARP, args, sizes, 6u);
 }
 
-static void nvidia_cuda12__override_hadamard_ladder_rows(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t cols,
+static void nn_nvidia_cuda12__matrix__hadamard_ladder(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t cols,
                                                          uint64_t rows, unsigned int* over);
 
 /* ⭐ THE ROTATION of whole 512-blocks, or past 512 in whole 128s as the ladder, `out` apart from `in`; anything else is
  *   the generic door, whose in-place butterfly defines that case. */
-static void nvidia_cuda12__override_hadamard_rotate(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t n,
-                                                    unsigned int* over) {
-    const bool apart = out + n <= in || in + n <= out;
+static void nn_nvidia_cuda12__vector__hadamard_rotate(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t length,
+                                                    unsigned int* overflowed) {
+    const bool apart = out + length <= in || in + length <= out;
     /* ⭐ A WIDTH PAST 512 IN WHOLE 128s IS THE LADDER OF ONE ROW: nn's rotation takes blocks of 512, then a 256 where that
-     *   much is left, then a 128, each block's signs from the vector's start — `ladder_rows`' blocks over a row of `n`.
+     *   much is left, then a 128, each block's signs from the vector's start — `ladder_rows`' blocks overflowed a row of `length`.
      *   Inkling 2's width, 2,304, is four 512s and a 256. */
-    if (n > 512u && n % 512u != 0u && n % 128u == 0u && apart) {
-        nvidia_cuda12__override_hadamard_ladder_rows(out, in, sign, n, 1u, over);
+    if (length > 512u && length % 512u != 0u && length % 128u == 0u && apart) {
+        nn_nvidia_cuda12__matrix__hadamard_ladder(out, in, sign, length, 1u, overflowed);
         return;
     }
-    if (n == 0u || n % 512u != 0u || !apart || n / 512u > 0x7FFFFFFFull * NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS) {
-        nn__hadamard__zzabi_launch_rotate(out, in, sign, n, over);
+    if (length == 0u || length % 512u != 0u || !apart || length / 512u > 0x7FFFFFFFull * NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS) {
+        nn_base__vector__hadamard_rotate(out, in, sign, length, overflowed);
         return;
     }
-    nvidia_cuda12__zzprivate_rotate(out, in, sign, n, 512u, 0u, over);
+    nvidia_cuda12__zzprivate_rotate(out, in, sign, length, 512u, 0u, overflowed);
 }
 
-/* ⭐ `hadamard_blocks` over whole blocks of 64, 128, 256 or 512 (Inkling 2's message gate rotates a rank of 64: 2.50 µs
+/* ⭐ `nn__vector__hadamard_blocks` over whole blocks of 64, 128, 256 or 512 (Inkling 2's message gate rotates a rank of 64: 2.50 µs
  *   a call on nn's body, nsys on the 5060 Ti), `out` either `in` or apart from it; anything else is the generic door. */
-static void nvidia_cuda12__override_hadamard_blocks(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t n,
-                                                    uint64_t block, uint64_t inverse, unsigned int* over) {
-    const bool apart = out == in || out + n <= in || in + n <= out;
-    if (n == 0u || (block != 64u && block != 128u && block != 256u && block != 512u) || n % block != 0u || !apart
-     || n / block > 0x7FFFFFFFull * NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS) {
-        nn__hadamard__zzabi_launch_blocks(out, in, sign, n, block, inverse, over);
+static void nn_nvidia_cuda12__vector__hadamard_blocks(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t length,
+                                                    uint64_t block, uint64_t inverse, unsigned int* overflowed) {
+    const bool apart = out == in || out + length <= in || in + length <= out;
+    if (length == 0u || (block != 64u && block != 128u && block != 256u && block != 512u) || length % block != 0u || !apart
+     || length / block > 0x7FFFFFFFull * NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS) {
+        nn_base__vector__hadamard_blocks(out, in, sign, length, block, inverse, overflowed);
         return;
     }
-    nvidia_cuda12__zzprivate_rotate(out, in, sign, n, block, inverse, over);
+    nvidia_cuda12__zzprivate_rotate(out, in, sign, length, block, inverse, overflowed);
 }
 
-/* ⭐ THE PACK'S LADDER, ROW BY ROW — `hadamard_ladder_rows`: each row of `cols` rotated in blocks of 512, then a 256 when
+/* ⭐ THE PACK'S LADDER, ROW BY ROW — `nn__matrix__hadamard_ladder`: each row of `cols` rotated in blocks of 512, then a 256 when
  *   at least that much is left, then a 128 (a row of 1152: 512 · 512 · 128), each block's signs from the vector's start,
  *   as the packer rotated a matrix that wide. nn's generic body sums each output's whole block directly, a lane an output
  *   — `MEASURED` (nsys, the precision, Qwen-Image 2.1's block 0 over a 1024² picture's 4,123 rows): 13.6 ms a call and
  *   65% of the block. Here a warp takes a block of a row, the butterfly above. Rows whose width is whole 128s, `out`
  *   either `in` or apart from it; anything else is nn's. */
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_ROT_BOUNDS void nvidia_cuda12__zzprivate_ladder(uint16_t* out, const uint16_t* in,
-                                                                                            const uint16_t* sign, uint64_t cols,
-                                                                                            uint64_t rows, unsigned int* over) {
-    const uint64_t whole = cols / 512u, rest = cols - whole * 512u;
+                                                                                            const uint16_t* sign, uint64_t columns,
+                                                                                            uint64_t rows, unsigned int* overflowed) {
+    const uint64_t whole = columns / 512u, rest = columns - whole * 512u;
     const uint64_t units = whole + (rest >= 256u ? 1u : 0u) + (rest % 256u != 0u ? 1u : 0u);
     for (uint64_t u = (uint64_t)nn__silicon__block() * NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS
                     + (uint32_t)nn__silicon__lane() / NVIDIA_CUDA12__ZZPACKAGE_WARP;
          u < rows * units; u += (uint64_t)nn__silicon__blocks() * NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS) {
-        const uint64_t row = u / units, j = u - row * units, at = row * cols;
+        const uint64_t row = u / units, j = u - row * units, at = row * columns;
         if (j < whole)
-            nvidia_cuda12__zzpackage_rotation_at(out, in, at + j * 512u, sign, 0u, over, 16u);
+            nvidia_cuda12__zzpackage_rotation_at(out, in, at + j * 512u, sign, 0u, overflowed, 16u);
         else if (rest >= 256u && j == whole)
-            nvidia_cuda12__zzpackage_rotation_at(out, in, at + whole * 512u, sign, 0u, over, 8u);
+            nvidia_cuda12__zzpackage_rotation_at(out, in, at + whole * 512u, sign, 0u, overflowed, 8u);
         else
-            nvidia_cuda12__zzpackage_rotation_at(out, in, at + whole * 512u + (rest >= 256u ? 256u : 0u), sign, 0u, over, 4u);
+            nvidia_cuda12__zzpackage_rotation_at(out, in, at + whole * 512u + (rest >= 256u ? 256u : 0u), sign, 0u, overflowed, 4u);
     }
 }
-static void nvidia_cuda12__override_hadamard_ladder_rows(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t cols,
-                                                         uint64_t rows, unsigned int* over) {
-    const uint64_t n = cols * rows;
+static void nn_nvidia_cuda12__matrix__hadamard_ladder(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t columns,
+                                                         uint64_t rows, unsigned int* overflowed) {
+    const uint64_t n = columns * rows;
     const bool apart = out == in || out + n <= in || in + n <= out;
-    if (cols == 0u || rows == 0u || cols % 128u != 0u || !apart) {
-        nn__hadamard__zzabi_launch_ladder_rows(out, in, sign, cols, rows, over);
+    if (columns == 0u || rows == 0u || columns % 128u != 0u || !apart) {
+        nn_base__matrix__hadamard_ladder(out, in, sign, columns, rows, overflowed);
         return;
     }
-    const uint64_t units = rows * (cols / 512u + (cols % 512u >= 256u ? 1u : 0u) + (cols % 256u != 0u ? 1u : 0u));
+    const uint64_t units = rows * (columns / 512u + (columns % 512u >= 256u ? 1u : 0u) + (columns % 256u != 0u ? 1u : 0u));
     const uint64_t want = (units + NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS - 1u) / NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS;
     const uint32_t launch = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &out, &in, &sign, &cols, &rows, &over };
-    const size_t sizes[] = { sizeof out, sizeof in, sizeof sign, sizeof cols, sizeof rows, sizeof over };
+    void* args[] = { &out, &in, &sign, &columns, &rows, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof in, sizeof sign, sizeof columns, sizeof rows, sizeof overflowed };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_ladder, "nvidia_cuda12__zzprivate_ladder", launch,
                         NVIDIA_CUDA12__ZZPRIVATE_ROT_WARPS * NVIDIA_CUDA12__ZZPACKAGE_WARP, args, sizes, 6u);
 }

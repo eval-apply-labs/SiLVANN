@@ -43,12 +43,13 @@ ARG SILVANN_COMMIT=
 COPY install.sh /tmp/install.sh
 RUN SILVANN_DIR=/opt/silvann SILVANN_BIN=/usr/local/bin \
     SILVANN_SOURCE=${SILVANN_SOURCE} SILVANN_REF=${SILVANN_REF} \
-    SILVANN_SILICON_FAMILIES="x86_avx2 nvidia_cuda12 nvidia_opencl1 intel_opencl2 intel_opencl1_igpu" SILVANN_NONFREE=0 \
+    SILVANN_SILICON_FAMILIES="x86_avx2 x86_base nvidia_cuda12 nvidia_opencl1 intel_opencl2 intel_opencl1_igpu" SILVANN_NONFREE=0 \
     SILVANN_NVCC=/usr/local/cuda/bin/nvcc \
     bash /tmp/install.sh \
  && cd /opt/silvann \
  && test -f lib/silicon_families/libsilvann_nvidia_cuda12.so \
  && test -f lib/silicon_families/libsilvann_x86_avx2.so \
+ && test -f lib/silicon_families/libsilvann_x86_base.so \
  && test -f lib/silicon_families/libsilvann_nvidia_opencl1.so \
  && test -f lib/silicon_families/libsilvann_intel_opencl2.so \
  && commit=$(git rev-parse HEAD) \

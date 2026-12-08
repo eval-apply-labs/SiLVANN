@@ -7,9 +7,9 @@
  * in each family. */
 #define ai_z__glm_5_3__CONTRACT__DOORS(X, PKG)
 #ifndef __OPENCL_C_VERSION__
-typedef struct ai_z__glm_5_3__doors {
+typedef struct ai_z__glm_5_3__dispatcher {
     uint32_t size;                                   /* sizeof this table as the family built it */
-} ai_z__glm_5_3__doors;
+} ai_z__glm_5_3__dispatcher;
 #endif
 
 #endif /* SILVANN__PACKAGES_AI_Z__GLM_5_3_CONTRACTS_ABI_GPU_CUH */

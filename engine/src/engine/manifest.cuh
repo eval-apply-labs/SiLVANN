@@ -5,7 +5,7 @@
  *       *"the separation is between a lisp interpreter and a library to compute neural networks."*
  *       `sys__`        the LANGUAGE you write IN   — list ADT, symbols, opcodes, types, silicon
  *       `nn__`         the LIBRARY you build WITH  — the model ops
- *       `eng__`        THE INTERPRETER             — eval/apply, and what a block does between programs
+ *       `eng__`        THE INTERPRETER             — eval/apply, and what a worker does between programs
  *   They are name prefixes and not namespaces: the tree is written in a C subset, which has none, and the
  *   C-subset gate refuses one. The packages are the rows of `PACKAGE_LIST` in
  *   `packages/manifest__header.cuh` — `sys` and `nn` — and `packages/manifest.cuh` is generated from it.
@@ -37,8 +37,8 @@
 #include "launch.cuh"        /* how a kernel is started — a call, or a thread pool. ▶ the file for why */
 #include "bindings.cuh"      /* why the environment is ONE object — it is `sys__bindings`           */
 #include "eval.cuh"          /* the evaluator: a flat scan, and apply is the call of the opcodes in it */
-#include "opcodes.cuh"       /* and what a block does between programs: wait for one, run it, say so  */
-#include "boot.cuh"          /* standing the machine up: memory, a published allocator, a started block */
+#include "opcodes.cuh"       /* and what a worker does between programs: wait for one, run it, say so  */
+#include "boot.cuh"          /* standing the machine up: memory, a published allocator, a started worker */
 #include "abi.cuh"           /* what a caller outside this language can name                        */
 
 #endif /* SILVANN__ENGINE_MANIFEST_CUH */

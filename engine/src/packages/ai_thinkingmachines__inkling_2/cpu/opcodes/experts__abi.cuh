@@ -27,7 +27,7 @@ static uint64_t ai_thinkingmachines__inkling_2__experts__zzprivate_read(uint64_t
     if (!nn__primitives__table(table, AI_THINKINGMACHINES__INKLING_2__EXP__PLANES, AI_THINKINGMACHINES__INKLING_2__EXP__GATE_CAP, AI_THINKINGMACHINES__INKLING_2__EXP__TABLE, at, room, v, r))
         return AI_THINKINGMACHINES__INKLING_2__EXPERTS__FAULT_TABLE;
     const uint64_t H = v[AI_THINKINGMACHINES__INKLING_2__EXP__HIDDEN], I = v[AI_THINKINGMACHINES__INKLING_2__EXP__INTER], K = v[AI_THINKINGMACHINES__INKLING_2__EXP__TOP_K], E = v[AI_THINKINGMACHINES__INKLING_2__EXP__EXPERTS];
-    if (H == 0u || I == 0u || K == 0u || K > E || K > AI_THINKINGMACHINES__INKLING_2__HAND__WEIGHTS || K > NN__TURBOQUANT__GROUPS_MAX
+    if (H == 0u || I == 0u || K == 0u || K > E || K > AI_THINKINGMACHINES__INKLING_2__HAND__WEIGHTS || K > NN__MATRIX_GROUPS__MAX
      || H > (1ull << 24) || I > (1ull << 24) || v[AI_THINKINGMACHINES__INKLING_2__EXP__INT8] > 1u
      || !(r[AI_THINKINGMACHINES__INKLING_2__EXP__GATE_CAP] > 0.0f) || !(r[AI_THINKINGMACHINES__INKLING_2__EXP__UP_CAP] > 0.0f)
      || !nn__primitives__fits(512u, room[AI_THINKINGMACHINES__INKLING_2__EXP__SIGNS]) || !nn__primitives__fits(H, room[AI_THINKINGMACHINES__INKLING_2__EXP__ZERO]))
@@ -96,7 +96,7 @@ static sys__heap_node ai_thinkingmachines__inkling_2__experts__zzabi_apply(const
     if (visit_only) {
         const uint64_t f = nn__routed__visit(ctx, &rt, argv[1].args[0], &tier);
         if (f != 0u) return sys__engine__abi__error(f);
-        if (!sys__gpu__compute_completed(ctx->family)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+        if (!sys__device__completed(ctx->family)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
         uint64_t left = 0u;                                /* the picks not marked held: the CPU's (▶ nn's `nn__routed__visit`) */
         for (uint64_t j = 0u; j < rt.top_k; ++j) {
             const sys__heap_node n = sys__node_array__borrow(argv[1].args[0], j);
@@ -108,11 +108,11 @@ static sys__heap_node ai_thinkingmachines__inkling_2__experts__zzabi_apply(const
         answer.args[0] = left;
         return answer;
     }
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     nn__routed__done done;
-    const uint64_t f = nn__routed__position(ctx, doors, &rt, hand, argv[1].args[0], holds ? &tier : 0, routed, &done);
-    return f != 0u ? sys__engine__abi__error(f) : nn__doors_answer(&argv[3]);
+    const uint64_t f = nn__routed__position(ctx, nn, &rt, hand, argv[1].args[0], holds ? &tier : 0, routed, &done);
+    return f != 0u ? sys__engine__abi__error(f) : nn_abi__answer__operand(&argv[3]);
 }
 
 /* `(ai_thinkingmachines__inkling_2__experts_rows hands n table routed [nn__expert_tier])` -> `routed`: the same for a
@@ -136,10 +136,10 @@ static sys__heap_node ai_thinkingmachines__inkling_2__experts_rows__zzabi_apply(
     bool tier_ok = true;
     const bool holds = ai_thinkingmachines__inkling_2__experts__zzprivate_tier(argv, argc, 4u, rt.layer, &tier, &tier_ok);
     if (!tier_ok) return sys__engine__abi__error(AI_THINKINGMACHINES__INKLING_2__EXPERTS__FAULT_TABLE);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    const uint64_t f = nn__routed__rows(ctx, doors, &rt, hands, n, holds ? &tier : 0, routed, 0, 0);
-    return f != 0u ? sys__engine__abi__error(f) : nn__doors_answer(&argv[3]);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const uint64_t f = nn__routed__rows(ctx, nn, &rt, hands, n, holds ? &tier : 0, routed, 0, 0);
+    return f != 0u ? sys__engine__abi__error(f) : nn_abi__answer__operand(&argv[3]);
 }
 
 SYS__ENGINE__ABI__BRIDGE(ai_thinkingmachines__inkling_2__experts__zzabi_adapter, ai_thinkingmachines__inkling_2__experts__zzabi_apply)

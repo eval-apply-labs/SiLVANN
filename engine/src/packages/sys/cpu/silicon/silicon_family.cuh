@@ -14,7 +14,7 @@
  * for. So two machines on two different cards can live in one process — which is what one worker per GPU
  * needs — and nothing decides for a caller which silicon it meant.
  * ⛳ ONE PER FAMILY, NOT ONE PER DEVICE. Which device of a family an operation reaches is the calling
- * thread's bound one: `sys__silicon__bind_device`, below.
+ * thread's bound one: `sys__device__bind`, below.
  * ⛳ `sys` ASKS A FAMILY THROUGH ITS OWN DOOR TABLE, as every package does — ⚖ *"card is actually more
  * correctly described as the sys doors"*. A family nobody offered has an empty slot, and every door
  * refuses on it rather than reaching another family's.
@@ -30,15 +30,15 @@ static const sys__silicon_family* sys__silicon_family__zzprivate_table[SYS__SILI
 static sys__silicon_family__id     sys__silicon_family__zzprivate_first_offered = SYS__SILICON_FAMILY__NONE;
 
 /* A package's door table in a family, untyped, or nothing when the family carries none for it. */
-static inline const void* sys__silicon__zzprivate_doors_in(const sys__silicon_family* family, uint64_t package_id) {
-    if (family == 0 || family->package_doors == 0 || package_id >= (uint64_t)family->package_count) return 0;
-    return family->package_doors[package_id];
+static inline const void* sys__silicon__zzprivate_dispatcher_in(const sys__silicon_family* family, uint64_t package_id) {
+    if (family == 0 || family->package_dispatchers == 0 || package_id >= (uint64_t)family->package_count) return 0;
+    return family->package_dispatchers[package_id];
 }
 
 /* `sys`'s door table on a family, or nothing when the family has none this program can read. */
-static inline const sys__doors* sys__silicon__zzprivate_sys_doors(const sys__silicon_family* family) {
-    const sys__doors* doors = (const sys__doors*)sys__silicon__zzprivate_doors_in(family, sys_pkg_id);
-    return (doors != 0 && doors->size >= (uint32_t)sizeof(sys__doors)) ? doors : 0;
+static inline const sys__dispatcher* sys__silicon__zzprivate_sys_dispatcher(const sys__silicon_family* family) {
+    const sys__dispatcher* dispatcher = (const sys__dispatcher*)sys__silicon__zzprivate_dispatcher_in(family, sys_pkg_id);
+    return (dispatcher != 0 && dispatcher->size >= (uint32_t)sizeof(sys__dispatcher)) ? dispatcher : 0;
 }
 
 /* ⛔ A TABLE OF ANOTHER VERSION, OR SMALLER THAN THIS PROGRAM READS, IS REFUSED — its pointers would not be
@@ -49,8 +49,8 @@ static inline bool sys__silicon_family__offer(const sys__silicon_family* family)
     if (family == 0 || family->abi_version != SYS__SILICON_FAMILY__ABI_VERSION) return false;
     if (family->size < (uint32_t)sizeof(sys__silicon_family)) return false;
     if (family->id >= (sys__silicon_family__id)SYS__SILICON_FAMILY__SLOTS || family->name == 0) return false;
-    const sys__doors* doors = sys__silicon__zzprivate_sys_doors(family);
-    if (doors == 0 || doors->device_count == 0 || doors->bind_device == 0 || doors->bound_device == 0) return false;
+    const sys__dispatcher* dispatcher = sys__silicon__zzprivate_sys_dispatcher(family);
+    if (dispatcher == 0 || dispatcher->sys__device__count == 0 || dispatcher->sys__device__bind == 0 || dispatcher->sys__device__bound == 0) return false;
     if (sys__silicon_family__zzprivate_table[family->id] != 0) return false;
     sys__silicon_family__zzprivate_table[family->id] = family;
     if (sys__silicon_family__zzprivate_first_offered == SYS__SILICON_FAMILY__NONE)
@@ -100,87 +100,87 @@ static inline sys__silicon_family__id sys__silicon_family__first(void) {
 
 /* ── sys's DOORS, EACH NAMING ITS FAMILY ───────────────────────────────────────────────────────────── */
 #define SYS__SILICON__ZZPRIVATE_DOOR(FIELD, FAIL)                                                        \
-    const sys__doors* d = sys__silicon__zzprivate_sys_doors(sys__silicon_family__of(family));          \
+    const sys__dispatcher* d = sys__silicon__zzprivate_sys_dispatcher(sys__silicon_family__of(family));          \
     if (d == 0 || d->FIELD == 0) return FAIL;
 
-static inline bool sys__gpu__memory_allocate(sys__silicon_family__id family, void** at, size_t bytes)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_allocate, false)          return d->memory_allocate(at, bytes); }
-static inline void sys__gpu__memory_free(sys__silicon_family__id family, void* at)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_free, )                   d->memory_free(at); }
-static inline bool sys__gpu__memory_zerofill(sys__silicon_family__id family, void* at, size_t bytes)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_zerofill, false)          return d->memory_zerofill(at, bytes); }
-static inline bool sys__gpu__memory_read(sys__silicon_family__id family, void* to, const void* from, size_t bytes)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_read, false)              return d->memory_read(to, from, bytes); }
-static inline bool sys__gpu__memory_write(sys__silicon_family__id family, void* to, const void* from, size_t bytes)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_write, false)             return d->memory_write(to, from, bytes); }
-static inline bool sys__gpu__compute_completed(sys__silicon_family__id family)
-    { SYS__SILICON__ZZPRIVATE_DOOR(compute_completed, false)        return d->compute_completed(); }
-static inline bool sys__gpu__side_open(sys__silicon_family__id family, void** channel)
-    { SYS__SILICON__ZZPRIVATE_DOOR(side_open, false)                return d->side_open(channel); }
-static inline void sys__gpu__side_close(sys__silicon_family__id family, void* channel)
-    { SYS__SILICON__ZZPRIVATE_DOOR(side_close, )                    d->side_close(channel); }
-static inline bool sys__gpu__side_memory_read(sys__silicon_family__id family, void* to, const void* from, size_t bytes,
-                                              void* channel)
-    { SYS__SILICON__ZZPRIVATE_DOOR(side_memory_read, false)         return d->side_memory_read(to, from, bytes, channel); }
-static inline bool sys__gpu__side_memory_write(sys__silicon_family__id family, void* to, const void* from, size_t bytes,
-                                               void* channel)
-    { SYS__SILICON__ZZPRIVATE_DOOR(side_memory_write, false)        return d->side_memory_write(to, from, bytes, channel); }
-static inline void sys__gpu__memory_free_host_ram(sys__silicon_family__id family, void* at)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_free_host_ram, )          d->memory_free_host_ram(at); }
-static inline bool sys__gpu__memory_allocate_host_ram_mapped(sys__silicon_family__id family, void** at, void** card_at, size_t bytes)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_allocate_host_ram_mapped, false) return d->memory_allocate_host_ram_mapped(at, card_at, bytes); }
-static inline bool sys__gpu__memory_register_host(sys__silicon_family__id family, void* at, size_t bytes, void** card_at)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_register_host, false)    return d->memory_register_host(at, bytes, card_at); }
-static inline void sys__gpu__memory_unregister_host(sys__silicon_family__id family, void* at)
-    { SYS__SILICON__ZZPRIVATE_DOOR(memory_unregister_host, )        d->memory_unregister_host(at); }
-static inline bool sys__gpu__file_open(sys__silicon_family__id family, const char* path, uint64_t* handle)
-    { SYS__SILICON__ZZPRIVATE_DOOR(file_open, false)                return d->file_open(path, handle); }
-static inline void sys__gpu__file_close(sys__silicon_family__id family, uint64_t handle)
-    { SYS__SILICON__ZZPRIVATE_DOOR(file_close, )                    d->file_close(handle); }
-static inline bool sys__gpu__file_read(sys__silicon_family__id family, uint64_t handle, uint64_t offset, uint64_t bytes, void* to)
-    { SYS__SILICON__ZZPRIVATE_DOOR(file_read, false)                return d->file_read(handle, offset, bytes, to); }
+static inline bool sys__memory__allocate(sys__silicon_family__id family, void** at, size_t bytes)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__memory__allocate, false)            return d->sys__memory__allocate(at, bytes); }
+static inline void sys__memory__free(sys__silicon_family__id family, void* at)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__memory__free, )                     d->sys__memory__free(at); }
+static inline bool sys__memory__zero(sys__silicon_family__id family, void* at, size_t bytes)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__memory__zero, false)                return d->sys__memory__zero(at, bytes); }
+static inline bool sys__memory__read(sys__silicon_family__id family, void* to, const void* from, size_t bytes)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__memory__read, false)                return d->sys__memory__read(to, from, bytes); }
+static inline bool sys__memory__write(sys__silicon_family__id family, void* to, const void* from, size_t bytes)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__memory__write, false)               return d->sys__memory__write(to, from, bytes); }
+static inline bool sys__device__completed(sys__silicon_family__id family)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__device__completed, false)           return d->sys__device__completed(); }
+static inline bool sys__side_channel__open(sys__silicon_family__id family, void** channel)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__side_channel__open, false)          return d->sys__side_channel__open(channel); }
+static inline void sys__side_channel__close(sys__silicon_family__id family, void* channel)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__side_channel__close, )              d->sys__side_channel__close(channel); }
+static inline bool sys__side_channel__read(sys__silicon_family__id family, void* to, const void* from, size_t bytes,
+                                           void* channel)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__side_channel__read, false)          return d->sys__side_channel__read(to, from, bytes, channel); }
+static inline bool sys__side_channel__write(sys__silicon_family__id family, void* to, const void* from, size_t bytes,
+                                            void* channel)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__side_channel__write, false)         return d->sys__side_channel__write(to, from, bytes, channel); }
+static inline void sys__host_ram__free(sys__silicon_family__id family, void* at)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__host_ram__free, )                   d->sys__host_ram__free(at); }
+static inline bool sys__host_ram__allocate_mapped(sys__silicon_family__id family, void** at, void** card_at, size_t bytes)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__host_ram__allocate_mapped, false)   return d->sys__host_ram__allocate_mapped(at, card_at, bytes); }
+static inline bool sys__host_ram__register(sys__silicon_family__id family, void* at, size_t bytes, void** card_at)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__host_ram__register, false)          return d->sys__host_ram__register(at, bytes, card_at); }
+static inline void sys__host_ram__unregister(sys__silicon_family__id family, void* at)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__host_ram__unregister, )             d->sys__host_ram__unregister(at); }
+static inline bool sys__file__open(sys__silicon_family__id family, const char* path, uint64_t* handle)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__file__open, false)                  return d->sys__file__open(path, handle); }
+static inline void sys__file__close(sys__silicon_family__id family, uint64_t handle)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__file__close, )                      d->sys__file__close(handle); }
+static inline bool sys__file__read(sys__silicon_family__id family, uint64_t handle, uint64_t offset, uint64_t bytes, void* to)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__file__read, false)                  return d->sys__file__read(handle, offset, bytes, to); }
 /* ⭐ DIRECT ACCESS AND MARKS — what several devices of one family need to share work without the host between
  * them. A family without the doors answers false, so a caller that needs them refuses. */
-static inline bool sys__gpu__peer_access(sys__silicon_family__id family, uint32_t other)
-    { SYS__SILICON__ZZPRIVATE_DOOR(peer_access, false)              return d->peer_access(other); }
-static inline bool sys__gpu__mark_open(sys__silicon_family__id family, void** mark)
-    { SYS__SILICON__ZZPRIVATE_DOOR(mark_open, false)                return d->mark_open(mark); }
-static inline void sys__gpu__mark_close(sys__silicon_family__id family, void* mark)
-    { SYS__SILICON__ZZPRIVATE_DOOR(mark_close, )                    d->mark_close(mark); }
-static inline bool sys__gpu__mark_record(sys__silicon_family__id family, void* mark)
-    { SYS__SILICON__ZZPRIVATE_DOOR(mark_record, false)              return d->mark_record(mark); }
-static inline bool sys__gpu__mark_wait(sys__silicon_family__id family, void* mark)
-    { SYS__SILICON__ZZPRIVATE_DOOR(mark_wait, false)                return d->mark_wait(mark); }
+static inline bool sys__device__peer_access(sys__silicon_family__id family, uint32_t other)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__device__peer_access, false)         return d->sys__device__peer_access(other); }
+static inline bool sys__mark__open(sys__silicon_family__id family, void** mark)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__mark__open, false)                  return d->sys__mark__open(mark); }
+static inline void sys__mark__close(sys__silicon_family__id family, void* mark)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__mark__close, )                      d->sys__mark__close(mark); }
+static inline bool sys__mark__record(sys__silicon_family__id family, void* mark)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__mark__record, false)                return d->sys__mark__record(mark); }
+static inline bool sys__mark__wait(sys__silicon_family__id family, void* mark)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__mark__wait, false)                  return d->sys__mark__wait(mark); }
 /* ⭐ A SIDE CHANNEL'S COPIES QUEUED, AND THEIR MARKS — what a pinned landing pad is moved through (▶ `pad.cuh`): the
  * copies run while the caller fills the next chunk, and a mark says when a chunk may be filled again. */
-static inline bool sys__gpu__side_memory_write_queued(sys__silicon_family__id family, void* to, const void* from, size_t bytes,
-                                                      void* channel)
-    { SYS__SILICON__ZZPRIVATE_DOOR(side_memory_write_queued, false) return d->side_memory_write_queued(to, from, bytes, channel); }
-static inline bool sys__gpu__side_memory_read_queued(sys__silicon_family__id family, void* to, const void* from, size_t bytes,
-                                                     void* channel)
-    { SYS__SILICON__ZZPRIVATE_DOOR(side_memory_read_queued, false)  return d->side_memory_read_queued(to, from, bytes, channel); }
-static inline bool sys__gpu__side_mark_record(sys__silicon_family__id family, void* mark, void* channel)
-    { SYS__SILICON__ZZPRIVATE_DOOR(side_mark_record, false)         return d->side_mark_record(mark, channel); }
-static inline bool sys__gpu__mark_reached(sys__silicon_family__id family, void* mark)
-    { SYS__SILICON__ZZPRIVATE_DOOR(mark_reached, false)             return d->mark_reached(mark); }
+static inline bool sys__side_channel__write_queued(sys__silicon_family__id family, void* to, const void* from, size_t bytes,
+                                                   void* channel)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__side_channel__write_queued, false)  return d->sys__side_channel__write_queued(to, from, bytes, channel); }
+static inline bool sys__side_channel__read_queued(sys__silicon_family__id family, void* to, const void* from, size_t bytes,
+                                                  void* channel)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__side_channel__read_queued, false)   return d->sys__side_channel__read_queued(to, from, bytes, channel); }
+static inline bool sys__side_channel__mark_record(sys__silicon_family__id family, void* mark, void* channel)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__side_channel__mark_record, false)   return d->sys__side_channel__mark_record(mark, channel); }
+static inline bool sys__mark__reached(sys__silicon_family__id family, void* mark)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__mark__reached, false)               return d->sys__mark__reached(mark); }
 
 /* How many devices of a family this machine has, as its family counts them; zero with no family. */
-static inline uint32_t sys__silicon__device_count(sys__silicon_family__id family)
-    { SYS__SILICON__ZZPRIVATE_DOOR(device_count, 0u)                return d->device_count(); }
+static inline uint32_t sys__device__count(sys__silicon_family__id family)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__device__count, 0u)                  return d->sys__device__count(); }
 /* ⭐ WHAT A WORKER DOES FIRST: make device `index` of `family` the calling thread's. Every operation it
  * then makes on that family goes to that device, and no other worker's. */
-static inline bool sys__silicon__bind_device(sys__silicon_family__id family, uint32_t index)
-    { SYS__SILICON__ZZPRIVATE_DOOR(bind_device, false)              return d->bind_device(index) == 1u; }
+static inline bool sys__device__bind(sys__silicon_family__id family, uint32_t index)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__device__bind, false)                return d->sys__device__bind(index) == 1u; }
 /* The device of `family` the calling thread is on, or `0xFFFFFFFF` with no family or no answer. */
-static inline uint32_t sys__silicon__bound_device(sys__silicon_family__id family)
-    { SYS__SILICON__ZZPRIVATE_DOOR(bound_device, 0xFFFFFFFFu)       return d->bound_device(); }
+static inline uint32_t sys__device__bound(sys__silicon_family__id family)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__device__bound, 0xFFFFFFFFu)         return d->sys__device__bound(); }
 #undef SYS__SILICON__ZZPRIVATE_DOOR
 
 /* ⭐ A PACKAGE'S DOOR TABLE ON A FAMILY — or nothing, with no family for it or no table for that package.
  * Untyped here, because `sys` names no other package's doors; the package reads it as its own type, and
  * checks the table's first word — its size — before trusting any door past it. */
-static inline const void* sys__silicon__package_doors(sys__silicon_family__id family, uint64_t package_id) {
-    return sys__silicon__zzprivate_doors_in(sys__silicon_family__of(family), package_id);
+static inline const void* sys__silicon__package_dispatcher(sys__silicon_family__id family, uint64_t package_id) {
+    return sys__silicon__zzprivate_dispatcher_in(sys__silicon_family__of(family), package_id);
 }
 
 #endif /* SILVANN__PACKAGES_SYS_CPU_SILICON_SILICON_FAMILY_CUH */

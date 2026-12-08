@@ -20,10 +20,10 @@
 /* ⛳ `NN__HADAMARD__WHOLE_BELOW` ITSELF IS IN `hadamard__header.cuh` — `kernels.cuh` reads it too,
  * and a constant two files read is a header's, not an implementation's. */
 
-static __device__ inline bool nn__hadamard__zzprivate_is_pow2(uint64_t n) {
-    if (n == 0ull) return false;
-    while ((n & 1ull) == 0ull) n >>= 1;
-    return n == 1ull;
+static __device__ inline bool nn__hadamard__zzprivate_is_pow2(uint64_t length) {
+    if (length == 0ull) return false;
+    while ((length & 1ull) == 0ull) length >>= 1;
+    return length == 1ull;
 }
 
 /* ══ ⭐⭐⭐ THE BLOCK LADDER — 512s, THEN ONE 256, THEN ONE 128 ════════════════════════════════════════
@@ -50,9 +50,9 @@ static __device__ inline bool nn__hadamard__zzprivate_is_pow2(uint64_t n) {
 /* Can the ladder place every element of `n`? Asked BEFORE any work, so a refusal never leaves a
  * half-rotated buffer behind. ⛳ It walks the same three widths the worker does rather than computing a
  * remainder cleverly, because the two must agree and the cheapest way to guarantee that is one shape. */
-static __device__ inline bool nn__hadamard__zzpackage_ladder_places(uint64_t n) {
-    if (n < NN__HADAMARD__WHOLE_BELOW) return nn__hadamard__zzprivate_is_pow2(n);
-    uint64_t rest = n % NN__HADAMARD__WHOLE_BELOW;
+static __device__ inline bool nn__hadamard__zzpackage_ladder_places(uint64_t length) {
+    if (length < NN__HADAMARD__WHOLE_BELOW) return nn__hadamard__zzprivate_is_pow2(length);
+    uint64_t rest = length % NN__HADAMARD__WHOLE_BELOW;
     if (rest >= 256ull) rest -= 256ull;
     if (rest >= 128ull) rest -= 128ull;
     return rest == 0ull;

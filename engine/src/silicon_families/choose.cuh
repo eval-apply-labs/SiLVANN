@@ -76,9 +76,9 @@ typedef struct silicon_families__session {
 typedef bool     (*silicon_families__open_fn)(const char* family, void* context);
 typedef uint32_t (*silicon_families__count_fn)(const char* family, void* context);
 
-static inline bool silicon_families__zzprivate_same(const char* a, const char* b) {
-    while (*a && *a == *b) { ++a; ++b; }
-    return *a == *b;
+static inline bool silicon_families__zzprivate_same(const char* first, const char* second) {
+    while (*first && *first == *second) { ++first; ++second; }
+    return *first == *second;
 }
 /* Whether a vendor's families share one loader, so one that sees none of its cards started nothing of its own. */
 static inline bool silicon_families__zzprivate_one_loader(const char* vendor) {

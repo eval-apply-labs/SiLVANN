@@ -12,9 +12,9 @@
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 
 /* Which thread is asking, as a number no other live thread answers, so the lock word can say who holds
- * it. `sys__silicon__block_id` cannot: it names the runner a thread serves, and two threads can serve the
- * same one — the caller's own thread becomes runner 0 for a launch of one, a launch that finds the pool
- * busy starts threads numbered from 0 again, and a thread that never became a runner reads 0. So a
+ * it. `sys__silicon__worker_id` cannot: it names the worker a thread serves, and two threads can serve the
+ * same one — the caller's own thread becomes worker 0 for a launch of one, a launch that finds the pool
+ * busy starts threads numbered from 0 again, and a thread that never became a worker reads 0. So a
  * thread draws its number the first time it asks, from a counter every thread shares, and keeps it.
  * Zero is never drawn, because zero is the free lock. The counter wraps after 2^32 - 1 draws, and only
  * then can a thread draw a number another thread still holds. */
@@ -40,7 +40,7 @@ static __device__ inline uint64_t sys__c_fixed_stack__zzprivate_lock(sys__c_fixe
         const unsigned int holder = sys__silicon__cas_u32(&stack->lock, 0u, me);
         if (holder == 0u) return 0ull;
         if (holder == me) return SYS__C_FIXED_STACK__FAULT_HELD;
-        sys__silicon__wait_cycles(SYS__C_FIXED_STACK__LOCK_BACKOFF_CYCLES + sys__silicon__block_id());
+        sys__silicon__wait_cycles(SYS__C_FIXED_STACK__LOCK_BACKOFF_CYCLES + sys__silicon__worker_id());
     }
     return SYS__C_FIXED_STACK__FAULT_LOCK;
 }

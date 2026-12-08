@@ -38,42 +38,42 @@
  * without a division anywhere on the path that runs per object.
  *
  * ⭐⭐ WHAT THIS FILE SETTLES IS A MINIMUM, NOT A COUNT, AND THE TWO ARE EASY TO READ AS ONE. How many
- * chunks there are is not written here and cannot be: the number wanted follows the BLOCKS — the runner
+ * chunks there are is not written here and cannot be: the number wanted follows the WORKERS — the worker
  * threads a launch stands up, one per card plus the orchestrator — and that is settled at boot, not
  * when this file is compiled. So `publish` is TOLD, and whoever allocates the heap allocation pool is who
  * knows — the same code, from one computation, rather than two that can disagree about the same memory.
- * ⚠ THE HEADROOM ABOVE THE FLOOR IS NOT YET DERIVED FOR RUNNER THREADS; not refusing is all that has
+ * ⚠ THE HEADROOM ABOVE THE FLOOR IS NOT YET DERIVED FOR EVALUATOR THREADS; not refusing is all that has
  * been shown.
  *
  * ⛔ WHAT IS SETTLED HERE IS THE SMALLEST HEAP ALLOCATION POOL THAT DOES NOT REFUSE, AND ASKING FOR IT IS A MISTAKE. A
  * heap allocation pool exactly at the floor starts, hands out every pair it must, and is then empty —
- * so the first block to fill one and ask for another gets nothing. It does not degrade; it fails at the
+ * so the first worker to fill one and ask for another gets nothing. It does not degrade; it fails at the
  * first request that was always going to come. ⇒ THE FLOOR IS WHAT A CALLER MAY NOT GO UNDER, and it is
  * not what a caller should ask for.
  *
- * A block carves from TWO chunks at once, and they are its two PROVIDERS: one holding what LASTS and one
+ * A worker carves from TWO chunks at once, and they are its two PROVIDERS: one holding what LASTS and one
  * holding what CHURNS, kept apart so a single long-lived object cannot pin a chunk full of dead
  * short-lived ones. Its own computing base is not a third chunk — it lives inside the first of the two,
- * and starting a block is what puts it there.
+ * and starting a worker is what puts it there.
  * ⚠ AND THAT LAST SENTENCE IS THE FLOOR'S PREMISE, SO IT IS THE THING TO WATCH. The bases are one day the
- * system register's to hand out; the register rides with block zero, so on that day every block's base
- * leaves the chunk that block carves from and lands in BLOCK ZERO'S. Two chunks per block still buys two
- * providers, but block zero is then carrying the whole grid's bases inside one of its own — and this
+ * system register's to hand out; the register rides with worker zero, so on that day every worker's base
+ * leaves the chunk that worker carves from and lands in WORKER ZERO'S. Two chunks per worker still buys two
+ * providers, but worker zero is then carrying the whole grid's bases inside one of its own — and this
  * number is derived from a sentence that would by then be describing somewhere else. ⇒ WHOEVER MOVES THE BASES
  * RE-DERIVES THIS FLOOR; it will not fail on its own, it will simply stop being the smallest pool that
  * works.
  * ⭐ AND THE SYSTEM REGISTER IS NOT A TERM HERE, WHICH IS A RULING AND NOT AN OVERSIGHT. It rides with
- * block zero: its storage is that block's storage, carved from that block's providers, and block zero is
- * already counted. So the floor asks about blocks and nothing else, and every claimant this heap has is a
- * block or lives inside one.
- * ⇒ TWICE THE BLOCK COUNT, IN CLAIMABLE CHUNKS, IS THE FLOOR — the only number here that is DERIVED
- * rather than chosen: under it a block cannot hold both its providers, and a heap allocation pool that
+ * worker zero: its storage is that worker's storage, carved from that worker's providers, and worker zero is
+ * already counted. So the floor asks about workers and nothing else, and every claimant this heap has is a
+ * worker or lives inside one.
+ * ⇒ TWICE THE WORKER COUNT, IN CLAIMABLE CHUNKS, IS THE FLOOR — the only number here that is DERIVED
+ * rather than chosen: under it a worker cannot hold both its providers, and a heap allocation pool that
  * cannot do that does not run slowly, it fails to start. `publish` refuses under exactly this and nothing
  * else.
  * ⛳ CLAIMABLE IS THE LOAD-BEARING WORD. Chunk zero never enters the free stack, so a heap allocation pool of n offers
- * n-1, and a floor written against n accepts a heap allocation pool one short of what its own blocks need.
+ * n-1, and a floor written against n accepts a heap allocation pool one short of what its own workers need.
  *
- * ⚠ ANYTHING ABOVE THE FLOOR IS A CURRENT CONDITION AND NOT A RULE. A block that fills what it started
+ * ⚠ ANYTHING ABOVE THE FLOOR IS A CURRENT CONDITION AND NOT A RULE. A worker that fills what it started
  * with abandons it and claims another, and the abandoned one comes back only when everything inside it
  * has died — so the headroom worth having depends on how much is alive at once, which is a property of
  * the program being run and not of this allocator. Twice the floor again is a reasonable place to start
@@ -112,7 +112,7 @@
 /* ── WHY MAKING ONE CAN FAIL, AND WHY EACH WAY GETS ITS OWN WORD ───────────────────────────────────────────────
  * They are worth separate words because they want different responses and a reader of the log has only
  * the word to go on: a full heap allocation pool is a CONDITION and may be survivable, no computing base is a CALLER that
- * never started a block, a kind with no row at all is a REGISTRATION nobody wrote or a package left out
+ * never started a worker, a kind with no row at all is a REGISTRATION nobody wrote or a package left out
  * of the build, a kind whose own row declares no provider is a thing placed by hand and NEVER MEANT TO BE
  * MADE, a heap chunk offered while somebody still holds it is the heap allocation pool DISAGREEING WITH ITSELF, and a
  * chunk with no room for one granule is a GEOMETRY that cannot happen, so seeing it means an assumption
@@ -125,14 +125,14 @@
  * LOSE WITHOUT TOUCHING YOUR OWN CODE.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 #define SYS__HEAP__FAULT_EXHAUSTED 0x4850464Cull   /* "HPFL" — the heap allocation pool has no chunk left */
-#define SYS__HEAP__FAULT_NO_BASE   0x48504E42ull   /* "HPNB" — nothing has started a block here */
+#define SYS__HEAP__FAULT_NO_BASE   0x48504E42ull   /* "HPNB" — nothing has started a worker here */
 #define SYS__HEAP__FAULT_GEOMETRY  0x48504745ull   /* "HPGE" — a fresh chunk could not hold one granule */
 #define SYS__HEAP__FAULT_NO_PROVIDER 0x48504E56ull  /* "HPNV" — a kind that is not carved from a provider */
 #define SYS__HEAP__FAULT_NOT_FREE  0x48504E46ull   /* "HPNF" — the free stack offered a chunk that is held */
 #define SYS__HEAP__FAULT_NOT_OFFERED 0x48504E4Full /* "HPNO" — chunk zero, or no chunk, handed back to the free stack */
 #define SYS__HEAP__FAULT_UNKNOWN_KIND 0x48504B44ull /* "HPKD" — no package registered this kind at all   */
-/* Raised at publish, not at an allocation: the heap allocation pool cannot hold two chunks for every block in the launch,
- * so some block would be unable to start and which one is decided by arrival order. Its own word because
+/* Raised at publish, not at an allocation: the heap allocation pool cannot hold two chunks for every worker in the launch,
+ * so some worker would be unable to start and which one is decided by arrival order. Its own word because
  * it is the only failure here that is settled before anything has run. */
 #define SYS__HEAP__FAULT_TOO_SMALL 0x48505348ull   /* "HPSH" — the heap allocation pool is smaller than the grid needs */
 
@@ -141,12 +141,12 @@
  *
  *   [0] the heap chunk head  its kind, how many hold it, its lock, and the watermark — how far into
  *                       this heap chunk anything has been placed, as a node index                  LIVE
- *   [1] the requestor   the computing base of the block currently carving from this heap chunk  LIVE
+ *   [1] the requestor   the computing base of the worker currently carving from this heap chunk  LIVE
  *   [2] ...             the end of the header, and where the FIRST object lands — nothing is rounded
  *                       up to anything, so the first free node is the first used one
  *
  * ⛔ NOTHING IN THE HEADER IS RESERVED. `requestor` is written on every claim, and what it buys is this:
- * from an object\'s address, mask to the heap chunk, read the requestor, and the block carving there is
+ * from an object\'s address, mask to the heap chunk, read the requestor, and the worker carving there is
  * found without being handed anything.
  *
  * ⛳ AND `[2]` IS WHERE THINGS BEGIN, WHICH IS NOT THE SAME AS NOTHING BEING LOST. Each allocation starts
@@ -159,34 +159,34 @@
  * ONLY EVER RISES — nothing releases space back into a chunk, so a release leaves the mark exactly where
  * it was and the room behind it stays unoffered until the whole chunk goes home. That is what makes it a
  * high-water mark in the plain sense: it records how far this chunk was ever written.
- * ⛔ AND THE WORD IN THE POOL IS EXACTLY WHAT IS NOT READ WHILE A BLOCK CARVES HERE. Starting to carve
- * takes the number into that block's own storage and tags the head `HEAP_CHUNK_ACTIVE` so nobody reads
+ * ⛔ AND THE WORD IN THE POOL IS EXACTLY WHAT IS NOT READ WHILE A WORKER CARVES HERE. Starting to carve
+ * takes the number into that worker's own storage and tags the head `HEAP_CHUNK_ACTIVE` so nobody reads
  * the copy left behind; the carving does its arithmetic on what it took, and stopping writes it back.
  * That is why `zzprivate_place` refuses an active chunk outright rather than reading a watermark that
  * stopped moving the moment the carving started.
  *
  * ⛳ THREE THINGS, AND THE SLOT'S NAME ONLY MENTIONS ONE OF THEM.
  * The heap chunk is an object that IS OWNED, by the elements that are allocated into it, and by the
- * COMPUTE BLOCK allocating objects into it. And what the slot holds is neither: a compute block is not
+ * COMPUTE WORKER allocating objects into it. And what the slot holds is neither: a compute worker is not
  * something that can be pointed at — it is a number the seam answers when asked — so the reference
- * is to that block's COMPUTING BASE, which is the one object per block that everything else about it
+ * is to that worker's COMPUTING BASE, which is the one object per worker that everything else about it
  * hangs from.
- * ⇒ READ `requestor` AS "WHICH BLOCK IS CARVING HERE, BY WAY OF THE ONE OBJECT THAT STANDS FOR IT."
+ * ⇒ READ `requestor` AS "WHICH WORKER IS CARVING HERE, BY WAY OF THE ONE OBJECT THAT STANDS FOR IT."
  *
  * A reference and not a copy, because a base is a live thing whose status changes while the chunk sits
  * there; a chunk holding a copy would be answering with yesterday's.
  *
- * ⛔⛔ IT IS TAKEN BACK WHEN THE BLOCK MOVES OFF, NOT WHEN THE COMPUTATION ENDS, AND THAT INTERVAL IS THE
+ * ⛔⛔ IT IS TAKEN BACK WHEN THE WORKER MOVES OFF, NOT WHEN THE COMPUTATION ENDS, AND THAT INTERVAL IS THE
  * WHOLE DESIGN. ⚖ ARCHITECT: *"you then need to remove it when you get a new chunk, not when you exit
  * from compute otherwise you lock the release of that heap chunk."* Held to the end of a computation, a
  * recycled heap chunk would still name a computing base, and giving it back would owe a release into a
  * thing whose method RAISES — so a heap chunk could not go home without faulting. Cleared at the move,
  * a heap chunk in the bin names nobody and nothing is ever owed.
  * ⇒ ★ THE NAME FOLLOWED THE INTERVAL. `owner` claims something permanent; what is stored is true only
- * while this block is carving here, which is what a REQUESTOR is.
+ * while this worker is carving here, which is what a REQUESTOR is.
  *
  * ⛳ AND IT IS WEAK TODAY — an offset and no hold — because the answer it gives is an ADDRESS and the
- * thing it names outlives everything that could ask: the heap chunks are the block's, and so is the base.
+ * thing it names outlives everything that could ask: the heap chunks are the worker's, and so is the base.
  * Counting it would buy that guarantee as a checked property rather than an argued one, at one retain and
  * one release per claim. ⚠ BOTH WORK: with the reference given back at the move, the count comes down
  * while the base is plainly alive, so the base's raising release is never reached. The choice is open
@@ -197,13 +197,13 @@
  * rather than a slot after this one, and the two below keep the positions they have.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 #define SYS__CHUNK__HEAD        0u   /* the node the chunk BEGINS with, which is also its object head */
-#define SYS__CHUNK__REQUESTOR   1u   /* the base of the block carving here, while it is carving here   */
+#define SYS__CHUNK__REQUESTOR   1u   /* the base of the worker carving here, while it is carving here   */
 #define SYS__CHUNK__FIRST       2u   /* the first node an allocation can use                           */
 
 /* What every verb here that answers with a chunk INDEX says when there is no chunk to name — an address
  * outside the heap allocation pool, a free stack with nothing left on it, a chunk somebody is already inside.
  * ⛳ IT IS THE TOP OF THE RANGE AND NOT ZERO, and that is the whole reason it can exist at all: chunk
- * zero is a real chunk — the one the boot hands to the first block — so zero is an ANSWER and cannot
+ * zero is a real chunk — the one the boot hands to the first worker — so zero is an ANSWER and cannot
  * also be the absence of one. */
 #define SYS__HEAP__NO_CHUNK     0xFFFFFFFFu
 
@@ -211,11 +211,11 @@
  * simply make the declaration of 'this is a heap chunk' be a sysastnode ... and one of the arguments of
  * the object itself would be its reference counter, just like an object."*
  *
- * Every piece an object needs, node 0 already has. It carries a DTYPE — `HEAP_CHUNK_ACTIVE` while a block
+ * Every piece an object needs, node 0 already has. It carries a DTYPE — `HEAP_CHUNK_ACTIVE` while a worker
  * is carving from it, `CHUNK_PROVIDER` while it is a provider whose head in the pool is the one to read,
  * `HEAP_CHUNK` when it is in the bin — so it declares what it is. ⛳ TWO OF THE THREE MEAN PROVIDER, which
  * is why `zzprivate_is_provider` tests both, and why `dtype == CHUNK_PROVIDER` written as the test for "a
- * block is carving here" answers false for every chunk one is carving from. Its `num_args` is
+ * worker is carving here" answers false for every chunk one is carving from. Its `num_args` is
  * where an object keeps its count. And finding it falls out of the geometry rather than being fitted to
  * it: a heap chunk sits at `index × CHUNK_NODES`, so clearing the low bits of an offset anywhere inside
  * one lands on node 0.
@@ -241,7 +241,7 @@
  * `MEASURED`: NOTHING IN THE PACKAGE EVER TAKES A CHUNK'S LOCK. All four lock sites are on a stack, in
  * `stack__impl.cuh`, and what protects a chunk is the lock of the object whose head lives in it.
  * The only thing that has ever locked a chunk is the fixture that proves one can be. The count is used —
- * but every holder except one is an object inside the heap chunk, and the exception is the single block
+ * but every holder except one is an object inside the heap chunk, and the exception is the single worker
  * carving from it. A thing reached only from inside the package, by one owner at a time, needs neither
  * word in order to be correct.
  *
@@ -258,7 +258,7 @@
 
 
 /* ── WHAT THIS ALLOCATOR COUNTS, WHICH IS THREE THINGS AND ITS OWN ──────────────────────────────────
- * A block of plain words the boot path owns and `publish` is handed. It is DIAGNOSTIC: nothing here
+ * A worker of plain words the boot path owns and `publish` is handed. It is DIAGNOSTIC: nothing here
  * reads them back and no decision turns on them, which is why the one that fires per DEATH is behind an
  * off-by-default switch and compiles to nothing when it is down.
  * ⛔ THE OTHER TWO ARE NOT SWITCHED, which anyone sizing a shipping build should know: `CHUNK_CLAIMS` and
@@ -269,7 +269,7 @@
  * compiler must keep whole and that structure is what costs — and both halves of the reference count are
  * a single instruction through it. A diagnostic sits nowhere near a hot path, so the loop here has never
  * been worth taking out, and a diagnostic wrapping at four billion is a price nothing here reads back. */
-#define SYS__HEAP__COUNTER_CHUNK_CLAIMS   0u   /* a heap chunk left the free stack for a block         */
+#define SYS__HEAP__COUNTER_CHUNK_CLAIMS   0u   /* a heap chunk left the free stack for a worker         */
 #define SYS__HEAP__COUNTER_CHUNK_REFUSED  1u   /* one was asked for and the stack was empty            */
 #define SYS__HEAP__COUNTER_DEALLOCATIONS  2u   /* an object's last hold went                           */
 #define SYS__HEAP__COUNTER_N              3u
@@ -283,7 +283,7 @@ typedef struct { unsigned int at[SYS__HEAP__COUNTER_N]; } sys__heap_counters;
  * which it could be empty and not yet available.
  *
  *     count == 0     nobody is inside, and the heap allocation pool may hand it out
- *     count == 1     one hold: either the block that is carving from it, or one lone object
+ *     count == 1     one hold: either the worker that is carving from it, or one lone object
  *     count == n     n holds
  *
  * ⭐⭐ AND THE COUNT LIVES IN THE HEAP CHUNK, IN THE SAME WORD EVERY OTHER OBJECT KEEPS ITS COUNT IN.
@@ -293,23 +293,23 @@ typedef struct { unsigned int at[SYS__HEAP__COUNTER_N]; } sys__heap_counters;
  * things that can disagree.
  *
  * ⭐ AND THE CLAIM IS LITERALLY THE FIRST HOLD. `claim_chunk` takes a chunk with a compare-and-swap from
- * 0 to 1, and that 1 is the carving block's own hold on it — not a flag that happens to look like a count.
- * The block drops it when it moves on to the next heap chunk, which is what lets the one it left behind
+ * 0 to 1, and that 1 is the carving worker's own hold on it — not a flag that happens to look like a count.
+ * The worker drops it when it moves on to the next heap chunk, which is what lets the one it left behind
  * reach zero and go home.
  *
- * ⛔ WHICH MAKES ONE STEP LOAD-BEARING THAT IS EASY TO FORGET: a block moving off a full chunk MUST let
+ * ⛔ WHICH MAKES ONE STEP LOAD-BEARING THAT IS EASY TO FORGET: a worker moving off a full chunk MUST let
  * go of it. Miss that and the chunk sits at 1 forever with nothing in it — a leak that no count is wrong
  * about and nothing reports. `make` does it at the moment the next chunk is taken.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
-/* ── THE CHUNK A BLOCK IS CARVING FROM, AND HOW FAR IT HAS GOT ───────────────────────────────────────
+/* ── THE CHUNK A WORKER IS CARVING FROM, AND HOW FAR IT HAS GOT ───────────────────────────────────────
  * ⚖ ARCHITECT: *"you not only need to cache the address of the heap, you need to cache its first node
  * too that contains the useful info."*
  *
  * The head of a provider chunk holds four things and they do not belong to the same owner, which is why
  * only two of them are here:
  * ```
- *   dtype       what the chunk is                 the carving block's, and it says so below
- *   watermark   how far the carving has got       the carving block's           ⇒ CACHED
+ *   dtype       what the chunk is                 the carving worker's, and it says so below
+ *   watermark   how far the carving has got       the carving worker's           ⇒ CACHED
  *   count       how many live things sit here     written by whoever releases one  ⇒ LEFT IN MEMORY
  *   lock        never taken by any path today
  * ```
@@ -321,17 +321,17 @@ typedef struct { unsigned int at[SYS__HEAP__COUNTER_N]; } sys__heap_counters;
  *
  * ⭐ SO THE CHUNK SAYS WHICH IT IS. While a head is cached the node in the pool wears `HEAP_CHUNK_ACTIVE`
  * and stops being the thing to read; the write-back in `cpu/heap__impl.cuh` puts the real number
- * back and restores the tag. More than one runner can be live, and the count in that same head has a
- * reader that is not this block, so the tag is what tells that reader the head is not the one to read.
+ * back and restores the tag. More than one worker can be live, and the count in that same head has a
+ * reader that is not this worker, so the tag is what tells that reader the head is not the one to read.
  * ⛔⛔ THE TAG IS WHAT KEEPS THIS HONEST — do not remove it as redundant. ⚖ *"one
- * thread per gpu and one for the orchestrator at id 0."* `MEASURED`: `eng_abi_boot(4)` stands
- * up FOUR runners on a CPU. ⚠ UNMEASURED under contention, and the runners do meet here: a program hands
- * work to other blocks (`sys__scheduler__add`), a card's runner and the CPU's compute at once, and an object
+ * thread per gpu and one for the orchestrator at id 0."* `MEASURED`: a boot of four workers stands
+ * up FOUR workers on a CPU. ⚠ UNMEASURED under contention, and the workers do meet here: a program hands
+ * work to other workers (`sys__scheduler__add`), a card's worker and the CPU's compute at once, and an object
  * made on one is let go on another. That the tag keeps the count honest between them is `REASONED` from the
  * write-back in `cpu/heap__impl.cuh`, not measured under a race.
  *
  * ⛳ THE WRITE-BACK HAPPENS AT EXACTLY TWO MOMENTS and both already exist as lines in this file: when a
- * chunk fills and the block moves to the next, and when the block stops carving at all. */
+ * chunk fills and the worker moves to the next, and when the worker stops carving at all. */
 /* ⛳ THE TYPE CARRIES NO PRIVACY MARKER BECAUSE NO TYPE IN THIS TREE DOES — `sys__heap_node`,
  * `sys__heap_counters` and `sys__stack_chunk` are all spelled plainly. ⛔ AND NEITHER DOES THE ACCESSOR
  * BELOW: `sys__heap_carving_at` carries no tier marker, so the gate's name pattern does not match it and

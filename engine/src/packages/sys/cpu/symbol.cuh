@@ -22,7 +22,7 @@
  *     STRING_TO_SYMBOL   a string's heap offset → its number, if it is a name at all
  *     SYMBOL_TO_STRING   a number → the string it was dealt for
  * Each is a register row naming a dictionary, and `sys`'s init stands all three up. ⚖ *"ok for the sys
- * init package. but i do wonder, should it be per block? no in this case it stays system wide."*
+ * init package. but i do wonder, should it be per worker? no in this case it stays system wide."*
  * ⛳ A STRING'S OFFSET CAN BE A KEY BECAUSE A REGISTERED STRING NEVER DIES: the tables hold it for as
  * long as the machine is up, so its room is never handed to anything else.
  *

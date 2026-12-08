@@ -32,7 +32,7 @@ _SET_MEMPOLICY = {"x86_64": 238, "aarch64": 237}      # the system call's number
 _MPOL_LOCAL = 4
 
 # ⭐ THE SLICE EVERY MACHINE BOOTS WITH (⚖ 2026-11-07 *"set the slice to 0.05s by default"*): a computation that has run
-#   50 ms gives its block up to what waits there, at the end of a verb — preemptive, not protected (▶ `boot`)
+#   50 ms gives its worker up to what waits there, at the end of a verb — preemptive, not protected (▶ `boot`)
 SLICE_US = 50000
 
 
@@ -59,7 +59,7 @@ NO_DMA = 0x4E50444D
 
 
 # The evaluator's stops, by their word (▶ src/engine/eval.cuh, "A STOP IS A PANIC").
-STOPS = {"EVAV": "a form it could not run — a head that is not a verb, or a call it could not make",
+STOPS = {"EVAV": "a call it could not make — a procedure given the wrong number of arguments",
          "EVNR": "a form it had no room to make — a frozen form to thaw, or a call's body to copy",
          "EVAD": "a descent it had no room to remember"}
 
@@ -108,6 +108,33 @@ OPENCL1_FAMILIES = ("nvidia_opencl1", "intel_opencl1_igpu")
 # the processors' own families, the one present the CPU worker's (`Machine.cpu`): x86-64's, and Arm's (`arm_base`) — the
 #   DGX Spark's GB10 before any Armv8.2
 CPU_FAMILIES = ("x86_avx2", "x86_base", "arm_gb10", "arm_neon")
+# the AVX-512 extensions x86_avx2's wide bodies are compiled for (`X86_AVX2__ZZPRIVATE_AVX512`)
+AVX512 = ("avx512f", "avx512bw", "avx512vl", "avx512dq")
+# Windows' number for AVX-512 F in `IsProcessorFeaturePresent` (PF_AVX512F_INSTRUCTIONS_AVAILABLE)
+PF_AVX512F = 41
+
+
+def x86_avx512():
+    """Whether x86_avx2 runs its AVX-512 bodies on this processor: it has AVX-512 F, BW, VL and DQ and `SILVANN_CPU_AVX512`
+    is not `0` — the family's own test (`x86_avx2__zzprivate_install_wide`), asked of the system here, as the family has no
+    door that answers it. Linux lists the processor's features in /proc/cpuinfo; Windows answers for F alone, and every
+    processor with F has the other three but Intel's Xeon Phi (`REASONED` from Intel's lists), where this says yes and the
+    family runs its AVX2 bodies. False elsewhere, and where the system does not say."""
+    if os.environ.get("SILVANN_CPU_AVX512", "").startswith("0"):
+        return False
+    if os.name == "nt":
+        try:
+            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(PF_AVX512F))
+        except (AttributeError, OSError):
+            return False
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return all(x in line.split(":", 1)[1].split() for x in AVX512)
+    except OSError:
+        pass
+    return False
 
 
 def opencl_own_memory():
@@ -195,6 +222,23 @@ if os.name == "nt":
 #   kernel writes a node in place (▶ the engine's abi/machine.cuh): RAM page-locked for the card (▶ autotune's `pinned`).
 HEAP_MB = 256
 
+# nn's element cache counters by name (`nn__element_cache__counter`), at the numbers the tests and the stats have always read
+# them by: 16 + r is card r's 'card_hits; a number that counts nothing reads 0.
+COUNTER_NAMES = {0: "misses", 1: "predicted", 2: "predicted_used", 3: "wait_ns", 4: "waits", 5: "promoted", 11: "land_ns",
+                 12: "landed", 13: "picked_arriving", 14: "picks", 15: "hits", 24: "busiest", 25: "group_visits",
+                 27: "in_place", 28: "read_busy_ns", 29: "reads_done", 30: "ahead_on_card", 31: "read_back_dropped",
+                 32: "handed_down"}
+
+
+def counter_text(which):
+    """The program text that reads counter `which` — a name, or one of the numbers above."""
+    if isinstance(which, str):
+        return "(nn__element_cache__counter '%s)" % which
+    if 16 <= which < 24:
+        return "(nn__element_cache__counter 'card_hits %d)" % (which - 16)
+    return "(nn__element_cache__counter '%s)" % COUNTER_NAMES[which] if which in COUNTER_NAMES else "0"
+
+
 class Machine:
     # ⛔ What a panic tells besides raising: a callable handed the `Panic`, once the machine is shut down — the server's
     #   way of stopping (▶ start_silvann_server.py's `_stopped`). None: the panic is raised and nothing else.
@@ -208,7 +252,7 @@ class Machine:
         self.recording = False         # True: the definitions are recorded and not made — ▶ `composed_programs`
         self.read_from = None          # the file the programs were read from, when they were
         self.programs_file = None      # (path, key): where a boot looks for its programs before composing them
-        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        self.root = root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         # where the built engine sits: `lib/` in a release, the tree's root in development
         for at in (os.path.join(root, "lib"), root):
             if os.path.isdir(at) and at not in sys.path:
@@ -254,7 +298,7 @@ class Machine:
              slice_cycles=0):
         """Boot with one worker (or the list given), each with the device parameters given, or its own section from
         `worker_params` — {worker: text}. `bindings`: how many names the program's environment holds. `slice_us`:
-        preemption — a computation that has run that many microseconds gives its block up to what waits there, at the
+        preemption — a computation that has run that many microseconds gives its worker up to what waits there, at the
         end of a verb (▶ sys's `scheduler__impl.cuh`, "THE SLICE"); SLICE_US by default, 0 for none. `slice_cycles`, if
         given, the slice in the processor's clock's cycles instead. A model's steps that share a worker's buffers
         between verbs run inside `compute_inline`, which no slice gives up."""
@@ -271,13 +315,26 @@ class Machine:
                 from .model_folder import Refused
                 raise Refused(missing)
             e.choose_workers(workers)
-            e.boot(config=text, blocks=len(workers))
+            e.boot(config=text)
         else:
             e.boot(config=text)
         self.booted = True
         self.K, self.V = e.kinds(), e.verbs()
         self.env = e.bindings_create(bindings)
         self.comp = Composer(e, self.env)
+        # ⭐ EACH PACKAGE'S OWN DEFUNS, its init.lisp (⚖ 2026-12-06 *"defuns of the package live in their init method"*):
+        #   read from the engine's tree as a model's program is read from its folder, once a boot and before any model's
+        #   program; the base lists they read are a model's loader's to bind (▶ src/packages/nn/init.lisp). The engine's
+        #   tree is src/ in a checkout and engine/src/ in a release (▶ scripts/assemble_release.py); a runtime with
+        #   neither refuses, since every model's program calls nn's defuns.
+        trees = [os.path.join(self.root, *parts) for parts in (("src",), ("engine", "src"))]
+        packages = next((os.path.join(t, "packages") for t in trees if os.path.isdir(os.path.join(t, "packages"))), None)
+        if packages is None:
+            raise RuntimeError("the engine's packages are in neither %s: their init.lisp is not read" % " nor ".join(trees))
+        for name, _ in sorted(e.packages().items(), key=lambda row: row[1]):
+            path = os.path.join(packages, name, "init.lisp")
+            if os.path.isfile(path):
+                self.load_source(path)
 
     @property
     def worker(self):
@@ -338,9 +395,9 @@ class Machine:
         return got
 
     def run_in(self, worker, text, view=None):
-        """A program's answer as (kind, value), run on worker `worker`'s block in the bindings the view bound as `view`
+        """A program's answer as (kind, value), run on worker `worker` in the bindings the view bound as `view`
         names — the program's own where it is None. ⭐ A THREAD THAT DRIVES ONE WORKER (⚖ 2026-11-04 the resident machine):
-        the program runs on that worker's block beside every other block's, and nothing waits for them to be idle, as a
+        the program runs on that worker beside every other worker's, and nothing waits for them to be idle, as a
         `grid` does — what it hands out it collects. The thread acts as `worker` for the call and as it did after."""
         with self._evaluating():
             env = self._env_of(view)
@@ -419,8 +476,8 @@ class Machine:
                               % (k, "" if k == 1 else "s", ", ".join(map(str, range(k))), ranks, ranks, ranks, fix)) from None
 
     def grid(self, text):
-        """A program run with every block standing, so it can hand work to the others (`sys__scheduler__add`) and collect it
-        (`sys__wait_for_result`). Block 0 runs it, as the host's worker."""
+        """A program run with every worker standing, so it can hand work to the others (`sys__scheduler__add`) and collect it
+        (`sys__answer__wait`). Worker 0 runs it, as the host's worker."""
         with self._evaluating():
             cell = self.comp.compose(text)
             try:
@@ -443,7 +500,7 @@ class Machine:
         e, K, V = self.e, self.K, self.V
         with self._evaluating():
             lst = e.list_create()
-            for c in ((K["sys__standard"], V["sys__add_bindings"], 0), (K["sys__value_int"], 0, self.env),
+            for c in ((K["sys__standard"], V["sys__bindings__add"], 0), (K["sys__value_int"], 0, self.env),
                       self.comp._cell_quoted_name(name), cell):
                 if not e.list_append(lst, *c):
                     raise EngineError("an append was refused")
@@ -456,7 +513,7 @@ class Machine:
             raise EngineError("binding %r was refused (kind %s)" % (name, kind))
 
     def picture(self, name, text):
-        """A program frozen and bound by name — what `sys__scheduler__add` hands another block."""
+        """A program frozen and bound by name — what `sys__scheduler__add` hands another worker."""
         self.programs.append(("picture", self.worker, name, text))
         if self.recording:
             return
@@ -491,7 +548,7 @@ class Machine:
         return bool(self.e.process_stop(int(pid)))
 
     def view(self, name):
-        """A read-only snapshot of the bindings as they stand, bound by name — the names a computed block sees."""
+        """A read-only snapshot of the bindings as they stand, bound by name — the names a computed worker sees."""
         self.programs.append(("view", self.worker, name, ""))
         if self.recording:
             return
@@ -511,8 +568,8 @@ class Machine:
         setting the boot bound — is defined as it is; three forms are the machine's rather than the language's:
             (worker N form ...)     the forms inside defined as worker N (▶ `act_as`) — or as the worker the model
                                     moved N to in `worker_moved` (Qwen's CPU, worker 1, after a group's cards)
-            (picture name form)     the form frozen and bound by name, for `sys__scheduler__add` to hand another block
-            (view name)             the bindings as they stand, bound by name — what a computed block sees"""
+            (picture name form)     the form frozen and bound by name, for `sys__scheduler__add` to hand another worker
+            (view name)             the bindings as they stand, bound by name — what a computed worker sees"""
         with open(path, encoding="utf-8") as f:            # its comments are UTF-8, whatever the system's own
             self._source_forms(read_all(f.read()), os.path.basename(path))
 
@@ -543,7 +600,7 @@ class Machine:
             return repr(float(v)) if isinstance(v, float) else str(v)
         items = sorted(values.items())
         for at in range(0, len(items), 32):
-            self.must("(begin %s (< 0 1))" % " ".join("(sys__add_bindings %d '%s %s)" % (self.env, k, text(v))
+            self.must("(begin %s (< 0 1))" % " ".join("(sys__bindings__add %d '%s %s)" % (self.env, k, text(v))
                                                        for k, v in items[at:at + 32]), "the values", "sys__value_true")
 
     def array(self, name, items):
@@ -655,27 +712,55 @@ class Machine:
         ⛳ The program answers the buffer as well as binding it: the answer's hold is this caller's and goes back
         once the address is read, and the binding keeps its own."""
         verb = "nn__buffer__getnew_ram" if ram else "nn__buffer__getnew"
+        return self._bound("(%s %d)" % (verb, nbytes), "%d bytes" % nbytes, name, payload)
+
+    def vector(self, length, datatype, name, payload=None, ram=False):
+        """A vector of this worker — `length` elements of `datatype` ('fp16', 'fp32', 'byte' or 'tqfp16': nn's
+        `nn__vector__datatype__<datatype>`), a buffer that records both, so a verb given it reads its count there — bound
+        by name, filled if given bytes. Answers its address."""
+        verb = "nn__vector__getnew_ram" if ram else "nn__vector__getnew"
+        return self._bound("(%s %d nn__vector__datatype__%s)" % (verb, length, datatype),
+                           "%d %s elements" % (length, datatype), name, payload)
+
+    @staticmethod
+    def matrix_turboquant_text(planes, codes_halves, scales_at, rows, cols, bits):
+        """The program text of a TurboQuant matrix over `planes` — a name or a form: an untyped buffer, or a page's view —
+        its codes from the start, `codes_halves` halves of them, and from half `scales_at` one fp16 scale a row; its
+        datatype `nn__matrix__datatype__tq<bits>`. At 16 bits the code is the weight's own half: an fp16
+        matrix over the codes."""
+        if bits == 16:
+            return "(nn__matrix__create_fp16 (nn__vector__view %s 0 %d) %d %d)" % (planes, codes_halves, rows, cols)
+        return ("(nn__matrix__create_turboquant (nn__vector__view %s 0 %d) (nn__vector__view %s %d %d) %d %d "
+                "nn__matrix__datatype__tq%d)" % (planes, codes_halves, planes, scales_at, rows, rows, cols, bits))
+
+    def matrix_turboquant(self, name, planes, codes_halves, scales_at, rows, cols, bits):
+        """A TurboQuant matrix bound by name (▶ `matrix_turboquant_text`), made by the worker this thread acts as — the
+        one whose planes they are."""
+        self.must("(sys__bindings__add %d '%s %s)" % (self.env, name, self.matrix_turboquant_text(
+            planes, codes_halves, scales_at, rows, cols, bits)), "the matrix %r" % name, "sys__value_true")
+
+    def _bound(self, getnew, asked, name, payload):
         with self._evaluating():
-            kind, ref = self.comp.run("(let ((b (%s %d))) (sys__add_bindings %d '%s b) b)" % (verb, nbytes, self.env, name))
+            kind, ref = self.comp.run("(let ((b %s)) (sys__bindings__add %d '%s b) b)" % (getnew, self.env, name))
         if kind != self.K["sys__object_reference"]:
-            raise EngineError("a %d-byte buffer for %r was refused (fault %s)" % (nbytes, name, self.e.sys.fault()))
+            raise EngineError("a buffer of %s for %r was refused (fault %s)" % (asked, name, self.e.sys.fault()))
         at = self.e.sys.peek(self.e.sys.full_address(ref))[2][0]
         self.e.release(ref)
         if at < (1 << 32):
-            raise EngineError("a %d-byte buffer for %r answered a fault word — the pool is exhausted" % (nbytes, name))
+            raise EngineError("a buffer of %s for %r answered a fault word — the pool is exhausted" % (asked, name))
         if payload is not None:
             self.write(at, payload)
         return at
 
     def table(self, name, cells):
         """A node array of the cells, bound by name — a verb's plane table."""
-        text = ("(let ((t (sys__create %d %d))) " % (self.K["sys__node_array"], len(cells))
+        text = ("(let ((t (sys__object__create %d %d))) " % (self.K["sys__node_array"], len(cells))
                 + " ".join("(sys__node_array__set t %d %s)" % (i, c) for i, c in enumerate(cells))
-                + " (sys__add_bindings %d '%s t))" % (self.env, name))
+                + " (sys__bindings__add %d '%s t))" % (self.env, name))
         self.must(text, "the table %r" % name, "sys__value_true")
 
     def node_array(self, name, n):
-        self.must("(let ((t (sys__create %d %d))) (sys__add_bindings %d '%s t))"
+        self.must("(let ((t (sys__object__create %d %d))) (sys__bindings__add %d '%s t))"
                   % (self.K["sys__node_array"], n, self.env, name), "the array %r" % name, "sys__value_true")
 
     def read(self, at, nbytes):

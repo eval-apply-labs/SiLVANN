@@ -7,9 +7,9 @@
  * in each family. */
 #define ai_qwen_image__CONTRACT__DOORS(X, PKG)
 #ifndef __OPENCL_C_VERSION__
-typedef struct ai_qwen_image__doors {
+typedef struct ai_qwen_image__dispatcher {
     uint32_t size;                                   /* sizeof this table as the family built it */
-} ai_qwen_image__doors;
+} ai_qwen_image__dispatcher;
 #endif
 
 #endif /* SILVANN__PACKAGES_AI_QWEN_IMAGE_CONTRACTS_ABI_GPU_CUH */

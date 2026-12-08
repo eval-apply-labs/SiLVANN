@@ -70,6 +70,12 @@
       sys__heap_object__create_refusal, NN__KV_REF__NODES)                                                       \
     X(PKG, NN__KIND__WEIGHTS,         nn__weights__zzpackage_release_internal,                         \
       SYS__COMPUTING_BASE__OBJECTS,    sys__heap_object__clone__default,                               \
-      sys__heap_object__create_refusal, NN__WEIGHTS__NODES)
+      sys__heap_object__create_refusal, NN__WEIGHTS__NODES)                                            \
+    X(PKG, NN__KIND__MATRIX,          nn__matrix__zzpackage_release_internal,                          \
+      SYS__COMPUTING_BASE__OBJECTS,    sys__heap_object__clone__default,                               \
+      sys__heap_object__create_refusal, NN__MATRIX__NODES)                                             \
+    X(PKG, NN__KIND__VECTOR,          nn__matrix__zzpackage_release_internal,                          \
+      SYS__COMPUTING_BASE__OBJECTS,    sys__heap_object__clone__default,                               \
+      sys__heap_object__create_refusal, NN__VECTOR__NODES)
 
 #endif /* SILVANN__PACKAGES_NN_CONTRACTS_MACROS_LANGUAGE_CONTRACT__OBJECTS_CUH */

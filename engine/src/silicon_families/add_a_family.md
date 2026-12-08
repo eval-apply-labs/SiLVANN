@@ -16,8 +16,8 @@ and a family compiles them against its answers.
 silicon_families/<family>/
   includes.cuh   which cards it takes — a TARGETS row, and <family>__includes(card)
   sys.cuh        sys's doors: memory, copies, waiting, the side channel, and the devices
-  nn.cuh         nn's requests: nn__silicon__launch, nn__silicon__expf / sqrtf / logf / cosf / sinf,
-                 the lanes and blocks, the combine step, half_to_float, dot2 and gemm_tile
+  nn.cuh         nn's primitives where the family's silicon does them its own way — launch, always, on a card —
+                 each nn_<family>__silicon__<p>; nn's base answers the rest
   <package>.cuh  one per package the family supports: that package's requests
                  (packages/<package>/contracts/abi/gpu.cuh), answered
   manifest.cuh   includes each <package>.cuh above, and nothing else — no one outside the family names them
@@ -35,9 +35,13 @@ performance upgrades"*. A family may split itself in two, as `x86_avx2/` does:
                  falls back to the package's generic door for anything it does not cover, so removing
                  the folder loses nothing but speed
 ```
+An override of nn's door `nn__<object>__<method>` is `nn_<family>__<object>__<method>`, beside nn's own
+`nn_base__<object>__<method>` — `nn_amd_rocm_base__vector__rotate_halves` and `nn_base__vector__rotate_halves` both
+answer `nn__vector__rotate_halves` — the family the source both AMD families are built from where two share it.
 An override computes what the generic body computes, and a package publishes what an override may reuse
-of its definitions as `zzabi_` functions (nn's: `nn__turboquant__zzabi_levels`, `_levels_i8`, `_quantise`,
-`nn__kernels__zzabi_to_half`), so an override never restates a definition or reaches into a private name.
+of its definitions as its base's (nn's: `nn_base__turboquant__levels`, `nn_base__turboquant__levels_int8`,
+`nn_base__turboquant__quantise`, `nn_base__half__from_float`, and each door's kernel body
+`nn_base__<object>__<method>_body`), so an override never restates a definition or reaches into a private name.
 `amd_rocm_base/` has an `overrides/` (the TurboQuant gemvs at 4 bits through `v_dot4_i32_i8` and
 `v_dot2_f32_f16`, the exact one at 8 bits too, the rotation as a butterfly through wave shuffles, and the prompt's
 GEMM tiles on the matrix cores where the card has them) while its primitives sit at its root.
@@ -50,9 +54,9 @@ roster row; the seam rule holds a family built from it to what the base defines 
 
 Where nn gives a door a one-row and a many-row form that agree to the bit (`test/src_abi_verbs_on_device.cpp`, in the
 development repository, names them), a family that overrides one form with its own arithmetic overrides the other with
-the same. nn's many-row residual doors (`attention_weights_rows`, `attention_residual_mix_rows` and their TurboQuant
+the same. nn's many-row residual doors (`nn__matrix__attention_weights`, `nn__matrix__attention_residual_mix` and their TurboQuant
 pair) keep it for every family by their definition — the family's own one-row door, a row at a time, through its own
-table (`sys__silicon__own_doors`) — so a family need only override them to run a chunk's rows in one launch.
+table (`sys__silicon__own_dispatcher`) — so a family need only override them to run a chunk's rows in one launch.
 
 ⛳ A FAMILY WHOSE BLOCKS ARE THREADS OF THIS PROCESS — the CPU — defines
 `SYS__SILICON_FAMILY__RUNS_ON_HOST_THREADS` in its `unit.cuh`. nn then compiles no kernel: each door packs
@@ -100,42 +104,57 @@ one of the same line. The OpenCL families, whose kernels the driver compiles, al
 ### 3. `sys.cuh` — sys's doors
 
 Every door in `packages/sys/contracts/abi/gpu.cuh`, each a plain host function named
-`<family>__<door>`, taking the door's parameters. `amd_rocm_base/sys.cuh` is the model: each is one
+`sys_<family>__<object>__<method>`, taking the door's parameters. `amd_rocm_base/sys.cuh` is the model: each is one
 or two calls into the vendor's runtime.
 
 Three of them are the devices, and they count **only the cards this family includes**, in the
 vendor's order. The vendor numbers every card its driver shows; a family numbers its own:
 
 ```
-device_count()     how many cards the runtime shows that <family>__includes() takes
-bind_device(i)     make the i-th of those the calling thread's
-bound_device()     which of those the calling thread is on, or 0xFFFFFFFF
+sys_<family>__device__count()    how many cards the runtime shows that <family>__includes() takes
+sys_<family>__device__bind(i)    make the i-th of those the calling thread's
+sys_<family>__device__bound()    which of those the calling thread is on, or 0xFFFFFFFF
 ```
 
 A machine with no card of the family — or no driver — answers zero rather than failing.
 
-### 4. `nn.cuh` — nn's requests
+### 4. `nn.cuh` — nn's primitives
+
+nn's bodies call each primitive by its door, `nn__silicon__<p>`, and nn answers every one itself
+(`packages/nn/gpu/silicon.cuh`): a body as one lane of one block, libm's arithmetic, the software half. A family
+answers one where its silicon does it its own way, as `nn_<family>__silicon__<p>`, and names it right after:
 
 ```c
-static inline void nn__silicon__launch(const void* kernel, const char* name, uint32_t blocks,
-                                       uint32_t threads, void** args, const size_t* sizes,
-                                       uint32_t count);         /* start one kernel */
-static __device__ inline float nn__silicon__expf(float x);
-static __device__ inline float nn__silicon__sqrtf(float x);
-static __device__ inline float nn__silicon__logf(float x);
-static __device__ inline float nn__silicon__cosf(float x);   /* RoPE's angles */
-static __device__ inline float nn__silicon__sinf(float x);
-static __device__ inline uint32_t nn__silicon__lane(void);   /* which lane of its block a body runs on */
-static __device__ inline uint32_t nn__silicon__lanes(void);  /* how many lanes the block has */
-static __device__ inline uint32_t nn__silicon__block(void);  /* which block, of how many */
-static __device__ inline uint32_t nn__silicon__blocks(void);
-static __device__ inline float nn__silicon__lanes_sum(float part);  /* every lane's part, added; waits for all */
-static __device__ inline float nn__silicon__lanes_max(float part);
-static __device__ inline void nn__silicon__lanes_sums(float* parts, uint32_t n);  /* n sums at once, each as lanes_sum */
-static __device__ inline float nn__silicon__half_to_float(uint16_t h);  /* exact: the card's own instruction */
-static __device__ inline float nn__silicon__dot2(uint32_t a, uint32_t b, float c);  /* c + a.lo·b.lo + a.hi·b.hi */
-static __device__ inline nn__gemm__tile nn__silicon__gemm_tile(void);  /* the tile it likes its GEMM in */
+static __device__ inline uint32_t nn_<family>__silicon__lane(void) { return (uint32_t)threadIdx.x; }
+#define NN__SILICON__LANE__ANSWER nn_<family>__silicon__lane
 ```
+
+The primitives, with the signatures nn's base gives them (`packages/nn/contracts/abi/gpu.cuh`):
+
+```c
+static inline void nn_base__silicon__launch(const void* kernel, const char* name, uint32_t blocks,
+                                            uint32_t threads, void** args, const size_t* sizes,
+                                            uint32_t count);    /* start one kernel; nn's only for host threads */
+static __device__ inline float nn_base__silicon__expf(float x);
+static __device__ inline float nn_base__silicon__sqrtf(float x);
+static __device__ inline float nn_base__silicon__logf(float x);
+static __device__ inline float nn_base__silicon__cosf(float x);   /* RoPE's angles */
+static __device__ inline float nn_base__silicon__sinf(float x);
+static __device__ inline uint32_t nn_base__silicon__lane(void);   /* which lane of its block a body runs on */
+static __device__ inline uint32_t nn_base__silicon__lanes(void);  /* how many lanes the block has */
+static __device__ inline uint32_t nn_base__silicon__block(void);  /* which block, of how many */
+static __device__ inline uint32_t nn_base__silicon__blocks(void);
+static __device__ inline float nn_base__silicon__lanes_sum(float part);  /* every lane's part, added; waits for all */
+static __device__ inline float nn_base__silicon__lanes_max(float part);
+static __device__ inline void nn_base__silicon__lanes_sums(float* parts, uint32_t n);  /* n sums at once, each as lanes_sum */
+static __device__ inline float nn_base__silicon__half_to_float(uint16_t h);  /* exact everywhere; a card's own instruction is cheaper */
+static __device__ inline float nn_base__silicon__dot2(uint32_t a, uint32_t b, float c);  /* c + a.lo·b.lo + a.hi·b.hi */
+static __device__ inline nn__gemm_tile nn_base__silicon__gemm_tile(void);  /* the tile it likes its GEMM in */
+```
+
+A card answers the lane and block four, the three folds, its fast arithmetic and its half instruction; a CPU family its
+pool's blocks and its own half conversion. Inside the family's file, which is compiled before the doors exist, it calls
+its own answers by name, and nn's base where it has none.
 
 `nn__silicon__launch` starts a kernel on `blocks` of `threads`, with `args` pointing at each of its
 `count` arguments and `sizes` giving each one's width. A runtime that launches by pointer —
@@ -225,7 +244,7 @@ has answered for it yet. Before compiling a family, the build asks which request
 are any:
 
 - the family is **skipped**, not compiled, and the build carries on with the others and exits cleanly:
-  `⚠ amd_rocm7_wave64 skipped — not built: it does not answer nn__silicon__expf`;
+  `⚠ amd_rocm7_wave64 skipped — not built: it does not answer nn_amd_rocm_base__silicon__launch`;
 - the reason is left beside where the binary would be, as `libsilvann_<family>.skipped`, and the wheel
   reads it. `e.cards()` shows it against the card, and the card goes to the next family down that
   includes it, or to none;

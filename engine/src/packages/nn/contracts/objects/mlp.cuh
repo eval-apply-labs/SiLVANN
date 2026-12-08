@@ -4,13 +4,15 @@
 /* This file needs nothing: every name in it is its own. */
 
 /* ══ ⭐ A DENSE MLP'S PLANE TABLE — the half of a layer after its mixer, in a model without experts ═══════════════════
- * `(nn__mlp__apply h1 table out [residual])` -> `out = residual + down(swiglu(gate, up)(rmsnorm(h1)))`, the residual
- * `h1` when none is named; `(nn__mlp__rows h1 table out rows)` the same for `rows` rows, `h1`'s their residual. Its
- * matrices are TurboQuant's, each with its scales; its input rotated as the pack rotated their columns.
+ * `(nn__vector__mlp h1 table out [residual])` — RETIRED ONCE COMPOSABLE (→ rmsnorm, multiply_vector, silu_multiply's
+ * parts and add, the macro composing them): `out = residual + down(swiglu(gate, up)(rmsnorm(h1)))`, the residual `h1`
+ * when none is named; `(nn__matrix__mlp h1 table out rows)` — RETIRED ONCE COMPOSABLE (→ the same over rows): the same
+ * for `rows` rows, `h1`'s their residual. Its matrices are TurboQuant's, each with its scales; its input rotated as the
+ * pack rotated their columns.
  * ⭐ UNDER TENSOR PARALLELISM a card holds INTER of the whole: its gate and up rows and the same columns of down — the
  * activation is rotated in whole blocks of 512 and every part's slice is whole blocks, so each part's product is exact —
  * and every part but one sums onto a zero residual, so the parts' outputs add up to the layer's. With a group as its last
- * argument (`(nn__mlp__apply h1 table out residual group)`, `(nn__mlp__rows h1 table out rows group)`, ▶ `partials.cuh`)
+ * argument (`(nn__vector__mlp h1 table out residual group)`, `(nn__matrix__mlp h1 table out rows group)`, ▶ `partials.cuh`)
  * the verb does that sum itself: its product is a partial, and `out` the group's reduce of every card's, the residual
  * added once on rank 0. */
 #define NN__MLP__NORM            0u

@@ -14,8 +14,8 @@
  *   merger   h = LN(x) a patch; four patches as one row; out = W₂·gelu_erf(W₁·h + b₁) + b₂
  *
  * A matrix's codes at 8 bits were rotated row by row in the pack's ladder, so the rows it multiplies are rotated the same
- * way first (`hadamard_ladder_rows`); at 16 bits a matrix is as it was, and its rows go in as they are. Every product is
- * nn's `expert_rows` over the rows `(j, j)` — the pairs at the front of the scratch. */
+ * way first (`nn__matrix__hadamard_ladder`); at 16 bits a matrix is as it was, and its rows go in as they are. Every product is
+ * nn's `nn__expert__rows` over the rows `(j, j)` — the pairs at the front of the scratch. */
 
 /* The pairs `(j, j)` for `count` rows at `at`, written from the host 256 at a time. False if the card would not take them. */
 static bool ai_qwen_3__vision__zzprivate_pairs(sys__engine__ctx* ctx, uint64_t at, uint64_t count) {
@@ -23,7 +23,7 @@ static bool ai_qwen_3__vision__zzprivate_pairs(sys__engine__ctx* ctx, uint64_t a
     for (uint64_t j0 = 0u; j0 < count; j0 += 256u) {
         const uint64_t n = count - j0 < 256u ? count - j0 : 256u;
         for (uint64_t j = 0u; j < n; ++j) { pairs[2u * j] = (uint32_t)(j0 + j); pairs[2u * j + 1u] = (uint32_t)(j0 + j); }
-        if (!sys__gpu__memory_write(ctx->family, (void*)(uintptr_t)(at + 8u * j0), pairs, (size_t)(8u * n))) return false;
+        if (!sys__memory__write(ctx->family, (void*)(uintptr_t)(at + 8u * j0), pairs, (size_t)(8u * n))) return false;
     }
     return true;
 }
@@ -44,19 +44,19 @@ static bool ai_qwen_3__vision__zzprivate_holds(uint64_t codes_room, uint64_t lut
 
 /* `out = W·x + b` over `rows` rows of `cols`, every operand a card address: the rows rotated into `rot` first where W's
  * codes are rotated (below 16 bits). The pairs are already at `pairs`. */
-static void ai_qwen_3__vision__zzprivate_linear(const nn__doors* doors, uint64_t out, const uint64_t* at, const uint64_t* room,
+static void ai_qwen_3__vision__zzprivate_linear(const nn__dispatcher* nn, uint64_t out, const uint64_t* at, const uint64_t* room,
                                                 unsigned codes, uint64_t d, uint64_t x, uint64_t rot, uint64_t signs,
                                                 uint64_t pairs, uint64_t rows, uint64_t out_rows, uint64_t cols, unsigned int* over) {
     uint64_t in = x;
     if (d != 16u) {
-        doors->hadamard_ladder_rows((uint16_t*)(uintptr_t)rot, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)signs,
+        nn->nn__matrix__hadamard_ladder((uint16_t*)(uintptr_t)rot, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)signs,
                                     cols, rows, over);
         in = rot;
     }
-    doors->expert_rows((uint16_t*)(uintptr_t)out, (const uint8_t*)(uintptr_t)at[codes], room[codes],
+    nn->nn__expert__rows((uint16_t*)(uintptr_t)out, (const uint8_t*)(uintptr_t)at[codes], room[codes],
                        (const uint8_t*)(uintptr_t)at[codes + 1u], room[codes + 1u], (const uint16_t*)(uintptr_t)in,
                        (const uint32_t*)(uintptr_t)pairs, rows, d, out_rows, cols, over);
-    doors->vector_bias_rows((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)at[codes + 2u],
+    nn->nn__matrix__add_bias((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)at[codes + 2u],
                             out_rows, rows, over);
 }
 
@@ -79,14 +79,14 @@ static sys__heap_node ai_qwen_3__vision_embed__zzabi_apply(const sys__heap_node*
     if (!nn__primitives__fits(rows * IN, px_room) || !nn__primitives__fits(rows * H, pos_room)
      || !nn__primitives__fits(rows * H, x_room) || room[AI_QWEN_3__VE__SCRATCH] < ai_qwen_3__vision__zzprivate_pairs_bytes(rows))
         return sys__engine__abi__error(AI_QWEN_3__VISION__FAULT_ROOM);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     const uint64_t pairs = at[AI_QWEN_3__VE__SCRATCH];
     if (!ai_qwen_3__vision__zzprivate_pairs(ctx, pairs, rows)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
-    ai_qwen_3__vision__zzprivate_linear(doors, x, at, room, AI_QWEN_3__VE__PATCH, d, px, 0u, 0u, pairs, rows, H, IN, over);
-    doors->vector_add((uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)pos, rows * H, over);
-    return nn__doors_answer(&argv[4]);
+    ai_qwen_3__vision__zzprivate_linear(nn, x, at, room, AI_QWEN_3__VE__PATCH, d, px, 0u, 0u, pairs, rows, H, IN, over);
+    nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)pos, rows * H, over);
+    return nn_abi__answer__operand(&argv[4]);
 }
 
 /* `(ai_qwen_3__vision_block x positions table rows)` -> `x`. */
@@ -125,43 +125,43 @@ static sys__heap_node ai_qwen_3__vision_block__zzabi_apply(const sys__heap_node*
     const uint64_t m1 = qkv + 6u * rows * H, m2 = m1 + 2u * step * I, cs = m2 + 2u * step * H, end = cs + 4u * rows * hd;
     if (!nn__primitives__fits(rows * H, x_room) || ps_room < 8u * rows || room[AI_QWEN_3__VB__SCRATCH] < end - at[AI_QWEN_3__VB__SCRATCH])
         return sys__engine__abi__error(AI_QWEN_3__VISION__FAULT_ROOM);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     const uint64_t pairs = at[AI_QWEN_3__VB__SCRATCH];
     if (!ai_qwen_3__vision__zzprivate_pairs(ctx, pairs, rows)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
     const uint64_t signs = at[AI_QWEN_3__VB__SIGNS];
 
     /* ① the attention: q, k, v for every patch, turned by its row and column, every patch to every patch */
-    doors->rope_angles_axial_rows((float*)(uintptr_t)cs, (const uint32_t*)(uintptr_t)ps, (float)(uint32_t)theta, hd, rows);
-    doors->layernorm_rows((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)at[AI_QWEN_3__VB__NORM1_W],
+    nn->nn__matrix__rope_angles_axial((float*)(uintptr_t)cs, (const uint32_t*)(uintptr_t)ps, (float)(uint32_t)theta, hd, rows);
+    nn->nn__matrix__layernorm((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)at[AI_QWEN_3__VB__NORM1_W],
                           (const uint16_t*)(uintptr_t)at[AI_QWEN_3__VB__NORM1_B], H, rows, H, H, AI_QWEN_3__VISION__EPS, over);
-    ai_qwen_3__vision__zzprivate_linear(doors, qkv, at, room, AI_QWEN_3__VB__QKV, v[AI_QWEN_3__VB__D_QKV], h, hrot, signs, pairs,
+    ai_qwen_3__vision__zzprivate_linear(nn, qkv, at, room, AI_QWEN_3__VB__QKV, v[AI_QWEN_3__VB__D_QKV], h, hrot, signs, pairs,
                                         rows, 3u * H, H, over);
-    doors->rope_rows((uint16_t*)(uintptr_t)qkv, (const uint16_t*)(uintptr_t)qkv, (const float*)(uintptr_t)cs, rows, heads, hd,
+    nn->nn__matrix__rotate_halves((uint16_t*)(uintptr_t)qkv, (const uint16_t*)(uintptr_t)qkv, (const float*)(uintptr_t)cs, rows, heads, hd,
                      3u * H, hd, over);
-    doors->rope_rows((uint16_t*)(uintptr_t)(qkv + 2u * H), (const uint16_t*)(uintptr_t)(qkv + 2u * H), (const float*)(uintptr_t)cs,
+    nn->nn__matrix__rotate_halves((uint16_t*)(uintptr_t)(qkv + 2u * H), (const uint16_t*)(uintptr_t)(qkv + 2u * H), (const float*)(uintptr_t)cs,
                      rows, heads, hd, 3u * H, hd, over);
-    doors->attention_set((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)qkv, rows, heads, hd, over);
+    nn->nn__matrix__attention_set((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)qkv, rows, heads, hd, over);
     /* the projection into the front of qkv's room, which the attention has done with, then onto the residual */
-    ai_qwen_3__vision__zzprivate_linear(doors, qkv, at, room, AI_QWEN_3__VB__PROJ, v[AI_QWEN_3__VB__D_PROJ], h, hrot, signs, pairs,
+    ai_qwen_3__vision__zzprivate_linear(nn, qkv, at, room, AI_QWEN_3__VB__PROJ, v[AI_QWEN_3__VB__D_PROJ], h, hrot, signs, pairs,
                                         rows, H, H, over);
-    doors->vector_add((uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)qkv, rows * H, over);
+    nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)qkv, rows * H, over);
 
     /* ② the MLP, `step` rows at a time */
     for (uint64_t c0 = 0u; c0 < rows; c0 += step) {
         const uint64_t n = rows - c0 < step ? rows - c0 : step;
         const uint64_t xc = x + 2u * c0 * H;
-        doors->layernorm_rows((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)xc, (const uint16_t*)(uintptr_t)at[AI_QWEN_3__VB__NORM2_W],
+        nn->nn__matrix__layernorm((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)xc, (const uint16_t*)(uintptr_t)at[AI_QWEN_3__VB__NORM2_W],
                               (const uint16_t*)(uintptr_t)at[AI_QWEN_3__VB__NORM2_B], H, n, H, H, AI_QWEN_3__VISION__EPS, over);
-        ai_qwen_3__vision__zzprivate_linear(doors, m1, at, room, AI_QWEN_3__VB__FC1, v[AI_QWEN_3__VB__D_FC1], h, hrot, signs, pairs,
+        ai_qwen_3__vision__zzprivate_linear(nn, m1, at, room, AI_QWEN_3__VB__FC1, v[AI_QWEN_3__VB__D_FC1], h, hrot, signs, pairs,
                                             n, I, H, over);
-        doors->vector_gelu((uint16_t*)(uintptr_t)m1, (const uint16_t*)(uintptr_t)m1, n * I, 0u, over);
-        ai_qwen_3__vision__zzprivate_linear(doors, m2, at, room, AI_QWEN_3__VB__FC2, v[AI_QWEN_3__VB__D_FC2], m1, hrot, signs, pairs,
+        nn->nn__vector__gelu((uint16_t*)(uintptr_t)m1, (const uint16_t*)(uintptr_t)m1, n * I, 0u, over);
+        ai_qwen_3__vision__zzprivate_linear(nn, m2, at, room, AI_QWEN_3__VB__FC2, v[AI_QWEN_3__VB__D_FC2], m1, hrot, signs, pairs,
                                             n, H, I, over);
-        doors->vector_add((uint16_t*)(uintptr_t)xc, (const uint16_t*)(uintptr_t)xc, (const uint16_t*)(uintptr_t)m2, n * H, over);
+        nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)xc, (const uint16_t*)(uintptr_t)xc, (const uint16_t*)(uintptr_t)m2, n * H, over);
     }
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* `(ai_qwen_3__vision_merger x table rows out)` -> `out`, a row of the text model's width a `MERGE` patches. */
@@ -189,21 +189,21 @@ static sys__heap_node ai_qwen_3__vision_merger__zzabi_apply(const sys__heap_node
     if (!nn__primitives__fits(rows * H, x_room) || !nn__primitives__fits(tokens * OUT, out_room)
      || room[AI_QWEN_3__VM__SCRATCH] < P + 8u * rows * H)
         return sys__engine__abi__error(AI_QWEN_3__VISION__FAULT_ROOM);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     const uint64_t pairs = at[AI_QWEN_3__VM__SCRATCH];
     if (!ai_qwen_3__vision__zzprivate_pairs(ctx, pairs, tokens)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
     const uint64_t signs = at[AI_QWEN_3__VM__SIGNS];
-    doors->layernorm_rows((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)at[AI_QWEN_3__VM__NORM_W],
+    nn->nn__matrix__layernorm((uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)at[AI_QWEN_3__VM__NORM_W],
                           (const uint16_t*)(uintptr_t)at[AI_QWEN_3__VM__NORM_B], H, rows, H, H, AI_QWEN_3__VISION__EPS, over);
     /* `M` patches side by side are one row of `W`: the rows of `h` as they lie */
-    ai_qwen_3__vision__zzprivate_linear(doors, m, at, room, AI_QWEN_3__VM__FC1, v[AI_QWEN_3__VM__D_FC1], h, hrot, signs, pairs,
+    ai_qwen_3__vision__zzprivate_linear(nn, m, at, room, AI_QWEN_3__VM__FC1, v[AI_QWEN_3__VM__D_FC1], h, hrot, signs, pairs,
                                         tokens, W, W, over);
-    doors->vector_gelu((uint16_t*)(uintptr_t)m, (const uint16_t*)(uintptr_t)m, tokens * W, 1u, over);
-    ai_qwen_3__vision__zzprivate_linear(doors, out, at, room, AI_QWEN_3__VM__FC2, v[AI_QWEN_3__VM__D_FC2], m, mrot, signs, pairs,
+    nn->nn__vector__gelu((uint16_t*)(uintptr_t)m, (const uint16_t*)(uintptr_t)m, tokens * W, 1u, over);
+    ai_qwen_3__vision__zzprivate_linear(nn, out, at, room, AI_QWEN_3__VM__FC2, v[AI_QWEN_3__VM__D_FC2], m, mrot, signs, pairs,
                                         tokens, OUT, W, over);
-    return nn__doors_answer(&argv[3]);
+    return nn_abi__answer__operand(&argv[3]);
 }
 
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_3__vision_embed__zzabi_adapter,  ai_qwen_3__vision_embed__zzabi_apply)

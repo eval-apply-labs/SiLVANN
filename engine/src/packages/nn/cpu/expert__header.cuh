@@ -273,10 +273,10 @@ static bool nn__expert_tier__zzpackage_hand_down(sys__silicon_family__id family,
  * hands him a pointer and adds that pointer to the pending list, the host writes with DMA and then calls
  * the completion of expert e at position p, then moves to the next one."*
  * ```
- *   (nn__expert__reserve type)                  -> an address, and a row in the handed list
+ *   (nn__element_cache__reserve nn__element_cache__type)              -> an address, and a row in the handed list
  *   nn_abi_write(address, bytes, ...)              the host's DMA — already shipping
- *   (nn__expert__assign layer type expert at)   -> residency recorded, the row removed
- *   (nn__expert__revoke address)                -> the slot given back, the row removed
+ *   (nn__element_cache__assign_address layer nn__element_cache__type element at)  -> residency recorded, the row removed
+ *   (nn__element_cache__revoke address)                               -> the slot given back, the row removed
  * ```
  * ⭐⭐ `assign` TAKES NO CLASS AND NO PAGE, WHICH IS THE ONE PLACE THIS DIFFERS FROM THE SPEC AS SPOKEN.
  * Both are in the handed row already, put there by the device that chose them. ⇒ ★ ASKING THE HOST TO
@@ -288,12 +288,16 @@ static bool nn__expert_tier__zzpackage_hand_down(sys__silicon_family__id family,
  * ⛳ THEY ARE VERBS AND NOT RAW ABI DOORS, AND THE CHOICE WAS MADE FOR US: the page index lives in the
  * device heap, so anything that walks it runs on the card. ⛳ COST, `REASONED`: ~10k experts on the 35B
  * at ~15 µs a settling launch is ~150 ms of one-time load, which is not a hot path. */
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_reserve(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_assign(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_revoke(sys__heap_node* base, uint64_t form);
+static __device__ SYS__NOINLINE void nn_abi__element_cache__reserve(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__element_cache__reserve);
+static __device__ SYS__NOINLINE void nn_abi__element_cache__assign_address(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__element_cache__assign_address);
+static __device__ SYS__NOINLINE void nn_abi__element_cache__revoke(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__element_cache__revoke);
 
 /* ⛳ AND ONE READER, because the handed list is only worth having if somebody can ask it. */
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_handed(sys__heap_node* base, uint64_t form);
+static __device__ SYS__NOINLINE void nn_abi__element_cache__pending(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__element_cache__pending);
 
 /* ⭐⭐ AND THE WORD THAT MAKES A LAYER EXIST AT ALL, WHICH THE PROTOCOL ABOVE NEEDED AND DID NOT HAVE.
  * ⚖ *"lets keep the indexes for everyone but they'd point at a null subarray"* — the index is sparse, so
@@ -304,7 +308,8 @@ static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_handed(sys__hea
  * loader is the only thing that knows — the count is in the model's file, not on the card.
  * ⛳ It refuses a second stand rather than silently re-making the array: that would strand every expert
  * already recorded in it, with the layer still reading the right width. */
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_layer(sys__heap_node* base, uint64_t form);
+static __device__ SYS__NOINLINE void nn_abi__element_cache__layer_create(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__element_cache__layer_create);
 
 /* ══ ⭐⭐⭐ THE INDEX IS THREE DEEP — `[layer][type][expert]` ══════════════════════════════════════════
  *
@@ -313,7 +318,7 @@ static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_layer(sys__heap
  * ```
  *   index[layer]          the MODEL's layers, stood at boot
  *     -> band[type]       MAX_TYPES entries, stood at boot — mostly null, and that is the trade
- *          -> [expert]    stood on demand by `nn__expert__layer`, because only a loader knows how wide
+ *          -> [expert]    stood on demand by `nn__element_cache__layer_create`, because only a loader knows how wide
  * ```
  * ⭐⭐ THIS IS WHAT ENDS `NN-5`. An expert of layer L is `[L][t][e]`; a dense tensor of layer L is
  * `[L][t'][0]`. They cannot collide because the TYPE separates them before the expert index is read,
@@ -334,21 +339,22 @@ static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_layer(sys__heap
  * would have had to carry `(type, expert)` in a single word.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 
-/* ⭐⭐ THE ONLY WAY TO MAKE ONE, AND IT GOES THROUGH THE INDEX. `(nn__expert__plane layer type expert offset
- * bytes)` — the expert is looked UP, and the span is checked against that expert's OWN slot width.
+/* ⭐⭐ THE ONLY WAY TO MAKE ONE, AND IT GOES THROUGH THE INDEX. `(nn__element_cache__view layer nn__element_cache__type
+ * element offset bytes)` — the element is looked UP, and the span is checked against its OWN slot width.
  * ⇒ ★ A PROGRAM CAN NEVER NAME MEMORY IT WAS NOT GIVEN, because the bound is applied by the thing that
  * knows the slot, not by the caller that wants to read it. The alternative — a door taking a raw device
  * address — is the line `abi.cuh` declined to cross (*"a different and much larger promise"*), and a
  * door inside the language would be that same promise made to every program rather than to one host.
  * ⛳ THE `offset` IS WHAT MAKES ONE SLOT HOLD SEVERAL PLANES, which the real bundle requires: an expert
  * is `gate_up` + `down` in one slot, and each is codes then scales at its own offset. ▶ `weight_load.md` §②. */
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_plane(sys__heap_node* base, uint64_t form);
+static __device__ SYS__NOINLINE void nn_abi__element_cache__view(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__element_cache__view);
 
 /* ══ ⭐⭐⭐ `nn__expert__multiply_fp16` — THE MATVEC AT FULL PRECISION ════════════════════════════════
  *
  * ⚖ NAMED BY THE ARCHITECT: *"nn__expert__multiply_fp16 is the verb you are looking for."*
  *
- * `(nn__expert__multiply_fp16 weights x out rows cols)` — `out[r] = Σ_c W[r][c] · x[c]`, every operand
+ * `(nn__expert__multiply_fp16 weights x out rows cols)` — MARKED FOR RETIREMENT (→ nn__vector__matrix_multiply_vector, an fp16 matrix): `out[r] = Σ_c W[r][c] · x[c]`, every operand
  * fp16, the accumulator fp32. It answers the OUT operand so a program can chain it.
  *
  * ⛳ WHY IT IS ITS OWN VERB RATHER THAN A WIDTH OF THE CODEC. `nn__turboquant__gemv` at `d == 16` computes the

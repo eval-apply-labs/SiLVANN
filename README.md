@@ -1,6 +1,6 @@
 # SiLVANN
 
-> **Public beta, v1.13.2.** The normal path has been tested on a reasonable sample of cards, but a bug-free experience is
+> **Public beta, v2.0.0.** The normal path has been tested on a reasonable sample of cards, but a bug-free experience is
 > not expected yet. It is shared for enthusiasts with patience, who can follow a guide and do some troubleshooting. The
 > cards it has run on — NVIDIA's from a GTX 1080 Ti to a B200, AMD's MI50, MI355X and RDNA4 Radeons, and Windows natively
 > on one PC — are in [`docs/platforms.md`](docs/platforms.md); less common setups may not behave as expected, and a
@@ -50,15 +50,19 @@ measured on, how fast it reads a prompt and answers after one:
 | GPU | RAM | CPU | Disk | Model | Setup | Prefill | Decode | Max context |
 |---|---|---|---|---|---|---|---|---|
 | [a phone](docs/android.md) | 5.4 GB | 8 Arm cores | — | [Qwen 3.5 2B](docs/models.md#qwen-35-2b) `D4` | Android (Termux), experimental | 15.2-15.9 positions/s | 8.02-9.60 tokens/s after 163 | — |
-| [none](docs/results.md#no-graphics-card) | 8 GB | 4 cores | — | [Qwen 3.5 4B](docs/models.md#qwen-35-4b) `D8` | the CPU alone | 10.4 positions/s | 3.46 tokens/s after 32k | 32,768 |
+| [none](docs/results.md#no-graphics-card) | 62 GB | 4 cores | — | [MiniCPM5-15B-A2.5B](docs/models.md#minicpm5-15b-a25b) `D8E4` | the CPU alone, the experts in RAM | 4.4 positions/s | 3.01 tokens/s after 20k | — |
+| [4 GB](docs/results.md#a-4-gb-card) | 8 GB | 4 cores | SATA SSD | [MiniCPM5-15B-A2.5B](docs/models.md#minicpm5-15b-a25b) `D8E4` | the experts from the disk, no tier, using OpenCL | 16.2 positions/s | 6.72 tokens/s after 20k | 100,352 |
+| [8 GB](docs/results.md#an-8-gb-card) | 8 GB | 28 cores | NVMe, 3.6 GB/s | [Qwen 4 35B-A3B](docs/models.md#qwen-4-35b-a3b) `D8E4` | the experts and the n-gram table from the disk, a tier lent the cache, the prompt streamed onto the card | 241.9 positions/s | 15.39 tokens/s after 2k | 94,208 |
 | [8 GB](docs/results.md#an-8-gb-card) | 16 GB | 4 cores | — | [Inkling 2 Mini](docs/models.md#inkling-2-mini) `D8E4` | the experts in RAM, a tier lent the cache, the prompt streamed onto the card | 198.4 positions/s | 19.16 tokens/s after 100k | 264,192 |
 | [16 GB](docs/results.md#a-16-gb-card) | 16 GB | 4 cores | — | [Inkling 2 Mini](docs/models.md#inkling-2-mini) `D8E4` | the experts in RAM, a tier lent the cache, the prompt streamed onto the card | 339.6 positions/s | 35.46 tokens/s after 100k | 745,472 |
+| [16 GB](docs/results.md#a-16-gb-card) | 56 GB | 28 cores | — | [Qwen 4 35B-A3B](docs/models.md#qwen-4-35b-a3b) `D8E4` | the experts and the n-gram table in RAM, a tier lent the cache, the prompt streamed onto the card | 365.4 positions/s | 31.24 tokens/s after 2k | 313,344 |
 | [16 GB](docs/results.md#a-16-gb-card) | 12 GB | 4 cores | NVMe, 5.7 GB/s | [Qwen 3.8 Flash-Next](docs/models.md#qwen-38-flash-next) `D8E4` | the experts and the n-gram table from the disk, a tier lent the cache, the prompt streamed onto the card | 200.7 positions/s | 7.62 tokens/s after 100k | 182,272 |
 | [16 GB](docs/results.md#a-16-gb-card) | 58 GB | 28 cores | NVMe, 3.6 GB/s | [Qwen 3.8 Flash-Next](docs/models.md#qwen-38-flash-next) `D8E4` | the experts from the disk, a 50 GB cache, the prompt streamed onto the card | 186.9 positions/s | 12.75 tokens/s after 100k | 192,512 |
 | [16 GB](docs/results.md#a-16-gb-card) | 32 GB | 4 cores | NVMe, 5.7 GB/s | [GLM 5.3 Flash](docs/models.md#glm-53-flash) `D8E4` | the experts from the disk, a tier lent the cache, the prompt streamed onto the card | 102.6 positions/s | 2.94 tokens/s after 100k | 302,080 |
 | [32 GB](docs/results.md#a-24-or-32-gb-card) | 160 GB | 28 cores | — | [GLM 5.3 Flash](docs/models.md#glm-53-flash) `D8E4` | every expert in RAM, a tier on the card, `experts_int8` | 72.1 positions/s | 9.86 tokens/s after 100k | 1,048,576 |
 | [16 GB](docs/results.md#a-16-gb-card) | 62 GB | 4 cores | NVMe, 5.7 GB/s | [DeepSeek-V4.1-Flash](docs/models.md#deepseek-v41-flash) `D8E4` | the experts from the disk, a tier on the card, the prompt streamed onto the card | 46.4 positions/s | 3.69 tokens/s after 100k | 1,048,576 |
 | [32 GB](docs/results.md#a-24-or-32-gb-card) | 188 GB + 1.5 TB PMem | 48 cores | PMem, a socket's each | [DeepSeek-V4.1-Flash](docs/models.md#deepseek-v41-flash) `D8E4` | the experts from each socket's PMem, a CPU worker a socket, the prompt streamed onto the card | 38.1 positions/s | 9.12 tokens/s after 100k | 1,048,576 |
+| [2 × 32 GB](docs/results.md#two-cards-or-more) | 384 GB | 48 cores | NVMe (n-gram tables) | [DeepSeek-V4.1-Flash](docs/models.md#deepseek-v41-flash) `D8E4` | every expert in RAM, a 23 GB tier on each card | 29.5 positions/s | 13.1 tokens/s after 1k | 4,096 as run |
 <!-- /rates -->
 
 Several conversations at once are served too (`multi_user` "yes") by the Qwen MoE models, Qwen 3.8 Flash-Next, GLM 5.3
@@ -71,7 +75,8 @@ every machine one model was measured on, its packs and its notes: [`docs/models.
 names no setup chooses its own when the server starts, by trying it on the card: where its experts go, how much of the
 card holds the ones used most, the context the card has room for ([`docs/config.md`](docs/config.md)).
 
-**New in v1.8.0**: [`docs/release_logs/v1.md`](docs/release_logs/v1.md); every 0.x release before it:
+**New in v2.0.0**: [`docs/release_logs/v2.md`](docs/release_logs/v2.md); the 1.x releases:
+[`docs/release_logs/v1.md`](docs/release_logs/v1.md); every 0.x release before them:
 [`docs/release_logs/v0.md`](docs/release_logs/v0.md).
 
 ## Platforms
@@ -202,7 +207,8 @@ uname -a; cat /etc/os-release; podman --version; docker --version; nvidia-smi -L
 - The experts read from the disk, and a model split over several machines: [`docs/users.md`](docs/users.md).
 - Every measurement: [`docs/results.md`](docs/results.md).
 - How it is built, and how a model or a silicon is added: [`docs/developers.md`](docs/developers.md); the interpreter's
-  Lisp and the tool's, and where they part: [`docs/two_evaluators.md`](docs/two_evaluators.md).
+  Lisp and the tool's, and where they part: [`docs/two_evaluators.md`](docs/two_evaluators.md); every verb a program can
+  say, a package, an object and a verb at a time, written from the source's comments: [`docs/reference.md`](docs/reference.md).
 - The concepts it is built on, the interpreter and the library and the Lisp lineage:
   [`docs/concepts.md`](docs/concepts.md); what inspired the design, meaning as a negotiation and the weights as a
   frozen map: [`docs/inspiration.md`](docs/inspiration.md); how the weights are packed:
@@ -236,7 +242,7 @@ docs/               users.md — running it; ui.md — the chat in the browser; 
                     concepts.md — the concepts it is built on; inspiration.md — what inspired it;
                     compression.md — how the weights are packed;
                     directions.md — where it could go; local_ai.md — why AI on your own machine;
-                    release_logs/v1.md and v0.md — what each 1.x and 0.x release brought, newest first
+                    release_logs/v2.md, v1.md and v0.md — what each release brought, newest first
 ```
 
 ## Contact

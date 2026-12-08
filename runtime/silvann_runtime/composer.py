@@ -27,7 +27,9 @@ goes back at the moment that form is placed. What comes back holds everything un
     (let ((n v) ...) b ...) becomes `(sys__let env 'n v ... '(begin b ...))`
     (set! n v)              becomes `(sys__bindings__set env 'n v)` — the name quoted, the value not
     (defun (f a) b ...)     becomes `(sys__defun env 'f '(a) '(begin b ...))`
-    (=> s1 s2 ... sn)       becomes nesting, each step's answer the next step's first argument
+    (=> s1 s2 ... sn)       becomes nesting, each step's answer the next step's first argument — or where the step
+                            writes `_`, there: `(=> (f a) (g b _))` becomes `(g b (f a))`, as Racket's `~>` threads;
+                            `(=> (f a) (_ b))` becomes `(funcall (f a) b)`, the answer the procedure called
     (define n v)            becomes `(if (sys__bindings__define env 'n v) 'n #f)` — set where the name has a binding,
                             made where it has none (NN-193), answering the name as the tool's REPL does
     (define (f a) b ...)    becomes the `defun` of it, answering `f`
@@ -35,7 +37,9 @@ goes back at the moment that form is placed. What comes back holds everything un
                             `(let ((x 1) (y nil)) …)` — so the definition is the frame's and ends with it (SICP 4.1.6)
     (while c b ...)         becomes `(sys__while 'c '(begin b ...))` — the test and the body quoted as `if`'s arms
                             are; a `while` written with them quoted already is passed through as it is
-    (and a b ...)           becomes `(if a '(and b ...) '#f)`, `(or a b ...)` `(if a '#t '(or b ...))` — on truths
+    (and a b ...)           becomes `(if a '(and b ...) '#f)`, `(or a b ...)` `(if a '#t '(or b ...))`, the last part
+                            `(if z '#t '#f)` — every part a truth, as `if` refuses any other test
+    (let (a (b 2)) ...)     a bare name binds nil, as Common Lisp's `let` binds it to NIL
     (> a b), (= a b)        become `(< b a)` over `a` and `b` bound in order, and `(eq? a b)`
 ⛳ THE ENVIRONMENT IS AN ARGUMENT TO `let`, `set!` AND `defun`, because it is one to the verbs they become.
 A program written here names no environment; the composer writes 0 into that cell, which those verbs read as
@@ -50,21 +54,21 @@ import re
 # not know is looked for among the published verbs before it is treated as a name to read.
 SURFACE = {
     "+": "sys__add",
-    "-": "sys__sub",
-    "*": "sys__mul",
-    "<": "sys__less",
+    "-": "sys__subtract",
+    "*": "sys__multiply",
+    "<": "sys__less_than",
     "eq?": "sys__eq",
     "if": "sys__if",
     "begin": "sys__begin",
     "prog1": "sys__prog1",
-    "clone": "sys__clone",
-    "type": "sys__type",
-    "create": "sys__create",
+    "clone": "sys__list__clone",
+    "type": "sys__object__type",
+    "create": "sys__object__create",
     "register-get": "sys__system_register__get",
     "register-set": "sys__system_register__set",
-    "add-bindings": "sys__add_bindings",
-    "remove-bindings": "sys__remove_bindings",
-    "unquote": "sys__unquote", "while": "sys__while",
+    "add-bindings": "sys__bindings__add",
+    "remove-bindings": "sys__bindings__remove",
+    "unquote": "sys__unquote", "while": "sys__while", "funcall": "sys__funcall",
     "nth": "sys__node_array__get",
 }
 
@@ -83,8 +87,9 @@ LOWERED = {"let": "let", "set!": "set", "defun": "defun", "if": "if", "=>": "thr
 #   runtime's composer refuses nothing (`Composer.refused` empty); silvann_base_repl sets this one.
 #   The verbs `define` and `defun` lower to are refused by name too: written by hand they skip the composer's frame rule
 #   (▶ `_defined_here`), so a definition inside a `let` would outlive it.
-REFUSED_AT_A_PROMPT = frozenset({"add-bindings", "sys__add_bindings", "remove-bindings", "sys__remove_bindings",
+REFUSED_AT_A_PROMPT = frozenset({"add-bindings", "sys__bindings__add", "remove-bindings", "sys__bindings__remove",
                                  "unquote", "sys__unquote", "sys__bindings__define", "sys__defun"})
+
 
 # The two truths, written as a value rather than a name: `#t` and `#f` are what a program hands a switch —
 # `(sys__garbage_collection__manual #t)` (▶ sys's `garbage_collection__header.cuh`).
@@ -222,6 +227,8 @@ class Composer:
         self.env = env
         self.kinds = engine.kinds()
         self.verbs = engine.verbs()
+        # the names packages publish for their numbers (nn__vector__datatype__fp16 …): written as the number they stand for
+        self.constants = engine.constants()
         self._symbols = {}
         self._strings = {}
         self.width = engine.bindings_symbols(env) if env else engine.BINDINGS_WIDTH_MAX
@@ -324,7 +331,7 @@ class Composer:
     def _body(self, forms):
         """One form, or several wrapped in a `begin` — the verbs that take a body take exactly one.
         ⛔ A BODY THAT IS ONE BARE VALUE IS WRAPPED TOO, for `if`'s reason below: the body is quoted, and a quoted
-        name or number is not a list — `(let ((e EPS)) e)` answered nothing and raised a fault."""
+        name or number is not a list — `(let ((e EPSILON)) e)` answered nothing and raised a fault."""
         if not forms:
             raise ComposerError("a body with nothing in it")
         if len(forms) == 1:
@@ -340,6 +347,8 @@ class Composer:
             raise ComposerError("a text reaches the engine only where a tool form lowers it (▶ tools.py), not in a program")
         if isinstance(node, str) and node in TRUTH:
             return (self.kinds[TRUTH[node]], 0, 0)
+        if isinstance(node, str) and node in self.constants:
+            return self._cell_int(self.constants[node])
         if isinstance(node, str):
             return self._cell_name(node)
         if isinstance(node, tuple) and node and node[0] == "quote":
@@ -371,22 +380,26 @@ class Composer:
     # ── the five the composer lowers ────────────────────────────────────────────────────────────────
     def _env_cell(self):
         """⭐ 0: THE ENVIRONMENT OF WHATEVER COMPUTATION RUNS THE FORM — `let`, `set!` and `defun` resolve it from their
-        computing base. Not this composer's own environment: a picture composed here and handed to another block would
+        computing base. Not this composer's own environment: a picture composed here and handed to another worker would
         bind into the HOST's names there, and read its own, where nothing was bound. On the host it is the same one."""
         if self.env is None:
             raise ComposerError("this form needs an environment and the composer was given none")
         return self._cell_int(0)
 
     def _lower_let(self, node):
+        """`(let ((name value) …) body …)` — and a binding that is a bare name binds it to nil: `(let (a (b 2)) …)` is
+        `(let ((a nil) (b 2)) …)`, Common Lisp's `let`. ⚖ 2026-12-04 *"bare names in let … if they cannot be bound to
+        null bind them to 0"*: nil can, and a nil read as a test is refused, so a name used before it is set says so."""
         if len(node) < 3 or not isinstance(node[1], list):
             raise ComposerError("a let is (let ((name value) ...) body ...)")
+        pairs = [[b, "nil"] if isinstance(b, str) and not isinstance(b, Text) else b for b in node[1]]
         cells = [self._cell_verb("sys__let"), self._env_cell()]
-        for pair in node[1]:
+        for pair in pairs:
             if not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str):
-                raise ComposerError("a let binding is (name value)")
+                raise ComposerError("a let binding is (name value) or a name")
             cells.append(self._cell_quoted_name(pair[0]))
             cells.append(self._form(pair[1]))
-        own, defined = {pair[0] for pair in node[1]}, []
+        own, defined = {pair[0] for pair in pairs}, []
         for form in node[2:]:
             self._defined_here(form, defined)
         for name in defined:                   # the body's definitions, the let's: bound to nil until they run
@@ -437,16 +450,29 @@ class Composer:
         against nesting.
         ⛳ A BARE NAME IS A CALL ON THE ANSWER ALONE (`(=> a b c)` -> `(c (b (a)))`), which is the
         architect's `(=> attention_tq8 attention_tq4 attention_fp32 vector_add)`: those steps take what
-        the previous one made and whatever else they read from their bindings."""
+        the previous one made and whatever else they read from their bindings.
+        ⭐ A STEP THAT WRITES `_` TAKES THE ANSWER THERE instead of first — `(=> (f a) (g b _ c))` is
+        `(g b (f a) c)` — as Racket's threading `~>` does (⚖ 2026-12-04 *"_ in => is ideal if it is an
+        established method"*). One `_` a step: a second would compute the step before it twice. In the
+        step's verb, `(_ a b)`, the answer is the procedure called — `(funcall answer a b)` — so a step can
+        call what the one before it chose: `(=> (if int8 'int8_compute 'cpu_compute) (_ x experts))`.
+        ⛳ A FIRST STEP THAT IS A VALUE — a number, a text, a quoted datum (`'inc`) — is the value the chain starts from;
+        a bare name there is a call, as in any step."""
         if len(node) < 3:
             raise ComposerError("a => is (=> step step ...) with at least two steps")
         first = node[1]
-        inner = first if isinstance(first, list) else [first]
+        inner = [first] if isinstance(first, str) and not isinstance(first, Text) else first
         for step in node[2:]:
             if isinstance(step, list):
                 if not step:
                     raise ComposerError("a => step cannot be an empty form")
-                inner = [step[0], inner] + step[1:]
+                holes = [i for i, a in enumerate(step) if a == "_"]
+                if len(holes) > 1:
+                    raise ComposerError("a => step takes one _, not %d" % len(holes))
+                if holes and holes[0] == 0:          # the answer is the procedure: `(_ a b)` is `(funcall answer a b)`
+                    inner = ["funcall", inner] + step[1:]
+                else:
+                    inner = (step[:holes[0]] + [inner] + step[holes[0] + 1:]) if holes else [step[0], inner] + step[1:]
             elif isinstance(step, str):
                 inner = [step, inner]
             else:
@@ -547,22 +573,23 @@ class Composer:
         return self._emit([self._cell_verb("while"), self._quoted(self._form(test)), self._quoted(self._body(node[2:]))])
 
     def _lower_and(self, node):
-        """`(and a b …)` — `(if a (and b …) #f)`: the first `#f` ends it, else the last answer. Its parts are truths:
-        the engine's `if` refuses any other test."""
+        """`(and a b …)` — `(if a (and b …) #f)`: the first `#f` ends it, the last part `(if z #t #f)`. Every part is a
+        truth — the engine's `if` refuses any other test — the last as well: ⚖ 2026-12-04 *"fix and/or properly"*."""
         rest = node[1:]
         if not rest:
             return self._form(["begin", "#t"])                    # a form, as a program needs one
-        if len(rest) == 1:
-            return self._form(rest[0] if isinstance(rest[0], list) else ["begin", rest[0]])
+        if len(rest) == 1:                  # the last part a truth too: `if` refuses any other test
+            return self._form(["if", rest[0], "#t", "#f"])
         return self._form(["if", rest[0], ["and"] + rest[1:], "#f"])
 
     def _lower_or(self, node):
-        """`(or a b …)` — `(if a #t (or b …))`: the first `#t` ends it, else the last answer."""
+        """`(or a b …)` — `(if a #t (or b …))`: the first `#t` ends it, the last part `(if z #t #f)`, every part a
+        truth."""
         rest = node[1:]
         if not rest:
             return self._form(["begin", "#f"])                    # a form, as a program needs one
         if len(rest) == 1:
-            return self._form(rest[0] if isinstance(rest[0], list) else ["begin", rest[0]])
+            return self._form(["if", rest[0], "#t", "#f"])
         return self._form(["if", rest[0], "#t", ["or"] + rest[1:]])
 
     def _lower_greater(self, node):

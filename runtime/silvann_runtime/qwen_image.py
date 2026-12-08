@@ -279,19 +279,19 @@ class QwenImage:
     def _tables(self):
         """A block's table each, `QB<i>` for the i-th block this machine holds."""
         m, hd = self.m, self.HD
-        sp = lambda name: "(nn__expert__plane 0 %d 0 %d %d)" % ((self.T_SCR,) + self.SCR[name])
+        sp = lambda name: "(nn__element_cache__view 0 %d 0 %d %d)" % ((self.T_SCR,) + self.SCR[name])
         for i in range(len(self.run_blocks)):
-            w = lambda key: "(nn__expert__plane %d %d 0 %d %d)" % ((i, self.T_BLOCK) + self.BREC[key])
+            w = lambda key: "(nn__element_cache__view %d %d 0 %d %d)" % ((i, self.T_BLOCK) + self.BREC[key])
             kv = self.PREFIX_MAX * self.H * 2
             m.table("QB%d" % i, [w("q"), w("q_lut"), w("k"), w("k_lut"), w("v"), w("v_lut"), w("out"), w("out_lut"),
                                  w("gate"), w("gate_lut"), w("up"), w("up_lut"), w("down"), w("down_lut"),
                                  w("norm_q"), w("norm_k"),
-                                 "(nn__expert__plane %d %d 0 %d %d)" % (i, self.T_PREFIX, self.KPLAN.at_up_data, kv),
-                                 "(nn__expert__plane %d %d 0 %d %d)" % (i, self.T_PREFIX, self.KPLAN.at_down_lut, kv),
+                                 "(nn__element_cache__view %d %d 0 %d %d)" % (i, self.T_PREFIX, self.KPLAN.at_up_data, kv),
+                                 "(nn__element_cache__view %d %d 0 %d %d)" % (i, self.T_PREFIX, self.KPLAN.at_down_lut, kv),
                                  sp("zero"), sp("signs"), sp("scratch"),
                                  self.H, self.HEADS, hd, self.INTER, self.D["q"], self.D["out"], self.D["gate"],
                                  self.D["down"], self.PREFIX_MAX, self.CHUNK])
-        g = lambda key: "(nn__expert__plane 0 %d 0 %d %d)" % ((self.T_GLOBAL,) + self.GREC[key])
+        g = lambda key: "(nn__element_cache__view 0 %d 0 %d %d)" % ((self.T_GLOBAL,) + self.GREC[key])
         m.table("QG", [g("img"), g("img_lut"), g("txt_in"), g("txt_in_lut"), g("txt_out"), g("txt_out_lut"), g("t1"),
                        g("t1_lut"), g("t2"), g("t2_lut"), g("mod"), g("mod_lut"), g("norm_out"), g("norm_out_lut"),
                        g("proj"), g("proj_lut"), g("txt_norm"), g("ones"), g("mod_one"), sp("zero"), sp("signs"),

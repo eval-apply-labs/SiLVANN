@@ -7,7 +7,7 @@
 #include <math.h>
 #include "../primitives/pool.cuh"   /* the threads the rows are spread over */
 
-/* ══ ⭐ THE NORMS ON NEON — `rmsnorm`, `rmsnorm_rows`, and their rows of floats `rmsnorm_fp32`, `rmsnorm_fp32_rows` ════
+/* ══ ⭐ THE NORMS ON NEON — `rmsnorm`, `nn__matrix__rmsnorm_fp16_fp16_fp16`, and their rows of floats `nn__vector__rmsnorm_fp32_fp16_fp16`, `nn__matrix__rmsnorm_fp32_fp16_fp16` ════
  * nn's definition (`kernels.cuh`): a row's squares summed, `scale = 1 / √(sum / n + eps)`, each output `(x · scale) · w`
  * rounded to a half. On this family's one lane nn's body is that loop element by element, its halves widened one at a
  * time, and a lone row a launch of one block. `MEASURED` (the 2B on the Razer Edge, the launch profile,
@@ -19,7 +19,7 @@
  * builds nn's loop with each square rounded before its add (the products four a vector, the sum in order — `MEASURED`
  * llvm-objdump of main's arm_neon): of 655,360 outputs over rows of floats one 1 ulp from nn's host body, within the
  * bench's 2. One body a row: the one-row door is a block of one on the caller's thread, and the many-row doors give the
- * pool's blocks a row each, so every row of `rmsnorm_rows` is the bytes `rmsnorm` gives it alone. */
+ * pool's blocks a row each, so every row of `nn__matrix__rmsnorm_fp16_fp16_fp16` is the bytes `rmsnorm` gives it alone. */
 #define ARM_BASE__ZZPRIVATE_NORM_CALLER 16384u   /* values under which the rows are the caller's alone */
 
 /* Eight outputs `(x · scale) · w` as halves, the fault word raised where a finite value became an infinite half. */
@@ -46,7 +46,7 @@ static inline void arm_base__zzprivate_norm_row(uint16_t* o, const uint16_t* x, 
         arm_base__zzprivate_norm_eight(o + i, vcvt_f32_f16(vget_low_f16(xh)), vcvt_high_f32_f16(xh), w + i, scale, over);
     }
     for (; i < n; ++i)
-        o[i] = nn__kernels__zzabi_to_half((nn__silicon__half_to_float(x[i]) * scale) * nn__silicon__half_to_float(w[i]), over);
+        o[i] = nn_base__half__from_float((nn__silicon__half_to_float(x[i]) * scale) * nn__silicon__half_to_float(w[i]), over);
 }
 /* One row of floats. */
 static inline void arm_base__zzprivate_norm_row_fp32(uint16_t* o, const float* x, const uint16_t* w, uint64_t n, float eps, unsigned int* over) {
@@ -55,7 +55,7 @@ static inline void arm_base__zzprivate_norm_row_fp32(uint16_t* o, const float* x
     const float scale = 1.0f / sqrtf(part / (float)n + eps);
     uint64_t i = 0u;
     for (; i + 8u <= n; i += 8u) arm_base__zzprivate_norm_eight(o + i, vld1q_f32(x + i), vld1q_f32(x + i + 4u), w + i, scale, over);
-    for (; i < n; ++i) o[i] = nn__kernels__zzabi_to_half((x[i] * scale) * nn__silicon__half_to_float(w[i]), over);
+    for (; i < n; ++i) o[i] = nn_base__half__from_float((x[i] * scale) * nn__silicon__half_to_float(w[i]), over);
 }
 
 /* Row `block` of a call: halves `x_stride` apart into `o_stride` apart, or floats `n` apart with the gain's row `r mod
@@ -78,28 +78,28 @@ static inline void arm_base__zzprivate_norm_run(const arm_base__norm_call* c) {
     const uint32_t blocks = c->rows * c->n < ARM_BASE__ZZPRIVATE_NORM_CALLER ? 1u : (uint32_t)c->rows;
     arm_base__zzpackage_run(blocks, arm_base__zzprivate_norm_rows, (void*)(uintptr_t)c);
 }
-static void arm_base__override_rmsnorm(uint16_t* o, const uint16_t* x, const uint16_t* w, uint64_t n, float eps, unsigned int* over) {
-    if (n == 0u) { nn__rmsnorm__zzabi_launch(o, x, w, n, eps, over); return; }
+static void nn_arm_base__vector__rmsnorm_fp16_fp16_fp16(uint16_t* o, const uint16_t* x, const uint16_t* w, uint64_t n, float eps, unsigned int* over) {
+    if (n == 0u) { nn_base__vector__rmsnorm_fp16_fp16_fp16(o, x, w, n, eps, over); return; }
     const arm_base__norm_call c = { o, x, 0, w, n, 1u, n, n, 0u, eps, over };
     arm_base__zzpackage_run(1u, arm_base__zzprivate_norm_rows, (void*)(uintptr_t)&c);
 }
-static void arm_base__override_rmsnorm_rows(uint16_t* o, const uint16_t* x, const uint16_t* w, uint64_t n, uint64_t rows, uint64_t x_stride,
+static void nn_arm_base__matrix__rmsnorm_fp16_fp16_fp16(uint16_t* o, const uint16_t* x, const uint16_t* w, uint64_t n, uint64_t rows, uint64_t x_stride,
                                             uint64_t o_stride, float eps, unsigned int* over) {
     if (n == 0u || rows == 0u || rows > 0xFFFFFFFFu) {
-        nn__rmsnorm__zzabi_launch_rows(o, x, w, n, rows, x_stride, o_stride, eps, over); return;
+        nn_base__matrix__rmsnorm_fp16_fp16_fp16(o, x, w, n, rows, x_stride, o_stride, eps, over); return;
     }
     const arm_base__norm_call c = { o, x, 0, w, n, rows, x_stride, o_stride, 0u, eps, over };
     arm_base__zzprivate_norm_run(&c);
 }
-static void arm_base__override_rmsnorm_fp32(uint16_t* o, const float* x, const uint16_t* w, uint64_t n, float eps, unsigned int* over) {
-    if (n == 0u) { nn__rmsnorm__zzabi_launch_fp32(o, x, w, n, eps, over); return; }
+static void nn_arm_base__vector__rmsnorm_fp32_fp16_fp16(uint16_t* o, const float* x, const uint16_t* w, uint64_t n, float eps, unsigned int* over) {
+    if (n == 0u) { nn_base__vector__rmsnorm_fp32_fp16_fp16(o, x, w, n, eps, over); return; }
     const arm_base__norm_call c = { o, 0, x, w, n, 1u, n, n, 0u, eps, over };
     arm_base__zzpackage_run(1u, arm_base__zzprivate_norm_rows, (void*)(uintptr_t)&c);
 }
-static void arm_base__override_rmsnorm_fp32_rows(uint16_t* o, const float* x, const uint16_t* w, uint64_t n, uint64_t rows, uint64_t period,
+static void nn_arm_base__matrix__rmsnorm_fp32_fp16_fp16(uint16_t* o, const float* x, const uint16_t* w, uint64_t n, uint64_t rows, uint64_t period,
                                                  float eps, unsigned int* over) {
     if (n == 0u || rows == 0u || rows > 0xFFFFFFFFu) {
-        nn__rmsnorm__zzabi_launch_fp32_rows(o, x, w, n, rows, period, eps, over); return;
+        nn_base__matrix__rmsnorm_fp32_fp16_fp16(o, x, w, n, rows, period, eps, over); return;
     }
     const arm_base__norm_call c = { o, 0, x, w, n, rows, n, n, period, eps, over };
     arm_base__zzprivate_norm_run(&c);

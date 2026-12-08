@@ -61,13 +61,13 @@ static khronos_opencl2_base__kernel* khronos_opencl2_base__zzprivate_kernels[KHR
  *   are `ASSUMED` alike and never built either; what would falsify it is one of them built alone, watched, and kept small.
  *   A device is matched by its vendor's name. */
 static const char* const khronos_opencl2_base__zzprivate_never[][2] = {
-    { "QUALCOMM", "nn__turboquant__zzabi_launch_gemv_groups__kernel" },
-    { "QUALCOMM", "nn__turboquant__zzabi_launch_gemv_groups_sum__kernel" },
-    { "QUALCOMM", "nn__turboquant__zzabi_launch_gemv_groups_int8__kernel" },
-    { "QUALCOMM", "nn__turboquant__zzabi_launch_gemv_groups_sum_int8__kernel" },
-    { "QUALCOMM", "nn__turboquant__zzabi_launch_gemv_groups_n__kernel" },
-    { "QUALCOMM", "nn__expert__zzabi_launch_groups_int8__kernel" },
-    { "QUALCOMM", "nn__expert__zzabi_launch_rows_sum_int8__kernel" },
+    { "QUALCOMM", "nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16__kernel" },
+    { "QUALCOMM", "nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16__kernel" },
+    { "QUALCOMM", "nn_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16__kernel" },
+    { "QUALCOMM", "nn_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16__kernel" },
+    { "QUALCOMM", "nn_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16__kernel" },
+    { "QUALCOMM", "nn_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16__kernel" },
+    { "QUALCOMM", "nn_base__expert__rows_sum_int8__kernel" },
     { "QUALCOMM", "khronos_opencl2_base__tile_few" },
     { "QUALCOMM", "khronos_opencl2_base__tile_wide" },
 };
@@ -135,7 +135,7 @@ static inline cl_kernel khronos_opencl2_base__zzprivate_kernel(khronos_opencl2_b
  *   (`sys.cuh`): a device whose compiler builds none of them is refused there, not taken for a card that answers
  *   nothing. */
 static bool khronos_opencl2_base__zzpackage_card_builds(khronos_opencl2_base__state* s, uint32_t card) {
-    return khronos_opencl2_base__zzprivate_kernel(s, card, "nn__vector__zzabi_launch_zero__kernel") != 0;
+    return khronos_opencl2_base__zzprivate_kernel(s, card, "nn_base__vector__zero__kernel") != 0;
 }
 
 /* ⭐ WHETHER THE BOUND CARD HAS THE KERNEL CALLED `name` — the family's overrides ask, since theirs are left out where the
@@ -144,10 +144,10 @@ static bool khronos_opencl2_base__zzpackage_card_builds(khronos_opencl2_base__st
 static inline bool khronos_opencl2_base__zzpackage_has_kernel(const char* name) {
     khronos_opencl2_base__state* s = khronos_opencl2_base__zzpackage_up();
     if (s == 0) return false;
-    sys__os__lock_take(&s->lock);
-    const uint32_t card = khronos_opencl2_base__bound_device();
+    sys_os__lock__take(&s->lock);
+    const uint32_t card = sys_khronos_opencl2_base__device__bound();
     const bool has = card < s->count && khronos_opencl2_base__zzprivate_kernel(s, card, name) != 0;
-    sys__os__lock_give(&s->lock);
+    sys_os__lock__give(&s->lock);
     return has;
 }
 
@@ -173,12 +173,12 @@ static inline size_t khronos_opencl2_base__zzprivate_name_card(khronos_opencl2_b
  *   block (the serial loop it is on any host), and the allocations handed back. Its answer is nn's host body's, at the
  *   host's pace and the map's: a card whose memory is the host's (an integrated GPU's) maps in place, a discrete card's
  *   copies each allocation both ways. Not under the lock: the body runs, and the allocations stay, as they were. */
-static inline void khronos_opencl2_base__zzprivate_on_host(khronos_opencl2_base__state* s, uint32_t card, cl_command_queue q,
+static inline void khronos_opencl2_base__zzprivate_on_host(khronos_opencl2_base__state* s, uint32_t card, cl_command_queue query,
                                                          const nn__silicon__host_body* host, void** args, const size_t* sizes,
                                                          uint32_t count) {
     enum { MOST = 64 };
-    void* mapped[MOST]; uint32_t n = 0u; bool ok = clFinish(q) == CL_SUCCESS;
-    sys__os__lock_take(&s->lock);
+    void* mapped[MOST]; uint32_t n = 0u; bool ok = clFinish(query) == CL_SUCCESS;
+    sys_os__lock__take(&s->lock);
     for (uint32_t a = 0u; ok && a < count; ++a)
         for (size_t at = 0u; at + sizeof(uint64_t) <= sizes[a]; at += sizeof(uint64_t)) {
             uint64_t word;
@@ -189,16 +189,16 @@ static inline void khronos_opencl2_base__zzprivate_on_host(khronos_opencl2_base_
                 uint32_t seen = 0u;
                 while (seen < n && mapped[seen] != m->at) ++seen;
                 if (seen == n && n < MOST) {
-                    ok = clEnqueueSVMMap(q, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, m->at, m->bytes, 0u, 0, 0) == CL_SUCCESS;
+                    ok = clEnqueueSVMMap(query, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, m->at, m->bytes, 0u, 0, 0) == CL_SUCCESS;
                     if (ok) mapped[n++] = m->at;
                 }
                 break;
             }
         }
-    sys__os__lock_give(&s->lock);
+    sys_os__lock__give(&s->lock);
     if (ok) host->body(host->args);
-    for (uint32_t i = 0u; i < n; ++i) ok = clEnqueueSVMUnmap(q, mapped[i], 0u, 0, 0) == CL_SUCCESS && ok;
-    ok = clFinish(q) == CL_SUCCESS && ok;
+    for (uint32_t i = 0u; i < n; ++i) ok = clEnqueueSVMUnmap(query, mapped[i], 0u, 0, 0) == CL_SUCCESS && ok;
+    ok = clFinish(query) == CL_SUCCESS && ok;
     if (!ok) fprintf(stderr, KHRONOS_OPENCL2_BASE__NAME ": nn's host body could not reach card %u's memory\n", card);
 }
 
@@ -215,16 +215,16 @@ static inline void khronos_opencl2_base__zzprivate_on_host(khronos_opencl2_base_
  *   (measurements/2026-10-26_nn126_opencl2_node03.md). A list changes when memory is allocated or freed, a few times a
  *   layer at most, and the drain waits only for what the next read would.
  * ⭐ A KERNEL THAT DID NOT BUILD IS NEVER LAUNCHED: its door is nn's host body (▶ above). */
-static inline void nn__silicon__launch(const void* kernel, const char* name, uint32_t blocks, uint32_t threads,
+static inline void nn_khronos_opencl2_base__silicon__launch(const void* kernel, const char* name, uint32_t blocks, uint32_t threads,
                                        void** args, const size_t* sizes, uint32_t count) {
     khronos_opencl2_base__state* s = khronos_opencl2_base__zzpackage_up();
     cl_command_queue q = khronos_opencl2_base__zzpackage_queue();
     if (s == 0 || q == 0) return;
-    sys__os__lock_take(&s->lock);
-    const uint32_t card = khronos_opencl2_base__bound_device();
+    sys_os__lock__take(&s->lock);
+    const uint32_t card = sys_khronos_opencl2_base__device__bound();
     cl_kernel k = card < s->count ? khronos_opencl2_base__zzprivate_kernel(s, card, name) : 0;
     if (k == 0 && kernel != 0 && card < s->count) {
-        sys__os__lock_give(&s->lock);
+        sys_os__lock__give(&s->lock);
         khronos_opencl2_base__zzprivate_on_host(s, card, q, (const nn__silicon__host_body*)kernel, args, sizes, count);
         return;
     }
@@ -241,44 +241,20 @@ static inline void nn__silicon__launch(const void* kernel, const char* name, uin
         const size_t global = (size_t)blocks * (size_t)threads, local = (size_t)threads;
         ok = clEnqueueNDRangeKernel(q, k, 1u, 0, &global, &local, 0u, 0, 0) == CL_SUCCESS;
     }
-    sys__os__lock_give(&s->lock);
+    sys_os__lock__give(&s->lock);
     if (!ok) {
         fprintf(stderr, KHRONOS_OPENCL2_BASE__NAME ": %s did not launch\n", name);
         khronos_opencl2_base__zzpackage_launch_refused(card);
     }
 }
+#define NN__SILICON__LAUNCH__ANSWER nn_khronos_opencl2_base__silicon__launch
 
-/* ⛳ THE ARITHMETIC IS THE KERNELS' OWN, written into their source by the build (OpenCL's `exp`, `sqrt`,
- *   `log`, `cos` and `sin`, the precise ones, and the lane functions). These host versions exist because this binary's
- *   host side includes nn's bodies too; nothing on the host calls them. */
-static __device__ inline float nn__silicon__expf(float x)  { return expf(x); }
-static __device__ inline float nn__silicon__sqrtf(float x) { return sqrtf(x); }
-static __device__ inline float nn__silicon__logf(float x)  { return logf(x); }
-static __device__ inline float nn__silicon__cosf(float x)  { return cosf(x); }
-static __device__ inline float nn__silicon__sinf(float x)  { return sinf(x); }
-/* The same for the lanes, the blocks and the combine step: on the card they are `get_local_id(0)`,
- * `get_local_size(0)`, `get_group_id(0)`, `get_num_groups(0)`, `work_group_reduce_add` / `_max` and
- * `vload_half`, written into the kernels' source by the build; on the host side of this binary a body is
- * one lane of one. */
-static __device__ inline uint32_t nn__silicon__lane(void)  { return 0u; }
-static __device__ inline uint32_t nn__silicon__lanes(void) { return 1u; }
-static __device__ inline uint32_t nn__silicon__block(void)  { return 0u; }
-static __device__ inline uint32_t nn__silicon__blocks(void) { return 1u; }
-static __device__ inline float nn__silicon__lanes_sum(float part) { return part; }
-static __device__ inline void nn__silicon__lanes_sums(float* parts, uint32_t n) { (void)parts; (void)n; }
-static __device__ inline float nn__silicon__lanes_max(float part) { return part; }
-static __device__ inline nn__gemm__tile nn__silicon__gemm_tile(void) { nn__gemm__tile t = {1u, 4u}; return t; }
-static __device__ inline float nn__silicon__half_to_float(uint16_t h) {
-    const uint32_t sign = ((uint32_t)h & 0x8000u) << 16, rest = (uint32_t)h & 0x7FFFu;
-    union { uint32_t u; float f; } v;
-    if (rest >= 0x7C00u) { v.u = sign | 0x7F800000u | ((rest & 0x3FFu) << 13); }
-    else { v.u = rest << 13; v.f *= 0x1p112f; v.u |= sign; }
-    return v.f;
-}
-/* Two halves by two halves onto a float, in the order a sum over the columns has. */
-static __device__ inline float nn__silicon__dot2(uint32_t a, uint32_t b, float c) {
-    return (c + nn__silicon__half_to_float((uint16_t)(a & 0xffffu)) * nn__silicon__half_to_float((uint16_t)(b & 0xffffu)))
-         + nn__silicon__half_to_float((uint16_t)(a >> 16)) * nn__silicon__half_to_float((uint16_t)(b >> 16));
-}
+/* ⛳ ON THE CARD THE PRIMITIVES ARE THE KERNELS' OWN, written into their source by the build: OpenCL's `exp`, `sqrt`,
+ *   `log`, `cos` and `sin`, the precise ones; `get_local_id(0)`, `get_local_size(0)`, `get_group_id(0)` and
+ *   `get_num_groups(0)`; `work_group_reduce_add` / `_max`; `vload_half`. On the host side of this binary — a door's host body, where
+ *   the card's compiler did not build its kernel — a body is one lane of one, and nn's base answers it; the GEMM's tile
+ *   alone is this family's here, the card's, so the host body runs the loops its kernel runs. */
+static __device__ inline nn__gemm_tile nn_khronos_opencl2_base__silicon__gemm_tile(void) { nn__gemm_tile t = {1u, 4u}; return t; }
+#define NN__SILICON__GEMM_TILE__ANSWER nn_khronos_opencl2_base__silicon__gemm_tile
 
 #endif /* SILVANN__SILICON_FAMILIES_KHRONOS_OPENCL2_BASE_NN_CUH */

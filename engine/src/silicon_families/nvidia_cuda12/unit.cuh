@@ -12,7 +12,7 @@
 #include "overrides/nn.cuh"                       /* the doors this family runs faster than the generic body */
 #define SYS__SILICON_FAMILY__THIS nvidia_cuda12
 /* the hook is handed every package's door table, by package id; the one this family overrides is nn's */
-#define SYS__SILICON_FAMILY__OVERRIDE_DOORS(TABLES)  nvidia_cuda12__override_doors((nn__doors*)(uintptr_t)(TABLES)[nn_pkg_id])
+#define SYS__SILICON_FAMILY__OVERRIDE_DOORS(TABLES)  nvidia_cuda12__override_doors((nn__dispatcher*)(uintptr_t)(TABLES)[nn_pkg_id])
 #include "../entry.cuh"
 
 #endif /* SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_UNIT_CUH */

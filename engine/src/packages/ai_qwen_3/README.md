@@ -7,9 +7,15 @@ them — as verbs of the Eval-Apply Generalized Interpreter. Each verb is one si
 A verb takes its weights and buffers as a **table**: a node array whose cells are the planes (codes and scales of
 each matrix), the scratch it may use, and the integers of the model's shape. The tables' cells are named in
 `contracts/objects/` — `mixer.cuh` for the attention sites, `moe.cuh` for the MLP sites with experts, `vision.cuh` for
-the vision tower. A dense model's MLP site is `nn`'s `nn__mlp__apply` (and `nn__mlp__rows`), its table nn's
+the vision tower. A dense model's MLP site is `nn`'s `nn__vector__mlp` (and `nn__matrix__mlp`), its table nn's
 `contracts/objects/mlp.cuh`. The runtime that builds the tables and the programs over them is
 `silvann_runtime/qwen3_5.py`.
+
+The same verbs run MiniCPM5 (`minicpm5_moe`), whose layer is the 35B's gated attention and MoE in other forms, each an
+optional cell its tables carry and Qwen's do not: no query or key norm (`AI_QWEN_3__AT__PLAIN_QK`); a router whose bias
+chooses and whose sigmoid, normalised and scaled, weighs (`AI_QWEN_3__PRE__ROUTER_BIAS`, nn's `top_k_biased`); a shared
+expert with no gate (`AI_QWEN_3__PRE__SHARED_UNGATED`, `AI_QWEN_3__POST__SHARED_ONE`). Its sixteen picks a position run on
+the CPU through the split verbs — the fused `moe` and a card's tier take a grouped launch's twelve.
 
 ## The verbs
 
@@ -54,8 +60,8 @@ after. this way we can do the disjointed setup"*. What was ruled, and is what th
   block make sixty-two: the norm fused with the rotation, the router, its top-k, every expert's gate_up and the
   shared expert's in one grouped gemv, the swiglus in one, the rotations in one, every down in one grouped gemv
   summed onto `h1` (`cpu/opcodes/moe__abi.cuh`). The package has no kernels: its door list is empty
-  (`contracts/abi/gpu.cuh`), and the fused shapes it needs — `turboquant_gemv_groups`,
-  `turboquant_gemv_groups_sum`, `swiglu_pairs`, `rmsnorm_rotate` — are nn's doors, which every family answers.
+  (`contracts/abi/gpu.cuh`), and the fused shapes it needs — `nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16`,
+  `nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16`, `nn__matrix__silu_multiply`, `nn__vector__rmsnorm_hadamard_rotate` — are nn's doors, which every family answers.
   ⚖ 2026-10-07 *"fine if they call nn opcodes internally to save abi boundaries, just make sure that if they add
   opcodes [they] really should be there or if they should be on nn"*. A Qwen fact — the shared expert's sigmoid
   gate, the gated attention, partial RoPE — stays here; what another model could use is nn's.

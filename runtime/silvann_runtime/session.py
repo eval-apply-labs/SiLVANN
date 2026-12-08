@@ -116,6 +116,10 @@ class Runtime:
         self.model = model
         ident = dict(model.folder.identity())
         ident.pop("lora", None)
+        # ⭐ THE STATE'S LAYOUT, which a cartridge records beside the model it belongs to: a runtime whose cache changed form
+        #   (Ministral's tq8 rows from 2.0.0) names a new one, and a cartridge saved in another reads its tokens again rather
+        #   than have its bytes written into regions that are not theirs (▶ `adopt`). A cartridge with none is layout 1.
+        ident["state_layout"] = getattr(model, "STATE_LAYOUT", 1)
         self.identity = ident
         self.active = None
         self.cartridges = {}
@@ -144,6 +148,9 @@ class Runtime:
             if c.lora.get("weights") not in (None, have):
                 raise Refused("the cartridge %s ran under %r with weights %s; this model's %r has %s"
                               % (c.id, c.lora["name"], c.lora["weights"], c.lora["name"], have))
+        if c.state is not None and c.identity.get("state_layout", 1) != self.identity["state_layout"]:
+            c.state, c.length, c.lag = None, 0, 0          # saved in another layout: its tokens read again when it runs
+            c.identity["state_layout"] = self.identity["state_layout"]
         self.cartridges[c.id] = c
         return c
 

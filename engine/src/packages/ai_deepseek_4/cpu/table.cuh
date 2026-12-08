@@ -34,7 +34,7 @@ static bool ai_deepseek_4__table__zzpackage_mask(uint64_t table, unsigned first,
 /* ⭐ THE MASK ON A MATRIX'S ANSWER at one position, when the table carries one at `first`: `out` (`H` halves) +=
  * `r_i · (v_i · x)` for each of its rows, `x` the matrix's input (`cols` halves, rotated). Its rank is `v`'s rows, and `r`
  * has as many. 0, or `fault` when a cell is not what it should be. */
-static uint64_t ai_deepseek_4__table__zzpackage_masked(const nn__doors* doors, unsigned int* over, uint64_t table, unsigned first,
+static uint64_t ai_deepseek_4__table__zzpackage_masked(const nn__dispatcher* nn, unsigned int* over, uint64_t table, unsigned first,
                                                     uint64_t out, uint64_t x, uint64_t H, uint64_t cols, uint64_t fault) {
     uint64_t mk[3], mroom[3];
     bool present = false;
@@ -44,16 +44,16 @@ static uint64_t ai_deepseek_4__table__zzpackage_masked(const nn__doors* doors, u
     if (k == 0u || k > AI_DEEPSEEK_4__MASK__RANK_MAX || mroom[1] != 2u * k * cols || mroom[0] != 2u * k * H || mroom[2] < 4u * k)
         return fault;
     for (uint64_t i = 0u; i < k; ++i)
-        doors->rank1_dots((float*)(uintptr_t)(mk[2] + 4u * i), (const uint16_t*)(uintptr_t)(mk[1] + 2u * i * cols), 0,
+        nn->nn__vector__rank_1_dots((float*)(uintptr_t)(mk[2] + 4u * i), (const uint16_t*)(uintptr_t)(mk[1] + 2u * i * cols), 0,
                           (const uint16_t*)(uintptr_t)x, 0, 0, 1u, cols, cols, 0u);
     for (uint64_t i = 0u; i < k; ++i)
-        doors->rank1_add((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)(mk[0] + 2u * i * H), (const float*)(uintptr_t)(mk[2] + 4u * i),
+        nn->nn__matrix__rank_1_add((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)(mk[0] + 2u * i * H), (const float*)(uintptr_t)(mk[2] + 4u * i),
                          1u, 1u, H, H, over);
     return 0u;
 }
 
 /* A plane pair's codes and scales, and its width, into a grouped launch's entry `i`. */
-static inline void ai_deepseek_4__table__zzpackage_group(nn__turboquant__groups* g, unsigned i, const uint64_t* at, unsigned plane,
+static inline void ai_deepseek_4__table__zzpackage_group(nn__matrix_groups* g, unsigned i, const uint64_t* at, unsigned plane,
                                                      uint64_t rows, uint64_t d, uint64_t out_at) {
     g->codes[i] = at[plane]; g->luts[i] = at[plane + 1u]; g->rows[i] = rows; g->d[i] = d; g->out_at[i] = out_at;
 }

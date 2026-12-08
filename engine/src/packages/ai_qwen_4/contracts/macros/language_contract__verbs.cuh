@@ -4,6 +4,8 @@
 /* ══ ai_qwen_4's VERBS — Qwen3.8-Flash-Next's layer sites, a verb each ═════════════════════════════════════════
  * ⚖ 2026-10-31: *"then try to speed it up with the verbs"*. Each verb is a site of `lisp/qwen4_exp.lisp`, its nn words
  * launched from one apply (▶ `contracts/objects/layer.cuh` for the tables and the forms). */
+/* The function the dispatch runs for one of these rows: the adapter the row names. */
+#define ai_qwen_4__LANGUAGE_CONTRACT__ADAPTER(ADAPTER)  ADAPTER
 #define ai_qwen_4__LANGUAGE_CONTRACT__VERBS(X, PKG)                                                      \
     X(PKG, 0, "ai_qwen_4__gated_pre", ai_qwen_4__gated_pre__zzabi_adapter, AI_QWEN_4__GATED_PRE)         \
     X(PKG, 1, "ai_qwen_4__attention", ai_qwen_4__attention__zzabi_adapter, AI_QWEN_4__ATTENTION)         \

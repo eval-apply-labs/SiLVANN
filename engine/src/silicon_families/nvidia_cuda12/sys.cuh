@@ -21,26 +21,26 @@
  *   35B D8E4's experts on a 16 GB card under WSL2, ~6 tokens/s). So an allocation past what `cudaMemGetInfo` says is free
  *   is refused here, as the card itself refuses it on Linux. A boot's allocations are megabytes and more; the few bytes a
  *   top k lands in, a call at a time where the heap is not registered with the card, are not asked about. */
-static inline bool nvidia_cuda12__memory_allocate(void** at, size_t bytes) {
+static inline bool sys_nvidia_cuda12__memory__allocate(void** at, size_t bytes) {
     size_t free_bytes = 0, total_bytes = 0;
     if (bytes >= ((size_t)1 << 20) && cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && bytes > free_bytes) return false;
     return cudaMalloc(at, bytes) == cudaSuccess;
 }
-static inline void nvidia_cuda12__memory_free(void* at)           { if (at) (void)cudaFree(at); }
-static inline bool nvidia_cuda12__memory_zerofill(void* at, size_t bytes) { return cudaMemset(at, 0, bytes) == cudaSuccess; }
+static inline void sys_nvidia_cuda12__memory__free(void* at)           { if (at) (void)cudaFree(at); }
+static inline bool sys_nvidia_cuda12__memory__zero(void* at, size_t bytes) { return cudaMemset(at, 0, bytes) == cudaSuccess; }
 
-static inline bool nvidia_cuda12__memory_read(void* to, const void* from, size_t bytes) {
+static inline bool sys_nvidia_cuda12__memory__read(void* to, const void* from, size_t bytes) {
     return cudaMemcpy(to, from, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
-static inline bool nvidia_cuda12__memory_write(void* to, const void* from, size_t bytes) {
+static inline bool sys_nvidia_cuda12__memory__write(void* to, const void* from, size_t bytes) {
     return cudaMemcpy(to, from, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
 /* the caller's work on stream 0, not the device's — ▶ amd_rocm6_wave64's own (`REASONED` the same here; not measured) */
 /* ⭐ A LAUNCH THE RUNTIME REFUSED IS REMEMBERED UNTIL ITS DEVICE IS WAITED FOR (⚖ 2026-11-19, the code review's row 4).
  *   The wait after a refused launch reports nothing, and the door's output keeps the bytes it had: a program would go on
- *   over a buffer no kernel wrote. So the launch raises its device's flag, and the next `compute_completed` on that device
+ *   over a buffer no kernel wrote. So the launch raises its device's flag, and the next `sys__device__completed` on that device
  *   answers false once, having waited: the engine raises that as a fault (`SYS__VERB_ABI__FAULT_WORK`), the program's
  *   turn ends in an error, and the machine stays up. A device's flag and not a thread's: the thread that collects a
  *   program's answer waits for each worker's device, and is not always the thread that launched there. */
@@ -50,7 +50,7 @@ static inline void nvidia_cuda12__zzpackage_launch_refused(void) {
     int d = -1;
     if (cudaGetDevice(&d) == cudaSuccess && d >= 0 && d < NVIDIA_CUDA12__ZZPRIVATE_DEVICES_SEEN) nvidia_cuda12__zzprivate_refused[d] = 1u;
 }
-static inline bool nvidia_cuda12__compute_completed(void) {
+static inline bool sys_nvidia_cuda12__device__completed(void) {
     const bool waited = cudaStreamSynchronize(0) == cudaSuccess;
     int d = -1;
     if (cudaGetDevice(&d) == cudaSuccess && d >= 0 && d < NVIDIA_CUDA12__ZZPRIVATE_DEVICES_SEEN && nvidia_cuda12__zzprivate_refused[d] != 0u) {
@@ -60,36 +60,36 @@ static inline bool nvidia_cuda12__compute_completed(void) {
     return waited;
 }
 
-static inline bool nvidia_cuda12__side_open(void** channel) {
+static inline bool sys_nvidia_cuda12__side_channel__open(void** channel) {
     return cudaStreamCreateWithFlags((cudaStream_t*)channel, cudaStreamNonBlocking) == cudaSuccess;
 }
 
-static inline void nvidia_cuda12__side_close(void* channel) {
+static inline void sys_nvidia_cuda12__side_channel__close(void* channel) {
     if (channel) (void)cudaStreamDestroy((cudaStream_t)channel);
 }
 
-static inline bool nvidia_cuda12__side_memory_read(void* to, const void* from, size_t bytes, void* channel) {
+static inline bool sys_nvidia_cuda12__side_channel__read(void* to, const void* from, size_t bytes, void* channel) {
     return cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToHost, (cudaStream_t)channel) == cudaSuccess
         && cudaStreamSynchronize((cudaStream_t)channel) == cudaSuccess;
 }
 
-static inline bool nvidia_cuda12__side_memory_write(void* to, const void* from, size_t bytes, void* channel) {
+static inline bool sys_nvidia_cuda12__side_channel__write(void* to, const void* from, size_t bytes, void* channel) {
     return cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, (cudaStream_t)channel) == cudaSuccess
         && cudaStreamSynchronize((cudaStream_t)channel) == cudaSuccess;
 }
 
-static inline void nvidia_cuda12__memory_free_host_ram(void* at) { if (at) (void)cudaFreeHost(at); }
+static inline void sys_nvidia_cuda12__host_ram__free(void* at) { if (at) (void)cudaFreeHost(at); }
 
 /* RAM the program already holds, made writable by the bound card: pinned and mapped where it lies. */
-static inline bool nvidia_cuda12__memory_register_host(void* at, size_t bytes, void** card_at) {
+static inline bool sys_nvidia_cuda12__host_ram__register(void* at, size_t bytes, void** card_at) {
     if (cudaHostRegister(at, bytes, cudaHostRegisterMapped) != cudaSuccess) return false;
     if (cudaHostGetDevicePointer(card_at, at, 0) == cudaSuccess) return true;
     (void)cudaHostUnregister(at);
     return false;
 }
-static inline void nvidia_cuda12__memory_unregister_host(void* at) { if (at) (void)cudaHostUnregister(at); }
+static inline void sys_nvidia_cuda12__host_ram__unregister(void* at) { if (at) (void)cudaHostUnregister(at); }
 
-static inline bool nvidia_cuda12__memory_allocate_host_ram_mapped(void** at, void** card_at, size_t bytes) {
+static inline bool sys_nvidia_cuda12__host_ram__allocate_mapped(void** at, void** card_at, size_t bytes) {
     if (cudaHostAlloc(at, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
     if (cudaHostGetDevicePointer(card_at, *at, 0) == cudaSuccess) return true;
     (void)cudaFreeHost(*at); *at = 0;
@@ -145,7 +145,7 @@ static inline int nvidia_cuda12__zzprivate_shown(void) {
     return (cudaGetDeviceCount(&n) == cudaSuccess && n > 0) ? n : 0;
 }
 
-static inline uint32_t nvidia_cuda12__device_count(void) {
+static inline uint32_t sys_nvidia_cuda12__device__count(void) {
     uint32_t mine = 0u;
     for (int ordinal = 0; ordinal < nvidia_cuda12__zzprivate_shown(); ++ordinal)
         if (nvidia_cuda12__zzprivate_takes(ordinal)) ++mine;
@@ -154,7 +154,7 @@ static inline uint32_t nvidia_cuda12__device_count(void) {
 
 /* ⛳ PER THREAD, as the vendor's runtime makes it: the device a thread binds is the one ITS allocations,
  * copies and launches go to, so each worker binds its own and none can move another's. */
-static inline uint32_t nvidia_cuda12__bind_device(uint32_t index) {
+static inline uint32_t sys_nvidia_cuda12__device__bind(uint32_t index) {
     uint32_t mine = 0u;
     for (int ordinal = 0; ordinal < nvidia_cuda12__zzprivate_shown(); ++ordinal) {
         if (!nvidia_cuda12__zzprivate_takes(ordinal)) continue;
@@ -165,7 +165,7 @@ static inline uint32_t nvidia_cuda12__bind_device(uint32_t index) {
 
 /* The device of this family the calling thread is on, or `0xFFFFFFFF` when the vendor's runtime cannot
  * say or the thread is on a card this family does not take. */
-static inline uint32_t nvidia_cuda12__bound_device(void) {
+static inline uint32_t sys_nvidia_cuda12__device__bound(void) {
     int d = -1;
     if (!(cudaGetDevice(&d) == cudaSuccess) || d < 0 || !nvidia_cuda12__zzprivate_takes(d)) return 0xFFFFFFFFu;
     uint32_t mine = 0u;
@@ -186,7 +186,7 @@ static inline int nvidia_cuda12__zzprivate_ordinal(uint32_t index) {
 
 /* ── ANOTHER CARD'S MEMORY, DIRECTLY — the ROCm family's door under CUDA's names. ⚠ ASSUMED: written without a CUDA
  * compiler or two NVIDIA cards to run it on; a consumer card commonly answers no, and the caller then refuses. */
-static inline bool nvidia_cuda12__peer_access(uint32_t other) {
+static inline bool sys_nvidia_cuda12__device__peer_access(uint32_t other) {
     int here = -1;
     const int there = nvidia_cuda12__zzprivate_ordinal(other);
     if (cudaGetDevice(&here) != cudaSuccess || here < 0 || there < 0) return false;
@@ -199,33 +199,33 @@ static inline bool nvidia_cuda12__peer_access(uint32_t other) {
 }
 
 /* ── MARKS: an event on stream 0, where nn launches everything. */
-static inline bool nvidia_cuda12__mark_open(void** mark) {
+static inline bool sys_nvidia_cuda12__mark__open(void** mark) {
     return cudaEventCreateWithFlags((cudaEvent_t*)mark, cudaEventDisableTiming) == cudaSuccess;
 }
-static inline void nvidia_cuda12__mark_close(void* mark) { if (mark) (void)cudaEventDestroy((cudaEvent_t)mark); }
-static inline bool nvidia_cuda12__mark_record(void* mark) { return cudaEventRecord((cudaEvent_t)mark, 0) == cudaSuccess; }
-static inline bool nvidia_cuda12__mark_wait(void* mark) { return cudaStreamWaitEvent(0, (cudaEvent_t)mark, 0) == cudaSuccess; }
-static inline bool nvidia_cuda12__side_memory_write_queued(void* to, const void* from, size_t bytes, void* channel) {
+static inline void sys_nvidia_cuda12__mark__close(void* mark) { if (mark) (void)cudaEventDestroy((cudaEvent_t)mark); }
+static inline bool sys_nvidia_cuda12__mark__record(void* mark) { return cudaEventRecord((cudaEvent_t)mark, 0) == cudaSuccess; }
+static inline bool sys_nvidia_cuda12__mark__wait(void* mark) { return cudaStreamWaitEvent(0, (cudaEvent_t)mark, 0) == cudaSuccess; }
+static inline bool sys_nvidia_cuda12__side_channel__write_queued(void* to, const void* from, size_t bytes, void* channel) {
     return cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, (cudaStream_t)channel) == cudaSuccess;
 }
-static inline bool nvidia_cuda12__side_memory_read_queued(void* to, const void* from, size_t bytes, void* channel) {
+static inline bool sys_nvidia_cuda12__side_channel__read_queued(void* to, const void* from, size_t bytes, void* channel) {
     return cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToHost, (cudaStream_t)channel) == cudaSuccess;
 }
-static inline bool nvidia_cuda12__side_mark_record(void* mark, void* channel) {
+static inline bool sys_nvidia_cuda12__side_channel__mark_record(void* mark, void* channel) {
     return cudaEventRecord((cudaEvent_t)mark, (cudaStream_t)channel) == cudaSuccess;
 }
-static inline bool nvidia_cuda12__mark_reached(void* mark) { return cudaEventSynchronize((cudaEvent_t)mark) == cudaSuccess; }
+static inline bool sys_nvidia_cuda12__mark__reached(void* mark) { return cudaEventSynchronize((cudaEvent_t)mark) == cudaSuccess; }
 
-/* ⛳ THE FUNCTIONS ABOVE ARE THIS FAMILY'S OWN, prefixed with its name; `sys`'s door list names them
- * (`contracts/abi/gpu.cuh`), and the published `sys__gpu__*` names in `cpu/silicon/silicon_family.cuh`
- * reach them through the door table when a caller names this family. So the host side of the engine names
+/* ⛳ THE FUNCTIONS ABOVE ARE THIS FAMILY'S OWN, `sys_<family>__<object>__<method>`; `sys`'s door list names them
+ * (`contracts/abi/gpu.cuh`), and the calls `sys__<object>__<method>` in `cpu/silicon/silicon_family.cuh` reach
+ * them through the door table when a caller names this family. So the host side of the engine names
  * no family at all — not by discipline, but because the only thing it can reach is a pointer. */
 
 /* ── A FILE, INTO THIS FAMILY'S MEMORY — ⚖ *"sys door"*. ▶ `sys/cpu/silicon/file.cuh`. A card: through a bounce buffer and this family's own copy. */
-static inline bool nvidia_cuda12__file_open(const char* path, uint64_t* handle) { return sys__file__zzabi_open(path, handle); }
-static inline void nvidia_cuda12__file_close(uint64_t handle) { sys__file__zzabi_close(handle); }
-static inline bool nvidia_cuda12__file_read(uint64_t handle, uint64_t offset, uint64_t bytes, void* to) {
-    return sys__file__zzabi_read_through(handle, offset, bytes, to, nvidia_cuda12__memory_write);
+static inline bool sys_nvidia_cuda12__file__open(const char* path, uint64_t* handle) { return sys_base__file__open(path, handle); }
+static inline void sys_nvidia_cuda12__file__close(uint64_t handle) { sys_base__file__close(handle); }
+static inline bool sys_nvidia_cuda12__file__read(uint64_t handle, uint64_t offset, uint64_t bytes, void* to) {
+    return sys_base__file__read_through(handle, offset, bytes, to, sys_nvidia_cuda12__memory__write);
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_SYS_CUH */

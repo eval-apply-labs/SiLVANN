@@ -38,7 +38,7 @@
 #define SYS__SILICON_FAMILY__THIS khronos_opencl1_base   /* the doors' names: the source's */
 #define SYS__SILICON_FAMILY__IS   intel_opencl1_igpu     /* the family it is: its number and its name */
 /* the hook is handed every package's door table, by package id; the one this family overrides is nn's */
-#define SYS__SILICON_FAMILY__OVERRIDE_DOORS(TABLES)  khronos_opencl1_base__override_doors((nn__doors*)(uintptr_t)(TABLES)[nn_pkg_id])
+#define SYS__SILICON_FAMILY__OVERRIDE_DOORS(TABLES)  khronos_opencl1_base__override_doors((nn__dispatcher*)(uintptr_t)(TABLES)[nn_pkg_id])
 #include "../entry.cuh"
 
 #endif /* SILVANN__SILICON_FAMILIES_INTEL_OPENCL1_IGPU_UNIT_CUH */

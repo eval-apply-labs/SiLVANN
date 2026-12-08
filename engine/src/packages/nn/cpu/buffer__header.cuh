@@ -81,11 +81,32 @@ static __device__ SYS__NOINLINE void nn__buffer__zzpackage_release_internal(sys_
                                                                           uint64_t* releaser_stack);
 
 /* `(nn__buffer__getnew  size)` — the smallest class that fits, or an error. */
-static __device__ SYS__NOINLINE void nn__buffer__zzpackage_apply_getnew(sys__heap_node* base, uint64_t form);
+static __device__ SYS__NOINLINE void nn_abi__buffer__getnew(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__buffer__getnew);
+/* A verb's own scratch: a buffer of at least `bytes` from the smallest class that holds them and has one free, into `got`
+ * with its hold — 0, or the refusal. Given back when the verb returns, the work it queued still to run: the next take
+ * of it queues behind that work. */
+static __device__ inline uint64_t nn__buffer__zzpackage_take_scratch(uint64_t bytes, sys__heap_node* got);
+/* `(nn__matrix__getnew rows columns datatype)` -> a matrix of `rows` × `columns` of `datatype` — fp16, fp32 or a
+ * TurboQuant width — over one buffer from the smallest class that holds it: its values, then a TurboQuant matrix's one scale a row.
+ * A datatype no matrix has (NMDT), and a shape of 0 or past 2³² rows or 2²⁴ columns (NMSH), refused. */
+static __device__ SYS__NOINLINE void nn_abi__matrix__getnew(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__getnew);
+/* `(nn__matrix__getnew_ram rows columns datatype)` — the same from the classes in RAM. */
+static __device__ SYS__NOINLINE void nn_abi__matrix__getnew_ram(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__getnew_ram);
 /* `(nn__buffer__getnew_ram size)` — the smallest RAM class that fits: bytes the card writes and the program
  * reads where they are. ▶ `NN__BUFFER_RAM_CLASS_LIST`. */
-static __device__ SYS__NOINLINE void nn__buffer__zzpackage_apply_getnew_ram(sys__heap_node* base, uint64_t form);
-/* `(nn__buffer__read b)` on the DEVICE evaluator — where no verb writes a stamped value, so there is never
+static __device__ SYS__NOINLINE void nn_abi__buffer__getnew_ram(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__buffer__getnew_ram);
+/* `(nn__vector__getnew length datatype)` — a vector: `length` elements of `datatype` (`nn__vector__datatype__fp16`,
+ * `__fp32` or `__byte`), a buffer of the smallest class that holds them, which records both; or an error, as getnew's. */
+static __device__ SYS__NOINLINE void nn_abi__vector__getnew(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__getnew);
+/* `(nn__vector__getnew_ram length datatype)` — the same from the RAM classes. */
+static __device__ SYS__NOINLINE void nn_abi__vector__getnew_ram(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__getnew_ram);
+/* `(nn__result__read b)` on the DEVICE evaluator — where no verb writes a stamped value, so there is never
  * one to read. ▶ `cpu/opcodes/result__abi.cuh` for the verb itself. */
 
 #endif /* SILVANN__PACKAGES_NN_CPU_BUFFER__HEADER_CUH */

@@ -42,6 +42,20 @@ static __device__ inline bool nn__primitives__room_of_any(const sys__heap_node* 
                                                           uint64_t* at, uint64_t* bytes);
 /* The owning worker plus one, of a buffer or a weights view, or 0. */
 static __device__ inline uint64_t nn__primitives__owner(const sys__heap_node* ref);
+/* A buffer's or a view's vector datatype and its length in elements — `NN__DATATYPE_NONE` and its room in
+ * 2-byte units for one nobody typed. False for anything that is neither kind. ▶ `primitives.cuh`'s SHAPE. */
+static __device__ inline bool nn__primitives__shape(const sys__heap_node* ref, uint64_t* datatype, uint64_t* length);
+/* The length `count` vectors share, each of vector datatype `datatype`, into `length`: 0 when they do, else the
+ * refusal — `NN__PRIMITIVES__FAULT_DATATYPE` for one of another datatype or none, `NN__PRIMITIVES__FAULT_LENGTH`
+ * for lengths that differ. A verb asks it after `room()` has admitted each operand. */
+static __device__ inline uint64_t nn__primitives__same_length(const sys__heap_node* const* vectors, unsigned count,
+                                                              uint64_t datatype, uint64_t* length);
+/* ⭐ A VIEW — an `nn__weights` of shape `shape`, `at_byte` past `source_at` in the object `source` names (a buffer or a
+ * view): it holds its source and carries its worker and its program-side address. The offset of the view made, with
+ * the hold `make` left to the caller, or 0 when the heap had no room. `nn__vector__view` and `nn__vector__matrix_row` mint
+ * through it. */
+static __device__ inline uint64_t nn__primitives__zzpackage_view(const sys__heap_node* source, uint64_t source_at,
+                                                                 uint64_t at_byte, uint64_t shape);
 
 /* ⛔ `count * NN__PRIMITIVES__ELEMENT_BYTES` FITS THE ROOM — and the multiply is checked for wrap first,
  * because a count near 2^63 would otherwise come back INSIDE the room after overflowing. ⇒ ★ A BOUND
@@ -80,12 +94,13 @@ static __device__ inline float    nn__primitives__zzpackage_half_to_float(uint16
  * element is weather. */
 static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float f, bool* over);
 
-/* `(nn__vector__add a b out n)` — `out[i] = a[i] + b[i]`, answering OUT so a program can chain it.
+/* `(nn__vector__add first second out)` — `out[i] = first[i] + second[i]` over three vectors of one datatype and length,
+ * fp16 or fp32 (the typed operator their datatype names), answering OUT so a program can chain it.
  * ⛳ THE OLD OP ACCUMULATED IN PLACE (`dst[i] += src[i]`) because it WAS the residual connection and had
  * no way to name a destination. Naming all three makes the accumulate a CHOICE — pass the same buffer as
  * `a` and `out` — instead of the only thing it can do. */
 
-/* `(nn__vector__pointwise_mul a b out n)` — `out[i] = a[i] * b[i]`, the elementwise product.
+/* `(nn__vector__pointwise_multiply first second out)` — `out[i] = first[i] · second[i]`, the elementwise product.
  * ⛳ IT HAS NO CALLER IN THE BUILT MODEL. The MoE block's `sigmoid(shared_expert_gate(h)) *
  * shared_expert_output` is a SCALAR times a vector — `shared_expert_gate` is `nn.Linear(hidden, 1)`,
  * so that sigmoid is one number and the `*` is a broadcast. `nn__vector__scale` is what serves it.
@@ -101,7 +116,7 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
  * alternative; this one ships because the gate needs it either way and its definition is not a
  * design question. */
 
-/* `(nn__vector__dot_product a b n)` — `Σ a[i]·b[i]`, answered as a REAL NUMBER.
+/* `(nn__result__dot_product first second out)` — `Σ first[i]·second[i]`, a REAL NUMBER into `out`, a result buffer.
  * ⚖ NAMED alongside the rename. ⛔⛔ AND IT IS A DIFFERENT OPERATION FROM THE ONE ABOVE,
  * not another name for it: a pointwise product answers a VECTOR of `n` values, a dot product answers
  * ONE. They share a multiply and nothing else. ⇒ ★ TWO OPERATIONS THAT DIFFER IN THE SHAPE OF THEIR
@@ -111,34 +126,36 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
  * apologising for its type system. ⛳ THE ACCUMULATOR IS `float` and the answer widens to fp64 once at
  * the end: the sum is taken at this package's usual width, and the cell simply holds it exactly. */
 
-/* `(nn__matrix__matvec_transposed W x out rows cols)` — `out[c] = Σ_r W[r][c]·x[r]`, fp16 in and out.
+/* `(nn__vector__matrix_transpose_multiply_vector weights in out)` — `out[c] = Σ_r W[r][c]·x[r]`, its input and out fp16.
  * ⚖ ASKED FOR: *"i want it to have the option to multiply a vector for a matrix and then
  * multiply it for its transposed matrix."* ⭐⭐ AND IT NEEDS NO TRANSPOSE AT ALL: `W` is read in the
  * layout it is already stored in, `[rows][cols]`, and only the ACCUMULATION changes. Materialising
  * `Wᵀ` first would cost `rows*cols*2` bytes and a whole extra pass for the same answer.
  * ⇒ ★ A TRANSPOSE IS A CHANGE OF TRAVERSAL BEFORE IT IS A CHANGE OF STORAGE.
  *
- * ⛔⛔⛔ IT IS fp16 ONLY, AND THAT IS A CORRECTNESS BOUND RATHER THAN A MISSING FEATURE.
+ * ⛔⛔⛔ fp16 WEIGHTS, OR fp32 (A DELTANET STATE), GIVE THE PRODUCT; A TURBOQUANT TABLE'S GIVE IT TURNED, INTO A tqfp16
+ * OUT (⚖ 2026-12-08, NN-262's value mix).
  * ⚖ THE TWO STORAGE SHAPES, RULED: *"we only reason in float fp16 or turboquant terms at
  * steady compression per table."* `MEASURED` on the shipping bundle and it says the same — no per-row
  * rate plane anywhere, one `d` per record, and exactly two widths across 1,045 records: `{8: 528,
  * 16: 517}`.
- * ⇒ AT fp16 A HALFWORD IS A WEIGHT and this verb is meaningful. AT A TURBOQUANT WIDTH IT IS NOT, for a
- * reason the width has nothing to do with: every row is ROTATED along its CONTRACTION AXIS and carries
- * its own scale. Transposing makes the contraction run ACROSS rows, so each term would arrive from a
- * different row's rotation and a different row's scale.
- * `MEASURED` on `shared_expert.gate_proj` — a transposed matvec over the stored bytes is
+ * ⇒ AT fp16 A HALFWORD IS A WEIGHT. AT A TURBOQUANT WIDTH every row is ROTATED along its CONTRACTION AXIS — the same
+ * rotation R for every row, the pack's — and carries its own scale, so the rows mixed as stored, scale and all, are
+ * Σ_r y_r · R·w_r = R·(Wᵀy): the product, in the pack's basis.
+ * `MEASURED` on `shared_expert.gate_proj` — the walk over the stored bytes read as it lands, unturned, is
  * **132% wrong**, not slightly wrong:
  * ```
  *     W^T y   |max| 1.1157        the true product
  *     R^T y   |max| 1.0003        the same walk over what the card actually holds
  *     relative error 1.325
  * ```
- * ⇒ ★★ THE CODEC'S ROTATION IS BOUND TO THE CONTRACTION AXIS, SO TRANSPOSING IS NOT A FREE CHANGE OF
- * VIEW — it is a different matrix. A transposed product over quantised weights needs them un-rotated
- * first, which is a decode, and nothing here does it silently. */
+ * and `MEASURED` 2026-12-08 node03 (test/src_nn_vectors.py ㉙, on the MI50): the walk over a tq8 table, turned back once,
+ * within 6.3e-3 of the product; read unturned, 1.47 of the largest away.
+ * ⇒ ★★ THE CODEC'S ROTATION IS BOUND TO THE CONTRACTION AXIS AND IS ONE FOR EVERY ROW, SO TRANSPOSING IS A CHANGE OF
+ * BASIS, NOT OF MATRIX: the rows mixed as stored are the product turned, and one turn back — or a next product that
+ * takes a turned input — is all it asks, never a decode. */
 
-/* `(nn__vector__scale_at x alpha which out n)` — `out[i] = x[i] * alpha[which]`.
+/* `(nn__vector__scale_by_element values factors element out)` — `out[i] = values[i] · factors[element]`.
  * ⚖ NAMED BY THE ARCHITECT: *"nn__vector__scale is the right verb."* ▶ `NN-8`, which this
  * closes: combining the routed experts is `out += w_j * y_j` with `w_j` a SCALAR, and doing that with
  * `pointwise__mul` cost a buffer filled with one repeated number per expert per token.
@@ -155,7 +172,7 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
  * remove, one size smaller. ⛳ `which = 0` is the ordinary case and reads as "the scalar in there".
  * ⛔ `alpha` MAY BE `out` OR `x`: the factor is read ONCE, before the loop. */
 
-/* `(nn__vector__scale x alpha out n)` — `out[i] = x[i] * alpha`, with `alpha` a REAL NUMBER.
+/* `(nn__vector__scale values factor out)` — `out[i] = values[i] · factor`, with `factor` a REAL NUMBER.
  * ⚖ ASKED FOR: *"get the scalar version too."* ⛳ AND IT IS ONLY EXPRESSIBLE NOW: this verb
  * could not exist a day ago, because the language had no way to spell a number. The float kind is
  * what unlocks it — ▶ `sys__value_float`.
@@ -165,37 +182,21 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
  * side, and nothing has to copy them out to use them.
  * ⛳ `x` MAY ALIAS `out`: the factor is a value in a register before the loop starts. */
 
-/* `(nn__matrix__transpose src dst rows cols)` — `dst[c][r] = src[r][c]`, fp16 throughout.
- * ⚖ ASKED FOR: *"a transpose method in nn where you pass a table and it gives you its
- * transposed one."* ⛳ "table" here is a MATRIX, which is the word this package already uses — ▶ the
- * type table's *"one collection per matrix type"*.
- * ⛳ `src` MAY BE A `nn__weights` PLANE, so a resident matrix transposes straight out of the arena
- * into a buffer — `nn__primitives__room` answers for both kinds.
- * ⛔⛔ BUT ONLY WHERE THE PLANE'S BYTES ARE VALUES. At fp16 they are weights and this is meaningful;
- * at a TurboQuant width they are PACKED CODES, several to a halfword, and rearranging them produces a
- * buffer that decodes to nothing. ⇒ ★ A VERB THAT MOVES HALFWORDS IS ONLY A MATRIX
- * OPERATION WHERE A HALFWORD IS A MATRIX ELEMENT. Decode first, or use
- * `nn__matrix__matvec_transposed`, which needs no transpose at all.
- *
- * ⛔⛔ IT REFUSES TO WORK IN PLACE, AND THAT IS A CONTRACT RATHER THAN A LIMITATION. A square matrix
- * transposes in place by swapping pairs; a rectangular one CANNOT — it needs a permutation-cycle walk,
- * which is a different algorithm with different arithmetic. Offering in-place only when `rows == cols`
- * would make the verb's behaviour depend on numbers a reader cannot see at the call site.
- * ⇒ ★ A VERB WHOSE ALGORITHM CHANGES WITH ITS ARGUMENTS IS TWO VERBS WEARING ONE NAME. The caller
- * passes a second buffer, which it has. */
+/* `nn__matrix__transpose` is a matrix verb: ▶ `opcodes/matrix__abi.cuh`. */
 
-/* `(nn__rmsnorm__apply x weight out n eps)` — `out[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]`, `eps` the
- * model's own (its config's `rms_norm_eps`).
+/* `(nn__vector__rmsnorm values weight epsilon out)` — `out[i] = values[i] * rsqrt(mean(values^2) + epsilon) *
+ * weight[i]`, `epsilon` the model's own (its config's `rms_norm_eps`).
  * ⛔ THE EPSILON IS INSIDE THE SQUARE ROOT, NOT ADDED TO IT, and the old tree puts it there too:
  * `rsqrt(sum/n + eps)`. Outside it would be a different function, and on a near-zero row the difference
  * is not small — it is the difference between a finite answer and a division by zero. */
 
-/* `(nn__argmax__find x n)` — the INDEX of the largest element, as an ordinary integer.
+/* `(nn__result__argmax values out)` — the index of the largest element, written into `out`, a result buffer, as an
+ * integer: `(nn__result__read out)` reads it.
  * ⛔ TIES GO TO THE LOWEST INDEX, which is `>` rather than `>=` in the walk and is the same rule the old
  * tree's fold uses. It is stated because a tie is not rare in a freshly-zeroed buffer, and two
  * implementations that disagree about it disagree about the TOKEN a model emits. */
 
-/* `(nn__softmax__apply x out n)` — `out[i] = exp(x[i] - max x) / Σ_j exp(x[j] - max x)`.
+/* `(nn__vector__softmax values out)` — `out[i] = exp(values[i] − max) / Σ_j exp(values[j] − max)`.
  * ⛔⛔ THE MAXIMUM IS SUBTRACTED AND THAT IS NOT AN OPTIMISATION, IT IS WHAT MAKES THE FUNCTION
  * COMPUTABLE. `expf` overflows fp32 at 88 and half's range is narrower still, so the textbook form
  * answers `inf/inf` on logits a real router produces. ⛳ AND SUBTRACTING IT CHANGES NOTHING:
@@ -205,7 +206,7 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
  * is at least 1. That is a consequence of the subtraction and not a guard somebody has to remember.
  * ⛳ `x` MAY ALIAS `out`: every write touches the index its read just consumed. */
 
-/* `(nn__sigmoid__apply x out n)` — `out[i] = 1 / (1 + exp(−x[i]))`.
+/* `(nn__vector__sigmoid values out)` — `out[i] = 1 / (1 + exp(−values[i]))`.
  * ⛳ WRITTEN WITH `exp(−x)` AND NOT `exp(x)/(1+exp(x))`, for the reason `swiglu` gives beside its own
  * silu: `expf(−x)` overflows for no positive `x` and underflows harmlessly for negative ones, while
  * `expf(x)` overflows fp32 at 88. The two are the same function and only one of them is total.
@@ -229,7 +230,7 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
  * caller is unavoidable, not because the first is.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 
-/* `(nn__vector__softplus x out n)` — `out[i] = log(1 + exp(x[i]))`.
+/* `(nn__vector__softplus values out)` — `out[i] = log(1 + exp(values[i]))`.
  * ⛔⛔ WRITTEN IN THE STABLE FORM AND IT IS NOT AN OPTIMISATION — the textbook expression overflows at
  * `x = 88` in fp32, and `a + dt_bias` has no bound that keeps it below that. The identity is
  * `softplus(x) == max(x,0) + log1p(exp(-|x|))`, which is the SAME function on every input where the
@@ -237,7 +238,7 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
  * SOMEBODY EXPECTED IS A GUARD, NOT A DEFINITION.
  * ⛳ `x` MAY ALIAS `out`. */
 
-/* `(nn__vector__exp x out n)` — `out[i] = exp(x[i])`.
+/* `(nn__vector__exp values out)` — `out[i] = exp(values[i])`.
  * ⛔ AND IT CAN OVERFLOW, WHICH IS THE CALLER'S BUSINESS AND NOT THIS VERB'S TO HIDE. `expf` passes fp32's
  * range at 88 and half's at 11.09, so a positive input of 12 answers `inf` in a buffer. The verb REFUSES
  * on overflow rather than saturating, because a saturated `exp` reads as a very large decay and the
@@ -248,8 +249,8 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
  * caller, stated here so nobody reads the refusal as unreachable code.
  * ⛳ `x` MAY ALIAS `out`. */
 
-/* `(nn__vector__l2norm x out n)` — `out[i] = x[i] * rsqrt(Σ_j x[j]^2 + 1e-6)`.
- * ⛔⛔ IT IS A **SUM**, NOT A MEAN, AND THAT IS THE ONE THING TO GET RIGHT HERE. `nn__rmsnorm__apply`
+/* `(nn__vector__l2_normalize values out)` — `out[i] = values[i] · rsqrt(Σ_j values[j]² + 1e-6)`.
+ * ⛔⛔ IT IS A **SUM**, NOT A MEAN, AND THAT IS THE ONE THING TO GET RIGHT HERE. `nn__vector__rmsnorm`
  * three declarations up divides by `n` and this does not, so on a 128-wide head the two differ by a
  * factor of `sqrt(128) = 11.3`. HF's own source carries a comment about exactly this divergence
  * (`modeling_qwen3_5_moe.py:294`, on `l2norm` vs `GatedRMSNorm`), which is evidence it catches people.
@@ -263,7 +264,7 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
 
 /* ══ ⭐⭐ READING A BUFFER BY INDEX — THE TWO VERBS `top_k`'s ANSWER NEEDS ═══════════════════════════
  * ⚖ RULED. ARCHITECT: *"it should return the list of ints as nodes for the lisp … and then
- * you can have a nn opcode that (nn__vector__get_values_at vector (positions)) and that returns a list
+ * you can have a nn opcode that (nn__vector__elements_at vector (positions)) and that returns a list
  * with the values in order of the position of the list. your at (buf,i) also works, we can have both."*
  * ⛳ WHY EITHER IS NEEDED AT ALL: `top_k` answers NAMES, and every caller that wants the VALUES at those
  * names had no way to ask. The router is the case — `softmax -> topk -> renormalise` needs the
@@ -275,13 +276,13 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
  * it the only way back was an integer, and an integer is the wrong answer for a probability.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 
-/* `(nn__vector__at x i)` — the one element at `i`, as a float.
+/* `(nn__result__element_at vector index out)` — the one element at `index`, as a float into `out`, a result buffer.
  * ⛔ THE INDEX IS CHECKED AGAINST THE BUFFER'S OWN ROOM and refuses past it. `room()` is the CLASS the
  * allocation came from and not the payload somebody meant to put in it, so this bound is the only one
  * available here — it catches a wild index and does not catch an index inside a class but past the
  * data, which is the caller's to know. Stated because a bound that is not total reads as one that is. */
 
-/* `(nn__vector__get_values_at x positions)` — a LIST of floats, one per position, IN THE POSITIONS' OWN
+/* `(nn__vector__elements_at vector positions)` — a LIST of floats, one per position, IN THE POSITIONS' OWN
  * ORDER. ⚖ *"returns a list with the values in order of the position of the list."*
  * ⛳ SO IT IS NOT A GATHER-AND-SORT AND NOT A SET: repeats are honoured and order is the caller's.
  * ⛔ EVERY POSITION MUST BE AN INT AND IN RANGE, AND ONE BAD ONE REFUSES THE WHOLE CALL rather than
@@ -296,8 +297,9 @@ static __device__ inline uint16_t nn__primitives__zzpackage_float_to_half(float 
  * ⛔⛔ AND THE ANSWER IS TAGGED `QUOTED_LIST`, NEVER `OBJECT_REFERENCE` — ▶ the impl, where the reason is
  * written out. An ordinary reference to a list is exactly what the evaluator's scan treats as a form
  * still to reduce, so answering under that tag makes the machine try to RUN the answer. */
-static __device__ SYS__NOINLINE void nn__vector__zzpackage_apply_get_values_at(sys__heap_node* base,
+static __device__ SYS__NOINLINE void nn_abi__vector__elements_at(sys__heap_node* base,
                                                                               uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__elements_at);
 
 /* ══ ⭐⭐⭐ A VIEW INTO A BUFFER — WHAT LETS A LAYER BE WRITTEN AS A PROGRAM ════════════════════════
  * ⚖ RULED. ARCHITECT: *"nn-12 looks like it needs nn__vector__range(vector, start, end) to
@@ -305,7 +307,7 @@ static __device__ SYS__NOINLINE void nn__vector__zzpackage_apply_get_values_at(s
  *
  * ⛔⛔ THE GAP IT CLOSES, `MEASURED` BY ENUMERATION: `in_proj_qkv` answers ONE 8192-wide buffer that a
  * DeltaNet layer must cut into q/k/v and then into 32 heads of 128, and nothing could offset into a
- * buffer. `nn__expert__plane` mints a view from a COLLECTION slot; an activation lives in the pool, and
+ * buffer. `nn__element_cache__view` mints a view from a COLLECTION slot; an activation lives in the pool, and
  * the pool had no equivalent. Every cut in `src_deltanet_layer_oracle.py` was therefore done on the
  * HOST, which is why that file proved the arithmetic and not the program.
  *
@@ -333,7 +335,7 @@ static __device__ SYS__NOINLINE void nn__vector__zzpackage_apply_get_values_at(s
  * view object are held by the view object itself … the base method should hold and it is the developer
  * responsibility to do a nohold only if it is sensible."*
  * ⛳ SO `nn__weights` CARRIES A THIRD WORD, `HELD`, AND THE KIND SERVES TWO OWNERS. A PAGE view
- * (`nn__expert__plane`) stores 0 — a page outlives every name for it and there is nobody to give a hold
+ * (`nn__element_cache__view`) stores 0 — a page outlives every name for it and there is nobody to give a hold
  * back to. A BUFFER view stores the buffer and RETAINED it, so the pool cannot re-hand those bytes while
  * a view of them is alive. A NESTED view holds the view it came from, and the release loop drains the
  * chain, so the buffer's hold goes when the last link does.
@@ -345,13 +347,15 @@ static __device__ SYS__NOINLINE void nn__vector__zzpackage_apply_get_values_at(s
  * else's hold."* Nothing has asked for one, and an unused unsafe verb is a trap armed for whoever
  * finds it.
  *
- * `(nn__vector__range v start count)` — `count` ELEMENTS from element `start`, as an `nn__weights`.
+ * `(nn__vector__view vector start count [datatype])` — `count` ELEMENTS from element `start`, as an `nn__weights`: a
+ *   vector of its source's datatype, or of `datatype` where its source is a buffer nobody typed.
  * ⛳ IT COUNTS IN ELEMENTS, NOT BYTES, because every other verb in this package takes an element count
  * and a caller who has to multiply by 2 at one call site out of twenty will eventually not. */
-static __device__ SYS__NOINLINE void nn__vector__zzpackage_apply_range(sys__heap_node* base,
+static __device__ SYS__NOINLINE void nn_abi__vector__view(sys__heap_node* base,
                                                                       uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__view);
 
-/* `(nn__vector__zero v n)` — `n` elements set to zero, answering `v`.
+/* `(nn__vector__zero vector)` — every element of the vector set to zero, answering it.
  * ⚖ RULED. ARCHITECT: *"now add the zero verb so the boot is a program too."*
  *
  * ⛔⛔ THE GAP IT CLOSES IS **THE BOOT**, NOT THE ARITHMETIC. A composed layer runs entirely on the card
@@ -372,6 +376,6 @@ static __device__ SYS__NOINLINE void nn__vector__zzpackage_apply_range(sys__heap
  * this package asks anyone to convert a width. It is stated here because it is the one exception.
  *
  * ⛳ IT ACCEPTS A VIEW LIKE EVERY OTHER VERB, so zeroing one head's state is
- * `(nn__vector__zero (nn__vector__range s32 <off> <n>) <n>)` and needs nothing further. */
+ * `(nn__vector__zero (nn__vector__view s32 <off> <n>))` and needs nothing further. */
 
 #endif /* SILVANN__PACKAGES_NN_CPU_PRIMITIVES__HEADER_CUH */

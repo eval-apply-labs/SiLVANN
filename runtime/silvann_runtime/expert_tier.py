@@ -67,7 +67,7 @@ def calibrate(m, card, cpu, copy_to, slot_bytes, hands_at, hand_bytes, weights_a
         line = _line(copy, weights, per_row, most_rows)
         measured = dict(copy_ms=copy * 1e3, weights_ms=weights * 1e3, row_ms=per_row * 1e3,
                         lines=[_line(*t, most_rows) for t in taken])
-    m.must("(sys__add_bindings %d '%s %d)" % (m.env, THRESHOLD, line), "the promotion threshold", "sys__value_true")
+    m.must("(sys__bindings__add %d '%s %d)" % (m.env, THRESHOLD, line), "the promotion threshold", "sys__value_true")
     measured["line"] = line
     return measured
 
@@ -123,9 +123,9 @@ def tier(m, name, type_, experts, top_k, hidden, inter, plan, layers, sources=No
     `part_shapes`, [(inner width, part plan)] a part: parts of unequal widths, each slot its own plan (nn's PART_SHAPES,
     NN-167 — DeepSeek's 2,304 over two sockets, 1,024 and 1,280); an inclusive tier's, or a disk cache's (`slots`).
     Made as the card's worker, it opens that card's landing pad, which every promotion is moved through (▶ `pad_bytes`)."""
-    m.must("(sys__add_bindings %d '%s %d)" % (m.env, LANDING_LINE, int(landing_line)), "the binding " + LANDING_LINE,
+    m.must("(sys__bindings__add %d '%s %d)" % (m.env, LANDING_LINE, int(landing_line)), "the binding " + LANDING_LINE,
            "sys__value_true")
-    m.must("(sys__pad__open %d %d %d)" % (PAD_UP, PAD_DOWN, pad_bytes(plan.slot_bytes)),
+    m.must("(sys__pinned_ram_pad__open %d %d %d)" % (PAD_UP, PAD_DOWN, pad_bytes(plan.slot_bytes)),
            "the card's landing pad")
     off = lambda p: [p.at_up_lut - p.at_up_data, p.at_down_data - p.at_up_data, p.at_down_lut - p.at_up_data]
     pp = part_plan if part_plan is not None else plan

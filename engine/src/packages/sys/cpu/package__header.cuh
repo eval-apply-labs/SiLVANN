@@ -32,11 +32,11 @@
  * ── HOW A PACKAGE WAITS, WHICH IS BY NOT WAITING ─────────────────────────────────────────────────────
  * ⚖ *"he can reorganize its arguments, place a copy of its opcode at the end and return null, letting
  * the next opcode be the new head."*
- * An init that finds a dependency still pending does not block and does not retry in place. It appends a
+ * An init that finds a dependency still pending does not worker and does not retry in place. It appends a
  * copy of ITS OWN call to the tail of the list and answers nothing; the driver drops the head either
  * way, so the next call becomes the head and runs. The deferred package comes round again once the list
  * has turned over, by which time whatever it was waiting for has either run or been deferred past it.
- * ⛔ NOTHING BLOCKS, AND THAT IS THE PROPERTY WORTH KEEPING. A wait inside an init would be a wait
+ * ⛔ NOTHING WORKERS, AND THAT IS THE PROPERTY WORTH KEEPING. A wait inside an init would be a wait
  * inside a launch, and a launch that waits for something that never happens is this tree's opening
  * warning: a process that hangs with no suspect. A deferral is a rewrite of a list and cannot hang.
  * ⚠ WHAT IT CAN DO IS NOT TERMINATE, WHICH IS A DIFFERENT AND SMALLER PROBLEM. Two packages each
@@ -114,7 +114,7 @@ static __device__ inline bool sys__package__entry_stands(uint64_t package_id);
 
 /* ⭐ FILL THE HATCH FROM WHAT THE HOST TOOK — `SYS__PACKAGE__ROOM_SLICE` words per package, in roster
  * order. ⛳ IT LIVES HERE AND NOT IN THE ENGINE because the rule it applies is the HATCH's: who gets an
- * entry, and how long it is. The engine has the addresses and a runner to write them with, and that is
+ * entry, and how long it is. The engine has the addresses and a worker to write them with, and that is
  * all it contributes — so the decision is testable without a boot. */
 static __device__ inline bool sys__package__zzengine_fill_hatch(const uint64_t* slices);
 static __device__ inline bool sys__package__zzengine_hand_room(uint64_t package_id, uint64_t at,
@@ -122,16 +122,16 @@ static __device__ inline bool sys__package__zzengine_hand_room(uint64_t package_
 static __device__ inline bool sys__package__zzengine_hand_ram(uint64_t package_id, uint64_t ram_at,
                                                               uint64_t ram_card_at, uint64_t ram_bytes);
 
-/* The list an init was handed, or zero with `why` set to the word that says what was wrong instead.
+/* The list an init was handed, or zero with `fault_reason` set to the word that says what was wrong instead.
  * ⛳ IT ANSWERS RATHER THAN REFUSING, and the caller refuses. A helper that raised on its caller's behalf
  * would put the refusal out of sight of the `return` that follows it — so a reader, and the check that
  * reads after them, would both meet a verb walking away from its form with nothing written into it. */
-static __device__ inline uint64_t sys__package__list_of(uint64_t form, uint64_t* why);
+static __device__ inline uint64_t sys__package__list_of(uint64_t form, uint64_t* fault_reason);
 
 /* Refuse, and answer the refusal — which is what every package's init does with the word above. It is
  * here, and public, because a package that is not `sys` has no other way to refuse: the opcodes' own
  * refusal is package-internal, and reaching for it from outside is a trespass the C subset gate catches. */
-static __device__ inline void sys__package__refuses(uint64_t form, uint64_t why);
+static __device__ inline void sys__package__refuses(uint64_t form, uint64_t fault_reason);
 
 /* Whether a call to `verb` is still somewhere in `list` — i.e. whether that package has yet to run.
  * ⛳ IT ASKS ABOUT A VERB AND NOT ABOUT A PACKAGE, because a verb id is a compile-time constant a caller

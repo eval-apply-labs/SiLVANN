@@ -65,166 +65,172 @@
 #define NN__GPU__ZZPRIVATE_UP_TO(n, cap)  ((n) == 0ull ? 1u : (n) < (uint64_t)(cap) ? (uint32_t)(n) : (uint32_t)(cap))
 
 /*      door                                              form                         body                                      width   names */
-#define nn__vector__zzabi_launch_zero__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_zero,              NN__GPU__ZZPRIVATE_EACH(n), 256u, (v, n)
-#define nn__vector__zzabi_launch_exp__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_exp,               NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, n, over)
-#define nn__vector__zzabi_launch_softplus__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_softplus,          NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, n, over)
-#define nn__vector__zzabi_launch_scale__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_scale,             NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, n, factor, over)
-#define nn__vector__zzabi_launch_add__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_add,               NN__GPU__ZZPRIVATE_EACH(n), 256u, (z, x, y, n, over)
-#define nn__vector__zzabi_launch_sum__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_sum,               NN__GPU__ZZPRIVATE_EACH(n), 256u, (out, parts, n, over)
-#define nn__vector__zzabi_launch_pointwise_mul__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_pointwise_mul,     NN__GPU__ZZPRIVATE_EACH(n), 256u, (z, x, y, n, over)
-#define nn__rmsnorm__zzabi_launch__RUNS                   NN__GPU__ZZPRIVATE_WIDE,     nn__rmsnorm__zzabi_body,                  1u, 256u, (o, x, w, n, eps, over)
-#define nn__vector__zzabi_launch_l2norm__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_l2norm,            1u, 256u, (o, x, n, over)
-#define nn__softmax__zzabi_launch__RUNS                   NN__GPU__ZZPRIVATE_WIDE,     nn__softmax__zzabi_body,                  1u, 256u, (o, x, n, over)
-#define nn__sigmoid__zzabi_launch__RUNS                   NN__GPU__ZZPRIVATE_WIDE,     nn__sigmoid__zzabi_body,                  NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, n, over)
-#define nn__vector__zzabi_launch_scale_at__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_scale_at,          NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, a, which, n, over)
-#define nn__vector__zzabi_launch_scale_rows__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_scale_rows,        NN__GPU__ZZPRIVATE_EACH(rows * n), 256u, (o, x, a, n, rows, over)
-#define nn__matrix__zzabi_launch_transpose__RUNS          NN__GPU__ZZPRIVATE_PLAIN,    nn__matrix__zzabi_body_transpose,         1u, 1u, (d, s, rows, cols)
-#define nn__matrix__zzabi_launch_matvec_transposed__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn__matrix__zzabi_body_matvec_transposed, NN__GPU__ZZPRIVATE_EACH(cols), 256u, (out, W, x, rows, cols, over)
-#define nn__argmax__zzabi_launch__RUNS                    NN__GPU__ZZPRIVATE_AS_INT,   nn__argmax__zzabi_body,                   1u, 256u, (out, stamp, x, n)
-#define nn__vector__zzabi_launch_dot_product__RUNS        NN__GPU__ZZPRIVATE_AS_FLOAT, nn__vector__zzabi_body_dot_product,       1u, 256u, (out, stamp, a, b, n)
-#define nn__vector__zzabi_launch_at__RUNS                 NN__GPU__ZZPRIVATE_AS_FLOAT, nn__vector__zzabi_body_at,                1u, 1u, (out, stamp, x, i)
-#define nn__swiglu__zzabi_launch_combine__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn__swiglu__zzabi_body_combine,           NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, g, u, n, over)
-#define nn__deltanet__zzabi_launch_rank_1_update__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn__deltanet__zzabi_body_rank_1_update,   NN__GPU__ZZPRIVATE_EACH(k_dim * v_dim), 256u, (S, k, d, g, k_dim, v_dim)
-#define nn__deltanet__zzabi_launch_readout__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__deltanet__zzabi_body_readout,         NN__GPU__ZZPRIVATE_EACH(v_dim), 256u, (o, S, x, k_dim, v_dim, over)
-#define nn__deltanet__zzabi_launch_conv_step__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn__deltanet__zzabi_body_conv_step,       NN__GPU__ZZPRIVATE_EACH(ch), 256u, (o, s, w, x, ch, over)
-#define nn__expert__zzabi_launch_multiply_fp16__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn__expert__zzabi_body_multiply_fp16,     NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, W, x, rows, cols, over)
-#define nn__turboquant__zzabi_launch_decode__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__turboquant__zzabi_body_decode,        NN__GPU__ZZPRIVATE_EACH(rows * cols), 256u, (out, weights, w_room, luts, l_room, d, rows, cols, over)
-#define nn__turboquant__zzabi_launch_gemv__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__turboquant__zzabi_body_gemv,          NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, weights, w_room, luts, l_room, x, d, rows, cols, over)
-#define nn__turboquant__zzabi_launch_gemv_int8__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn__turboquant__zzabi_body_gemv_int8,     NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, weights, w_room, luts, l_room, x, d, rows, cols, over)
-#define nn__hadamard__zzabi_launch_rotate__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__hadamard__zzabi_body_rotate,          NN__GPU__ZZPRIVATE_EACH(n), 256u, (out, in, sign, n, over)
-#define nn__rope__zzabi_launch__RUNS                      NN__GPU__ZZPRIVATE_WIDE,     nn__rope__zzabi_body,                     NN__GPU__ZZPRIVATE_EACH(heads * (head_dim / 2ull)), 256u, (o, x, cs, heads, head_dim, over)
-#define nn__attention__zzabi_launch_scores__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_scores,         NN__GPU__ZZPRIVATE_UP_TO(q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (p, q, k, q_heads, kv_heads, head_dim, length)
-#define nn__attention__zzabi_launch_mix__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_mix,            NN__GPU__ZZPRIVATE_UP_TO(q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (o, p, v, q_heads, kv_heads, head_dim, length, over)
-#define nn__rope__zzabi_launch_angles__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn__rope__zzabi_body_angles,              NN__GPU__ZZPRIVATE_EACH(head_dim / 2ull), 256u, (cs, position, theta, head_dim)
-#define nn__attention__zzabi_launch_weights__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_weights,        NN__GPU__ZZPRIVATE_UP_TO(q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (p, res, q, k, q_heads, kv_heads, head_dim, length)
-#define nn__attention__zzabi_launch_residual_mix__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_residual_mix,   NN__GPU__ZZPRIVATE_UP_TO(q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (res, p, v, q_heads, kv_heads, head_dim, length)
-#define nn__attention__zzabi_launch_merge__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_merge,          NN__GPU__ZZPRIVATE_EACH(q_heads), 256u, (into, a, b, q_heads, head_dim)
-#define nn__attention__zzabi_launch_finish__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_finish,         NN__GPU__ZZPRIVATE_EACH(q_heads * head_dim), 256u, (o, res, q_heads, head_dim, over)
-#define nn__vector__zzabi_launch_top_k__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_top_k,             1u, 256u, (values, stride, weights, x, n, k)
-#define nn__turboquant__zzabi_launch_gemv_groups__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn__turboquant__zzabi_body_gemv_groups,   NN__KERNELS__BLOCKS_MAX, 256u, (out, g, x, cols, over)
-#define nn__turboquant__zzabi_launch_gemv_groups_sum__RUNS NN__GPU__ZZPRIVATE_WIDE,   nn__turboquant__zzabi_body_gemv_groups_sum, NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, g, x, w, residual, rows, cols, over)
-#define nn__turboquant__zzabi_launch_gemv_groups_int8__RUNS NN__GPU__ZZPRIVATE_WIDE,  nn__turboquant__zzabi_body_gemv_groups_int8, NN__KERNELS__BLOCKS_MAX, 256u, (out, g, x, cols, over)
-#define nn__turboquant__zzabi_launch_gemv_groups_sum_int8__RUNS NN__GPU__ZZPRIVATE_WIDE, nn__turboquant__zzabi_body_gemv_groups_sum_int8, NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, g, x, w, residual, rows, cols, over)
-#define nn__swiglu__zzabi_launch_pairs__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn__swiglu__zzabi_body_pairs,             NN__GPU__ZZPRIVATE_EACH(pairs * n), 256u, (o, gu, pairs, n, over)
-#define nn__deltanet__zzabi_launch_step__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__deltanet__zzabi_body_step,            NN__GPU__ZZPRIVATE_UP_TO(v_heads, NN__KERNELS__BLOCKS_MAX), 256u, (S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, over)
-#define nn__expert__zzabi_launch_rows__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn__expert__zzabi_body_rows,              NN__GPU__ZZPRIVATE_UP_TO(out_rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, weights, w_room, luts, l_room, x, rows, count, d, out_rows, cols, over)
-#define nn__expert__zzabi_launch_rows_sum__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__expert__zzabi_body_rows_sum,          NN__GPU__ZZPRIVATE_UP_TO(out_rows, NN__KERNELS__BLOCKS_MAX), 256u, (acc, weights, w_room, luts, l_room, x, rows, w, count, d, out_rows, cols)
-#define nn__expert__zzabi_launch_groups__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__expert__zzabi_body_groups,            NN__KERNELS__BLOCKS_MAX, 256u, (out, g, x, rows, cols, over)
-#define nn__expert__zzabi_launch_rows_finish__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn__expert__zzabi_body_rows_finish,       NN__GPU__ZZPRIVATE_EACH(n), 256u, (out, acc, residual, n, over)
-#define nn__expert__zzabi_launch_rows_reduce__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn__expert__zzabi_body_rows_reduce,       NN__GPU__ZZPRIVATE_EACH(n * cols), 256u, (out, acc, residual, n, k, cols, over)
-#define nn__rmsnorm__zzabi_launch_rows__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn__rmsnorm__zzabi_body_rows,             NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (o, x, w, n, rows, x_stride, o_stride, eps, over)
-#define nn__rope__zzabi_launch_rows__RUNS                 NN__GPU__ZZPRIVATE_WIDE,     nn__rope__zzabi_body_rows,                NN__GPU__ZZPRIVATE_EACH(rows * heads * (rot / 2ull)), 256u, (o, x, cs, rows, heads, head_stride, row_stride, rot, over)
-#define nn__rope__zzabi_launch_angles_rows__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__rope__zzabi_body_angles_rows,         NN__GPU__ZZPRIVATE_EACH(rows * (head_dim / 2ull)), 256u, (cs, first, theta, head_dim, rows)
-#define nn__rope__zzabi_launch_angles_mrope_rows__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn__rope__zzabi_body_angles_mrope_rows,   NN__GPU__ZZPRIVATE_EACH(rows * (head_dim / 2ull)), 256u, (cs, positions, theta, head_dim, rows, sections)
-#define nn__rope__zzabi_launch_angles_axial_rows__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn__rope__zzabi_body_angles_axial_rows,   NN__GPU__ZZPRIVATE_EACH(rows * (head_dim / 2ull)), 256u, (cs, positions, theta, head_dim, rows)
-#define nn__layernorm__zzabi_launch_rows__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn__layernorm__zzabi_body_rows,           NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (o, x, w, b, n, rows, x_stride, o_stride, eps, over)
-#define nn__vector__zzabi_launch_bias_rows__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_bias_rows,         NN__GPU__ZZPRIVATE_EACH(n * rows), 256u, (o, x, b, n, rows, over)
-#define nn__vector__zzabi_launch_gelu__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_gelu,              NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, n, exact, over)
-#define nn__attention__zzabi_launch_set__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_set,            NN__GPU__ZZPRIVATE_UP_TO(rows * heads, NN__KERNELS__BLOCKS_MAX), 256u, (o, qkv, rows, heads, head_dim, over)
-#define nn__attention__zzabi_launch_limits__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_limits,         NN__GPU__ZZPRIVATE_UP_TO(rows * heads, NN__KERNELS__BLOCKS_MAX), 256u, (o, q, k, v, limits, rows, heads, head_dim, q_stride, kv_stride, over)
-#define nn__vector__zzabi_launch_gated_add_rows__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_gated_add_rows,    NN__GPU__ZZPRIVATE_EACH(n * rows), 256u, (o, x, y, g, n, rows, over)
-#define nn__vector__zzabi_launch_tanh__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_tanh,              NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, n, over)
-#define nn__vector__zzabi_launch_silu__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_silu,              NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, n, over)
-#define nn__conv__zzabi_launch_unfold_rows__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__conv__zzabi_body_unfold_rows,         NN__GPU__ZZPRIVATE_EACH(rows * kh * kw * C), 256u, (o, x, H, W, C, kh, kw, stride, pad_top, pad_left, up, Wo, r0, rows)
-#define nn__conv__zzabi_launch_depth_to_space_rows__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn__conv__zzabi_body_depth_to_space_rows, NN__GPU__ZZPRIVATE_EACH(H * f * W * f * C), 256u, (o, x, H, W, C, f)
-#define nn__hadamard__zzabi_launch_ladder_rows__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn__hadamard__zzabi_body_ladder_rows,     NN__GPU__ZZPRIVATE_EACH(rows * cols), 256u, (out, in, sign, cols, rows, over)
-#define nn__attention__zzabi_launch_causal_scores__RUNS   NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_causal_scores,  NN__GPU__ZZPRIVATE_UP_TO(rows * q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (p, q, k, q_heads, kv_heads, head_dim, first, rows)
-#define nn__attention__zzabi_launch_causal_mix__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_causal_mix,     NN__GPU__ZZPRIVATE_UP_TO(rows * q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (o, p, v, q_heads, kv_heads, head_dim, first, rows, over)
-#define nn__attention__zzabi_launch_gate_rows__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_gate_rows,      NN__GPU__ZZPRIVATE_EACH(heads * head_dim), 256u, (o, att, qg, heads, head_dim, over)
-#define nn__deltanet__zzabi_launch_gates_rows__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__deltanet__zzabi_body_gates_rows,      NN__GPU__ZZPRIVATE_EACH(heads * rows), 256u, (beta, g, a, b, a_log, dt_bias, heads, rows, over)
-#define nn__deltanet__zzabi_launch_conv_steps__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__deltanet__zzabi_body_conv_steps,      NN__GPU__ZZPRIVATE_EACH(ch), 256u, (o, s, w, x, ch, rows, over)
-#define nn__deltanet__zzabi_launch_steps__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn__deltanet__zzabi_body_steps,           NN__GPU__ZZPRIVATE_UP_TO(v_heads, NN__KERNELS__BLOCKS_MAX), 256u, (S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, rows, over)
-#define nn__deltanet__zzabi_launch_steps_gate__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__deltanet__zzabi_body_steps_gate,      NN__GPU__ZZPRIVATE_UP_TO(v_heads, NN__KERNELS__BLOCKS_MAX), 256u, (S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, rows, gate, over)
-#define nn__hadamard__zzabi_launch_blocks__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__hadamard__zzabi_body_blocks,          NN__GPU__ZZPRIVATE_EACH(n), 256u, (out, in, sign, n, block, inverse, over)
-#define nn__turboquant__zzabi_launch_encode_rows__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn__turboquant__zzabi_body_encode_rows,   NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (codes, scales, x, rows, cols, d, over)
-#define nn__attention__zzabi_launch_weights_tq__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_weights_tq,     NN__GPU__ZZPRIVATE_UP_TO(q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (p, res, q, codes, scales, q_heads, kv_heads, head_dim, length, d)
-#define nn__attention__zzabi_launch_residual_mix_tq__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_residual_mix_tq, NN__GPU__ZZPRIVATE_UP_TO(q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (res, p, codes, scales, q_heads, kv_heads, head_dim, length, d)
-#define nn__hyper__zzabi_launch_logits__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_logits,             NN__GPU__ZZPRIVATE_UP_TO(NN__HYPER__MIX(mult), NN__KERNELS__BLOCKS_MAX), 256u, (lg, streams, fn, hidden, mult, norm_eps)
-#define nn__hyper__zzabi_launch_pre__RUNS                 NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_pre,                NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, mix, streams, base, scale, hidden, mult, iters, eps, over)
-#define nn__hyper__zzabi_launch_post__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_post,               NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, streams, y, mix, hidden, mult, over)
-#define nn__vector__zzabi_launch_top_k_biased__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_top_k_biased,      1u, 256u, (values, stride, weights, x, bias, n, k, scale)
-#define nn__swiglu__zzabi_launch_clamped__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn__swiglu__zzabi_body_clamped,           NN__GPU__ZZPRIVATE_EACH(pairs * n), 256u, (act, gu, pairs, n, limit, over)
-#define nn__kda__zzabi_launch_step__RUNS                  NN__GPU__ZZPRIVATE_WIDE,     nn__kda__zzabi_body_step,                 NN__GPU__ZZPRIVATE_UP_TO(heads, NN__KERNELS__BLOCKS_MAX), 256u, (S, conved, f, b, dt, a_log, gate, w, out, heads, head_dim, lower, eps, over)
-#define nn__attention__zzabi_launch_absorb__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_absorb,         NN__GPU__ZZPRIVATE_UP_TO(heads, NN__KERNELS__BLOCKS_MAX), 256u, (out, q, W, heads, nope, latent, stride, scale, over)
-#define nn__attention__zzabi_launch_expand__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_expand,         NN__GPU__ZZPRIVATE_UP_TO(heads * width, NN__KERNELS__BLOCKS_MAX), 256u, (out, o, W, heads, width, latent, stride, offset, over)
-#define nn__index__zzabi_launch_layernorm__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__index__zzabi_body_layernorm,          1u, 256u, (o, x, w, b, n, eps, over)
-#define nn__index__zzabi_launch_pool__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn__index__zzabi_body_pool,               NN__GPU__ZZPRIVATE_EACH(pools * dim), 256u, (pooled, keys, gates, ape, first, pools, dim, kpool, over)
-#define nn__index__zzabi_launch_scores__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__index__zzabi_body_scores,             NN__GPU__ZZPRIVATE_UP_TO(pools, NN__KERNELS__BLOCKS_MAX), 64u, (scores, q, w, pooled, heads, dim, pools, scale)
-#define nn__index__zzabi_launch_select__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__index__zzabi_body_select,             1u, 256u, (index, count, scores, pools, k, kpool, tail_first, tail)
-#define nn__index__zzabi_launch_gather__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__index__zzabi_body_gather,             NN__GPU__ZZPRIVATE_EACH(n * row), 256u, (out, src, index, n, row)
-#define nn__index__zzabi_launch_blocks__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__index__zzabi_body_blocks,             NN__GPU__ZZPRIVATE_EACH((pools + block - 1u) / block), 256u, (out, scores, pools, block)
-#define nn__vector__zzabi_launch_copy__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_copy,              NN__GPU__ZZPRIVATE_EACH(n), 256u, (out, in, n)
-#define nn__hyper__zzabi_launch_logits_rows__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_logits_rows,        NN__GPU__ZZPRIVATE_UP_TO(rows * NN__HYPER__MIX(mult), NN__KERNELS__BLOCKS_MAX), 256u, (lg, streams, fn, hidden, mult, norm_eps, rows, lg_stride)
-#define nn__hyper__zzabi_launch_pre_rows__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_pre_rows,           NN__GPU__ZZPRIVATE_EACH(rows * hidden), 256u, (out, mix, streams, base, scale, hidden, mult, iters, eps, rows, mix_stride, over)
-#define nn__hyper__zzabi_launch_post_rows__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_post_rows,          NN__GPU__ZZPRIVATE_EACH(rows * hidden), 256u, (out, streams, y, mix, hidden, mult, rows, mix_stride, over)
-#define nn__expert__zzabi_launch_groups_int8__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__expert__zzabi_body_groups_int8,       NN__KERNELS__BLOCKS_MAX, 256u, (out, g, x, rows, cols, over)
-#define nn__expert__zzabi_launch_rows_sum_int8__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn__expert__zzabi_body_rows_sum_int8,     NN__GPU__ZZPRIVATE_UP_TO(out_rows, NN__KERNELS__BLOCKS_MAX), 256u, (acc, weights, w_room, luts, l_room, x, rows, w, count, d, out_rows, cols)
-#define nn__kda__zzabi_launch_steps__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn__kda__zzabi_body_steps,                NN__GPU__ZZPRIVATE_UP_TO(heads, NN__KERNELS__BLOCKS_MAX), 256u, (S, conved, f, b, dt, a_log, gate, w, out, heads, head_dim, lower, eps, rows, over)
-#define nn__rank1__zzabi_launch_dots__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn__rank1__zzabi_body_dots,               NN__GPU__ZZPRIVATE_UP_TO(n, NN__KERNELS__BLOCKS_MAX), 256u, (s, v, which, x, w, w_at, n, cols, x_stride, w_stride)
-#define nn__rank1__zzabi_launch_add__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn__rank1__zzabi_body_add,                NN__GPU__ZZPRIVATE_EACH(n * rows), 256u, (out, r, s, n, per, rows, out_stride, over)
-#define nn__rank1__zzabi_launch_spread__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__rank1__zzabi_body_spread,             NN__GPU__ZZPRIVATE_EACH(rows), 256u, (acc, r, s, row_of, n, rows, row_stride)
-#define nn__attention__zzabi_launch_scores_grouped__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_scores_grouped, NN__GPU__ZZPRIVATE_EACH(q_heads * ((length + NN__ATTENTION__GROUP_SPAN - 1u) / NN__ATTENTION__GROUP_SPAN)), 256u, (p, q, k, q_heads, kv_heads, head_dim, length)
-#define nn__attention__zzabi_launch_softmax_rows__RUNS   NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_softmax_rows,   NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (p, rows, length)
-#define nn__rope__zzabi_launch_interleaved__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__rope__zzabi_body_interleaved,         NN__GPU__ZZPRIVATE_EACH(heads * (rot / 2ull)), 256u, (o, x, cs, heads, head_stride, rot, inverse, over)
-#define nn__attention__zzabi_launch_softmax_sink__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_softmax_sink,   NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (p, sink, rows, length)
-#define nn__hyper__zzabi_launch_collapse_fp32__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_collapse_fp32,      NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, mix, streams, hidden, mult)
-#define nn__vector__zzabi_launch_top_k_scored__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_top_k_scored,      1u, 256u, (values, stride, weights, x, bias, n, k, scale, score)
-#define nn__engram__zzabi_launch_gate_fp32__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__engram__zzabi_body_gate_fp32,         NN__GPU__ZZPRIVATE_UP_TO(mult, NN__KERNELS__BLOCKS_MAX), 256u, (streams, kv, w, hidden, mult, eps)
-#define nn__rmsnorm__zzabi_launch_rotate__RUNS            NN__GPU__ZZPRIVATE_BY_ROW,   nn__rmsnorm__zzprivate_rotate_by_two,     1u, 1u, (rot, o, x, w, sign, n, eps, over)
-#define nn__hyper__zzabi_launch_logits_fp32__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_logits_fp32,        NN__GPU__ZZPRIVATE_UP_TO(NN__HYPER__MIX(mult), NN__KERNELS__BLOCKS_MAX), 256u, (lg, streams, fn, hidden, mult, norm_eps)
-#define nn__hyper__zzabi_launch_pre_fp32__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_pre_fp32,           NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, mix, streams, base, scale, hidden, mult, iters, eps)
-#define nn__hyper__zzabi_launch_post_fp32__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_post_fp32,          NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, streams, y, mix, hidden, mult)
-#define nn__hyper__zzabi_launch_post_fp32_rows__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn__hyper__zzabi_body_post_fp32_rows,     NN__GPU__ZZPRIVATE_EACH(rows * hidden), 256u, (out, streams, y, post, post_row, comb, comb_row, hidden, mult, rows)
-#define nn__rmsnorm__zzabi_launch_fp32__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn__rmsnorm__zzabi_body_fp32,             1u, 256u, (o, x, w, n, eps, over)
-#define nn__rmsnorm__zzabi_launch_fp32_rows__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__rmsnorm__zzabi_body_fp32_rows,        NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (o, x, w, n, rows, period, eps, over)
-#define nn__gated__zzabi_launch_rank__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn__gated__zzabi_body_rank,               NN__GPU__ZZPRIVATE_EACH(rank), 256u, (rot, act, a, sign, rank, scale, over)
-#define nn__gated__zzabi_launch_mean__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn__gated__zzabi_body_mean,               NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (into, inj, gt, an, ij, hidden, streams, mean, over)
-#define nn__swiglu__zzabi_launch_softcapped__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__swiglu__zzabi_body_softcapped,        NN__GPU__ZZPRIVATE_EACH(pairs * n), 256u, (act, gu, pairs, n, gate_cap, up_cap, over)
-#define nn__vector__zzabi_launch_l2clip__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_l2clip,            NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (o, x, rows, n, limit, over)
-#define nn__vector__zzabi_launch_add_fp32__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_add_fp32,          NN__GPU__ZZPRIVATE_EACH(n), 256u, (z, x, y, n)
-#define nn__convolution__zzabi_launch_step__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__convolution__zzabi_body_step,         NN__GPU__ZZPRIVATE_EACH(width), 256u, (o, s, w, made, x, width, count, group, scale, over)
-#define nn__vector__zzabi_launch_gate_tanh__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_gate_tanh,         NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, y, forget, gain, n, over)
-#define nn__attention__zzabi_launch_states__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_states,         NN__GPU__ZZPRIVATE_UP_TO(queries, NN__KERNELS__BLOCKS_MAX), 256u, (o, q, states, current, queries, width, rows, with_current, eps, over)
-#define nn__vector__zzabi_launch_scale_l2clip__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_scale_l2clip,      NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (o, x, scale, rows, n, limit, factor, over)
-#define nn__vector__zzabi_launch_gate_sigmoid__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_gate_sigmoid,      NN__GPU__ZZPRIVATE_EACH(n), 256u, (o, x, gate, n, over)
-#define nn__attention__zzabi_launch_softmax_sink_bias__RUNS NN__GPU__ZZPRIVATE_WIDE,   nn__attention__zzabi_body_softmax_sink_bias, NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (p, bias, sink, rows, length)
-#define nn__rmsnorm__zzabi_launch_pair_rotate__RUNS       NN__GPU__ZZPRIVATE_BY_ROW,   nn__rmsnorm__zzprivate_pair_rotate_by_three, 1u, 1u, (rot, o, x, y, w, sign, n, eps, over)
-#define nn__convolution__zzabi_launch_step_add__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn__convolution__zzabi_body_step_add,     NN__GPU__ZZPRIVATE_EACH(width), 256u, (o, sum, s, w, made, x, add, width, count, group, scale, over)
-#define nn__attention__zzabi_launch_states_rows__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_states_rows,    NN__GPU__ZZPRIVATE_UP_TO(n * queries, NN__KERNELS__BLOCKS_MAX), 256u, (o, q, states, current, queries, width, rows, with_current, eps, n, states_stride, current_stride, o_stride, over)
-#define nn__convolution__zzabi_launch_steps__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__convolution__zzabi_body_steps,        NN__GPU__ZZPRIVATE_EACH(width), 256u, (o, sum, s, w, made, x, add, width, count, group, scale, n, made_stride, over)
-#define nn__attention__zzabi_launch_window_scores__RUNS   NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_window_scores,  NN__GPU__ZZPRIVATE_EACH(rows * q_heads * ((len0 + (rows - 1ull) * step + NN__ATTENTION__GROUP_SPAN - 1u) / NN__ATTENTION__GROUP_SPAN)), 256u, (p, p_row, q, k, k_row, bq, table, last, len0, step, q_heads, kv_heads, head_dim, rank, rows)
-#define nn__attention__zzabi_launch_window_softmax__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_window_softmax, NN__GPU__ZZPRIVATE_UP_TO(rows * heads, NN__KERNELS__BLOCKS_MAX), 256u, (p, p_row, sink, sink_row, len0, step, heads, rows)
-#define nn__attention__zzabi_launch_window_mix__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_window_mix,     NN__GPU__ZZPRIVATE_UP_TO(rows * q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (o, o_row, p, p_row, v, v_row, len0, step, q_heads, kv_heads, head_dim, rows, over)
-#define nn__attention__zzabi_launch_residual_sink_bias__RUNS NN__GPU__ZZPRIVATE_WIDE, nn__attention__zzabi_body_residual_sink_bias, NN__GPU__ZZPRIVATE_UP_TO(q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (p, res, bias, sink, q_heads, head_dim, first, length)
-#define nn__vector__zzabi_launch_gate_tanh_rank__RUNS     NN__GPU__ZZPRIVATE_BY_ROW,   nn__vector__zzprivate_gate_tanh_rank_by_three, 1u, 1u, (o, rotated, products, x, y, rank, sign, codes, codes_room, scales, scales_room, d, n, width, over)
-#define nn__vector__zzabi_launch_widen__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_widen,             NN__GPU__ZZPRIVATE_EACH(n), 256u, (out, x, n)
-#define nn__vector__zzabi_launch_copy_rows__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_copy_rows,         NN__GPU__ZZPRIVATE_EACH(rows * width), 256u, (out, out_row, in, in_row, width, rows)
-#define nn__expert__zzabi_launch_multiply_fp16_rows__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn__expert__zzabi_body_multiply_fp16_rows, NN__GPU__ZZPRIVATE_UP_TO(n, NN__KERNELS__BLOCKS_MAX), 256u, (out, W, x, rows, cols, n, over)
-#define nn__vector__zzabi_launch_top_k_biased_rows__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_top_k_biased_rows, NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (values, stride, values_row, weights, weights_row, x, bias, n, k, scale, rows)
-#define nn__attention__zzabi_launch_absorb_rows__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_absorb_rows,    NN__GPU__ZZPRIVATE_UP_TO(rows * heads, NN__KERNELS__BLOCKS_MAX), 256u, (out, q, W, heads, nope, latent, stride, scale, rows, over)
-#define nn__attention__zzabi_launch_expand_rows__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_expand_rows,    NN__GPU__ZZPRIVATE_UP_TO(rows * heads * width, NN__KERNELS__BLOCKS_MAX), 256u, (out, o, W, heads, width, latent, stride, offset, rows, over)
-#define nn__kda__zzabi_launch_decays__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn__kda__zzabi_body_decays,               NN__GPU__ZZPRIVATE_EACH(rows * heads * head_dim), 256u, (eg, f, dt, a_log, heads, head_dim, lower, rows)
-#define nn__kda__zzabi_launch_steps_decayed__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__kda__zzabi_body_steps_decayed,        NN__GPU__ZZPRIVATE_UP_TO(heads, NN__KERNELS__BLOCKS_MAX), 256u, (S, conved, eg, b, gate, w, out, heads, head_dim, eps, rows, over)
-#define nn__index__zzabi_launch_scores_rows__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn__index__zzabi_body_scores_rows,        NN__GPU__ZZPRIVATE_UP_TO(rows * ((len0 + rows - 1u) / kpool), NN__KERNELS__BLOCKS_MAX), 64u, (scores, scores_row, q, w, pooled, heads, dim, len0, kpool, rows, scale)
-#define nn__index__zzabi_launch_select_rows__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn__index__zzabi_body_select_rows,        NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (index, index_row, counts, scores, scores_row, k, kpool, len0, rows)
-#define nn__index__zzabi_launch_gather_rows__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn__index__zzabi_body_gather_rows,        NN__GPU__ZZPRIVATE_EACH(rows * most * row), 256u, (out, out_row, src, index, index_row, counts, most, row, rows)
-#define nn__attention__zzabi_launch_scores_grouped_rows__RUNS NN__GPU__ZZPRIVATE_WIDE, nn__attention__zzabi_body_scores_grouped_rows, NN__GPU__ZZPRIVATE_EACH(rows * q_heads * ((most + NN__ATTENTION__GROUP_SPAN - 1u) / NN__ATTENTION__GROUP_SPAN)), 256u, (p, p_row, q, q_row, k, k_row, lens, q_heads, kv_heads, head_dim, most, rows)
-#define nn__attention__zzabi_launch_softmax_lens__RUNS   NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_softmax_lens,   NN__GPU__ZZPRIVATE_UP_TO(rows * heads, NN__KERNELS__BLOCKS_MAX), 256u, (p, p_row, lens, heads, rows)
-#define nn__attention__zzabi_launch_mix_rows__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_mix_rows,       NN__GPU__ZZPRIVATE_UP_TO(rows * q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (o, o_row, p, p_row, v, v_row, lens, q_heads, kv_heads, head_dim, rows, over)
-#define nn__vector__zzabi_launch_top_k_rows__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_top_k_rows,        NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (values, stride, values_row, weights, weights_row, x, n, k, rows)
-#define nn__expert__zzabi_launch_pairs_rows__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn__expert__zzabi_body_pairs_rows,        NN__GPU__ZZPRIVATE_EACH(n), 256u, (pairs, n, x_step, x_at, out_step, out_at)
-#define nn__turboquant__zzabi_launch_gemv_groups_n__RUNS NN__GPU__ZZPRIVATE_WIDE,   nn__turboquant__zzabi_body_gemv_groups_n, NN__KERNELS__BLOCKS_MAX, 256u, (out, g, x, cols, n, out_stride, over)
-#define nn__attention__zzabi_launch_causal_scores_grouped__RUNS NN__GPU__ZZPRIVATE_WIDE, nn__attention__zzabi_body_causal_scores_grouped, NN__GPU__ZZPRIVATE_EACH((rows + NN__ATTENTION__CAUSAL_ROWS - 1u) / NN__ATTENTION__CAUSAL_ROWS * q_heads * ((first + rows + NN__ATTENTION__GROUP_SPAN - 1u) / NN__ATTENTION__GROUP_SPAN)), 256u, (p, q, k, q_heads, kv_heads, head_dim, first, rows)
-#define nn__attention__zzabi_launch_causal_softmax__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn__attention__zzabi_body_causal_softmax, NN__GPU__ZZPRIVATE_UP_TO(rows * q_heads, NN__KERNELS__BLOCKS_MAX), 256u, (p, q_heads, first, rows)
-#define nn__vector__zzabi_launch_penalize__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn__vector__zzabi_body_penalize,          NN__GPU__ZZPRIVATE_EACH(count), 256u, (x, n, ids, stride, count, penalty, over)
-#define nn__vector__zzabi_launch_draw__RUNS              NN__GPU__ZZPRIVATE_AS_INT,   nn__vector__zzabi_body_draw,              1u, 1u, (out, stamp, w, k, top_p, seed, pos)
-#define nn__attention__zzabi_launch_weights_rows__RUNS   NN__GPU__ZZPRIVATE_BY_ROW,   nn__attention__zzprivate_weights_by_row,  1u, 1u, (p, res, q, k, q_heads, kv_heads, head_dim, first, rows)
-#define nn__attention__zzabi_launch_residual_mix_rows__RUNS NN__GPU__ZZPRIVATE_BY_ROW, nn__attention__zzprivate_residual_mix_by_row, 1u, 1u, (res, p, v, q_heads, kv_heads, head_dim, first, rows)
-#define nn__attention__zzabi_launch_weights_tq_rows__RUNS NN__GPU__ZZPRIVATE_BY_ROW,  nn__attention__zzprivate_weights_tq_by_row, 1u, 1u, (p, res, q, codes, scales, q_heads, kv_heads, head_dim, length, d, rows)
-#define nn__attention__zzabi_launch_residual_mix_tq_rows__RUNS NN__GPU__ZZPRIVATE_BY_ROW, nn__attention__zzprivate_residual_mix_tq_by_row, 1u, 1u, (res, p, codes, scales, q_heads, kv_heads, head_dim, length, d, rows)
-#define nn__rmsnorm__zzabi_launch_rotate_gemv_groups__RUNS      NN__GPU__ZZPRIVATE_BY_ROW, nn__rmsnorm__zzprivate_rotate_gemv_groups_by_two,      1u, 1u, (out, rot, o, x, w, sign, g, n, eps, over)
-#define nn__rmsnorm__zzabi_launch_pair_rotate_gemv_groups__RUNS NN__GPU__ZZPRIVATE_BY_ROW, nn__rmsnorm__zzprivate_pair_rotate_gemv_groups_by_two, 1u, 1u, (out, rot, o, x, y, w, sign, g, n, eps, over)
-#define nn__hadamard__zzabi_launch_rotate_gemv_groups__RUNS     NN__GPU__ZZPRIVATE_BY_ROW, nn__hadamard__zzprivate_rotate_gemv_groups_by_two,     1u, 1u, (out, rot, x, sign, g, n, over)
+#define nn_base__vector__zero__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__zero_body,              NN__GPU__ZZPRIVATE_EACH(length), 256u, (vector, length)
+#define nn_base__vector__exp_fp16_fp16__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__exp_fp16_fp16_body,               NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, values, length, overflowed)
+#define nn_base__vector__softplus_fp16_fp16__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__softplus_fp16_fp16_body,          NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, values, length, overflowed)
+#define nn_base__vector__scale_fp16_fp16__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__scale_fp16_fp16_body,             NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, values, length, factor, overflowed)
+#define nn_base__vector__add_fp16_fp16_fp16__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__add_fp16_fp16_fp16_body,               NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, first, second, length, overflowed)
+#define nn_base__vector__sum__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__sum_body,               NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, parts, length, overflowed)
+#define nn_base__vector__pointwise_multiply_fp16_fp16_fp16__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__pointwise_multiply_fp16_fp16_fp16_body,     NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, first, second, length, overflowed)
+#define nn_base__vector__rmsnorm_fp16_fp16_fp16__RUNS                   NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__rmsnorm_fp16_fp16_fp16_body,                  1u, 256u, (out, values, weight, length, epsilon, overflowed)
+#define nn_base__vector__l2_normalize_fp16_fp16__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__l2_normalize_fp16_fp16_body,            1u, 256u, (out, values, length, overflowed)
+#define nn_base__vector__softmax_fp16_fp16__RUNS                   NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__softmax_fp16_fp16_body,                  1u, 256u, (out, values, length, overflowed)
+#define nn_base__vector__sigmoid_fp16_fp16__RUNS                   NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__sigmoid_fp16_fp16_body,                  NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, values, length, overflowed)
+#define nn_base__vector__scale_by_element_fp16_fp16_fp16__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__scale_by_element_fp16_fp16_fp16_body,          NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, values, factors, element, length, overflowed)
+#define nn_base__matrix__scale_by_element__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__scale_by_element_body,        NN__GPU__ZZPRIVATE_EACH(rows * length), 256u, (out, values, a, length, rows, overflowed)
+#define nn_base__matrix__transpose__RUNS          NN__GPU__ZZPRIVATE_PLAIN,    nn_base__matrix__transpose_body,         1u, 1u, (out, source, rows, columns)
+#define nn_base__matrix__row_mark__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__row_mark_body,          NN__GPU__ZZPRIVATE_EACH(rows), 256u, (mark, places, order, rows, overflowed)
+#define nn_base__matrix__row_check__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__row_check_body,         NN__GPU__ZZPRIVATE_EACH(rows), 256u, (mark, places, order, rows, overflowed)
+#define nn_base__matrix__row_place__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__row_place_body,         NN__GPU__ZZPRIVATE_EACH(places * row), 256u, (out, source, mark, places, row)
+#define nn_base__matrix__row_put__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__row_put_body,           NN__GPU__ZZPRIVATE_EACH(places * row), 256u, (out, source, mark, places, row)
+#define nn_base__vector__matrix_transpose_multiply_vector_fp16_fp16_fp16__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__matrix_transpose_multiply_vector_fp16_fp16_fp16_body, NN__GPU__ZZPRIVATE_EACH(columns), 256u, (out, weights, values, rows, columns, overflowed)
+#define nn_base__result__argmax_fp16__RUNS                    NN__GPU__ZZPRIVATE_AS_INT,   nn_base__result__argmax_fp16_body,                   1u, 256u, (out, stamp, values, length)
+#define nn_base__result__dot_product_fp16_fp16__RUNS        NN__GPU__ZZPRIVATE_AS_FLOAT, nn_base__result__dot_product_fp16_fp16_body,       1u, 256u, (out, stamp, first, second, length)
+#define nn_base__result__element_at__RUNS                 NN__GPU__ZZPRIVATE_AS_FLOAT, nn_base__result__element_at_body,                1u, 1u, (out, stamp, values, index)
+#define nn_base__vector__silu_multiply__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__silu_multiply_body,           NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, gate, up, length, overflowed)
+#define nn_base__matrix__decay_add_outer__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__decay_add_outer_body,   NN__GPU__ZZPRIVATE_EACH(key_dimension * value_dimension), 256u, (state, key, delta, decay, key_dimension, value_dimension)
+#define nn_base__vector__matrix_transpose_multiply_vector_fp32_fp16_fp16__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__matrix_transpose_multiply_vector_fp32_fp16_fp16_body,         NN__GPU__ZZPRIVATE_EACH(value_dimension), 256u, (out, state, values, key_dimension, value_dimension, overflowed)
+#define nn_base__deltanet__conv_step__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn_base__deltanet__conv_step_body,       NN__GPU__ZZPRIVATE_EACH(channels), 256u, (out, window, weight, values, channels, overflowed)
+#define nn_base__expert__multiply_fp16__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__multiply_fp16_body,     NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, weights, values, rows, columns, overflowed)
+#define nn_base__matrix__convert_tq_tqfp16__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__convert_tq_tqfp16_body,        NN__GPU__ZZPRIVATE_EACH(rows * columns), 256u, (out, weights, weights_room, scales, scales_room, bits, rows, columns, overflowed)
+#define nn_base__vector__matrix_multiply_vector_tq_tqfp16_fp16__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__matrix_multiply_vector_tq_tqfp16_fp16_body,          NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed)
+#define nn_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16_body,     NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed)
+#define nn_base__vector__hadamard_rotate__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__hadamard_rotate_body,          NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, in, sign, length, overflowed)
+#define nn_base__vector__rotate_halves__RUNS                      NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__rotate_halves_body,                     NN__GPU__ZZPRIVATE_EACH(heads * (head_dimension / 2ull)), 256u, (out, values, angles, heads, head_dimension, overflowed)
+#define nn_base__vector__attention_scores__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_scores_body,         NN__GPU__ZZPRIVATE_UP_TO(query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (scores, query, keys, query_heads, key_value_heads, head_dimension, length)
+#define nn_base__vector__attention_mix__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_mix_body,            NN__GPU__ZZPRIVATE_UP_TO(query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (out, scores, values, query_heads, key_value_heads, head_dimension, length, overflowed)
+#define nn_base__vector__rope_angles__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__rope_angles_body,              NN__GPU__ZZPRIVATE_EACH(head_dimension / 2ull), 256u, (angles, position, theta, head_dimension)
+#define nn_base__vector__attention_weights__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_weights_body,        NN__GPU__ZZPRIVATE_UP_TO(query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (scores, residual, query, keys, query_heads, key_value_heads, head_dimension, length)
+#define nn_base__vector__attention_residual_mix__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_residual_mix_body,   NN__GPU__ZZPRIVATE_UP_TO(query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (residual, scores, values, query_heads, key_value_heads, head_dimension, length)
+#define nn_base__vector__attention_merge__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_merge_body,          NN__GPU__ZZPRIVATE_EACH(query_heads), 256u, (into, first, second, query_heads, head_dimension)
+#define nn_base__vector__attention_finish__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_finish_body,         NN__GPU__ZZPRIVATE_EACH(query_heads * head_dimension), 256u, (out, residual, query_heads, head_dimension, overflowed)
+#define nn_base__vector__top_k__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__top_k_body,             1u, 256u, (values, stride, weights, x, length, k)
+#define nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16_body,   NN__KERNELS__BLOCKS_MAX, 256u, (out, gate, values, columns, overflowed)
+#define nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,   nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16_body, NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, gate, values, weight, residual, rows, columns, overflowed)
+#define nn_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,  nn_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16_body, NN__KERNELS__BLOCKS_MAX, 256u, (out, gate, values, columns, overflowed)
+#define nn_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE, nn_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16_body, NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, gate, values, weight, residual, rows, columns, overflowed)
+#define nn_base__matrix__silu_multiply__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__silu_multiply_body,             NN__GPU__ZZPRIVATE_EACH(pairs * length), 256u, (out, gu, pairs, length, overflowed)
+#define nn_base__vector__delta_update_readout_rmsnorm_gate__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__delta_update_readout_rmsnorm_gate_body,            NN__GPU__ZZPRIVATE_UP_TO(value_heads, NN__KERNELS__BLOCKS_MAX), 256u, (state, convolved, z, beta, gate, weight, out, key_heads, value_heads, head_dimension, overflowed)
+#define nn_base__expert__rows__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_body,              NN__GPU__ZZPRIVATE_UP_TO(out_rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, weights, weights_room, scales, scales_room, values, rows, count, d, out_rows, columns, overflowed)
+#define nn_base__expert__rows_sum__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_sum_body,          NN__GPU__ZZPRIVATE_UP_TO(out_rows, NN__KERNELS__BLOCKS_MAX), 256u, (acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns)
+#define nn_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16_body,            NN__KERNELS__BLOCKS_MAX, 256u, (out, gate, values, rows, columns, overflowed)
+#define nn_base__expert__rows_finish__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_finish_body,       NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, acc, residual, length, overflowed)
+#define nn_base__expert__rows_reduce__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_reduce_body,       NN__GPU__ZZPRIVATE_EACH(length * columns), 256u, (out, acc, residual, length, key, columns, overflowed)
+#define nn_base__matrix__rmsnorm_fp16_fp16_fp16__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__rmsnorm_fp16_fp16_fp16_body,             NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, values, weight, length, rows, x_stride, o_stride, epsilon, overflowed)
+#define nn_base__matrix__rotate_halves__RUNS                 NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__rotate_halves_body,                NN__GPU__ZZPRIVATE_EACH(rows * heads * (rotated / 2ull)), 256u, (out, values, angles, rows, heads, head_stride, row_stride, rotated, overflowed)
+#define nn_base__matrix__rope_angles__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__rope_angles_body,         NN__GPU__ZZPRIVATE_EACH(rows * (head_dimension / 2ull)), 256u, (angles, first, theta, head_dimension, rows)
+#define nn_base__matrix__rope_angles_multimodal__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__rope_angles_multimodal_body,   NN__GPU__ZZPRIVATE_EACH(rows * (head_dimension / 2ull)), 256u, (angles, positions, theta, head_dimension, rows, sections)
+#define nn_base__matrix__rope_angles_axial__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__rope_angles_axial_body,   NN__GPU__ZZPRIVATE_EACH(rows * (head_dimension / 2ull)), 256u, (angles, positions, theta, head_dimension, rows)
+#define nn_base__matrix__layernorm__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__layernorm_body,           NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, values, weight, b, length, rows, x_stride, o_stride, epsilon, overflowed)
+#define nn_base__matrix__add_bias__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__add_bias_body,         NN__GPU__ZZPRIVATE_EACH(length * rows), 256u, (out, values, b, length, rows, overflowed)
+#define nn_base__vector__gelu__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__gelu_body,              NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, values, length, exact, overflowed)
+#define nn_base__matrix__attention_set__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_set_body,            NN__GPU__ZZPRIVATE_UP_TO(rows * heads, NN__KERNELS__BLOCKS_MAX), 256u, (out, qkv, rows, heads, head_dimension, overflowed)
+#define nn_base__matrix__attention_limits__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_limits_body,         NN__GPU__ZZPRIVATE_UP_TO(rows * heads, NN__KERNELS__BLOCKS_MAX), 256u, (out, query, keys, values, limits, rows, heads, head_dimension, q_stride, kv_stride, overflowed)
+#define nn_base__matrix__gated_add__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__gated_add_body,    NN__GPU__ZZPRIVATE_EACH(length * rows), 256u, (out, first, second, gate, length, rows, overflowed)
+#define nn_base__vector__tanh_fp16_fp16__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__tanh_fp16_fp16_body,              NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, values, length, overflowed)
+#define nn_base__vector__silu__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__silu_body,              NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, values, length, overflowed)
+#define nn_base__convolution__unfold_rows__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__convolution__unfold_rows_body,         NN__GPU__ZZPRIVATE_EACH(rows * kh * kw * C), 256u, (out, values, H, weights, C, kh, kw, stride, pad_top, pad_left, up, Wo, r0, rows)
+#define nn_base__convolution__depth_to_space_rows__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn_base__convolution__depth_to_space_rows_body, NN__GPU__ZZPRIVATE_EACH(H * f * weights * f * C), 256u, (out, values, H, weights, C, f)
+#define nn_base__matrix__hadamard_ladder__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__hadamard_ladder_body,     NN__GPU__ZZPRIVATE_EACH(rows * columns), 256u, (out, in, sign, columns, rows, overflowed)
+#define nn_base__matrix__attention_causal_scores__RUNS   NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_causal_scores_body,  NN__GPU__ZZPRIVATE_UP_TO(rows * query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (scores, query, keys, query_heads, key_value_heads, head_dimension, first, rows)
+#define nn_base__matrix__attention_causal_mix__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_causal_mix_body,     NN__GPU__ZZPRIVATE_UP_TO(rows * query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (out, scores, values, query_heads, key_value_heads, head_dimension, first, rows, overflowed)
+#define nn_base__matrix__attention_gate__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_gate_body,      NN__GPU__ZZPRIVATE_EACH(heads * head_dimension), 256u, (out, att, qg, heads, head_dimension, overflowed)
+#define nn_base__matrix__deltanet_gates__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__deltanet_gates_body,      NN__GPU__ZZPRIVATE_EACH(heads * rows), 256u, (beta, gate, first, second, a_log, dt_bias, heads, rows, overflowed)
+#define nn_base__deltanet__conv_step_rows__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__deltanet__conv_step_rows_body,      NN__GPU__ZZPRIVATE_EACH(channels), 256u, (out, window, weight, values, channels, rows, overflowed)
+#define nn_base__matrix__delta_update_readout_rmsnorm_gate_silu__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__delta_update_readout_rmsnorm_gate_silu_body,           NN__GPU__ZZPRIVATE_UP_TO(value_heads, NN__KERNELS__BLOCKS_MAX), 256u, (state, convolved, z, beta, gate, weight, out, key_heads, value_heads, head_dimension, rows, overflowed)
+#define nn_base__matrix__delta_update_readout_rmsnorm_gate__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__delta_update_readout_rmsnorm_gate_body,      NN__GPU__ZZPRIVATE_UP_TO(value_heads, NN__KERNELS__BLOCKS_MAX), 256u, (state, convolved, z, beta, g, weight, out, key_heads, value_heads, head_dimension, rows, gate, overflowed)
+#define nn_base__vector__hadamard_blocks__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__hadamard_blocks_body,          NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, in, sign, length, block, inverse, overflowed)
+#define nn_base__matrix__convert_tqfp16_tq__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__convert_tqfp16_tq_body,   NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (codes, scales, values, rows, columns, bits, overflowed)
+#define nn_base__vector__attention_weights_tq__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_weights_tq_body,     NN__GPU__ZZPRIVATE_UP_TO(query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (scores, residual, query, codes, scales, query_heads, key_value_heads, head_dimension, length, d)
+#define nn_base__vector__attention_residual_mix_tq__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_residual_mix_tq_body, NN__GPU__ZZPRIVATE_UP_TO(query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (residual, scores, codes, scales, query_heads, key_value_heads, head_dimension, length, d)
+#define nn_base__vector__attention_hyper_connection_logits__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_hyper_connection_logits_body,             NN__GPU__ZZPRIVATE_UP_TO(NN__HYPER__MIX(mult), NN__KERNELS__BLOCKS_MAX), 256u, (lg, streams, fn, hidden, mult, norm_eps)
+#define nn_base__vector__attention_hyper_connection_pre__RUNS                 NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_hyper_connection_pre_body,                NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, mix, streams, base, scale, hidden, mult, iters, epsilon, overflowed)
+#define nn_base__vector__attention_hyper_connection_post__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_hyper_connection_post_body,               NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, streams, y, mix, hidden, mult, overflowed)
+#define nn_base__vector__top_k_biased__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__top_k_biased_body,      1u, 256u, (values, stride, weights, x, bias, length, k, scale)
+#define nn_base__vector__clamp_silu_multiply__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__clamp_silu_multiply_body,           NN__GPU__ZZPRIVATE_EACH(pairs * length), 256u, (act, gu, pairs, length, limit, overflowed)
+#define nn_base__vector__attention_kimi_delta_step__RUNS                  NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_kimi_delta_step_body,                 NN__GPU__ZZPRIVATE_UP_TO(heads, NN__KERNELS__BLOCKS_MAX), 256u, (state, convolved, f, b, dt, a_log, gate, weight, out, heads, head_dimension, lower, epsilon, overflowed)
+#define nn_base__vector__attention_absorb__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_absorb_body,         NN__GPU__ZZPRIVATE_UP_TO(heads, NN__KERNELS__BLOCKS_MAX), 256u, (out, query, weights, heads, nope, latent, stride, scale, overflowed)
+#define nn_base__vector__attention_expand__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_expand_body,         NN__GPU__ZZPRIVATE_UP_TO(heads * width, NN__KERNELS__BLOCKS_MAX), 256u, (out, o, weights, heads, width, latent, stride, offset, overflowed)
+#define nn_base__vector__layernorm__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__layernorm_body,          1u, 256u, (out, values, weight, b, length, epsilon, overflowed)
+#define nn_base__vector__attention_index_pool__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_index_pool_body,               NN__GPU__ZZPRIVATE_EACH(pools * dim), 256u, (pooled, keys, gates, ape, first, pools, dim, kpool, overflowed)
+#define nn_base__vector__attention_index_scores__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_index_scores_body,             NN__GPU__ZZPRIVATE_UP_TO(pools, NN__KERNELS__BLOCKS_MAX), 64u, (scores, query, weight, pooled, heads, dim, pools, scale)
+#define nn_base__vector__attention_index_select__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_index_select_body,             1u, 256u, (index, count, scores, pools, keys, kpool, tail_first, tail)
+#define nn_base__vector__attention_index_gather__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_index_gather_body,             NN__GPU__ZZPRIVATE_EACH(length * row), 256u, (out, source, index, length, row)
+#define nn_base__vector__attention_index_blocks__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_index_blocks_body,             NN__GPU__ZZPRIVATE_EACH((pools + block - 1u) / block), 256u, (out, scores, pools, block)
+#define nn_base__vector__copy__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__copy_body,              NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, in, length)
+#define nn_base__matrix__attention_hyper_connection_logits__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_hyper_connection_logits_body,        NN__GPU__ZZPRIVATE_UP_TO(rows * NN__HYPER__MIX(mult), NN__KERNELS__BLOCKS_MAX), 256u, (lg, streams, fn, hidden, mult, norm_eps, rows, lg_stride)
+#define nn_base__matrix__attention_hyper_connection_pre__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_hyper_connection_pre_body,           NN__GPU__ZZPRIVATE_EACH(rows * hidden), 256u, (out, mix, streams, base, scale, hidden, mult, iters, epsilon, rows, mix_stride, overflowed)
+#define nn_base__matrix__attention_hyper_connection_post__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_hyper_connection_post_body,          NN__GPU__ZZPRIVATE_EACH(rows * hidden), 256u, (out, streams, y, mix, hidden, mult, rows, mix_stride, overflowed)
+#define nn_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16_body,       NN__KERNELS__BLOCKS_MAX, 256u, (out, gate, values, rows, columns, overflowed)
+#define nn_base__expert__rows_sum_int8__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_sum_int8_body,     NN__GPU__ZZPRIVATE_UP_TO(out_rows, NN__KERNELS__BLOCKS_MAX), 256u, (acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns)
+#define nn_base__matrix__attention_kimi_delta_step__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_kimi_delta_step_body,                NN__GPU__ZZPRIVATE_UP_TO(heads, NN__KERNELS__BLOCKS_MAX), 256u, (state, convolved, f, b, dt, a_log, gate, weight, out, heads, head_dimension, lower, epsilon, rows, overflowed)
+#define nn_base__vector__rank_1_dots__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__rank_1_dots_body,               NN__GPU__ZZPRIVATE_UP_TO(length, NN__KERNELS__BLOCKS_MAX), 256u, (s, vector, element, values, weight, w_at, length, columns, x_stride, w_stride)
+#define nn_base__matrix__rank_1_add__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__rank_1_add_body,                NN__GPU__ZZPRIVATE_EACH(length * rows), 256u, (out, r, s, length, per, rows, out_stride, overflowed)
+#define nn_base__matrix__rank_1_spread__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__rank_1_spread_body,             NN__GPU__ZZPRIVATE_EACH(rows), 256u, (acc, r, s, row_of, length, rows, row_stride)
+#define nn_base__vector__attention_score__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_score_body, NN__GPU__ZZPRIVATE_EACH(query_heads * ((length + NN__ATTENTION__GROUP_SPAN - 1u) / NN__ATTENTION__GROUP_SPAN)), 256u, (scores, query, keys, query_heads, key_value_heads, head_dimension, length)
+#define nn_base__matrix__attention_softmax__RUNS   NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_softmax_body,   NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (scores, rows, length)
+#define nn_base__vector__rotate_adjacent_pairs__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__rotate_adjacent_pairs_body,         NN__GPU__ZZPRIVATE_EACH(heads * (rotated / 2ull)), 256u, (out, values, angles, heads, head_stride, rotated, inverse, overflowed)
+#define nn_base__vector__attention_softmax_sink__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_softmax_sink_body,   NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (scores, sink, rows, length)
+#define nn_base__vector__attention_hyper_connection_collapse_fp32__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_hyper_connection_collapse_fp32_body,      NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, mix, streams, hidden, mult)
+#define nn_base__vector__top_k_scored__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__top_k_scored_body,      1u, 256u, (values, stride, weights, x, bias, length, k, scale, score)
+#define nn_base__vector__engram_gate_fp32__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__engram_gate_fp32_body,         NN__GPU__ZZPRIVATE_UP_TO(mult, NN__KERNELS__BLOCKS_MAX), 256u, (streams, kv, weight, hidden, mult, epsilon)
+#define nn_base__vector__rmsnorm_hadamard_rotate__RUNS            NN__GPU__ZZPRIVATE_BY_ROW,   nn__rmsnorm__zzprivate_rotate_by_two,     1u, 1u, (rotated, out, values, weight, sign, length, epsilon, overflowed)
+#define nn_base__vector__attention_hyper_connection_logits_fp32__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_hyper_connection_logits_fp32_body,        NN__GPU__ZZPRIVATE_UP_TO(NN__HYPER__MIX(mult), NN__KERNELS__BLOCKS_MAX), 256u, (lg, streams, fn, hidden, mult, norm_eps)
+#define nn_base__vector__attention_hyper_connection_pre_fp32__RUNS            NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_hyper_connection_pre_fp32_body,           NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, mix, streams, base, scale, hidden, mult, iters, epsilon)
+#define nn_base__vector__attention_hyper_connection_post_fp32__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_hyper_connection_post_fp32_body,          NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (out, streams, y, mix, hidden, mult)
+#define nn_base__matrix__attention_hyper_connection_post_fp32__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_hyper_connection_post_fp32_body,     NN__GPU__ZZPRIVATE_EACH(rows * hidden), 256u, (out, streams, y, post, post_row, comb, comb_row, hidden, mult, rows)
+#define nn_base__vector__rmsnorm_fp32_fp16_fp16__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__rmsnorm_fp32_fp16_fp16_body,             1u, 256u, (out, values, weight, length, epsilon, overflowed)
+#define nn_base__matrix__rmsnorm_fp32_fp16_fp16__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__rmsnorm_fp32_fp16_fp16_body,        NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, values, weight, length, rows, period, epsilon, overflowed)
+#define nn_base__vector__scale_silu_hadamard_rotate__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__scale_silu_hadamard_rotate_body,               NN__GPU__ZZPRIVATE_EACH(rank), 256u, (rotated, act, a, sign, rank, scale, overflowed)
+#define nn_base__vector__gate_sigmoid_mean__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__gate_sigmoid_mean_body,               NN__GPU__ZZPRIVATE_EACH(hidden), 256u, (into, inj, gt, an, ij, hidden, streams, mean, overflowed)
+#define nn_base__vector__softcap_silu_multiply__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__softcap_silu_multiply_body,        NN__GPU__ZZPRIVATE_EACH(pairs * length), 256u, (act, gu, pairs, length, gate_cap, up_cap, overflowed)
+#define nn_base__matrix__l2_clip__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__l2_clip_body,            NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, values, rows, length, limit, overflowed)
+#define nn_base__vector__add_fp32_fp32_fp32__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__add_fp32_fp32_fp32_body,          NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, first, second, length)
+#define nn_base__convolution__step__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__convolution__step_body,         NN__GPU__ZZPRIVATE_EACH(width), 256u, (out, window, weight, made, values, width, count, group, scale, overflowed)
+#define nn_base__vector__gate_tanh__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__gate_tanh_body,         NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, first, second, forget, gain, length, overflowed)
+#define nn_base__vector__attention_states__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_states_body,         NN__GPU__ZZPRIVATE_UP_TO(queries, NN__KERNELS__BLOCKS_MAX), 256u, (out, query, states, current, queries, width, rows, with_current, epsilon, overflowed)
+#define nn_base__matrix__pointwise_multiply_l2_clip_scale__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__pointwise_multiply_l2_clip_scale_body,      NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, values, scale, rows, length, limit, factor, overflowed)
+#define nn_base__vector__gate_sigmoid__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__gate_sigmoid_body,      NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, values, gate, length, overflowed)
+#define nn_base__vector__attention_softmax_sink_bias__RUNS NN__GPU__ZZPRIVATE_WIDE,   nn_base__vector__attention_softmax_sink_bias_body, NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (scores, bias, sink, rows, length)
+#define nn_base__vector__rmsnorm_pair_hadamard_rotate__RUNS       NN__GPU__ZZPRIVATE_BY_ROW,   nn__rmsnorm__zzprivate_pair_rotate_by_three, 1u, 1u, (rotated, out, first, second, weight, sign, length, epsilon, overflowed)
+#define nn_base__convolution__step_add__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn_base__convolution__step_add_body,     NN__GPU__ZZPRIVATE_EACH(width), 256u, (out, sum, window, weight, made, values, add, width, count, group, scale, overflowed)
+#define nn_base__matrix__attention_states__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_states_body,    NN__GPU__ZZPRIVATE_UP_TO(length * queries, NN__KERNELS__BLOCKS_MAX), 256u, (out, query, states, current, queries, width, rows, with_current, epsilon, length, states_stride, current_stride, o_stride, overflowed)
+#define nn_base__convolution__step_rows__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__convolution__step_rows_body,        NN__GPU__ZZPRIVATE_EACH(width), 256u, (out, sum, window, weight, made, values, add, width, count, group, scale, length, made_stride, overflowed)
+#define nn_base__matrix__attention_window_scores__RUNS   NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_window_scores_body,  NN__GPU__ZZPRIVATE_EACH(rows * query_heads * ((len0 + (rows - 1ull) * step + NN__ATTENTION__GROUP_SPAN - 1u) / NN__ATTENTION__GROUP_SPAN)), 256u, (scores, p_row, query, keys, k_row, bq, table, last, len0, step, query_heads, key_value_heads, head_dimension, rank, rows)
+#define nn_base__matrix__attention_window_softmax__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_window_softmax_body, NN__GPU__ZZPRIVATE_UP_TO(rows * heads, NN__KERNELS__BLOCKS_MAX), 256u, (scores, p_row, sink, sink_row, len0, step, heads, rows)
+#define nn_base__matrix__attention_window_mix__RUNS      NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_window_mix_body,     NN__GPU__ZZPRIVATE_UP_TO(rows * query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (out, o_row, scores, p_row, values, v_row, len0, step, query_heads, key_value_heads, head_dimension, rows, overflowed)
+#define nn_base__vector__attention_residual_sink_bias__RUNS NN__GPU__ZZPRIVATE_WIDE, nn_base__vector__attention_residual_sink_bias_body, NN__GPU__ZZPRIVATE_UP_TO(query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (scores, residual, bias, sink, query_heads, head_dimension, first, length)
+#define nn_base__vector__hadamard_rotate_multiply_gate_tanh__RUNS     NN__GPU__ZZPRIVATE_BY_ROW,   nn__vector__zzprivate_gate_tanh_rank_by_three, 1u, 1u, (out, rotated, products, first, second, rank, sign, codes, codes_room, scales, scales_room, d, length, width, overflowed)
+#define nn_base__vector__convert_fp16_fp32__RUNS              NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__convert_fp16_fp32_body,             NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, values, length)
+#define nn_base__matrix__copy__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__copy_body,         NN__GPU__ZZPRIVATE_EACH(rows * width), 256u, (out, out_row, in, in_row, width, rows)
+#define nn_base__expert__multiply_fp16_rows__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__multiply_fp16_rows_body, NN__GPU__ZZPRIVATE_UP_TO(length, NN__KERNELS__BLOCKS_MAX), 256u, (out, weights, values, rows, columns, length, overflowed)
+#define nn_base__matrix__top_k_biased__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__top_k_biased_body, NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (values, stride, values_row, weights, weights_row, x, bias, length, k, scale, rows)
+#define nn_base__matrix__attention_absorb__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_absorb_body,    NN__GPU__ZZPRIVATE_UP_TO(rows * heads, NN__KERNELS__BLOCKS_MAX), 256u, (out, query, weights, heads, nope, latent, stride, scale, rows, overflowed)
+#define nn_base__matrix__attention_expand__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_expand_body,    NN__GPU__ZZPRIVATE_UP_TO(rows * heads * width, NN__KERNELS__BLOCKS_MAX), 256u, (out, o, weights, heads, width, latent, stride, offset, rows, overflowed)
+#define nn_base__matrix__attention_kimi_delta_decays__RUNS                NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_kimi_delta_decays_body,               NN__GPU__ZZPRIVATE_EACH(rows * heads * head_dimension), 256u, (eg, f, dt, a_log, heads, head_dimension, lower, rows)
+#define nn_base__matrix__attention_kimi_delta_step_decayed__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_kimi_delta_step_decayed_body,        NN__GPU__ZZPRIVATE_UP_TO(heads, NN__KERNELS__BLOCKS_MAX), 256u, (state, convolved, eg, b, gate, weight, out, heads, head_dimension, epsilon, rows, overflowed)
+#define nn_base__matrix__attention_index_scores__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_index_scores_body,        NN__GPU__ZZPRIVATE_UP_TO(rows * ((len0 + rows - 1u) / kpool), NN__KERNELS__BLOCKS_MAX), 64u, (scores, scores_row, query, weight, pooled, heads, dim, len0, kpool, rows, scale)
+#define nn_base__matrix__attention_index_select__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_index_select_body,        NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (index, index_row, counts, scores, scores_row, keys, kpool, len0, rows)
+#define nn_base__matrix__attention_index_gather__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_index_gather_body,        NN__GPU__ZZPRIVATE_EACH(rows * most * row), 256u, (out, out_row, source, index, index_row, counts, most, row, rows)
+#define nn_base__matrix__attention_score__RUNS NN__GPU__ZZPRIVATE_WIDE, nn_base__matrix__attention_score_body, NN__GPU__ZZPRIVATE_EACH(rows * query_heads * ((most + NN__ATTENTION__GROUP_SPAN - 1u) / NN__ATTENTION__GROUP_SPAN)), 256u, (scores, p_row, query, q_row, keys, k_row, lens, query_heads, key_value_heads, head_dimension, most, rows)
+#define nn_base__matrix__attention_softmax_lengths__RUNS   NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_softmax_lengths_body,   NN__GPU__ZZPRIVATE_UP_TO(rows * heads, NN__KERNELS__BLOCKS_MAX), 256u, (scores, p_row, lens, heads, rows)
+#define nn_base__matrix__attention_mix__RUNS       NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_mix_body,       NN__GPU__ZZPRIVATE_UP_TO(rows * query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (out, o_row, scores, p_row, values, v_row, lens, query_heads, key_value_heads, head_dimension, rows, overflowed)
+#define nn_base__matrix__top_k__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__top_k_body,        NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (values, stride, values_row, weights, weights_row, x, length, k, rows)
+#define nn_base__expert__pairs_rows__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__pairs_rows_body,        NN__GPU__ZZPRIVATE_EACH(length), 256u, (pairs, length, x_step, x_at, out_step, out_at)
+#define nn_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,   nn_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16_body, NN__KERNELS__BLOCKS_MAX, 256u, (out, gate, values, columns, length, out_stride, overflowed)
+#define nn_base__matrix__attention_causal_scores_grouped__RUNS NN__GPU__ZZPRIVATE_WIDE, nn_base__matrix__attention_causal_scores_grouped_body, NN__GPU__ZZPRIVATE_EACH((rows + NN__ATTENTION__CAUSAL_ROWS - 1u) / NN__ATTENTION__CAUSAL_ROWS * query_heads * ((first + rows + NN__ATTENTION__GROUP_SPAN - 1u) / NN__ATTENTION__GROUP_SPAN)), 256u, (scores, query, keys, query_heads, key_value_heads, head_dimension, first, rows)
+#define nn_base__matrix__attention_causal_softmax__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__attention_causal_softmax_body, NN__GPU__ZZPRIVATE_UP_TO(rows * query_heads, NN__KERNELS__BLOCKS_MAX), 256u, (scores, query_heads, first, rows)
+#define nn_base__vector__penalize__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__penalize_body,          NN__GPU__ZZPRIVATE_EACH(count), 256u, (values, length, ids, stride, count, penalty, overflowed)
+#define nn_base__result__draw__RUNS              NN__GPU__ZZPRIVATE_AS_INT,   nn_base__result__draw_body,              1u, 1u, (out, stamp, weight, k, top_p, seed, position)
+#define nn_base__matrix__attention_weights__RUNS   NN__GPU__ZZPRIVATE_BY_ROW,   nn__attention__zzprivate_weights_by_row,  1u, 1u, (scores, residual, query, keys, query_heads, key_value_heads, head_dimension, first, rows)
+#define nn_base__matrix__attention_residual_mix__RUNS NN__GPU__ZZPRIVATE_BY_ROW, nn__attention__zzprivate_residual_mix_by_row, 1u, 1u, (residual, scores, values, query_heads, key_value_heads, head_dimension, first, rows)
+#define nn_base__matrix__attention_weights_tq__RUNS NN__GPU__ZZPRIVATE_BY_ROW,  nn__attention__zzprivate_weights_tq_by_row, 1u, 1u, (scores, residual, query, codes, scales, query_heads, key_value_heads, head_dimension, length, d, rows)
+#define nn_base__matrix__attention_residual_mix_tq__RUNS NN__GPU__ZZPRIVATE_BY_ROW, nn__attention__zzprivate_residual_mix_tq_by_row, 1u, 1u, (residual, scores, codes, scales, query_heads, key_value_heads, head_dimension, length, d, rows)
+#define nn_base__vector__rmsnorm_hadamard_rotate_matrix_multiply_vector_grouped_tq_tqfp16_fp16__RUNS      NN__GPU__ZZPRIVATE_BY_ROW, nn__rmsnorm__zzprivate_rotate_gemv_groups_by_two,      1u, 1u, (out, rotated, o, values, weight, sign, gate, length, epsilon, overflowed)
+#define nn_base__vector__rmsnorm_pair_hadamard_rotate_matrix_multiply_vector_grouped_tq_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_BY_ROW, nn__rmsnorm__zzprivate_pair_rotate_gemv_groups_by_two, 1u, 1u, (out, rotated, o, first, second, weight, sign, gate, length, epsilon, overflowed)
+#define nn_base__vector__hadamard_rotate_matrix_multiply_vector_grouped_tq_tqfp16_fp16__RUNS     NN__GPU__ZZPRIVATE_BY_ROW, nn__hadamard__zzprivate_rotate_gemv_groups_by_two,     1u, 1u, (out, rotated, values, sign, gate, length, overflowed)
+#define nn_base__matrix__multiply_transpose_tq_tqfp16_fp16__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__multiply_transpose_tq_tqfp16_fp16_body,     NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, weights, weights_room, scales, scales_room, values, bits, rows, values_rows, columns, overflowed)
+#define nn_base__vector__matrix_transpose_multiply_vector_tq_fp16_tqfp16__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__matrix_transpose_multiply_vector_tq_fp16_tqfp16_body, NN__GPU__ZZPRIVATE_EACH(columns), 256u, (out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed)
 
 /* ── EVERY ROW BECOMES A KERNEL AND A DOOR ─────────────────────────────────────────────────────────────── */
 /* ⛳ A SERIAL BODY RUNS ON ONE LANE OF ONE BLOCK, so PLAIN sends every other lane home first; a WIDE body
@@ -382,6 +388,11 @@
 #define NN__GPU__ZZPRIVATE_ADDRESS(FN)  ((const void*)&zzhost)
 #endif
 #ifndef SYS__SILICON_FAMILY__RUNS_ON_HOST_THREADS
+/* ⛔ A FAMILY WHOSE DOORS ARE KERNELS ANSWERS LAUNCH: only its runtime starts a kernel, so nn has no base for it here
+ *   (▶ `silicon.cuh`), and a family that names none does not build. */
+#ifndef NN__SILICON__LAUNCH__ANSWER
+#error "a family whose doors are kernels answers nn__silicon__launch: #define NN__SILICON__LAUNCH__ANSWER to its own"
+#endif
 #define NN__GPU__ZZPRIVATE_LAUNCHED(FN, PARAMS, FORM, BODY, BLOCKS, THREADS, NAMES)                        \
     static_assert((THREADS) >= 1u && (THREADS) <= NN__SILICON__LANES_MAX,                                   \
                   #FN " starts more lanes in a block than every family can run");                          \
@@ -427,119 +438,119 @@
     void FN PARAMS { BODY NAMES; }
 
 /* ── ⭐ THE MANY-ROW RESIDUALS: THE FAMILY'S ONE-ROW DOOR, A ROW AT A TIME ─────────────────────────────────────────
- * nn's definition of `attention_weights_rows` and the three beside it is their one-row door run once a row: row `r`'s
+ * nn's definition of `nn__matrix__attention_weights` and the three beside it is their one-row door run once a row: row `r`'s
  * query at `q + r · q_heads · head_dim`, its residual at `res + r · q_heads · (head_dim + 2)`, its weights at
  * `p + r · q_heads · span`, laid out there as the one-row door lays them — `span` the longest row's length, `first + rows`
  * over the window (row `r` scores `first + r + 1` positions) and `length` over a TurboQuant tier (every row all of it).
  * So a family that has no many-row kernel of its own runs, through these, the launches and the bits a position at a time
  * runs; one that has answers the door with its own launch and the same bits a row. Each calls the family's own table
- * (`sys__silicon__own_doors`), where a door the family overrides is its own. */
-static inline const nn__doors* nn__attention__zzprivate_own(void) {
-    return (const nn__doors*)sys__silicon__own_doors(nn_pkg_id);
+ * (`sys__silicon__own_dispatcher`), where a door the family overrides is its own. */
+static inline const nn__dispatcher* nn__attention__zzprivate_own(void) {
+    return (const nn__dispatcher*)sys__silicon__own_dispatcher(nn_pkg_id);
 }
-static void nn__attention__zzprivate_weights_by_row(float* p, float* res, const uint16_t* q, const uint16_t* k, uint64_t q_heads,
-                                                    uint64_t kv_heads, uint64_t head_dim, uint64_t first, uint64_t rows) {
-    const nn__doors* doors = nn__attention__zzprivate_own();
-    const uint64_t span = first + rows, rf = NN__ATTENTION__RESIDUAL_FLOATS(head_dim);
+static void nn__attention__zzprivate_weights_by_row(float* scores, float* residual, const uint16_t* query, const uint16_t* keys, uint64_t query_heads,
+                                                    uint64_t key_value_heads, uint64_t head_dimension, uint64_t first, uint64_t rows) {
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    const uint64_t span = first + rows, rf = NN__ATTENTION__RESIDUAL_FLOATS(head_dimension);
     for (uint64_t r = 0u; r < rows; ++r)
-        doors->attention_weights(p + r * q_heads * span, res + r * q_heads * rf, q + r * q_heads * head_dim, k, q_heads,
-                                 kv_heads, head_dim, first + r + 1u);
+        nn->nn__vector__attention_weights(scores + r * query_heads * span, residual + r * query_heads * rf, query + r * query_heads * head_dimension, keys, query_heads,
+                                 key_value_heads, head_dimension, first + r + 1u);
 }
-static void nn__attention__zzprivate_residual_mix_by_row(float* res, const float* p, const uint16_t* v, uint64_t q_heads,
-                                                         uint64_t kv_heads, uint64_t head_dim, uint64_t first, uint64_t rows) {
-    const nn__doors* doors = nn__attention__zzprivate_own();
-    const uint64_t span = first + rows, rf = NN__ATTENTION__RESIDUAL_FLOATS(head_dim);
+static void nn__attention__zzprivate_residual_mix_by_row(float* residual, const float* scores, const uint16_t* values, uint64_t query_heads,
+                                                         uint64_t key_value_heads, uint64_t head_dimension, uint64_t first, uint64_t rows) {
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    const uint64_t span = first + rows, rf = NN__ATTENTION__RESIDUAL_FLOATS(head_dimension);
     for (uint64_t r = 0u; r < rows; ++r)
-        doors->attention_residual_mix(res + r * q_heads * rf, p + r * q_heads * span, v, q_heads, kv_heads, head_dim,
+        nn->nn__vector__attention_residual_mix(residual + r * query_heads * rf, scores + r * query_heads * span, values, query_heads, key_value_heads, head_dimension,
                                       first + r + 1u);
 }
-static void nn__attention__zzprivate_weights_tq_by_row(float* p, float* res, const uint16_t* q, const uint8_t* codes,
-                                                       const uint16_t* scales, uint64_t q_heads, uint64_t kv_heads,
-                                                       uint64_t head_dim, uint64_t length, uint64_t d, uint64_t rows) {
-    const nn__doors* doors = nn__attention__zzprivate_own();
-    const uint64_t rf = NN__ATTENTION__RESIDUAL_FLOATS(head_dim);
+static void nn__attention__zzprivate_weights_tq_by_row(float* scores, float* residual, const uint16_t* query, const uint8_t* codes,
+                                                       const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads,
+                                                       uint64_t head_dimension, uint64_t length, uint64_t d, uint64_t rows) {
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    const uint64_t rf = NN__ATTENTION__RESIDUAL_FLOATS(head_dimension);
     for (uint64_t r = 0u; r < rows; ++r)
-        doors->attention_weights_tq(p + r * q_heads * length, res + r * q_heads * rf, q + r * q_heads * head_dim, codes, scales,
-                                    q_heads, kv_heads, head_dim, length, d);
+        nn->nn__vector__attention_weights_tq(scores + r * query_heads * length, residual + r * query_heads * rf, query + r * query_heads * head_dimension, codes, scales,
+                                    query_heads, key_value_heads, head_dimension, length, d);
 }
-static void nn__attention__zzprivate_residual_mix_tq_by_row(float* res, const float* p, const uint8_t* codes, const uint16_t* scales,
-                                                            uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length,
+static void nn__attention__zzprivate_residual_mix_tq_by_row(float* residual, const float* scores, const uint8_t* codes, const uint16_t* scales,
+                                                            uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension, uint64_t length,
                                                             uint64_t d, uint64_t rows) {
-    const nn__doors* doors = nn__attention__zzprivate_own();
-    const uint64_t rf = NN__ATTENTION__RESIDUAL_FLOATS(head_dim);
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    const uint64_t rf = NN__ATTENTION__RESIDUAL_FLOATS(head_dimension);
     for (uint64_t r = 0u; r < rows; ++r)
-        doors->attention_residual_mix_tq(res + r * q_heads * rf, p + r * q_heads * length, codes, scales, q_heads, kv_heads,
-                                         head_dim, length, d);
+        nn->nn__vector__attention_residual_mix_tq(residual + r * query_heads * rf, scores + r * query_heads * length, codes, scales, query_heads, key_value_heads,
+                                         head_dimension, length, d);
 }
 
 /* ── ⭐ THE NORM AND ITS ROTATION: THE FAMILY'S TWO DOORS, ONE AFTER THE OTHER ────────────────────────────────────────────
- * nn's definition of `rmsnorm_rotate`: `o = rmsnorm(x, w)`, then `rot = hadamard_rotate(o, sign)` over `n` — the two doors
+ * nn's definition of `nn__vector__rmsnorm_hadamard_rotate`: `o = rmsnorm(x, w)`, then `rot = hadamard_rotate(o, sign)` over `n` — the two doors
  * a layer calls before a TurboQuant gemv, `o` kept for a reader of the unrotated row (a router). A family with no kernel of
  * its own runs, through this, those two launches and their bits; one that has answers it in one launch, the same bits. */
-static void nn__rmsnorm__zzprivate_rotate_by_two(uint16_t* rot, uint16_t* o, const uint16_t* x, const uint16_t* w, const uint16_t* sign,
-                                                 uint64_t n, float eps, unsigned int* over) {
-    const nn__doors* doors = nn__attention__zzprivate_own();
-    doors->rmsnorm(o, x, w, n, eps, over);
-    doors->hadamard_rotate(rot, o, sign, n, over);
+static void nn__rmsnorm__zzprivate_rotate_by_two(uint16_t* rotated, uint16_t* out, const uint16_t* values, const uint16_t* weight, const uint16_t* sign,
+                                                 uint64_t length, float epsilon, unsigned int* overflowed) {
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    nn->nn__vector__rmsnorm_fp16_fp16_fp16(out, values, weight, length, epsilon, overflowed);
+    nn->nn__vector__hadamard_rotate(rotated, out, sign, length, overflowed);
 }
 
 /* ── ⭐ TWO NORMS AND THEIR PAIR'S ROTATION: THE FAMILY'S THREE DOORS, ONE AFTER ANOTHER ──────────────────────────────────
- * nn's definition of `rmsnorm_pair_rotate`: `o = rmsnorm(x, w)` and `o + n = rmsnorm(y, w)`, each row its own scale, then
+ * nn's definition of `nn__vector__rmsnorm_pair_hadamard_rotate`: `o = rmsnorm(x, w)` and `o + n = rmsnorm(y, w)`, each row its own scale, then
  * `rot = hadamard_rotate(o, sign)` over the pair's `2n` — what a gate reading two vectors, each normed, hands one
  * TurboQuant gemv. A family with no kernel of its own runs, through this, those three launches and their bits; one that
  * has answers it in one launch, the same bits. */
-static void nn__rmsnorm__zzprivate_pair_rotate_by_three(uint16_t* rot, uint16_t* o, const uint16_t* x, const uint16_t* y, const uint16_t* w,
-                                                        const uint16_t* sign, uint64_t n, float eps, unsigned int* over) {
-    const nn__doors* doors = nn__attention__zzprivate_own();
-    doors->rmsnorm(o, x, w, n, eps, over);
-    doors->rmsnorm(o + n, y, w, n, eps, over);
-    doors->hadamard_rotate(rot, o, sign, 2u * n, over);
+static void nn__rmsnorm__zzprivate_pair_rotate_by_three(uint16_t* rotated, uint16_t* out, const uint16_t* first, const uint16_t* second, const uint16_t* weight,
+                                                        const uint16_t* sign, uint64_t length, float epsilon, unsigned int* overflowed) {
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    nn->nn__vector__rmsnorm_fp16_fp16_fp16(out, first, weight, length, epsilon, overflowed);
+    nn->nn__vector__rmsnorm_fp16_fp16_fp16(out + length, second, weight, length, epsilon, overflowed);
+    nn->nn__vector__hadamard_rotate(rotated, out, sign, 2u * length, overflowed);
 }
 
 /* ── ⭐ A GATE'S END: THE RANK ROTATED, TWO PRODUCTS OVER IT, THE GATE — THE FAMILY'S THREE DOORS, ONE AFTER ANOTHER ──────
- * nn's definition of `vector_gate_tanh_rank`: `rotated = hadamard_blocks(rank, sign)` in one block of `width`; `products`
+ * nn's definition of `nn__vector__hadamard_rotate_multiply_gate_tanh`: `rotated = hadamard_blocks(rank, sign)` in one block of `width`; `products`
  * = the TurboQuant gemv of `codes`' `2n` rows — forget's `n`, then gain's — over `rotated` (over `rank` itself at 16
  * bits, which is not rotated); then `o = gate_tanh(x, y, forget, gain)`. A message gate's end after its controller's
  * product down to the rank. A family with no kernel of its own runs, through this, those three launches and their bits,
  * `rotated` and `products` its scratch; one that has answers it in one launch, the same bits, and may leave them unwritten. */
-static void nn__vector__zzprivate_gate_tanh_rank_by_three(uint16_t* o, uint16_t* rotated, uint16_t* products, const uint16_t* x, const uint16_t* y,
+static void nn__vector__zzprivate_gate_tanh_rank_by_three(uint16_t* out, uint16_t* rotated, uint16_t* products, const uint16_t* first, const uint16_t* second,
                                                           const uint16_t* rank, const uint16_t* sign, const uint8_t* codes, uint64_t codes_room,
-                                                          const uint8_t* scales, uint64_t scales_room, uint64_t d, uint64_t n, uint64_t width,
-                                                          unsigned int* over) {
-    const nn__doors* doors = nn__attention__zzprivate_own();
-    doors->hadamard_blocks(rotated, rank, sign, width, width, 0u, over);
-    doors->turboquant_gemv(products, codes, codes_room, scales, scales_room, d == 16u ? rank : rotated, d, 2u * n, width, over);
-    doors->vector_gate_tanh(o, x, y, products, products + n, n, over);
+                                                          const uint8_t* scales, uint64_t scales_room, uint64_t d, uint64_t length, uint64_t width,
+                                                          unsigned int* overflowed) {
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    nn->nn__vector__hadamard_blocks(rotated, rank, sign, width, width, 0u, overflowed);
+    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16(products, codes, codes_room, scales, scales_room, d == 16u ? rank : rotated, d, 2u * length, width, overflowed);
+    nn->nn__vector__gate_tanh(out, first, second, products, products + length, length, overflowed);
 }
 
 /* ── ⭐ A GEMV WHOSE INPUT IS NORMED AND ROTATED FIRST — THE FAMILY'S TWO DOORS, ONE AFTER THE OTHER (NN-247) ───────────
- * nn's definition of `rmsnorm_rotate_gemv_groups`: `rmsnorm_rotate(rot, o, x, w, sign, n, eps)`, then
- * `turboquant_gemv_groups(out, g, rot, n)`; of `rmsnorm_pair_rotate_gemv_groups`: `rmsnorm_pair_rotate(rot, o, x, y, w, sign,
- * n, eps)`, then the groups over the pair's `2n`; of `hadamard_rotate_gemv_groups`: `hadamard_rotate(rot, x, sign, n)`, then
+ * nn's definition of `nn__vector__rmsnorm_hadamard_rotate_matrix_multiply_vector_grouped_tq_tqfp16_fp16`: `nn__vector__rmsnorm_hadamard_rotate(rot, o, x, w, sign, n, eps)`, then
+ * `nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, g, rot, n)`; of `nn__vector__rmsnorm_pair_hadamard_rotate_matrix_multiply_vector_grouped_tq_tqfp16_fp16`: `nn__vector__rmsnorm_pair_hadamard_rotate(rot, o, x, y, w, sign,
+ * n, eps)`, then the groups over the pair's `2n`; of `nn__vector__hadamard_rotate_matrix_multiply_vector_grouped_tq_tqfp16_fp16`: `nn__vector__hadamard_rotate(rot, x, sign, n)`, then
  * the groups over `rot`. What every model's quantised projection does after its norm — the rotated row written by one
  * launch and read back by every block of the next. A family with no kernel of its own runs, through these, those two
  * launches and their bits; one that has answers the door in one launch with the same bits — `out`, `rot` and `o` each the
  * two doors' — and writes `rot` and `o` as the first door does, for a reader after (the experts' hand reads `rot`). */
-static void nn__rmsnorm__zzprivate_rotate_gemv_groups_by_two(uint16_t* out, uint16_t* rot, uint16_t* o, const uint16_t* x,
-                                                             const uint16_t* w, const uint16_t* sign, nn__turboquant__groups g,
-                                                             uint64_t n, float eps, unsigned int* over) {
-    const nn__doors* doors = nn__attention__zzprivate_own();
-    doors->rmsnorm_rotate(rot, o, x, w, sign, n, eps, over);
-    doors->turboquant_gemv_groups(out, g, rot, n, over);
+static void nn__rmsnorm__zzprivate_rotate_gemv_groups_by_two(uint16_t* out, uint16_t* rotated, uint16_t* o, const uint16_t* values,
+                                                             const uint16_t* weight, const uint16_t* sign, nn__matrix_groups gate,
+                                                             uint64_t length, float epsilon, unsigned int* overflowed) {
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    nn->nn__vector__rmsnorm_hadamard_rotate(rotated, o, values, weight, sign, length, epsilon, overflowed);
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, gate, rotated, length, overflowed);
 }
-static void nn__rmsnorm__zzprivate_pair_rotate_gemv_groups_by_two(uint16_t* out, uint16_t* rot, uint16_t* o, const uint16_t* x,
-                                                                  const uint16_t* y, const uint16_t* w, const uint16_t* sign,
-                                                                  nn__turboquant__groups g, uint64_t n, float eps,
-                                                                  unsigned int* over) {
-    const nn__doors* doors = nn__attention__zzprivate_own();
-    doors->rmsnorm_pair_rotate(rot, o, x, y, w, sign, n, eps, over);
-    doors->turboquant_gemv_groups(out, g, rot, 2u * n, over);
+static void nn__rmsnorm__zzprivate_pair_rotate_gemv_groups_by_two(uint16_t* out, uint16_t* rotated, uint16_t* o, const uint16_t* first,
+                                                                  const uint16_t* second, const uint16_t* weight, const uint16_t* sign,
+                                                                  nn__matrix_groups gate, uint64_t length, float epsilon,
+                                                                  unsigned int* overflowed) {
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    nn->nn__vector__rmsnorm_pair_hadamard_rotate(rotated, o, first, second, weight, sign, length, epsilon, overflowed);
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, gate, rotated, 2u * length, overflowed);
 }
-static void nn__hadamard__zzprivate_rotate_gemv_groups_by_two(uint16_t* out, uint16_t* rot, const uint16_t* x, const uint16_t* sign,
-                                                              nn__turboquant__groups g, uint64_t n, unsigned int* over) {
-    const nn__doors* doors = nn__attention__zzprivate_own();
-    doors->hadamard_rotate(rot, x, sign, n, over);
-    doors->turboquant_gemv_groups(out, g, rot, n, over);
+static void nn__hadamard__zzprivate_rotate_gemv_groups_by_two(uint16_t* out, uint16_t* rotated, const uint16_t* values, const uint16_t* sign,
+                                                              nn__matrix_groups gate, uint64_t length, unsigned int* overflowed) {
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    nn->nn__vector__hadamard_rotate(rotated, values, sign, length, overflowed);
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, gate, rotated, length, overflowed);
 }
 
 extern "C" {

@@ -10,7 +10,7 @@
 /* ══ ⭐⭐ THE DELTANET ON NEON — nn's step, its rows, its gate named, and its conv ════════════════════════════════════════
  * nn's definitions (`kernels.cuh`). nn's step gives a value head a block and on this family's one lane walks its state a
  * column at a time — each column a stride of the state's rows, read twice. `MEASURED` (the 2B on the Razer Edge, the launch
- * profile, measurements/2026-11-11_nn175_arm_doors_razer_edge.md): `deltanet_step` 369 µs a decoded position, `steps` 46 ms
+ * profile, measurements/2026-11-11_nn175_arm_doors_razer_edge.md): `nn__vector__delta_update_readout_rmsnorm_gate` 369 µs a decoded position, `steps` 46 ms
  * a layer of a 163-position prompt, `conv_steps` 8 ms. Here, as `x86_avx2`'s: a pool block a value head, its state 32
  * columns at a time — the column's sum against `k` down the rows, then its decay and update and the readout's sum down them
  * again, while the 32 columns are still in the core's cache — so the state is read from memory once a step. Each column's
@@ -90,7 +90,7 @@ static inline void arm_base__zzprivate_step_head(float* Sh, const uint16_t* q, c
         const float zr = nn__silicon__half_to_float(zh[j]);
         const float zc = zr < -88.0f ? -88.0f : (zr > 88.0f ? 88.0f : zr);
         const float gz = gate == NN__DELTANET__GATE_SIGMOID ? 1.0f / (1.0f + expf(-zc)) : zc / (1.0f + expf(-zc));
-        oh[j] = nn__kernels__zzabi_to_half(nn__silicon__half_to_float(oh[j]) * scale * nn__silicon__half_to_float(w[j]) * gz, over);
+        oh[j] = nn_base__half__from_float(nn__silicon__half_to_float(oh[j]) * scale * nn__silicon__half_to_float(w[j]) * gz, over);
     }
 }
 /* Head `block` through each of the call's rows in order, its state carried from one to the next in place: row `t` reads
@@ -113,34 +113,34 @@ static inline void arm_base__zzprivate_steps_run(arm_base__step_call* c) {
     (void)arm_base__zzpackage_start();
     arm_base__zzpackage_run((uint32_t)c->v_heads, arm_base__zzprivate_steps, c);
 }
-static void arm_base__override_deltanet_step(float* S, const uint16_t* conved, const uint16_t* z, const uint16_t* beta, const uint16_t* g,
+static void nn_arm_base__vector__delta_update_readout_rmsnorm_gate(float* S, const uint16_t* conved, const uint16_t* z, const uint16_t* beta, const uint16_t* g,
                                              const uint16_t* w, uint16_t* out, uint64_t k_heads, uint64_t v_heads, uint64_t head_dim,
                                              unsigned int* over) {
     if (!arm_base__zzprivate_step_fit(k_heads, v_heads, head_dim)) {
-        nn__deltanet__zzabi_launch_step(S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, over); return;
+        nn_base__vector__delta_update_readout_rmsnorm_gate(S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, over); return;
     }
     arm_base__step_call c = { S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, 1u, NN__DELTANET__GATE_SILU, over };
     arm_base__zzprivate_steps_run(&c);
 }
 /* ⭐ The prompt's rows: the step's own arithmetic a row at a time, so the two doors agree byte for byte. */
-static void arm_base__override_deltanet_steps(float* S, const uint16_t* conved, const uint16_t* z, const uint16_t* beta, const uint16_t* g,
+static void nn_arm_base__matrix__delta_update_readout_rmsnorm_gate_silu(float* S, const uint16_t* conved, const uint16_t* z, const uint16_t* beta, const uint16_t* g,
                                               const uint16_t* w, uint16_t* out, uint64_t k_heads, uint64_t v_heads, uint64_t head_dim,
                                               uint64_t rows, unsigned int* over) {
     if (!arm_base__zzprivate_step_fit(k_heads, v_heads, head_dim)) {
-        nn__deltanet__zzabi_launch_steps(S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, rows, over); return;
+        nn_base__matrix__delta_update_readout_rmsnorm_gate_silu(S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, rows, over); return;
     }
     arm_base__step_call c = { S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, rows, NN__DELTANET__GATE_SILU, over };
     arm_base__zzprivate_steps_run(&c);
 }
 /* ⭐ The same rows with the readout's gate named (Flash-Next's σ(z)): the one body, so silu(z) here is the plain door's
  * bytes. */
-static void arm_base__override_deltanet_steps_gate(float* S, const uint16_t* conved, const uint16_t* z, const uint16_t* beta,
+static void nn_arm_base__matrix__delta_update_readout_rmsnorm_gate(float* S, const uint16_t* conved, const uint16_t* z, const uint16_t* beta,
                                                    const uint16_t* g, const uint16_t* w, uint16_t* out, uint64_t k_heads,
                                                    uint64_t v_heads, uint64_t head_dim, uint64_t rows, unsigned int gate,
                                                    unsigned int* over) {
     if (!arm_base__zzprivate_step_fit(k_heads, v_heads, head_dim)
         || (gate != NN__DELTANET__GATE_SILU && gate != NN__DELTANET__GATE_SIGMOID)) {
-        nn__deltanet__zzabi_launch_steps_gate(S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, rows, gate, over); return;
+        nn_base__matrix__delta_update_readout_rmsnorm_gate(S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, rows, gate, over); return;
     }
     arm_base__step_call c = { S, conved, z, beta, g, w, out, k_heads, v_heads, head_dim, rows, gate, over };
     arm_base__zzprivate_steps_run(&c);
@@ -185,7 +185,7 @@ static void arm_base__zzprivate_conv(void* a) {
             acc[j] = fmaf(wt[NN__DELTANET__CONV_WINDOW][j], xf[j], s);
         }
         for (j = 0; j < n; ++j) {
-            orow[j] = nn__kernels__zzabi_to_half(acc[j] / (1.0f + expf(-acc[j])), c->over);
+            orow[j] = nn_base__half__from_float(acc[j] / (1.0f + expf(-acc[j])), c->over);
             for (unsigned t = 0u; t + 1u < NN__DELTANET__CONV_WINDOW; ++t) st[t][j] = st[t + 1u][j];
             st[NN__DELTANET__CONV_WINDOW - 1u][j] = xf[j];
         }
@@ -198,16 +198,16 @@ static void arm_base__zzprivate_conv(void* a) {
             c->s[(c0 + j) * NN__DELTANET__CONV_WINDOW + t] = h.u;
         }
 }
-static void arm_base__override_deltanet_conv_steps(uint16_t* o, uint16_t* s, const uint16_t* w, const uint16_t* x, uint64_t ch,
+static void nn_arm_base__deltanet__conv_step_rows(uint16_t* o, uint16_t* s, const uint16_t* w, const uint16_t* x, uint64_t ch,
                                                    uint64_t rows, unsigned int* over) {
-    if (ch == 0u || rows == 0u) { nn__deltanet__zzabi_launch_conv_steps(o, s, w, x, ch, rows, over); return; }
+    if (ch == 0u || rows == 0u) { nn_base__deltanet__conv_step_rows(o, s, w, x, ch, rows, over); return; }
     (void)arm_base__zzpackage_start();
     arm_base__conv_call c = { o, s, w, x, ch, rows, over };
     arm_base__zzpackage_run((uint32_t)((ch + ARM_BASE__ZZPRIVATE_CONV_RUN - 1u) / ARM_BASE__ZZPRIVATE_CONV_RUN), arm_base__zzprivate_conv, &c);
 }
-static void arm_base__override_deltanet_conv_step(uint16_t* o, uint16_t* s, const uint16_t* w, const uint16_t* x, uint64_t ch,
+static void nn_arm_base__deltanet__conv_step(uint16_t* o, uint16_t* s, const uint16_t* w, const uint16_t* x, uint64_t ch,
                                                   unsigned int* over) {
-    arm_base__override_deltanet_conv_steps(o, s, w, x, ch, 1u, over);
+    nn_arm_base__deltanet__conv_step_rows(o, s, w, x, ch, 1u, over);
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_ARM_BASE_OVERRIDES_DELTANET_CUH */

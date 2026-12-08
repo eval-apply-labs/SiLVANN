@@ -19,10 +19,10 @@
 
 /* Start `kernel` on `blocks` blocks of `threads` threads, with `args` holding a pointer to each of its
  * arguments, in order — HIP's own launch by pointer. It returns once the launch is queued; the work is
- * waited for with sys's `compute_completed`. A launch over no blocks has nothing to do and is not made (HIP
+ * waited for with sys's `sys__device__completed`. A launch over no blocks has nothing to do and is not made (HIP
  * refuses an empty grid); a launch HIP refuses is named on stderr and remembered for its device's next wait, which
  * then answers that the work did not complete (▶ sys.cuh, `launch_refused`). */
-static inline void nn__silicon__launch(const void* kernel, const char* name, uint32_t blocks, uint32_t threads,
+static inline void nn_amd_rocm_base__silicon__launch(const void* kernel, const char* name, uint32_t blocks, uint32_t threads,
                                        void** args, const size_t* sizes, uint32_t count) {
     (void)sizes; (void)count;   /* a launch by pointer needs only the address */
     if (blocks == 0u) return;
@@ -32,33 +32,36 @@ static inline void nn__silicon__launch(const void* kernel, const char* name, uin
         amd_rocm_base__zzpackage_launch_refused();
     }
 }
+#define NN__SILICON__LAUNCH__ANSWER nn_amd_rocm_base__silicon__launch
 
 /* The arithmetic, from HIP's device library: the precise functions unless nn's `NN__ARITHMETIC__FAST`
  * asks for the card's fast ones, for the reasons nn gives. */
-static __device__ inline float nn__silicon__expf(float x) {
+static __device__ inline float nn_amd_rocm_base__silicon__expf(float x) {
 #if NN__ARITHMETIC__FAST
     return __expf(x);
 #else
     return expf(x);
 #endif
 }
-static __device__ inline float nn__silicon__sqrtf(float x) { return sqrtf(x); }
-static __device__ inline float nn__silicon__logf(float x) {
+#define NN__SILICON__EXPF__ANSWER nn_amd_rocm_base__silicon__expf
+static __device__ inline float nn_amd_rocm_base__silicon__logf(float x) {
 #if NN__ARITHMETIC__FAST
     return __logf(x);
 #else
     return logf(x);
 #endif
 }
-/* The angles are always the precise ones, whatever the dial says — ▶ nn for why. */
-static __device__ inline float nn__silicon__cosf(float x) { return cosf(x); }
-static __device__ inline float nn__silicon__sinf(float x) { return sinf(x); }
+#define NN__SILICON__LOGF__ANSWER nn_amd_rocm_base__silicon__logf
 
 /* Which lane of its block a body runs on, and how many the block has. */
-static __device__ inline uint32_t nn__silicon__lane(void)  { return (uint32_t)threadIdx.x; }
-static __device__ inline uint32_t nn__silicon__lanes(void) { return (uint32_t)blockDim.x; }
-static __device__ inline uint32_t nn__silicon__block(void)  { return (uint32_t)blockIdx.x; }
-static __device__ inline uint32_t nn__silicon__blocks(void) { return (uint32_t)gridDim.x; }
+static __device__ inline uint32_t nn_amd_rocm_base__silicon__lane(void)  { return (uint32_t)threadIdx.x; }
+#define NN__SILICON__LANE__ANSWER nn_amd_rocm_base__silicon__lane
+static __device__ inline uint32_t nn_amd_rocm_base__silicon__lanes(void) { return (uint32_t)blockDim.x; }
+#define NN__SILICON__LANES__ANSWER nn_amd_rocm_base__silicon__lanes
+static __device__ inline uint32_t nn_amd_rocm_base__silicon__block(void)  { return (uint32_t)blockIdx.x; }
+#define NN__SILICON__BLOCK__ANSWER nn_amd_rocm_base__silicon__block
+static __device__ inline uint32_t nn_amd_rocm_base__silicon__blocks(void) { return (uint32_t)gridDim.x; }
+#define NN__SILICON__BLOCKS__ANSWER nn_amd_rocm_base__silicon__blocks
 
 /* ⛳ A LANE'S VALUE FROM ANOTHER LANE OF THE WAVE — every shuffle of this family is written as one of these two. On RDNA3
  *   built in wave64 (gfx1100 – gfx1102) the shuffle, `ds_bpermute`, reaches only the caller's own half of 32 lanes:
@@ -75,37 +78,37 @@ static __device__ inline uint32_t nn__silicon__blocks(void) { return (uint32_t)g
  *   sum), where it read the other half's lanes that had not done that add: a wave's sum three quarters of itself, every
  *   norm, softmax, dot product and GEMV of the family wrong by it (`MEASURED` an RX 7800 XT: nn's dot product body 0.749
  *   of the host's sum with every lane's part right; as assembly 1.000; the same record ②). */
-static __device__ inline uint32_t amd_rocm_base__zzprivate_halves_swapped(uint32_t w) {
+static __device__ inline uint32_t amd_rocm_base__zzprivate_halves_swapped(uint32_t weight) {
     uint32_t r;
-    asm volatile("v_permlane64_b32 %0, %1" : "=v"(r) : "v"(w));
+    asm volatile("v_permlane64_b32 %0, %1" : "=v"(r) : "v"(weight));
     return r;
 }
-static __device__ inline uint32_t amd_rocm_base__zzprivate_word_from(uint32_t w, int src) {
-    const uint32_t mine = (uint32_t)__shfl((int)w, src);
-    const uint32_t across = (uint32_t)__shfl((int)amd_rocm_base__zzprivate_halves_swapped(w), src);
-    return (((uint32_t)src ^ (uint32_t)__lane_id()) & 32u) == 0u ? mine : across;
+static __device__ inline uint32_t amd_rocm_base__zzprivate_word_from(uint32_t weight, int source) {
+    const uint32_t mine = (uint32_t)__shfl((int)weight, source);
+    const uint32_t across = (uint32_t)__shfl((int)amd_rocm_base__zzprivate_halves_swapped(weight), source);
+    return (((uint32_t)source ^ (uint32_t)__lane_id()) & 32u) == 0u ? mine : across;
 }
-static __device__ inline uint32_t amd_rocm_base__zzprivate_word_xor(uint32_t w, int m) {
-    const uint32_t near = (m & 31) != 0 ? (uint32_t)__shfl_xor((int)w, m & 31) : w;
+static __device__ inline uint32_t amd_rocm_base__zzprivate_word_xor(uint32_t weight, int m) {
+    const uint32_t near = (m & 31) != 0 ? (uint32_t)__shfl_xor((int)weight, m & 31) : weight;
     return (m & 32) != 0 ? amd_rocm_base__zzprivate_halves_swapped(near) : near;
 }
 /* The value of lane `src`, a word at a time. */
 template <typename T>
-static __device__ inline T amd_rocm_base__zzpackage_halves_shfl(T v, int src) {
+static __device__ inline T amd_rocm_base__zzpackage_halves_shfl(T vector, int source) {
     uint32_t w[sizeof(T) / 4u];
-    __builtin_memcpy(w, &v, sizeof(T));
-    for (uint32_t k = 0u; k < sizeof(T) / 4u; ++k) w[k] = amd_rocm_base__zzprivate_word_from(w[k], src);
-    __builtin_memcpy(&v, w, sizeof(T));
-    return v;
+    __builtin_memcpy(w, &vector, sizeof(T));
+    for (uint32_t k = 0u; k < sizeof(T) / 4u; ++k) w[k] = amd_rocm_base__zzprivate_word_from(w[k], source);
+    __builtin_memcpy(&vector, w, sizeof(T));
+    return vector;
 }
 /* The value of lane `me ^ m`, `m` under 64, a word at a time. */
 template <typename T>
-static __device__ inline T amd_rocm_base__zzpackage_halves_shfl_xor(T v, int m) {
+static __device__ inline T amd_rocm_base__zzpackage_halves_shfl_xor(T vector, int m) {
     uint32_t w[sizeof(T) / 4u];
-    __builtin_memcpy(w, &v, sizeof(T));
+    __builtin_memcpy(w, &vector, sizeof(T));
     for (uint32_t k = 0u; k < sizeof(T) / 4u; ++k) w[k] = amd_rocm_base__zzprivate_word_xor(w[k], m);
-    __builtin_memcpy(&v, w, sizeof(T));
-    return v;
+    __builtin_memcpy(&vector, w, sizeof(T));
+    return vector;
 }
 #define AMD_ROCM_BASE__ZZPACKAGE_SHFL(v, src)  amd_rocm_base__zzpackage_halves_shfl(v, src)
 #define AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(v, m)  amd_rocm_base__zzpackage_halves_shfl_xor(v, m)
@@ -125,13 +128,13 @@ static __device__ inline T amd_rocm_base__zzpackage_halves_shfl_xor(T v, int m) 
 #define AMD_ROCM_BASE__ZZPRIVATE_FOLDS 8u
 #define AMD_ROCM_BASE__ZZPRIVATE_FOLD_WAVE 64u
 #define AMD_ROCM_BASE__ZZPRIVATE_FOLD_WAVES 16u     /* the waves of the largest block this family launches, 1024 lanes */
-static __device__ inline void amd_rocm_base__zzprivate_fold(float* part, uint32_t n, bool largest) {
+static __device__ inline void amd_rocm_base__zzprivate_fold(float* part, uint32_t length, bool largest) {
     __shared__ float parts[AMD_ROCM_BASE__ZZPRIVATE_FOLDS][NN__SILICON__LANES_MAX];
     const uint32_t me = (uint32_t)threadIdx.x, lanes = (uint32_t)blockDim.x;
     const uint32_t W = AMD_ROCM_BASE__ZZPRIVATE_FOLD_WAVE, waves = lanes / W;
     if (lanes % W == 0u && (waves & (waves - 1u)) == 0u && waves <= AMD_ROCM_BASE__ZZPRIVATE_FOLD_WAVES) {
-        for (uint32_t k0 = 0u; k0 < n; k0 += AMD_ROCM_BASE__ZZPRIVATE_FOLDS) {
-            const uint32_t m = n - k0 < AMD_ROCM_BASE__ZZPRIVATE_FOLDS ? n - k0 : AMD_ROCM_BASE__ZZPRIVATE_FOLDS;
+        for (uint32_t k0 = 0u; k0 < length; k0 += AMD_ROCM_BASE__ZZPRIVATE_FOLDS) {
+            const uint32_t m = length - k0 < AMD_ROCM_BASE__ZZPRIVATE_FOLDS ? length - k0 : AMD_ROCM_BASE__ZZPRIVATE_FOLDS;
             for (uint32_t k = 0u; k < m; ++k) {
                 float x = part[k0 + k];
                 for (uint32_t w = 1u; w < W; w <<= 1) {
@@ -152,8 +155,8 @@ static __device__ inline void amd_rocm_base__zzprivate_fold(float* part, uint32_
         }
         return;
     }
-    for (uint32_t k0 = 0u; k0 < n; k0 += AMD_ROCM_BASE__ZZPRIVATE_FOLDS) {
-        const uint32_t m = n - k0 < AMD_ROCM_BASE__ZZPRIVATE_FOLDS ? n - k0 : AMD_ROCM_BASE__ZZPRIVATE_FOLDS;
+    for (uint32_t k0 = 0u; k0 < length; k0 += AMD_ROCM_BASE__ZZPRIVATE_FOLDS) {
+        const uint32_t m = length - k0 < AMD_ROCM_BASE__ZZPRIVATE_FOLDS ? length - k0 : AMD_ROCM_BASE__ZZPRIVATE_FOLDS;
         for (uint32_t k = 0u; k < m; ++k) parts[k][me] = part[k0 + k];
         __syncthreads();
         for (uint32_t w = 1u; w < lanes; w <<= 1) {
@@ -166,33 +169,39 @@ static __device__ inline void amd_rocm_base__zzprivate_fold(float* part, uint32_
         __syncthreads();
     }
 }
-static __device__ inline float nn__silicon__lanes_sum(float part) { amd_rocm_base__zzprivate_fold(&part, 1u, false); return part; }
-static __device__ inline float nn__silicon__lanes_max(float part) { amd_rocm_base__zzprivate_fold(&part, 1u, true); return part; }
+static __device__ inline float nn_amd_rocm_base__silicon__lanes_sum(float part) { amd_rocm_base__zzprivate_fold(&part, 1u, false); return part; }
+#define NN__SILICON__LANES_SUM__ANSWER nn_amd_rocm_base__silicon__lanes_sum
+static __device__ inline float nn_amd_rocm_base__silicon__lanes_max(float part) { amd_rocm_base__zzprivate_fold(&part, 1u, true); return part; }
+#define NN__SILICON__LANES_MAX__ANSWER nn_amd_rocm_base__silicon__lanes_max
 /* Several sums, a tile of eight waiting for the block as often as one does. */
-static __device__ inline void nn__silicon__lanes_sums(float* part, uint32_t n) { amd_rocm_base__zzprivate_fold(part, n, false); }
+static __device__ inline void nn_amd_rocm_base__silicon__lanes_sums(float* part, uint32_t n) { amd_rocm_base__zzprivate_fold(part, n, false); }
+#define NN__SILICON__LANES_SUMS__ANSWER nn_amd_rocm_base__silicon__lanes_sums
 /* The GEMM's tile: four rows of the matrix a block, each decoded code multiplied into eight rows of `x`, so each
  * value of `x` a lane reads serves four rows. `MEASURED` on the 27B, a layer over 64 rows: 172 ms at one row a
  * block, 98 ms at four. */
-static __device__ inline nn__gemm__tile nn__silicon__gemm_tile(void) { nn__gemm__tile t = {4u, 8u}; return t; }
+static __device__ inline nn__gemm_tile nn_amd_rocm_base__silicon__gemm_tile(void) { nn__gemm_tile t = {4u, 8u}; return t; }
+#define NN__SILICON__GEMM_TILE__ANSWER nn_amd_rocm_base__silicon__gemm_tile
 
 /* A half as a float: the card's own conversion, one instruction. */
-static __device__ inline float nn__silicon__half_to_float(uint16_t h) { return (float)__builtin_bit_cast(_Float16, h); }
+static __device__ inline float nn_amd_rocm_base__silicon__half_to_float(uint16_t h) { return (float)__builtin_bit_cast(_Float16, h); }
+#define NN__SILICON__HALF_TO_FLOAT__ANSWER nn_amd_rocm_base__silicon__half_to_float
 /* Two halves by two halves onto a float: the card's dot instruction (`v_dot2_f32_f16`) where the target has it —
  * gfx906 and gfx908, as the overrides' own dot says, and the Radeons `amd_rocm10` takes (RDNA3: `MEASURED` an RX 7800 XT,
  * the instruction against the host's on 64 lanes, measurements/2026-12-02_rdna3_wave64.md; RDNA4: `MEASURED` an
  * RX 9070 XT, the instruction against the two products one rounding apart, 7.6e-6 at most over a million pairs of halves
  * below 4, measurements/2026-11-10_amd_radeon_wave64.md) — and the two products widened and added on any other. */
 typedef _Float16 amd_rocm_base__half2 __attribute__((ext_vector_type(2)));   /* two halves, one register */
-static __device__ inline float nn__silicon__dot2(uint32_t a, uint32_t b, float c) {
+static __device__ inline float nn_amd_rocm_base__silicon__dot2(uint32_t a, uint32_t b, float c) {
 #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(amd_rocm_base__half2, a),
                                   __builtin_bit_cast(amd_rocm_base__half2, b), c, false);
 #else
-    c += nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)) * nn__silicon__half_to_float((uint16_t)(b & 0xFFFFu));
-    c += nn__silicon__half_to_float((uint16_t)(a >> 16)) * nn__silicon__half_to_float((uint16_t)(b >> 16));
+    c += nn_amd_rocm_base__silicon__half_to_float((uint16_t)(a & 0xFFFFu)) * nn_amd_rocm_base__silicon__half_to_float((uint16_t)(b & 0xFFFFu));
+    c += nn_amd_rocm_base__silicon__half_to_float((uint16_t)(a >> 16)) * nn_amd_rocm_base__silicon__half_to_float((uint16_t)(b >> 16));
     return c;
 #endif
 }
+#define NN__SILICON__DOT2__ANSWER nn_amd_rocm_base__silicon__dot2
 
 #endif /* SILVANN__SILICON_FAMILIES_AMD_ROCM_BASE_NN_CUH */

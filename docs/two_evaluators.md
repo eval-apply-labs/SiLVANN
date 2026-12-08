@@ -38,6 +38,8 @@ numbers  #t  #f  nil    + - * < > = eq?
 - **`set!`** changes the nearest binding of a name, however far out, and is an error for a name nobody bound: the guard
   against a mistyped name. It answers `#t`. To change something outside a frame from inside it, `set!` is the way.
 - **`while`** takes its test and body as written and answers `#f`.
+- **`let`** takes a bare name as well as `(name value)`: `(let (a (b 2)) …)` binds `a` to `nil` until it is `set!`, as
+  Common Lisp's `let` does.
 - **`=`** is `eq?`: the same kind and the same value, so `(= 1 1.0)` is `#f`, and a list is `eq?` only to itself.
 - **`+ - *`** take two numbers or more and work left to right: `(+ 9 16 144)` is `(+ (+ 9 16) 144)` in both, so a sum
   of floats rounds the same in both, to the last bit.
@@ -47,10 +49,12 @@ numbers  #t  #f  nil    + - * < > = eq?
 | written | the engine answers | the tool answers |
 |---|---|---|
 | `(define (g) (+ y 1))` then `(let ((y 5)) (g))` | `6` | `(error "y is not defined …")` |
-| `(and 1 2)` · `(if 0 'yes 'no)` | `#<error OPCT>` · `#<error OPCT>` | `2` · `yes` |
+| `(and 1 2)` · `(and #t 2)` · `(if 0 'yes 'no)` | `#<error OPCT>` each: every part of `and` and `or` is a truth, the last as well | `2` · `2` · `yes` |
+| `(=> (+ 1 2) (- 10 _))` | `7`: a step's `_` takes the answer, else its first argument does, as Racket's `~>` | no `=>` |
 | `(+ 1 2.5)` · `(- 5)` · `(< 1 2 3)` | `#<error OPCT>` · `#<error OPCA>` · `#<error OPCA>` | `3.5` · `-5` · `#t` |
 | `(define (add1 x) (+ x 1))` then `(add1 1 2)` | `#<panic EVAV>`, the machine stopped | `(error "a procedure of 1 arguments given 2")` |
-| `(lambda (x) x)` | `#<panic EVAV>`, the machine stopped | a procedure |
+| `(lambda (x) x)` · `((if #t 'inc 'dbl) 5)` | `#<error EVAV>` each, the machine kept: a head that is not a verb | a procedure · `6` |
+| `(funcall (if #t 'inc 'dbl) 5)` · `(=> (if #t 'inc 'dbl) (_ 5))` | `6` · `6`: the procedure chosen as a value, called | no `funcall`, no `=>` |
 | `"hello"` | `#<refused …>`, nothing ran | `"hello"` |
 | `nobody` | `#<error BNDU>`, the machine kept | `(error "nobody is not defined …")` |
 

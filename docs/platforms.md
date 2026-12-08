@@ -61,7 +61,9 @@ The README's short table, in full. A platform not listed here may well work; one
 **The CPU alone**
 - AVX2 on a Xeon E5-2680 v4, AVX-512 on a Xeon W-2123
 - `x86_base`, for a processor without AVX2 (SSE4.2 and POPCNT): nn's verbs, and Qwen 3.6 35B-A3B with its experts on it
-  beside an MI50 checked against Hugging Face, at 2.3 tokens a second — on the Xeon E5-2680 v4 told it has no AVX2
+  beside an MI50 checked against Hugging Face, at 2.3 tokens a second — on the Xeon E5-2680 v4 told it has no AVX2; and
+  on a Xeon E5-2695 v2 with DDR3 memory (Ivy Bridge: AVX and F16C, no AVX2), chosen by the boot itself — Qwen 3.5 4B on
+  the CPU alone checked against Hugging Face, Inkling 2 Mini on the CPU and beside an RTX 5060 (rented, v2.0.0)
 - Arm: the DGX Spark's Grace (GB10, aarch64) — Qwen 3.5 4B and Qwen 3.6 35B-A3B checked against Hugging Face, and the 35B
   whole in the GB10's shared memory through its GPU (sm_121) at 59 tokens a second (rented)
 
@@ -160,7 +162,8 @@ take before 1.11 (rented)
 
 **The CPU**
 - AVX-512 on processors other than Skylake (AMD's Zen 4 and 5, later Xeons)
-- `x86_base` on a processor that has no AVX2 (it has run on one told so, above)
+- `x86_base` on processors without AVX2 other than the Xeon E5 v2 (Nehalem, Westmere, Sandy Bridge, the Pentiums and
+  Celerons, AMD's before Excavator)
 
 ## Not supported
 

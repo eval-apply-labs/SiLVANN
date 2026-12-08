@@ -17,7 +17,7 @@
  *
  *     id               which family this is — its number in that roster
  *     name             its name, the one a boot asks for it by
- *     package_doors    one table of doors per package, indexed by package id — each package's own shape
+ *     package_dispatchers    one table of doors per package, indexed by package id — each package's own shape
  *                      (`<pkg>/contracts/abi/gpu.cuh`), filled by the family from its own functions.
  *                      `sys`'s is at id 0: memory, copies, waiting, the side channel and the devices.
  *                      The program reaches a family ONLY through these: a family exports nothing else,
@@ -37,7 +37,7 @@
  * answers when none by that name was offered, and what a machine records before it has stood up on one. */
 typedef uint32_t sys__silicon_family__id;
 #define SYS__SILICON_FAMILY__NONE   0xFFFFFFFFu
-/* The most workers — devices a family drives, each a block of the machine — one machine may have. */
+/* The most workers — devices a family drives, each a worker of the machine — one machine may have. */
 #define SYS__SILICON__WORKERS_MAX   8u
 
 /* The bound on a family's number. ⛳ A SLOT PER NUMBER, because the number is what a machine records
@@ -49,9 +49,9 @@ typedef struct sys__silicon_family {
     uint32_t                abi_version;     /* SYS__SILICON_FAMILY__ABI_VERSION when it was built */
     uint32_t                size;            /* sizeof this table as the family knows it           */
     sys__silicon_family__id id;              /* its number in the roster                           */
-    uint32_t                package_count;   /* how many entries `package_doors` has               */
+    uint32_t                package_count;   /* how many entries `package_dispatchers` has               */
     const char*             name;            /* its name: `amd_rocm6_wave64`, `host`               */
-    const void* const*      package_doors;   /* [package id] -> that package's door table          */
+    const void* const*      package_dispatchers;   /* [package id] -> that package's door table          */
 } sys__silicon_family;
 
 /* The shape of the one exported symbol. It answers its table when asked for a version it speaks, and
@@ -63,7 +63,7 @@ typedef const sys__silicon_family* (*sys__silicon_family__get)(uint32_t abi_vers
  * table this family hands out, its overrides in it. Defined once for every family, by `silicon_families/entry.cuh`; the
  * program reads a family's tables through the exported symbol instead. */
 #ifndef __OPENCL_C_VERSION__
-static inline const void* sys__silicon__own_doors(uint64_t package);
+static inline const void* sys__silicon__own_dispatcher(uint64_t package);
 #endif
 
 #endif /* SILVANN__PACKAGES_SYS_CONTRACTS_ABI_SILICON_FAMILY_CUH */

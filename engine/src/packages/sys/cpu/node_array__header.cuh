@@ -52,7 +52,7 @@
  *
  * ⛔ AND THE DYING ARRAY HANDS OVER RATHER THAN LETTING GO, WHICH IS NOT VOCABULARY. A container that
  * released its contents would drive the unwinding from inside itself, one C frame per level of structure,
- * and an array of arrays of arrays is a blown runner-thread stack. Handing over keeps
+ * and an array of arrays of arrays is a blown evaluator-thread stack. Handing over keeps
  * the unwinding one loop at one depth however deep the structure goes — which is what the whole teardown
  * is built around, and why a row may hand over and may not release.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
@@ -126,8 +126,8 @@ static __device__ inline sys__heap_node* sys__node_array__zzpackage_at(uint64_t 
 static __device__ inline sys__heap_node* sys__node_array__cells(uint64_t array_base, uint64_t count);
 
 /* The element at `index`, by value, WITHOUT a hold — for an array nobody writes, read while something
- * already holds it. It is what lets any number of blocks read one array at once touching nothing but the
- * memory: `get` puts an atomic on the element's count for every look, and every block looking at the same
+ * already holds it. It is what lets any number of workers read one array at once touching nothing but the
+ * memory: `get` puts an atomic on the element's count for every look, and every worker looking at the same
  * element queues on the same word.
  * ⛔ IT IS SAFE ONLY WHERE THE REASON FOR `get`'S HOLD DOES NOT APPLY. That hold exists so an element
  * cannot be dropped between the read and the use, and dropping one takes somebody WRITING the element. An

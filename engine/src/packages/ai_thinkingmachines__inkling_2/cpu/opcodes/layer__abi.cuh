@@ -18,7 +18,7 @@
 
 /* What a verb holds while it runs: the three tables read, the shape, and where each part of the scratch begins. */
 typedef struct ai_thinkingmachines__inkling_2__layer__site {
-    const nn__doors* doors;
+    const nn__dispatcher* nn;
     unsigned int* over;
     uint64_t layer[AI_THINKINGMACHINES__INKLING_2__LAYER__TABLE], layer_room[AI_THINKINGMACHINES__INKLING_2__LAYER__TABLE];
     uint64_t layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__TABLE];
@@ -168,9 +168,9 @@ static uint64_t ai_thinkingmachines__inkling_2__layer__zzprivate_read(const sys_
      || !nn__primitives__fits(T * H, lr[AI_THINKINGMACHINES__INKLING_2__LAYER__EXPERTS_TAPS]))
         return AI_THINKINGMACHINES__INKLING_2__LAYER__FAULT_TABLE;
     s->scratch_end = next;
-    s->doors = nn__doors_for(ctx);
+    s->nn = nn__dispatcher__for(ctx);
     s->over = ctx->fault_word;
-    return s->doors == 0 ? NN__PRIMITIVES__FAULT_NO_DEVICE : 0ull;
+    return s->nn == 0 ? NN__PRIMITIVES__FAULT_NO_DEVICE : 0ull;
 }
 
 /* Matrix `m` of the layer's table times a vector: the rotated vector where the matrix is quantised, the plain one
@@ -179,7 +179,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_times(const ai_thin
                                                                    uint64_t plain, uint64_t rotated, uint64_t out, uint64_t rows,
                                                                    uint64_t cols) {
     const uint64_t d = s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BITS + m];
-    s->doors->turboquant_gemv((uint16_t*)(uintptr_t)(out), (const uint8_t*)(uintptr_t)s->layer[2u * m],
+    s->nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16((uint16_t*)(uintptr_t)(out), (const uint8_t*)(uintptr_t)s->layer[2u * m],
                               s->layer_room[2u * m], (const uint8_t*)(uintptr_t)s->layer[2u * m + 1u], s->layer_room[2u * m + 1u],
                               (const uint16_t*)(uintptr_t)(d == 16ull ? plain : rotated), d, rows, cols, s->over);
 }
@@ -208,7 +208,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_times_joined(const 
             scales += s->layer_room[2u * m[j] + 1u];
             run += rows[j];
         }
-        s->doors->turboquant_gemv((uint16_t*)(uintptr_t)(out), (const uint8_t*)(uintptr_t)s->layer[2u * m[i]], codes,
+        s->nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16((uint16_t*)(uintptr_t)(out), (const uint8_t*)(uintptr_t)s->layer[2u * m[i]], codes,
                                   (const uint8_t*)(uintptr_t)s->layer[2u * m[i] + 1u], scales,
                                   (const uint16_t*)(uintptr_t)(d == 16ull ? plain : rotated), d, run, cols, s->over);
         out += 2u * run;
@@ -222,27 +222,27 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_times_joined(const 
 /* A learned query's mix, at one position: `how_many` queries of the model's width over the states' first `blocks` rows
  * — the block states, normed when they were made — and `current`, normed: a query's scores over √hidden, their
  * softmax, the states weighed by it. An attention of one head as wide as the model, one launch (nn's
- * `attention_states`). */
+ * `nn__vector__attention_states`). */
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_mix(const ai_thinkingmachines__inkling_2__layer__site* s, uint64_t queries, uint64_t how_many, uint64_t blocks, uint64_t current, uint64_t into) {
-    s->doors->attention_states((uint16_t*)(uintptr_t)(into), (const uint16_t*)(uintptr_t)(queries),
+    s->nn->nn__vector__attention_states((uint16_t*)(uintptr_t)(into), (const uint16_t*)(uintptr_t)(queries),
                                (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(STATES)), (const uint16_t*)(uintptr_t)(current),
                                how_many, s->hidden, blocks, 1u, s->epsilon, s->over);
 }
 
 /* A short convolution: this position and the three before it, a tap a lag, the input added back, over √(taps + 1) —
- * nn's `convolution_step`, which also slides the history: this input in, the oldest out. `taps` a row a lag, this
+ * nn's `nn__convolution__step`, which also slides the history: this input in, the oldest out. `taps` a row a lag, this
  * position's first; `history` the three inputs before this one, the newest first. */
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_convolve(const ai_thinkingmachines__inkling_2__layer__site* s, uint64_t input, uint64_t history, uint64_t taps, uint64_t width, uint64_t out) {
-    s->doors->convolution_step((uint16_t*)(uintptr_t)(out), (uint16_t*)(uintptr_t)(history), (const uint16_t*)(uintptr_t)(taps),
+    s->nn->nn__convolution__step((uint16_t*)(uintptr_t)(out), (uint16_t*)(uintptr_t)(history), (const uint16_t*)(uintptr_t)(taps),
                                (const uint16_t*)(uintptr_t)(taps), (const uint16_t*)(uintptr_t)(input), width, s->taps, 0u,
                                s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__CONVOLUTION_SCALE], s->over);
 }
 
-/* …and its output added to `add` into `sum`, in the same launch (nn's `convolution_step_add`): the convolution kept in
+/* …and its output added to `add` into `sum`, in the same launch (nn's `nn__convolution__step_add`): the convolution kept in
  * `out`, the stream it joins made. With `add` zero `sum` is the convolution itself. */
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_convolve_add(const ai_thinkingmachines__inkling_2__layer__site* s, uint64_t input, uint64_t history,
                                                                           uint64_t taps, uint64_t width, uint64_t out, uint64_t add, uint64_t sum) {
-    s->doors->convolution_step_add((uint16_t*)(uintptr_t)(out), (uint16_t*)(uintptr_t)(sum), (uint16_t*)(uintptr_t)(history),
+    s->nn->nn__convolution__step_add((uint16_t*)(uintptr_t)(out), (uint16_t*)(uintptr_t)(sum), (uint16_t*)(uintptr_t)(history),
                                    (const uint16_t*)(uintptr_t)(taps), (const uint16_t*)(uintptr_t)(taps), (const uint16_t*)(uintptr_t)(input),
                                    (const uint16_t*)(uintptr_t)(add), width, s->taps, 0u,
                                    s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__CONVOLUTION_SCALE], s->over);
@@ -253,7 +253,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_convolve_add(const 
  * over √(2·taps + 1). */
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_convolve_made(const ai_thinkingmachines__inkling_2__layer__site* s, uint64_t input, uint64_t history, uint64_t taps,
                                                                            uint64_t made_taps, uint64_t out) {
-    s->doors->convolution_step((uint16_t*)(uintptr_t)(out), (uint16_t*)(uintptr_t)(history), (const uint16_t*)(uintptr_t)(taps),
+    s->nn->nn__convolution__step((uint16_t*)(uintptr_t)(out), (uint16_t*)(uintptr_t)(history), (const uint16_t*)(uintptr_t)(taps),
                                (const uint16_t*)(uintptr_t)(made_taps), (const uint16_t*)(uintptr_t)(input), s->key_value_width,
                                s->taps, s->head_width, s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__MADE_SCALE], s->over);
 }
@@ -263,11 +263,11 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_convolve_made(const
  * (1 − tanh(forget))·input + tanh(gain)·message. */
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_gate(const ai_thinkingmachines__inkling_2__layer__site* s, unsigned controller,
                                                                   uint64_t input, uint64_t message, uint64_t out) {
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const uint64_t H = s->hidden, GR = s->gate_rank;
     const uint64_t ones = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(ONES), signs = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(SIGNS);
     /* the two norms and the pair's rotation, nn's one door: a family's one launch, or the three doors' */
-    doors->rmsnorm_pair_rotate((uint16_t*)(uintptr_t)(s->gate_pair_rotated), (uint16_t*)(uintptr_t)(s->gate_pair),
+    nn->nn__vector__rmsnorm_pair_hadamard_rotate((uint16_t*)(uintptr_t)(s->gate_pair_rotated), (uint16_t*)(uintptr_t)(s->gate_pair),
                                (const uint16_t*)(uintptr_t)(input), (const uint16_t*)(uintptr_t)(message),
                                (const uint16_t*)(uintptr_t)(ones), (const uint16_t*)(uintptr_t)(signs), H, s->epsilon, s->over);
     ai_thinkingmachines__inkling_2__layer__zzprivate_times(s, controller, s->gate_pair, s->gate_pair_rotated, s->gate_rank_values, GR, 2u * H);
@@ -276,7 +276,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_gate(const ai_think
     const unsigned forget = controller + 1u, gain = controller + 2u;
     const uint64_t codes = s->layer_room[2u * forget], scales = s->layer_room[2u * forget + 1u];
     if (ai_thinkingmachines__inkling_2__layer__zzprivate_abuts(s, forget, codes, scales, gain)) {
-        doors->vector_gate_tanh_rank((uint16_t*)(uintptr_t)(out), (uint16_t*)(uintptr_t)(s->gate_rank_rotated), (uint16_t*)(uintptr_t)(s->forget),
+        nn->nn__vector__hadamard_rotate_multiply_gate_tanh((uint16_t*)(uintptr_t)(out), (uint16_t*)(uintptr_t)(s->gate_rank_rotated), (uint16_t*)(uintptr_t)(s->forget),
                                      (const uint16_t*)(uintptr_t)(input), (const uint16_t*)(uintptr_t)(message),
                                      (const uint16_t*)(uintptr_t)(s->gate_rank_values), (const uint16_t*)(uintptr_t)(signs),
                                      (const uint8_t*)(uintptr_t)s->layer[2u * forget], codes + s->layer_room[2u * gain],
@@ -284,11 +284,11 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_gate(const ai_think
                                      s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BITS + forget], H, GR, s->over);
         return;
     }
-    doors->hadamard_blocks((uint16_t*)(uintptr_t)(s->gate_rank_rotated), (const uint16_t*)(uintptr_t)(s->gate_rank_values),
+    nn->nn__vector__hadamard_blocks((uint16_t*)(uintptr_t)(s->gate_rank_rotated), (const uint16_t*)(uintptr_t)(s->gate_rank_values),
                            (const uint16_t*)(uintptr_t)(signs), GR, GR, 0u, s->over);
     ai_thinkingmachines__inkling_2__layer__zzprivate_times(s, forget, s->gate_rank_values, s->gate_rank_rotated, s->forget, H, GR);
     ai_thinkingmachines__inkling_2__layer__zzprivate_times(s, gain, s->gate_rank_values, s->gate_rank_rotated, s->gain, H, GR);
-    doors->vector_gate_tanh((uint16_t*)(uintptr_t)(out), (const uint16_t*)(uintptr_t)(input), (const uint16_t*)(uintptr_t)(message),
+    nn->nn__vector__gate_tanh((uint16_t*)(uintptr_t)(out), (const uint16_t*)(uintptr_t)(input), (const uint16_t*)(uintptr_t)(message),
                             (const uint16_t*)(uintptr_t)(s->forget), (const uint16_t*)(uintptr_t)(s->gain), H, s->over);
 }
 
@@ -297,7 +297,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_gate(const ai_think
  * sliding layer's one mix serves the three). With messages each goes through its gate first. An input that is the
  * query's own — the same vector under the same norm — is read where the query's is, not made again. */
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_inputs(ai_thinkingmachines__inkling_2__layer__site* s, bool messages) {
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const uint64_t H = s->hidden, stream = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(STREAM);
     const uint64_t inputs = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(INPUTS), told = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(MESSAGES);
     const uint64_t signs = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(SIGNS);
@@ -321,7 +321,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_inputs(ai_thinkingm
             continue;
         }
         /* the norm and its rotation, nn's one door: a family's one launch, or the two doors' */
-        doors->rmsnorm_rotate((uint16_t*)(uintptr_t)(*rotated[i]), (uint16_t*)(uintptr_t)(*normed[i]), (const uint16_t*)(uintptr_t)(from[i]),
+        nn->nn__vector__rmsnorm_hadamard_rotate((uint16_t*)(uintptr_t)(*rotated[i]), (uint16_t*)(uintptr_t)(*normed[i]), (const uint16_t*)(uintptr_t)(from[i]),
                               (const uint16_t*)(uintptr_t)(s->layer[AI_THINKINGMACHINES__INKLING_2__LAYER__QUERY_NORM + i]),
                               (const uint16_t*)(uintptr_t)(signs), H, s->epsilon, s->over);
     }
@@ -373,47 +373,47 @@ static bool ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_hold(const ai
 static uint64_t ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_write(const ai_thinkingmachines__inkling_2__layer__site* s,
                                                                              uint64_t first, uint64_t n, uint64_t keys, uint64_t values,
                                                                              uint64_t rk, uint64_t rv) {
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const uint64_t KVH = s->key_value_heads, HW = s->head_width, KVW = s->key_value_width, HOT = s->hot, d = s->bits;
     const uint64_t rb = nn__turboquant__row_bytes(d, HW), signs = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(SIGNS);
     const uint64_t fk = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(FAST_KEYS), fv = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(FAST_VALUES);
     const uint64_t hk = fk + 2u * s->first_n * KVW, hv = fv + 2u * s->first_n * KVW;      /* the hot window, past the first */
-    doors->hadamard_blocks((uint16_t*)(uintptr_t)rk, (const uint16_t*)(uintptr_t)keys, (const uint16_t*)(uintptr_t)signs, n * KVW, HW, 0u, s->over);
-    doors->hadamard_blocks((uint16_t*)(uintptr_t)rv, (const uint16_t*)(uintptr_t)values, (const uint16_t*)(uintptr_t)signs, n * KVW, HW, 0u, s->over);
+    nn->nn__vector__hadamard_blocks((uint16_t*)(uintptr_t)rk, (const uint16_t*)(uintptr_t)keys, (const uint16_t*)(uintptr_t)signs, n * KVW, HW, 0u, s->over);
+    nn->nn__vector__hadamard_blocks((uint16_t*)(uintptr_t)rv, (const uint16_t*)(uintptr_t)values, (const uint16_t*)(uintptr_t)signs, n * KVW, HW, 0u, s->over);
     const uint64_t base = ai_thinkingmachines__inkling_2__layer__zzprivate_hot_base(HOT, first + n - 1u);
     const uint64_t before = first == 0u ? 0u : ai_thinkingmachines__inkling_2__layer__zzprivate_hot_base(HOT, first - 1u);
     if (base > before) {
-        doors->vector_copy((uint16_t*)(uintptr_t)hk, (const uint16_t*)(uintptr_t)(hk + 2u * HOT * KVW), HOT * KVW);
-        doors->vector_copy((uint16_t*)(uintptr_t)hv, (const uint16_t*)(uintptr_t)(hv + 2u * HOT * KVW), HOT * KVW);
+        nn->nn__vector__copy((uint16_t*)(uintptr_t)hk, (const uint16_t*)(uintptr_t)(hk + 2u * HOT * KVW), HOT * KVW);
+        nn->nn__vector__copy((uint16_t*)(uintptr_t)hv, (const uint16_t*)(uintptr_t)(hv + 2u * HOT * KVW), HOT * KVW);
     }
-    doors->vector_copy((uint16_t*)(uintptr_t)(hk + 2u * (first - base) * KVW), (const uint16_t*)(uintptr_t)rk, n * KVW);
-    doors->vector_copy((uint16_t*)(uintptr_t)(hv + 2u * (first - base) * KVW), (const uint16_t*)(uintptr_t)rv, n * KVW);
+    nn->nn__vector__copy((uint16_t*)(uintptr_t)(hk + 2u * (first - base) * KVW), (const uint16_t*)(uintptr_t)rk, n * KVW);
+    nn->nn__vector__copy((uint16_t*)(uintptr_t)(hv + 2u * (first - base) * KVW), (const uint16_t*)(uintptr_t)rv, n * KVW);
     if (first < s->first_n) {
         const uint64_t m = s->first_n - first < n ? s->first_n - first : n;
-        doors->vector_copy((uint16_t*)(uintptr_t)(fk + 2u * first * KVW), (const uint16_t*)(uintptr_t)rk, m * KVW);
-        doors->vector_copy((uint16_t*)(uintptr_t)(fv + 2u * first * KVW), (const uint16_t*)(uintptr_t)rv, m * KVW);
+        nn->nn__vector__copy((uint16_t*)(uintptr_t)(fk + 2u * first * KVW), (const uint16_t*)(uintptr_t)rk, m * KVW);
+        nn->nn__vector__copy((uint16_t*)(uintptr_t)(fv + 2u * first * KVW), (const uint16_t*)(uintptr_t)rv, m * KVW);
     }
-    doors->turboquant_encode_rows((uint8_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(KEY_CODES) + first * KVH * rb),
+    nn->nn__matrix__convert_tqfp16_tq((uint8_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(KEY_CODES) + first * KVH * rb),
                                   (uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(KEY_SCALES) + 2u * first * KVH),
                                   (const uint16_t*)(uintptr_t)rk, n * KVH, HW, d, s->over);
-    doors->turboquant_encode_rows((uint8_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(VALUE_CODES) + first * KVH * rb),
+    nn->nn__matrix__convert_tqfp16_tq((uint8_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(VALUE_CODES) + first * KVH * rb),
                                   (uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(VALUE_SCALES) + 2u * first * KVH),
                                   (const uint16_t*)(uintptr_t)rv, n * KVH, HW, d, s->over);
     return base;
 }
 
 /* A row attends the cache from its start, positions `0 … length − 1`, over the tiers — the query rotated (`q`), the bias
- * state and the sinks the row's — its answer, rotated, into `out`: a residual a tier, merged (nn's `attention_merge`), as
+ * state and the sinks the row's — its answer, rotated, into `out`: a residual a tier, merged (nn's `nn__vector__attention_merge`), as
  * Qwen's tiers are attended. The position bias is zero past the window (the table's rows beyond it are zeros, ▶
  * inkling2.py `_bias_table`), and the hot window holds the latest HOT ≥ WINDOW + ROWS_MAX positions, so the first
- * positions and the codes take none: nn's own doors for them (`attention_weights` and `attention_weights_tq` with their
+ * positions and the codes take none: nn's own doors for them (`nn__vector__attention_weights` and `nn__vector__attention_weights_tq` with their
  * mixes, a family's tuned pairs); the hot window's scores and bias the fp16 cache's doors, the bias and the sink made a
- * residual (`attention_residual_sink_bias`). The scores' work holds the three tiers' weights one after another; the
+ * residual (`nn__vector__attention_residual_sink_bias`). The scores' work holds the three tiers' weights one after another; the
  * bias's, the hot window's bias and then the three residuals. */
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend_row(const ai_thinkingmachines__inkling_2__layer__site* s,
                                                                               uint64_t base, uint64_t scores, uint64_t bias, uint64_t q,
                                                                               uint64_t bias_query, uint64_t sink, uint64_t out, uint64_t length) {
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const uint64_t QH = s->query_heads, KVH = s->key_value_heads, HW = s->head_width, KVW = s->key_value_width, BR = s->bias_rank;
     const uint64_t F = s->first_n, rb = nn__turboquant__row_bytes(8u, HW), last = s->work_v[AI_THINKINGMACHINES__INKLING_2__WORK__CONTEXT] - 1u;
     const uint64_t n_first = F, n_coded = base - F, n_hot = length - base, rw = 4u * QH * NN__ATTENTION__RESIDUAL_FLOATS(HW);
@@ -421,42 +421,42 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend_row(co
     const uint64_t r_hot = bias + 4u * QH * n_hot, r_first = r_hot + rw, r_coded = r_first + rw;
     const uint64_t fk = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(FAST_KEYS), fv = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(FAST_VALUES);
     /* the hot window: its scores and its bias, both with the sink a residual, its values weighed */
-    doors->attention_scores_grouped((float*)(uintptr_t)p_hot, (const uint16_t*)(uintptr_t)q, (const uint16_t*)(uintptr_t)(fk + 2u * F * KVW),
+    nn->nn__vector__attention_score((float*)(uintptr_t)p_hot, (const uint16_t*)(uintptr_t)q, (const uint16_t*)(uintptr_t)(fk + 2u * F * KVW),
                                     QH, KVH, HW, n_hot);
-    doors->attention_scores_grouped((float*)(uintptr_t)bias, (const uint16_t*)(uintptr_t)bias_query,
+    nn->nn__vector__attention_score((float*)(uintptr_t)bias, (const uint16_t*)(uintptr_t)bias_query,
                                     (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(BIAS_TABLE)
                                                                  + 2u * (last - (length - 1u) + base) * BR),
                                     QH, 1u, BR, n_hot);
-    doors->attention_residual_sink_bias((float*)(uintptr_t)p_hot, (float*)(uintptr_t)r_hot, (const float*)(uintptr_t)bias,
+    nn->nn__vector__attention_residual_sink_bias((float*)(uintptr_t)p_hot, (float*)(uintptr_t)r_hot, (const float*)(uintptr_t)bias,
                                         (const uint16_t*)(uintptr_t)sink, QH, HW, 0u, n_hot);
-    doors->attention_residual_mix((float*)(uintptr_t)r_hot, (const float*)(uintptr_t)p_hot, (const uint16_t*)(uintptr_t)(fv + 2u * F * KVW),
+    nn->nn__vector__attention_residual_mix((float*)(uintptr_t)r_hot, (const float*)(uintptr_t)p_hot, (const uint16_t*)(uintptr_t)(fv + 2u * F * KVW),
                                   QH, KVH, HW, n_hot);
     /* the first positions, in halves */
     if (n_first != 0u) {
-        doors->attention_weights((float*)(uintptr_t)p_first, (float*)(uintptr_t)r_first, (const uint16_t*)(uintptr_t)q,
+        nn->nn__vector__attention_weights((float*)(uintptr_t)p_first, (float*)(uintptr_t)r_first, (const uint16_t*)(uintptr_t)q,
                                  (const uint16_t*)(uintptr_t)fk, QH, KVH, HW, n_first);
-        doors->attention_residual_mix((float*)(uintptr_t)r_first, (const float*)(uintptr_t)p_first, (const uint16_t*)(uintptr_t)fv,
+        nn->nn__vector__attention_residual_mix((float*)(uintptr_t)r_first, (const float*)(uintptr_t)p_first, (const uint16_t*)(uintptr_t)fv,
                                       QH, KVH, HW, n_first);
-        doors->attention_merge((float*)(uintptr_t)r_hot, (const float*)(uintptr_t)r_hot, (const float*)(uintptr_t)r_first, QH, HW);
+        nn->nn__vector__attention_merge((float*)(uintptr_t)r_hot, (const float*)(uintptr_t)r_hot, (const float*)(uintptr_t)r_first, QH, HW);
     }
     /* the codes between, at 8 bits */
     if (n_coded != 0u) {
-        doors->attention_weights_tq((float*)(uintptr_t)p_coded, (float*)(uintptr_t)r_coded, (const uint16_t*)(uintptr_t)q,
+        nn->nn__vector__attention_weights_tq((float*)(uintptr_t)p_coded, (float*)(uintptr_t)r_coded, (const uint16_t*)(uintptr_t)q,
                                     (const uint8_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(KEY_CODES) + F * KVH * rb),
                                     (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(KEY_SCALES) + 2u * F * KVH),
                                     QH, KVH, HW, n_coded, 8u);
-        doors->attention_residual_mix_tq((float*)(uintptr_t)r_coded, (const float*)(uintptr_t)p_coded,
+        nn->nn__vector__attention_residual_mix_tq((float*)(uintptr_t)r_coded, (const float*)(uintptr_t)p_coded,
                                          (const uint8_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(VALUE_CODES) + F * KVH * rb),
                                          (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(VALUE_SCALES) + 2u * F * KVH),
                                          QH, KVH, HW, n_coded, 8u);
-        doors->attention_merge((float*)(uintptr_t)r_hot, (const float*)(uintptr_t)r_hot, (const float*)(uintptr_t)r_coded, QH, HW);
+        nn->nn__vector__attention_merge((float*)(uintptr_t)r_hot, (const float*)(uintptr_t)r_hot, (const float*)(uintptr_t)r_coded, QH, HW);
     }
-    doors->attention_finish((uint16_t*)(uintptr_t)out, (const float*)(uintptr_t)r_hot, QH, HW, s->over);
+    nn->nn__vector__attention_finish((uint16_t*)(uintptr_t)out, (const float*)(uintptr_t)r_hot, QH, HW, s->over);
 }
 
 /* Rows `0 … n − 1` of a chunk past the hot window's start (`base` ≠ 0) attend the tiers together, as Qwen's prompt does:
  * each row its halves — the first positions and its own hot window, laid one after the other in the fast keys and values
- * (▶ `tiers_write`) — in one softmax with its bias and its sink (`attention_residual_sink_bias` with `first` F: the first
+ * (▶ `tiers_write`) — in one softmax with its bias and its sink (`nn__vector__attention_residual_sink_bias` with `first` F: the first
  * positions take none), a residual a row; then every row the same codes, [F, base) — `base` is the chunk's last row's
  * window, and HOT ≥ WINDOW + ROWS_MAX puts it before the chunk's first row — through nn's many-row doors, as many rows a
  * pass as the scores hold; then one merge and one finish over the rows' heads. The rows go a group at a time, as many as
@@ -465,7 +465,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend_row(co
 static bool ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend_rows(const ai_thinkingmachines__inkling_2__layer__site* s,
                                                                                uint64_t base, uint64_t q, uint64_t bias_query,
                                                                                uint64_t sink, uint64_t out, uint64_t len0, uint64_t n) {
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const uint64_t QH = s->query_heads, KVH = s->key_value_heads, HW = s->head_width, QW = s->query_width, BR = s->bias_rank;
     const uint64_t RW = s->bias_width, KVW = s->key_value_width, F = s->first_n, rb = nn__turboquant__row_bytes(8u, HW);
     const uint64_t last = s->work_v[AI_THINKINGMACHINES__INKLING_2__WORK__CONTEXT] - 1u;
@@ -486,27 +486,27 @@ static bool ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend_rows(c
         const uint64_t r_halves = bias + hb, r_coded = r_halves + m * rw;
         for (uint64_t u = 0u; u < m; ++u) {                 /* a row's halves: the first positions and its hot window */
             const uint64_t row = g + u, length = len0 + row, n_hot = length - base;
-            doors->attention_scores_grouped((float*)(uintptr_t)scores, (const uint16_t*)(uintptr_t)(q + 2u * row * QW),
+            nn->nn__vector__attention_score((float*)(uintptr_t)scores, (const uint16_t*)(uintptr_t)(q + 2u * row * QW),
                                             (const uint16_t*)(uintptr_t)fk, QH, KVH, HW, F + n_hot);
-            doors->attention_scores_grouped((float*)(uintptr_t)bias, (const uint16_t*)(uintptr_t)(bias_query + 2u * row * RW),
+            nn->nn__vector__attention_score((float*)(uintptr_t)bias, (const uint16_t*)(uintptr_t)(bias_query + 2u * row * RW),
                                             (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(BIAS_TABLE)
                                                                          + 2u * (last - (length - 1u) + base) * BR),
                                             QH, 1u, BR, n_hot);
-            doors->attention_residual_sink_bias((float*)(uintptr_t)scores, (float*)(uintptr_t)(r_halves + u * rw), (const float*)(uintptr_t)bias,
+            nn->nn__vector__attention_residual_sink_bias((float*)(uintptr_t)scores, (float*)(uintptr_t)(r_halves + u * rw), (const float*)(uintptr_t)bias,
                                                 (const uint16_t*)(uintptr_t)(sink + 2u * row * QH), QH, HW, F, F + n_hot);
-            doors->attention_residual_mix((float*)(uintptr_t)(r_halves + u * rw), (const float*)(uintptr_t)scores,
+            nn->nn__vector__attention_residual_mix((float*)(uintptr_t)(r_halves + u * rw), (const float*)(uintptr_t)scores,
                                           (const uint16_t*)(uintptr_t)fv, QH, KVH, HW, F + n_hot);
         }
         for (uint64_t p0 = 0u; p0 < m; p0 += pass) {        /* the codes, every row the same [F, base) */
             const uint64_t k = m - p0 < pass ? m - p0 : pass;
-            doors->attention_weights_tq_rows((float*)(uintptr_t)scores, (float*)(uintptr_t)(r_coded + p0 * rw),
+            nn->nn__matrix__attention_weights_tq((float*)(uintptr_t)scores, (float*)(uintptr_t)(r_coded + p0 * rw),
                                              (const uint16_t*)(uintptr_t)(q + 2u * (g + p0) * QW), (const uint8_t*)(uintptr_t)kc,
                                              (const uint16_t*)(uintptr_t)ks, QH, KVH, HW, n_coded, 8u, k);
-            doors->attention_residual_mix_tq_rows((float*)(uintptr_t)(r_coded + p0 * rw), (const float*)(uintptr_t)scores,
+            nn->nn__matrix__attention_residual_mix_tq((float*)(uintptr_t)(r_coded + p0 * rw), (const float*)(uintptr_t)scores,
                                                   (const uint8_t*)(uintptr_t)vc, (const uint16_t*)(uintptr_t)vs, QH, KVH, HW, n_coded, 8u, k);
         }
-        doors->attention_merge((float*)(uintptr_t)r_halves, (const float*)(uintptr_t)r_halves, (const float*)(uintptr_t)r_coded, m * QH, HW);
-        doors->attention_finish((uint16_t*)(uintptr_t)(out + 2u * g * QW), (const float*)(uintptr_t)r_halves, m * QH, HW, s->over);
+        nn->nn__vector__attention_merge((float*)(uintptr_t)r_halves, (const float*)(uintptr_t)r_halves, (const float*)(uintptr_t)r_coded, m * QH, HW);
+        nn->nn__vector__attention_finish((uint16_t*)(uintptr_t)(out + 2u * g * QW), (const float*)(uintptr_t)r_halves, m * QH, HW, s->over);
     }
     return true;
 }
@@ -519,7 +519,7 @@ static bool ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend_rows(c
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend(const ai_thinkingmachines__inkling_2__layer__site* s,
                                                                           uint64_t base, uint64_t q, uint64_t bias_query, uint64_t sink,
                                                                           uint64_t out, uint64_t len0, uint64_t n) {
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const uint64_t QH = s->query_heads, KVH = s->key_value_heads, HW = s->head_width, QW = s->query_width, BR = s->bias_rank;
     const uint64_t RW = s->bias_width, KVW = s->key_value_width;
     const uint64_t scores = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(SCORES), bias = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(BIAS);
@@ -537,13 +537,13 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend(const 
     const uint64_t hot_values = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(FAST_VALUES) + 2u * s->first_n * KVW;
     for (uint64_t u = 0u; u < n; u += each) {
         const uint64_t m = n - u < each ? n - u : each, length = len0 + u, p_row = QH * (length + m - 1u);
-        doors->attention_window_scores((float*)(uintptr_t)scores, p_row, (const uint16_t*)(uintptr_t)(q + 2u * u * QW),
+        nn->nn__matrix__attention_window_scores((float*)(uintptr_t)scores, p_row, (const uint16_t*)(uintptr_t)(q + 2u * u * QW),
                                        (const uint16_t*)(uintptr_t)hot_keys, 0u, (const uint16_t*)(uintptr_t)(bias_query + 2u * u * RW),
                                        (const uint16_t*)(uintptr_t)AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(BIAS_TABLE), last,
                                        length, 1u, QH, KVH, HW, BR, m);
-        doors->attention_window_softmax((float*)(uintptr_t)scores, p_row, (const uint16_t*)(uintptr_t)(sink + 2u * u * QH), QH, length, 1u,
+        nn->nn__matrix__attention_window_softmax((float*)(uintptr_t)scores, p_row, (const uint16_t*)(uintptr_t)(sink + 2u * u * QH), QH, length, 1u,
                                         QH, m);
-        doors->attention_window_mix((uint16_t*)(uintptr_t)(out + 2u * u * QW), QW, (const float*)(uintptr_t)scores, p_row,
+        nn->nn__matrix__attention_window_mix((uint16_t*)(uintptr_t)(out + 2u * u * QW), QW, (const float*)(uintptr_t)scores, p_row,
                                     (const uint16_t*)(uintptr_t)hot_values, 0u, length, 1u, QH, KVH, HW, m, s->over);
     }
 }
@@ -558,7 +558,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend(const 
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_attention_position(const ai_thinkingmachines__inkling_2__layer__site* s, uint64_t pos,
                                                                                 uint64_t row, uint64_t rows, uint64_t furthest,
                                                                                 uint64_t made_key, uint64_t made_value) {
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const uint64_t QH = s->query_heads, KVH = s->key_value_heads, HW = s->head_width;
     const uint64_t QW = s->query_width, KVW = s->key_value_width, BR = s->bias_rank, RW = s->bias_width;
     const uint64_t keys = s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__KEYS], values = s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__VALUES];
@@ -570,7 +570,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_attention_position(
     const bool full = s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__FULL] == 1u;
     /* past `POSITION_SCALE_FROM` a full layer's query and bias state are also scaled for the position, after their clip */
     const bool position_scaled = full && pos >= s->work_v[AI_THINKINGMACHINES__INKLING_2__WORK__POSITION_SCALE_FROM];
-    doors->vector_scale_l2clip((uint16_t*)(uintptr_t)(s->query_clipped), (const uint16_t*)(uintptr_t)(s->query),
+    nn->nn__matrix__pointwise_multiply_l2_clip_scale((uint16_t*)(uintptr_t)(s->query_clipped), (const uint16_t*)(uintptr_t)(s->query),
                                (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(QUERY_SCALE)), QH, HW, clip, 1.0f,
                                s->over);
     if (full) {
@@ -594,62 +594,62 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_attention_position(
      * else into the cache's row */
     const bool tiered = full && s->tiered;
     const uint64_t key_out = tiered ? s->key : keys + 2u * row * KVW, value_out = tiered ? s->value : values + 2u * row * KVW;
-    doors->vector_l2clip((uint16_t*)(uintptr_t)key_out, (const uint16_t*)(uintptr_t)(s->key_convolved), KVH, HW, clip, s->over);
-    doors->rmsnorm_rows((uint16_t*)(uintptr_t)value_out, (const uint16_t*)(uintptr_t)(s->value_convolved),
+    nn->nn__matrix__l2_clip((uint16_t*)(uintptr_t)key_out, (const uint16_t*)(uintptr_t)(s->key_convolved), KVH, HW, clip, s->over);
+    nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)value_out, (const uint16_t*)(uintptr_t)(s->value_convolved),
                         (const uint16_t*)(uintptr_t)(ones), HW, KVH, HW, HW, s->epsilon, s->over);
     const uint64_t base = tiered ? ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_write(s, pos, 1u, s->key, s->value, s->key_convolved,
                                                                                                 s->value_convolved) : 0u;
     /* the bias state scaled, clipped and times √rank in one launch — or, past `POSITION_SCALE_FROM`, scaled and clipped,
      * then scaled for the position, then times √rank */
     const float rank_root = s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__BIAS_RANK_ROOT];
-    doors->vector_scale_l2clip((uint16_t*)(uintptr_t)(position_scaled ? s->bias_state_clipped : s->bias_query), (const uint16_t*)(uintptr_t)(s->bias_state),
+    nn->nn__matrix__pointwise_multiply_l2_clip_scale((uint16_t*)(uintptr_t)(position_scaled ? s->bias_state_clipped : s->bias_query), (const uint16_t*)(uintptr_t)(s->bias_state),
                                (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(BIAS_SCALE)), QH, BR,
                                s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__BIAS_LENGTH], position_scaled ? 1.0f : rank_root, s->over);
     if (position_scaled) {
         const uint64_t scale = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(POSITION_SCALE);
-        doors->vector_scale_at((uint16_t*)(uintptr_t)(s->query_clipped), (const uint16_t*)(uintptr_t)(s->query_clipped),
+        nn->nn__vector__scale_by_element_fp16_fp16_fp16((uint16_t*)(uintptr_t)(s->query_clipped), (const uint16_t*)(uintptr_t)(s->query_clipped),
                                (const uint16_t*)(uintptr_t)(scale), pos, QW, s->over);
-        doors->vector_scale_at((uint16_t*)(uintptr_t)(s->bias_state_clipped), (const uint16_t*)(uintptr_t)(s->bias_state_clipped),
+        nn->nn__vector__scale_by_element_fp16_fp16_fp16((uint16_t*)(uintptr_t)(s->bias_state_clipped), (const uint16_t*)(uintptr_t)(s->bias_state_clipped),
                                (const uint16_t*)(uintptr_t)(scale), pos, RW, s->over);
-        doors->vector_scale((uint16_t*)(uintptr_t)(s->bias_query), (const uint16_t*)(uintptr_t)(s->bias_state_clipped), RW, rank_root, s->over);
+        nn->nn__vector__scale_fp16_fp16((uint16_t*)(uintptr_t)(s->bias_query), (const uint16_t*)(uintptr_t)(s->bias_state_clipped), RW, rank_root, s->over);
     }
     if (tiered) {
         /* the query rotated as the keys are, the tiers attended — the bias in the scores, the sink in the softmax — and
          * the answer rotated back */
-        doors->hadamard_blocks((uint16_t*)(uintptr_t)(s->query), (const uint16_t*)(uintptr_t)(s->query_clipped),
+        nn->nn__vector__hadamard_blocks((uint16_t*)(uintptr_t)(s->query), (const uint16_t*)(uintptr_t)(s->query_clipped),
                                (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(SIGNS)), QW, HW, 0u, s->over);
         if (base == 0u) {
             /* ⭐ every position in the hot window: the fp16 cache's decode doors over its rows, rotated */
             const uint64_t hk = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(FAST_KEYS) + 2u * s->first_n * KVW;
             const uint64_t hv = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_T(FAST_VALUES) + 2u * s->first_n * KVW;
-            doors->attention_scores_grouped((float*)(uintptr_t)(bias), (const uint16_t*)(uintptr_t)(s->bias_query),
+            nn->nn__vector__attention_score((float*)(uintptr_t)(bias), (const uint16_t*)(uintptr_t)(s->bias_query),
                                             (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(BIAS_TABLE) + 2u * furthest * BR),
                                             QH, 1u, BR, rows);
-            doors->attention_scores_grouped((float*)(uintptr_t)(scores), (const uint16_t*)(uintptr_t)(s->query),
+            nn->nn__vector__attention_score((float*)(uintptr_t)(scores), (const uint16_t*)(uintptr_t)(s->query),
                                             (const uint16_t*)(uintptr_t)hk, QH, KVH, HW, rows);
-            doors->attention_softmax_sink_bias((float*)(uintptr_t)(scores), (const float*)(uintptr_t)(bias), (const uint16_t*)(uintptr_t)(s->sink),
+            nn->nn__vector__attention_softmax_sink_bias((float*)(uintptr_t)(scores), (const float*)(uintptr_t)(bias), (const uint16_t*)(uintptr_t)(s->sink),
                                                QH, rows);
-            doors->attention_mix((uint16_t*)(uintptr_t)(s->attended_gated), (float*)(uintptr_t)(scores),
+            nn->nn__vector__attention_mix((uint16_t*)(uintptr_t)(s->attended_gated), (float*)(uintptr_t)(scores),
                                  (const uint16_t*)(uintptr_t)hv, QH, KVH, HW, rows, s->over);
         } else {
             ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend(s, base, s->query, s->bias_query, s->sink, s->attended_gated, pos + 1u, 1u);
         }
-        doors->hadamard_blocks((uint16_t*)(uintptr_t)(s->attended), (const uint16_t*)(uintptr_t)(s->attended_gated),
+        nn->nn__vector__hadamard_blocks((uint16_t*)(uintptr_t)(s->attended), (const uint16_t*)(uintptr_t)(s->attended_gated),
                                (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(SIGNS)), QW, HW, 1u, s->over);
-        doors->vector_gate_sigmoid((uint16_t*)(uintptr_t)(s->attended_gated), (const uint16_t*)(uintptr_t)(s->attended),
+        nn->nn__vector__gate_sigmoid((uint16_t*)(uintptr_t)(s->attended_gated), (const uint16_t*)(uintptr_t)(s->attended),
                                    (const uint16_t*)(uintptr_t)(s->output_gate), QW, s->over);
         return;
     }
-    doors->attention_scores_grouped((float*)(uintptr_t)(bias), (const uint16_t*)(uintptr_t)(s->bias_query),
+    nn->nn__vector__attention_score((float*)(uintptr_t)(bias), (const uint16_t*)(uintptr_t)(s->bias_query),
                                     (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(BIAS_TABLE) + 2u * furthest * BR),
                                     QH, 1u, BR, rows);
-    doors->attention_scores_grouped((float*)(uintptr_t)(scores), (const uint16_t*)(uintptr_t)(s->query_clipped),
+    nn->nn__vector__attention_score((float*)(uintptr_t)(scores), (const uint16_t*)(uintptr_t)(s->query_clipped),
                                     (const uint16_t*)(uintptr_t)(keys), QH, KVH, HW, rows);
-    doors->attention_softmax_sink_bias((float*)(uintptr_t)(scores), (const float*)(uintptr_t)(bias), (const uint16_t*)(uintptr_t)(s->sink),
+    nn->nn__vector__attention_softmax_sink_bias((float*)(uintptr_t)(scores), (const float*)(uintptr_t)(bias), (const uint16_t*)(uintptr_t)(s->sink),
                                        QH, rows);
-    doors->attention_mix((uint16_t*)(uintptr_t)(s->attended), (float*)(uintptr_t)(scores),
+    nn->nn__vector__attention_mix((uint16_t*)(uintptr_t)(s->attended), (float*)(uintptr_t)(scores),
                          (const uint16_t*)(uintptr_t)(values), QH, KVH, HW, rows, s->over);
-    doors->vector_gate_sigmoid((uint16_t*)(uintptr_t)(s->attended_gated), (const uint16_t*)(uintptr_t)(s->attended),
+    nn->nn__vector__gate_sigmoid((uint16_t*)(uintptr_t)(s->attended_gated), (const uint16_t*)(uintptr_t)(s->attended),
                                (const uint16_t*)(uintptr_t)(s->output_gate), QW, s->over);
 }
 
@@ -660,7 +660,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_attention(const ai_
     const uint64_t QW = s->query_width;
     ai_thinkingmachines__inkling_2__layer__zzprivate_attention_products(s);
     ai_thinkingmachines__inkling_2__layer__zzprivate_attention_position(s, pos, row, rows, furthest, 0u, 0u);
-    s->doors->hadamard_rotate((uint16_t*)(uintptr_t)(s->attended_gated_rotated), (const uint16_t*)(uintptr_t)(s->attended_gated),
+    s->nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(s->attended_gated_rotated), (const uint16_t*)(uintptr_t)(s->attended_gated),
                               (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(SIGNS)), QW, s->over);
     ai_thinkingmachines__inkling_2__layer__zzprivate_times(s, AI_THINKINGMACHINES__INKLING_2__LAYER__OUTPUT, s->attended_gated, s->attended_gated_rotated,
                                                            AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(ATTENTION_ANSWER), s->hidden, QW);
@@ -685,7 +685,7 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts__zzabi_appl
     ai_thinkingmachines__inkling_2__layer__site* s = &site;
     const uint64_t fault = ai_thinkingmachines__inkling_2__layer__zzprivate_read(argv, ctx, s);
     if (fault != 0u) return sys__engine__abi__error(fault);
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const bool messages = argv[3].args[0] == 1u;
     const uint64_t pos = argv[4].args[0], ring_row = argv[5].args[0], picks = argv[6].args[0];
     const uint64_t H = s->hidden, QH = s->query_heads, KVW = s->key_value_width, BR = s->bias_rank;
@@ -718,20 +718,20 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts__zzabi_appl
     const uint64_t experts_mix = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(EXPERTS_MIX), told = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(MESSAGES);
     if (messages) {             /* its four messages — to its query, its key, its value and its experts: four queries' mix */
         const uint64_t left = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(PASS_STATES);
-        doors->attention_states((uint16_t*)(uintptr_t)(told), (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(MESSAGE_QUERIES)),
+        nn->nn__vector__attention_states((uint16_t*)(uintptr_t)(told), (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(MESSAGE_QUERIES)),
                                 (const uint16_t*)(uintptr_t)(left), (const uint16_t*)(uintptr_t)(left), 4u, H, 2u, 0u, s->epsilon, s->over);
     }
     ai_thinkingmachines__inkling_2__layer__zzprivate_inputs(s, messages);
     ai_thinkingmachines__inkling_2__layer__zzprivate_attention(s, pos, row, rows, furthest);
     if (argc == 8u) {                       /* a group's card: its heads' part of the answer, the cards' parts added */
-        const uint64_t f = nn__partials__reduce_onto(ctx, doors, argv[7].args[0], answer, answer, H, 0u);
+        const uint64_t f = nn__partials__reduce_onto(ctx, nn, argv[7].args[0], answer, answer, H, 0u);
         if (f != 0u) return sys__engine__abi__error(f);
     }
     /* at a block's first layer the stream joins the block states, and restarts from the attention's answer through its
      * convolution; at another the convolution is added to the stream — one launch either way */
     const bool block_start = s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BLOCK_START] == 1u;
     if (block_start)
-        doors->rmsnorm((uint16_t*)(uintptr_t)(states + 2u * s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BLOCK_ROW] * H),
+        nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(states + 2u * s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BLOCK_ROW] * H),
                        (const uint16_t*)(uintptr_t)(stream), (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(ONES)),
                        H, s->epsilon, s->over);
     ai_thinkingmachines__inkling_2__layer__zzprivate_convolve_add(s, answer, s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__ATTENTION_HISTORY],
@@ -746,13 +746,13 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts__zzabi_appl
     }
     /* the router: its score a sigmoid, its bias in the choice alone, the eight's scores over their sum times the scale;
      * the hand is the experts' input rotated, then the weights */
-    doors->rmsnorm_rotate((uint16_t*)(uintptr_t)(hand), (uint16_t*)(uintptr_t)(s->experts_normed), (const uint16_t*)(uintptr_t)(read),
+    nn->nn__vector__rmsnorm_hadamard_rotate((uint16_t*)(uintptr_t)(hand), (uint16_t*)(uintptr_t)(s->experts_normed), (const uint16_t*)(uintptr_t)(read),
                           (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(EXPERTS_NORM)),
                           (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(SIGNS)), H, s->epsilon, s->over);
     ai_thinkingmachines__inkling_2__layer__zzprivate_times(s, AI_THINKINGMACHINES__INKLING_2__LAYER__ROUTER, s->experts_normed, hand, s->router_logits, s->experts, H);
-    const uint64_t chosen = nn__routed__top_k_scored(ctx, doors, picks, hand + 2u * H, s->router_logits, AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(ROUTER_BIAS),
+    const uint64_t chosen = nn__routed__top_k_scored(ctx, nn, picks, hand + 2u * H, s->router_logits, AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(ROUTER_BIAS),
                                                      s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__ROUTE_SCALE], s->experts, s->top_k, NN__ROUTED__BIASED, 0);
-    return chosen != 0u ? sys__engine__abi__error(chosen) : nn__doors_answer(&argv[6]);
+    return chosen != 0u ? sys__engine__abi__error(chosen) : nn_abi__answer__operand(&argv[6]);
 }
 
 /* `(ai_thinkingmachines__inkling_2__after_experts layer application work routed)` -> `routed`: the experts' sum through
@@ -770,12 +770,12 @@ static sys__heap_node ai_thinkingmachines__inkling_2__after_experts__zzabi_apply
                                                                   AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(EXPERTS_TAPS), s->hidden, s->routed_convolved,
                                                                   AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(RESIDUAL),
                                                                   AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(STREAM));
-    return nn__doors_answer(&argv[3]);
+    return nn_abi__answer__operand(&argv[3]);
 }
 
 /* ══ A CHUNK OF A PROMPT, AS ROWS ══════════════════════════════════════════════════════════════════════════════════════
  * The same two verbs over `n` positions from `first` (▶ `contracts/objects/layer.cuh`, "A chunk"). Every matrix reads
- * the chunk's rows in one product (nn's `expert_rows`), and the router chooses for every row in one launch; what a
+ * the chunk's rows in one product (nn's `nn__expert__rows`), and the router chooses for every row in one launch; what a
  * position reads of the positions before it — the attention over the cache, the short convolutions over their inputs —
  * the learned queries' mixes and the message gates run a position at a time, in order, as the one-position verbs run
  * them. The cache and the convolutions' inputs are left as a position at a time leaves them; the products sum in their
@@ -860,21 +860,21 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_times_rows(const ai
                                                                         const ai_thinkingmachines__inkling_2__layer__chunk* c, unsigned m,
                                                                         uint64_t plain, uint64_t rotated, uint64_t out, uint64_t rows, uint64_t cols) {
     const uint64_t d = s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BITS + m];
-    s->doors->expert_rows((uint16_t*)(uintptr_t)(out), (const uint8_t*)(uintptr_t)s->layer[2u * m], s->layer_room[2u * m],
+    s->nn->nn__expert__rows((uint16_t*)(uintptr_t)(out), (const uint8_t*)(uintptr_t)s->layer[2u * m], s->layer_room[2u * m],
                           (const uint8_t*)(uintptr_t)s->layer[2u * m + 1u], s->layer_room[2u * m + 1u],
                           (const uint16_t*)(uintptr_t)(d == 16ull ? plain : rotated), (const uint32_t*)(uintptr_t)c->pairs, c->n, d, rows, cols,
                           s->over);
 }
 
-/* Every row of `n` rotated as a one-position row of `cols` is (`hadamard_rotate`): one launch over all of them where a
+/* Every row of `n` rotated as a one-position row of `cols` is (`nn__vector__hadamard_rotate`): one launch over all of them where a
  * row is whole blocks of 512 — the blocks then fall as they fall row by row — else the pack's ladder a row at a time. */
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_rotate_rows(const ai_thinkingmachines__inkling_2__layer__site* s, uint64_t out,
                                                                          uint64_t in, uint64_t cols, uint64_t n) {
     const uint64_t signs = s->work[AI_THINKINGMACHINES__INKLING_2__WORK__SIGNS];
     if (cols % NN__HADAMARD__WHOLE_BELOW == 0u)
-        s->doors->hadamard_rotate((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)in, (const uint16_t*)(uintptr_t)signs, n * cols, s->over);
+        s->nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)in, (const uint16_t*)(uintptr_t)signs, n * cols, s->over);
     else
-        s->doors->hadamard_ladder_rows((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)in, (const uint16_t*)(uintptr_t)signs, cols, n, s->over);
+        s->nn->nn__matrix__hadamard_ladder((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)in, (const uint16_t*)(uintptr_t)signs, cols, n, s->over);
 }
 
 /* A message gate over the chunk (▶ `gate`): `x` and `y` rows `x_stride` and `y_stride` halves apart, each normed, the
@@ -884,40 +884,40 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_rotate_rows(const a
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_gate_rows(const ai_thinkingmachines__inkling_2__layer__site* s,
                                                                        const ai_thinkingmachines__inkling_2__layer__chunk* c, unsigned controller,
                                                                        uint64_t x, uint64_t x_stride, uint64_t y, uint64_t y_stride, uint64_t out) {
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const uint64_t H = s->hidden, GR = s->gate_rank, n = c->n;
     const uint64_t ones = s->work[AI_THINKINGMACHINES__INKLING_2__WORK__ONES], signs = s->work[AI_THINKINGMACHINES__INKLING_2__WORK__SIGNS];
-    doors->rmsnorm_rows((uint16_t*)(uintptr_t)(c->gate_pair), (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)ones, H, n, x_stride, 2u * H,
+    nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(c->gate_pair), (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)ones, H, n, x_stride, 2u * H,
                         s->epsilon, s->over);
-    doors->rmsnorm_rows((uint16_t*)(uintptr_t)(c->gate_pair + 2u * H), (const uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)ones, H, n, y_stride,
+    nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(c->gate_pair + 2u * H), (const uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)ones, H, n, y_stride,
                         2u * H, s->epsilon, s->over);
     ai_thinkingmachines__inkling_2__layer__zzprivate_rotate_rows(s, c->gate_pair_rotated, c->gate_pair, 2u * H, n);
     ai_thinkingmachines__inkling_2__layer__zzprivate_times_rows(s, c, controller, c->gate_pair, c->gate_pair_rotated, c->gate_rank, GR, 2u * H);
-    doors->hadamard_blocks((uint16_t*)(uintptr_t)(c->gate_rank_rotated), (const uint16_t*)(uintptr_t)(c->gate_rank), (const uint16_t*)(uintptr_t)signs,
+    nn->nn__vector__hadamard_blocks((uint16_t*)(uintptr_t)(c->gate_rank_rotated), (const uint16_t*)(uintptr_t)(c->gate_rank), (const uint16_t*)(uintptr_t)signs,
                            n * GR, GR, 0u, s->over);
     ai_thinkingmachines__inkling_2__layer__zzprivate_times_rows(s, c, controller + 1u, c->gate_rank, c->gate_rank_rotated, c->forget, H, GR);
     ai_thinkingmachines__inkling_2__layer__zzprivate_times_rows(s, c, controller + 2u, c->gate_rank, c->gate_rank_rotated, c->gain, H, GR);
     if (x_stride != H) {
-        doors->vector_copy_rows((uint16_t*)(uintptr_t)(c->gate_input), H, (const uint16_t*)(uintptr_t)x, x_stride, H, n);
+        nn->nn__matrix__copy((uint16_t*)(uintptr_t)(c->gate_input), H, (const uint16_t*)(uintptr_t)x, x_stride, H, n);
         x = c->gate_input;
     }
     if (y_stride != H) {
-        doors->vector_copy_rows((uint16_t*)(uintptr_t)(c->gate_message), H, (const uint16_t*)(uintptr_t)y, y_stride, H, n);
+        nn->nn__matrix__copy((uint16_t*)(uintptr_t)(c->gate_message), H, (const uint16_t*)(uintptr_t)y, y_stride, H, n);
         y = c->gate_message;
     }
-    doors->vector_gate_tanh((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)y,
+    nn->nn__vector__gate_tanh((uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)y,
                             (const uint16_t*)(uintptr_t)(c->forget), (const uint16_t*)(uintptr_t)(c->gain), n * H, s->over);
 }
 
 /* The chunk's rows of `in`, `stride` halves apart, normed by `norm` and rotated: into `normed` and `rotated`, a row
- * after another — `rmsnorm_rotate` a row at a time, as its two doors over every row. */
+ * after another — `nn__vector__rmsnorm_hadamard_rotate` a row at a time, as its two doors over every row. */
 static void ai_thinkingmachines__inkling_2__layer__zzprivate_norm_rotate_rows(const ai_thinkingmachines__inkling_2__layer__site* s, uint64_t n,
                                                                               uint64_t in, uint64_t stride, uint64_t norm, uint64_t normed,
                                                                               uint64_t rotated) {
     const uint64_t H = s->hidden;
-    s->doors->rmsnorm_rows((uint16_t*)(uintptr_t)normed, (const uint16_t*)(uintptr_t)in, (const uint16_t*)(uintptr_t)norm, H, n, stride, H,
+    s->nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)normed, (const uint16_t*)(uintptr_t)in, (const uint16_t*)(uintptr_t)norm, H, n, stride, H,
                            s->epsilon, s->over);
-    s->doors->hadamard_ladder_rows((uint16_t*)(uintptr_t)rotated, (const uint16_t*)(uintptr_t)normed,
+    s->nn->nn__matrix__hadamard_ladder((uint16_t*)(uintptr_t)rotated, (const uint16_t*)(uintptr_t)normed,
                                    (const uint16_t*)(uintptr_t)(s->work[AI_THINKINGMACHINES__INKLING_2__WORK__SIGNS]), H, n, s->over);
 }
 
@@ -958,7 +958,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_attend(const ai_thi
                                                                     const ai_thinkingmachines__inkling_2__layer__chunk* c, uint64_t ua, uint64_t ub,
                                                                     uint64_t k, uint64_t v, uint64_t k_row, uint64_t len0, uint64_t step,
                                                                     uint64_t last) {
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const uint64_t QH = s->query_heads, KVH = s->key_value_heads, HW = s->head_width, QW = s->query_width, BR = s->bias_rank, RW = s->bias_width;
     const uint64_t scores = s->work[AI_THINKINGMACHINES__INKLING_2__WORK__SCORES];
     const uint64_t room = s->work_room[AI_THINKINGMACHINES__INKLING_2__WORK__SCORES];
@@ -967,13 +967,13 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_attend(const ai_thi
     for (uint64_t u = ua; u < ub; u += each) {
         const uint64_t m = ub - u < each ? ub - u : each, length = len0 + (u - ua) * step;
         const uint64_t p_row = QH * (length + (m - 1u) * step), keys = k + 2u * (u - ua) * k_row, values = v + 2u * (u - ua) * k_row;
-        doors->attention_window_scores((float*)(uintptr_t)scores, p_row, (const uint16_t*)(uintptr_t)(c->query_clipped + 2u * u * QW),
+        nn->nn__matrix__attention_window_scores((float*)(uintptr_t)scores, p_row, (const uint16_t*)(uintptr_t)(c->query_clipped + 2u * u * QW),
                                        (const uint16_t*)(uintptr_t)keys, k_row, (const uint16_t*)(uintptr_t)(c->bias_query + 2u * u * RW),
                                        (const uint16_t*)(uintptr_t)(s->layer[AI_THINKINGMACHINES__INKLING_2__LAYER__BIAS_TABLE]), last, length, step,
                                        QH, KVH, HW, BR, m);
-        doors->attention_window_softmax((float*)(uintptr_t)scores, p_row, (const uint16_t*)(uintptr_t)(c->sink + 2u * u * QH), QH, length, step,
+        nn->nn__matrix__attention_window_softmax((float*)(uintptr_t)scores, p_row, (const uint16_t*)(uintptr_t)(c->sink + 2u * u * QH), QH, length, step,
                                         QH, m);
-        doors->attention_window_mix((uint16_t*)(uintptr_t)(c->attended + 2u * u * QW), QW, (const float*)(uintptr_t)scores, p_row,
+        nn->nn__matrix__attention_window_mix((uint16_t*)(uintptr_t)(c->attended + 2u * u * QW), QW, (const float*)(uintptr_t)scores, p_row,
                                     (const uint16_t*)(uintptr_t)values, k_row, length, step, QH, KVH, HW, m, s->over);
     }
 }
@@ -988,7 +988,7 @@ static void ai_thinkingmachines__inkling_2__layer__zzprivate_ring_copy(const ai_
     for (unsigned i = 0u; i < 2u; ++i) {
         if (runs[i][2] == 0u) continue;
         const uint64_t from = into ? runs[i][1] : runs[i][0], to = into ? runs[i][0] : runs[i][1];
-        s->doors->vector_copy((uint16_t*)(uintptr_t)to, (const uint16_t*)(uintptr_t)from, runs[i][2] * width);
+        s->nn->nn__vector__copy((uint16_t*)(uintptr_t)to, (const uint16_t*)(uintptr_t)from, runs[i][2] * width);
     }
 }
 
@@ -1020,7 +1020,7 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts_rows__zzabi
     ai_thinkingmachines__inkling_2__layer__site* s = &site;
     const uint64_t fault = ai_thinkingmachines__inkling_2__layer__zzprivate_read(argv, ctx, s);
     if (fault != 0u) return sys__engine__abi__error(fault);
-    const nn__doors* doors = s->doors;
+    const nn__dispatcher* nn = s->nn;
     const bool messages = argv[3].args[0] == 1u;
     const uint64_t first = argv[4].args[0], n = argv[5].args[0];
     const uint64_t H = s->hidden, QH = s->query_heads, KVH = s->key_value_heads, HW = s->head_width, QW = s->query_width;
@@ -1041,16 +1041,16 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts_rows__zzabi
     const uint64_t residual = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(RESIDUAL), answer = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(ATTENTION_ANSWER);
     const uint64_t SH = AI_THINKINGMACHINES__INKLING_2__STATES__ROWS * H;
     const bool full = s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__FULL] == 1u, first_layer = s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__FIRST] == 1u;
-    doors->expert_pairs_rows((uint32_t*)(uintptr_t)c->pairs, n, 1u, 0u, 1u, 0u);
+    nn->nn__expert__pairs_rows((uint32_t*)(uintptr_t)c->pairs, n, 1u, 0u, 1u, 0u);
 
     /* ① what the attention reads, over every row: each position's messages and learned mix over its own states, the
      *   gates, the norms and their rotations */
     if (messages)
-        doors->attention_states_rows((uint16_t*)(uintptr_t)told, (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(MESSAGE_QUERIES)),
+        nn->nn__matrix__attention_states((uint16_t*)(uintptr_t)told, (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(MESSAGE_QUERIES)),
                                      (const uint16_t*)(uintptr_t)left, (const uint16_t*)(uintptr_t)left, 4u, H, 2u, 0u, s->epsilon, n, 2u * H, 2u * H,
                                      4u * H, s->over);
     if (!first_layer)
-        doors->attention_states_rows((uint16_t*)(uintptr_t)(c->inputs), (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(ATTENTION_QUERY)),
+        nn->nn__matrix__attention_states((uint16_t*)(uintptr_t)(c->inputs), (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(ATTENTION_QUERY)),
                                      (const uint16_t*)(uintptr_t)states, (const uint16_t*)(uintptr_t)stream, full ? 3u : 1u, H,
                                      s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BLOCKS_ATTENDED], 1u, s->epsilon, n, SH, H, 3u * H, s->over);
     uint64_t from[3], stride[3];
@@ -1094,25 +1094,25 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts_rows__zzabi
     /* ③ the query and the bias state scaled and clipped over every row — a layer's scale laid once a row for it — and,
      *   past `POSITION_SCALE_FROM` in a full layer, each such row scaled for its position before the bias's √rank */
     const float clip = s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__QUERY_KEY_LENGTH], rank_root = s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__BIAS_RANK_ROOT];
-    doors->vector_copy_rows((uint16_t*)(uintptr_t)(c->query_scale), QW, (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(QUERY_SCALE)), 0u, QW, n);
-    doors->vector_copy_rows((uint16_t*)(uintptr_t)(c->bias_scale), RW, (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(BIAS_SCALE)), 0u, RW, n);
-    doors->vector_scale_l2clip((uint16_t*)(uintptr_t)(c->query_clipped), (const uint16_t*)(uintptr_t)(c->query), (const uint16_t*)(uintptr_t)(c->query_scale),
+    nn->nn__matrix__copy((uint16_t*)(uintptr_t)(c->query_scale), QW, (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(QUERY_SCALE)), 0u, QW, n);
+    nn->nn__matrix__copy((uint16_t*)(uintptr_t)(c->bias_scale), RW, (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(BIAS_SCALE)), 0u, RW, n);
+    nn->nn__matrix__pointwise_multiply_l2_clip_scale((uint16_t*)(uintptr_t)(c->query_clipped), (const uint16_t*)(uintptr_t)(c->query), (const uint16_t*)(uintptr_t)(c->query_scale),
                                n * QH, HW, clip, 1.0f, s->over);
     const uint64_t scaled_from = s->work_v[AI_THINKINGMACHINES__INKLING_2__WORK__POSITION_SCALE_FROM];
     const bool position_scaled = full && first + n > scaled_from;
-    doors->vector_scale_l2clip((uint16_t*)(uintptr_t)(position_scaled ? c->bias_clipped : c->bias_query), (const uint16_t*)(uintptr_t)(c->bias_state),
+    nn->nn__matrix__pointwise_multiply_l2_clip_scale((uint16_t*)(uintptr_t)(position_scaled ? c->bias_clipped : c->bias_query), (const uint16_t*)(uintptr_t)(c->bias_state),
                                (const uint16_t*)(uintptr_t)(c->bias_scale), n * QH, BR, s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__BIAS_LENGTH],
                                position_scaled ? 1.0f : rank_root, s->over);
     if (position_scaled) {
         const uint64_t scale = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(POSITION_SCALE);
         for (uint64_t r = 0u; r < n; ++r) {
             if (first + r < scaled_from) continue;
-            doors->vector_scale_at((uint16_t*)(uintptr_t)(c->query_clipped + 2u * r * QW), (const uint16_t*)(uintptr_t)(c->query_clipped + 2u * r * QW),
+            nn->nn__vector__scale_by_element_fp16_fp16_fp16((uint16_t*)(uintptr_t)(c->query_clipped + 2u * r * QW), (const uint16_t*)(uintptr_t)(c->query_clipped + 2u * r * QW),
                                    (const uint16_t*)(uintptr_t)(scale), first + r, QW, s->over);
-            doors->vector_scale_at((uint16_t*)(uintptr_t)(c->bias_clipped + 2u * r * RW), (const uint16_t*)(uintptr_t)(c->bias_clipped + 2u * r * RW),
+            nn->nn__vector__scale_by_element_fp16_fp16_fp16((uint16_t*)(uintptr_t)(c->bias_clipped + 2u * r * RW), (const uint16_t*)(uintptr_t)(c->bias_clipped + 2u * r * RW),
                                    (const uint16_t*)(uintptr_t)(scale), first + r, RW, s->over);
         }
-        doors->vector_scale((uint16_t*)(uintptr_t)(c->bias_query), (const uint16_t*)(uintptr_t)(c->bias_clipped), n * RW, rank_root, s->over);
+        nn->nn__vector__scale_fp16_fp16((uint16_t*)(uintptr_t)(c->bias_query), (const uint16_t*)(uintptr_t)(c->bias_clipped), n * RW, rank_root, s->over);
     }
 
     /* ④ the key and the value through their convolutions over every row, into the cache, and every row's attention over
@@ -1121,11 +1121,11 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts_rows__zzabi
      *   the ring. Three launches over the chunk (nn's `attention_window_*`). */
     const uint64_t keys = s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__KEYS], values = s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__VALUES];
     const float convolution_scale = s->work_r[full ? AI_THINKINGMACHINES__INKLING_2__WORK__MADE_SCALE : AI_THINKINGMACHINES__INKLING_2__WORK__CONVOLUTION_SCALE];
-    doors->convolution_steps((uint16_t*)(uintptr_t)(c->key_convolved), 0, (uint16_t*)(uintptr_t)(s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__KEY_HISTORY]),
+    nn->nn__convolution__step_rows((uint16_t*)(uintptr_t)(c->key_convolved), 0, (uint16_t*)(uintptr_t)(s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__KEY_HISTORY]),
                              (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(KEY_TAPS)),
                              (const uint16_t*)(uintptr_t)(full ? c->made_key : 0u), (const uint16_t*)(uintptr_t)(c->key), 0, KVW, s->taps,
                              full ? HW : 0u, convolution_scale, n, made, s->over);
-    doors->convolution_steps((uint16_t*)(uintptr_t)(c->value_convolved), 0, (uint16_t*)(uintptr_t)(s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__VALUE_HISTORY]),
+    nn->nn__convolution__step_rows((uint16_t*)(uintptr_t)(c->value_convolved), 0, (uint16_t*)(uintptr_t)(s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__VALUE_HISTORY]),
                              (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(VALUE_TAPS)),
                              (const uint16_t*)(uintptr_t)(full ? c->made_value : 0u), (const uint16_t*)(uintptr_t)(c->value), 0, KVW, s->taps,
                              full ? HW : 0u, convolution_scale, n, made, s->over);
@@ -1136,22 +1136,22 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts_rows__zzabi
         /* in tiers: the chunk's keys clipped and values normed, rotated into the tiers (the products' room their rotated
          *   rows'), the queries rotated, every row's window from the cache's start attended over the tiers and the answers
          *   rotated back */
-        doors->vector_l2clip((uint16_t*)(uintptr_t)(c->window_keys), (const uint16_t*)(uintptr_t)(c->key_convolved), n * KVH, HW, clip, s->over);
-        doors->rmsnorm_rows((uint16_t*)(uintptr_t)(c->window_values), (const uint16_t*)(uintptr_t)(c->value_convolved),
+        nn->nn__matrix__l2_clip((uint16_t*)(uintptr_t)(c->window_keys), (const uint16_t*)(uintptr_t)(c->key_convolved), n * KVH, HW, clip, s->over);
+        nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(c->window_values), (const uint16_t*)(uintptr_t)(c->value_convolved),
                             (const uint16_t*)(uintptr_t)(ones), HW, n * KVH, HW, HW, s->epsilon, s->over);
         const uint64_t base = ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_write(s, first, n, c->window_keys, c->window_values,
                                                                                            c->key, c->value);
         const uint64_t signs = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(SIGNS);
-        doors->hadamard_blocks((uint16_t*)(uintptr_t)(c->query), (const uint16_t*)(uintptr_t)(c->query_clipped), (const uint16_t*)(uintptr_t)signs,
+        nn->nn__vector__hadamard_blocks((uint16_t*)(uintptr_t)(c->query), (const uint16_t*)(uintptr_t)(c->query_clipped), (const uint16_t*)(uintptr_t)signs,
                                n * QW, HW, 0u, s->over);
         ai_thinkingmachines__inkling_2__layer__zzprivate_tiers_attend(s, base, c->query, c->bias_query, c->sink, c->gated_answer, first + 1u, n);
-        doors->hadamard_blocks((uint16_t*)(uintptr_t)(c->attended), (const uint16_t*)(uintptr_t)(c->gated_answer), (const uint16_t*)(uintptr_t)signs,
+        nn->nn__vector__hadamard_blocks((uint16_t*)(uintptr_t)(c->attended), (const uint16_t*)(uintptr_t)(c->gated_answer), (const uint16_t*)(uintptr_t)signs,
                                n * QW, HW, 1u, s->over);
     } else if (full || first + n <= window) {               /* the cache a row a position: each row's window its start */
         uint64_t row = 0u, rows = 0u, furthest = 0u;
         (void)ai_thinkingmachines__inkling_2__layer__zzprivate_place(s, first, &row, &rows, &furthest);
-        doors->vector_l2clip((uint16_t*)(uintptr_t)(keys + 2u * row * KVW), (const uint16_t*)(uintptr_t)(c->key_convolved), n * KVH, HW, clip, s->over);
-        doors->rmsnorm_rows((uint16_t*)(uintptr_t)(values + 2u * row * KVW), (const uint16_t*)(uintptr_t)(c->value_convolved),
+        nn->nn__matrix__l2_clip((uint16_t*)(uintptr_t)(keys + 2u * row * KVW), (const uint16_t*)(uintptr_t)(c->key_convolved), n * KVH, HW, clip, s->over);
+        nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(values + 2u * row * KVW), (const uint16_t*)(uintptr_t)(c->value_convolved),
                             (const uint16_t*)(uintptr_t)(ones), HW, n * KVH, HW, HW, s->epsilon, s->over);
         ai_thinkingmachines__inkling_2__layer__zzprivate_attend(s, c, 0u, n, keys, values, 0u, first + 1u, 1u, last);
     } else {
@@ -1161,9 +1161,9 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts_rows__zzabi
         const uint64_t from = first >= window - 1u ? first - (window - 1u) : 0u, before = first - from;
         ai_thinkingmachines__inkling_2__layer__zzprivate_ring_copy(s, keys, window, from % window, c->window_keys, before, KVW, false);
         ai_thinkingmachines__inkling_2__layer__zzprivate_ring_copy(s, values, window, from % window, c->window_values, before, KVW, false);
-        doors->vector_l2clip((uint16_t*)(uintptr_t)(c->window_keys + 2u * before * KVW), (const uint16_t*)(uintptr_t)(c->key_convolved), n * KVH, HW,
+        nn->nn__matrix__l2_clip((uint16_t*)(uintptr_t)(c->window_keys + 2u * before * KVW), (const uint16_t*)(uintptr_t)(c->key_convolved), n * KVH, HW,
                              clip, s->over);
-        doors->rmsnorm_rows((uint16_t*)(uintptr_t)(c->window_values + 2u * before * KVW), (const uint16_t*)(uintptr_t)(c->value_convolved),
+        nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(c->window_values + 2u * before * KVW), (const uint16_t*)(uintptr_t)(c->value_convolved),
                             (const uint16_t*)(uintptr_t)(ones), HW, n * KVH, HW, HW, s->epsilon, s->over);
         const uint64_t filling = from == 0u ? window - 1u - first : 0u;       /* the rows whose window is not yet full */
         if (filling != 0u)
@@ -1174,13 +1174,13 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts_rows__zzabi
     }
 
     /* ⑤ the answers gated, rotated and through the output's matrix, over every row */
-    doors->vector_gate_sigmoid((uint16_t*)(uintptr_t)(c->gated_answer), (const uint16_t*)(uintptr_t)(c->attended),
+    nn->nn__vector__gate_sigmoid((uint16_t*)(uintptr_t)(c->gated_answer), (const uint16_t*)(uintptr_t)(c->attended),
                                (const uint16_t*)(uintptr_t)(c->output_gate), n * QW, s->over);
     ai_thinkingmachines__inkling_2__layer__zzprivate_rotate_rows(s, c->gated_answer_rotated, c->gated_answer, QW, n);
     ai_thinkingmachines__inkling_2__layer__zzprivate_times_rows(s, c, AI_THINKINGMACHINES__INKLING_2__LAYER__OUTPUT, c->gated_answer, c->gated_answer_rotated,
                                                                 answer, H, QW);
     if (argc == 7u) {                       /* a group's card: the chunk's answers its heads' parts, the cards' added */
-        const uint64_t f = nn__partials__reduce_onto(ctx, doors, argv[6].args[0], answer, answer, n * H, 0u);
+        const uint64_t f = nn__partials__reduce_onto(ctx, nn, argv[6].args[0], answer, answer, n * H, 0u);
         if (f != 0u) return sys__engine__abi__error(f);
     }
 
@@ -1188,14 +1188,14 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts_rows__zzabi
      *   the residual, and the experts' mix over each position's own states, over every row */
     const bool block_start = s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BLOCK_START] == 1u;
     if (block_start)
-        doors->rmsnorm_rows((uint16_t*)(uintptr_t)(states + 2u * s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BLOCK_ROW] * H),
+        nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(states + 2u * s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BLOCK_ROW] * H),
                             (const uint16_t*)(uintptr_t)(stream), (const uint16_t*)(uintptr_t)(ones), H, n, H, SH, s->epsilon, s->over);
-    doors->convolution_steps((uint16_t*)(uintptr_t)(c->convolved), (uint16_t*)(uintptr_t)residual,
+    nn->nn__convolution__step_rows((uint16_t*)(uintptr_t)(c->convolved), (uint16_t*)(uintptr_t)residual,
                              (uint16_t*)(uintptr_t)(s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__ATTENTION_HISTORY]),
                              (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(ATTENTION_TAPS)), 0, (const uint16_t*)(uintptr_t)answer,
                              (const uint16_t*)(uintptr_t)(block_start ? 0u : stream), H, s->taps, 0u,
                              s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__CONVOLUTION_SCALE], n, 0u, s->over);
-    doors->attention_states_rows((uint16_t*)(uintptr_t)(c->experts_mix), (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(EXPERTS_QUERY)),
+    nn->nn__matrix__attention_states((uint16_t*)(uintptr_t)(c->experts_mix), (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(EXPERTS_QUERY)),
                                  (const uint16_t*)(uintptr_t)states, (const uint16_t*)(uintptr_t)residual, 1u, H,
                                  s->layer_v[AI_THINKINGMACHINES__INKLING_2__LAYER__BLOCKS_MIXED], 1u, s->epsilon, n, SH, H, H, s->over);
 
@@ -1209,12 +1209,12 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts_rows__zzabi
     }
     ai_thinkingmachines__inkling_2__layer__zzprivate_norm_rotate_rows(s, n, read, H, AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(EXPERTS_NORM), c->normed, c->rotated);
     ai_thinkingmachines__inkling_2__layer__zzprivate_times_rows(s, c, AI_THINKINGMACHINES__INKLING_2__LAYER__ROUTER, c->normed, c->rotated, c->logits, E, H);
-    doors->vector_copy_rows((uint16_t*)(uintptr_t)(hands), c->hand_row / 2u, (const uint16_t*)(uintptr_t)(c->rotated), H, H, n);
-    doors->vector_top_k_biased_rows((uint64_t*)(uintptr_t)(hands + AI_THINKINGMACHINES__INKLING_2__HAND__PICKS(H)), 1u, c->hand_row / 8u,
+    nn->nn__matrix__copy((uint16_t*)(uintptr_t)(hands), c->hand_row / 2u, (const uint16_t*)(uintptr_t)(c->rotated), H, H, n);
+    nn->nn__matrix__top_k_biased((uint64_t*)(uintptr_t)(hands + AI_THINKINGMACHINES__INKLING_2__HAND__PICKS(H)), 1u, c->hand_row / 8u,
                                     (uint16_t*)(uintptr_t)(hands + 2u * H), c->hand_row / 2u, (const uint16_t*)(uintptr_t)(c->logits),
                                     (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(ROUTER_BIAS)), E, K,
                                     s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__ROUTE_SCALE], n);
-    return nn__doors_answer(&argv[2]);
+    return nn_abi__answer__operand(&argv[2]);
 }
 
 /* `(ai_thinkingmachines__inkling_2__after_experts_rows layer application work routed n)` -> `routed`: each of the chunk's
@@ -1234,12 +1234,12 @@ static sys__heap_node ai_thinkingmachines__inkling_2__after_experts_rows__zzabi_
     ai_thinkingmachines__inkling_2__layer__chunk chunk;
     if (!ai_thinkingmachines__inkling_2__layer__zzprivate_chunk(s, 0u, n, &chunk))
         return sys__engine__abi__error(AI_THINKINGMACHINES__INKLING_2__LAYER__FAULT_TABLE);
-    s->doors->convolution_steps((uint16_t*)(uintptr_t)(chunk.convolved), (uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(STREAM)),
+    s->nn->nn__convolution__step_rows((uint16_t*)(uintptr_t)(chunk.convolved), (uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(STREAM)),
                                 (uint16_t*)(uintptr_t)(s->own[AI_THINKINGMACHINES__INKLING_2__APPLICATION__EXPERTS_HISTORY]),
                                 (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_L(EXPERTS_TAPS)), 0, (const uint16_t*)(uintptr_t)routed,
                                 (const uint16_t*)(uintptr_t)(AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(RESIDUAL)), H, s->taps, 0u,
                                 s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__CONVOLUTION_SCALE], n, 0u, s->over);
-    return nn__doors_answer(&argv[3]);
+    return nn_abi__answer__operand(&argv[3]);
 }
 
 #undef AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W

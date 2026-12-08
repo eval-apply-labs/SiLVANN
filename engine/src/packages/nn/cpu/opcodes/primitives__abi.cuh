@@ -1,6 +1,6 @@
 #ifndef SILVANN__PACKAGES_NN_CPU_OPCODES_PRIMITIVES__ABI_CUH
 #define SILVANN__PACKAGES_NN_CPU_OPCODES_PRIMITIVES__ABI_CUH
-/* ══ THE NORMALISATIONS AND THE MATRIX VERBS, ON THE PROGRAM'S SIDE ═══════════════════════════════════
+/* ══ THE NORMALISATIONS, ON THE PROGRAM'S SIDE ════════════════════════════════════════════════════════
  * Each checks its operands exactly as its body in `primitives__impl.cuh` did and hands the arithmetic to
  * its door, on the calling worker's silicon. ▶ `vector__abi.cuh` for the shape and the refusals. */
 
@@ -16,156 +16,54 @@
  * reduces in fp32 too, and a wider accumulator here would make the oracle disagree with the thing it is
  * supposed to agree with. ⚠ It is also the less accurate choice, and that is a real trade — a model's
  * hidden dim is thousands of terms. It is what the old tree does. */
-/* `(nn__rmsnorm__apply x w out n eps)` — a length of zero has no mean, so it is refused before anything
- * divides by it. The epsilon is a real and is not defaulted: it is the model's, and a default would be
- * one model's number standing in for every other's. */
-static sys__heap_node nn__rmsnorm__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    if (argc != 5u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    uint64_t x_at = 0, w_at = 0, o_at = 0, x_room = 0, w_room = 0, o_room = 0;
-    if (argv[3].dtype != SYS__KIND__VALUE_INT || argv[4].dtype != SYS__KIND__VALUE_FLOAT
-     || !nn__primitives__room(&argv[0], &x_at, &x_room)
-     || !nn__primitives__room(&argv[1], &w_at, &w_room)
-     || !nn__primitives__room(&argv[2], &o_at, &o_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t n = argv[3].args[0];
-    if (!nn__primitives__fits(n, x_room) || !nn__primitives__fits(n, w_room)
-     || !nn__primitives__fits(n, o_room)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-    if (n == 0ull) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    doors->rmsnorm((uint16_t*)(uintptr_t)o_at, (const uint16_t*)(uintptr_t)x_at, (const uint16_t*)(uintptr_t)w_at, n,
-                   (float)sys__heap_node__real(argv[4].args[0]), ctx->fault_word);
-    return nn__doors_answer(&argv[2]);
-}
-
-/* `(nn__rmsnorm__apply_fp32 x w out n eps)` — the same norm of `n` floats, into `n` halves: a hyper-connection's collapse,
- * as large as its streams until it is normed (▶ nn__hyper__pre_fp32). */
-static sys__heap_node nn__rmsnorm__zzabi_apply_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    if (argc != 5u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    uint64_t x_at = 0, w_at = 0, o_at = 0, x_room = 0, w_room = 0, o_room = 0;
-    if (argv[3].dtype != SYS__KIND__VALUE_INT || argv[4].dtype != SYS__KIND__VALUE_FLOAT
-     || !nn__primitives__room(&argv[0], &x_at, &x_room)
-     || !nn__primitives__room(&argv[1], &w_at, &w_room)
-     || !nn__primitives__room(&argv[2], &o_at, &o_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t n = argv[3].args[0];
-    if (n == 0ull || n > (1ull << 32) || 4ull * n > x_room || !nn__primitives__fits(n, w_room) || !nn__primitives__fits(n, o_room))
-        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    doors->rmsnorm_fp32((uint16_t*)(uintptr_t)o_at, (const float*)(uintptr_t)x_at, (const uint16_t*)(uintptr_t)w_at, n,
-                        (float)sys__heap_node__real(argv[4].args[0]), ctx->fault_word);
-    return nn__doors_answer(&argv[2]);
-}
-
-/* ══ ⭐⭐ SOFTMAX — a reduction, then a second reduction, then a broadcast ═══════════════════════════
- * ⛳ THREE PASSES AND NOT TWO, deliberately. The one-pass "online" form that rescales a running sum as
- * a new maximum arrives is a real algorithm and it is a PERFORMANCE choice; the door runs one block over
- * the vector, its lanes combined between the passes, and the three passes keep the argument for why it is
- * correct where a reader can follow it. */
-/* `(nn__softmax__apply x out n)` — refuses a length of zero, as rmsnorm does. */
-static sys__heap_node nn__softmax__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    uint64_t x_at = 0, o_at = 0, x_room = 0, o_room = 0;
-    if (argv[2].dtype != SYS__KIND__VALUE_INT
-     || !nn__primitives__room(&argv[0], &x_at, &x_room)
-     || !nn__primitives__room(&argv[1], &o_at, &o_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t n = argv[2].args[0];
-    if (!nn__primitives__fits(n, x_room) || !nn__primitives__fits(n, o_room))
-        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-    if (n == 0ull) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    doors->softmax((uint16_t*)(uintptr_t)o_at, (const uint16_t*)(uintptr_t)x_at, n, ctx->fault_word);
-    return nn__doors_answer(&argv[1]);
-}
-
-/* ══ ⭐ SIGMOID — elementwise, and the one activation `swiglu` does not expose ══════════════════════ */
-/* `(nn__sigmoid__apply x out n)` — elementwise, so an empty length is simply nothing to do. */
-static sys__heap_node nn__sigmoid__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    uint64_t x_at = 0, o_at = 0, x_room = 0, o_room = 0;
-    if (argv[2].dtype != SYS__KIND__VALUE_INT
-     || !nn__primitives__room(&argv[0], &x_at, &x_room)
-     || !nn__primitives__room(&argv[1], &o_at, &o_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t n = argv[2].args[0];
-    if (!nn__primitives__fits(n, x_room) || !nn__primitives__fits(n, o_room))
-        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    doors->sigmoid((uint16_t*)(uintptr_t)o_at, (const uint16_t*)(uintptr_t)x_at, n, ctx->fault_word);
-    return nn__doors_answer(&argv[1]);
-}
-
-/* ══ ⭐⭐ TRANSPOSE — `dst[c][r] = src[r][c]` ═══════════════════════════════════════════════════════
- * ⚖ *"a transpose method in nn where you pass a table and it gives you its transposed one."*
- * ⛳ THE WALK IS OVER THE *DESTINATION* IN ORDER, not over the source: writes are sequential and the
- * reads are strided. On a serial one-thread loop the two are the same work, and it is written this
- * way because the parallel version will want contiguous writes per lane. ⛔ NO SPEED IS CLAIMED: the
- * door is serial (`gpu/doors.cuh`), and nothing has timed it. */
-/* `(nn__matrix__transpose src dst rows cols)` — src and dst must differ: a transpose in place would read
- * cells it has already overwritten. Nothing here can overflow, so the door takes no fault word. */
-static sys__heap_node nn__matrix__zzabi_apply_transpose(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+/* The norm's operands: `values` of `datatype` (argument 0), `weight` (1) and `out` (3) fp16 of its length, `epsilon` a
+ * real (2) — fp16 values through the `rmsnorm` door, fp32 ones through `nn__vector__rmsnorm_fp32_fp16_fp16`. A length of zero has no mean. */
+static inline sys__heap_node nn__vector__zzprivate_rmsnorm(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx,
+                                                           uint64_t datatype) {
     if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    uint64_t s_at = 0, d_at = 0, s_room = 0, d_room = 0;
-    if (argv[2].dtype != SYS__KIND__VALUE_INT || argv[3].dtype != SYS__KIND__VALUE_INT
-     || !nn__primitives__room(&argv[0], &s_at, &s_room)
-     || !nn__primitives__room(&argv[1], &d_at, &d_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t rows = argv[2].args[0], cols = argv[3].args[0];
-    if (rows == 0ull || cols == 0ull) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-    if (rows > 0xFFFFFFFFFFFFFFFFull / cols) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-    const uint64_t cells = rows * cols;
-    if (!nn__primitives__fits(cells, s_room) || !nn__primitives__fits(cells, d_room))
-        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-    if (s_at == d_at) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    doors->matrix_transpose((uint16_t*)(uintptr_t)d_at, (const uint16_t*)(uintptr_t)s_at, rows, cols);
-    return nn__doors_answer(&argv[1]);
+    if (argv[2].dtype != SYS__KIND__VALUE_FLOAT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const unsigned values_index[1] = { 0u }, halves_index[2] = { 1u, 3u };
+    uint64_t values_at[1] = { 0ull }, halves_at[2] = { 0ull, 0ull }, length = 0ull, halves_length = 0ull;
+    uint64_t fault_reason = nn__vector__zzpackage_operands(argv, values_index, 1u, datatype, values_at, &length);
+    if (fault_reason == 0ull)
+        fault_reason = nn__vector__zzpackage_operands(argv, halves_index, 2u, NN__DATATYPE_FP16, halves_at, &halves_length);
+    if (fault_reason == 0ull && halves_length != length) fault_reason = NN__PRIMITIVES__FAULT_LENGTH;
+    if (fault_reason == 0ull && (length == 0ull || length > (1ull << 32))) fault_reason = NN__PRIMITIVES__FAULT_BOUNDS;
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const float epsilon = (float)sys__heap_node__real(argv[2].args[0]);
+    if (datatype == NN__DATATYPE_FP32)
+        nn->nn__vector__rmsnorm_fp32_fp16_fp16((uint16_t*)(uintptr_t)halves_at[1], (const float*)(uintptr_t)values_at[0],
+                            (const uint16_t*)(uintptr_t)halves_at[0], length, epsilon, ctx->fault_word);
+    else
+        nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)halves_at[1], (const uint16_t*)(uintptr_t)values_at[0],
+                       (const uint16_t*)(uintptr_t)halves_at[0], length, epsilon, ctx->fault_word);
+    return nn_abi__answer__operand(&argv[3]);
+}
+/* `(nn__vector__rmsnorm values weight epsilon out)` — `out[i] = values[i] * rsqrt(mean(values^2) + epsilon) *
+ * weight[i]`, the typed operator the values' datatype names: fp16 or fp32 values, the weight and out fp16 of their
+ * length. `epsilon` is the small number added to the mean of the squares before the root, so a vector of zeros does not
+ * divide by zero: the model's own, its config's rms_norm_eps, a real and not defaulted — a default would be one model's
+ * number standing in for every other's. A length of zero has no mean, and is refused. */
+static sys__heap_node nn_abi__vector__rmsnorm(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    uint64_t at = 0ull, datatype = 0ull, length = 0ull;
+    if (argc == 4u && nn__vector__zzpackage_operand(&argv[0], &at, &datatype, &length) == 0ull && datatype == NN__DATATYPE_FP32)
+        return nn__vector__zzprivate_rmsnorm(argv, argc, ctx, NN__DATATYPE_FP32);
+    return nn__vector__zzprivate_rmsnorm(argv, argc, ctx, NN__DATATYPE_FP16);
+}
+/* `(nn__vector__rmsnorm_fp16_fp16_fp16 values weight epsilon out)` — an fp16 vector normed into an fp16 vector of its length. */
+static sys__heap_node nn_abi__vector__rmsnorm_fp16_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    return nn__vector__zzprivate_rmsnorm(argv, argc, ctx, NN__DATATYPE_FP16);
+}
+/* `(nn__vector__rmsnorm_fp32_fp16_fp16 values weight epsilon out)` — an fp32 vector normed into an fp16 vector of its length: a
+ * hyper-connection's collapse, as large as its streams until it is normed (▶ nn__vector__attention_hyper_connection_pre_fp32). */
+static sys__heap_node nn_abi__vector__rmsnorm_fp32_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    return nn__vector__zzprivate_rmsnorm(argv, argc, ctx, NN__DATATYPE_FP32);
 }
 
-/* ══ ⭐⭐⭐ THE TRANSPOSED MATVEC — `out[c] = Σ_r W[r][c]·x[r]`, WITH NO TRANSPOSE ═════════════════
- * ⚖ *"i want it to have the option to multiply a vector for a matrix and then multiply it for its
- * transposed matrix."* ⭐ `W` is read in the layout it is already stored in; only the ACCUMULATION
- * changes. ⇒ ★ A TRANSPOSE IS A CHANGE OF TRAVERSAL BEFORE IT IS A CHANGE OF STORAGE.
- * ⛔ fp16 ONLY — ▶ the header, and the 132% measurement that says why a quantised plane cannot.
- *
- * ⛳ THE LOOP IS COLUMN-OUTER AND ROW-INNER, WHICH IS THE SLOWER TRAVERSAL AND THE RIGHT ONE. The
- * other order — walk rows, scatter into `out` — would accumulate into fp16 STORAGE `cols` times over,
- * losing the fp32 accumulator this package rules for every reduction. ⇒ ★★ PICKING THE ACCESS PATTERN
- * BY CACHE BEHAVIOUR WOULD HAVE COST THE ACCUMULATOR, and the accumulator is the ruling. The door runs
- * one block of one thread and nothing here is parallel, so there is no speed claim either way. */
-/* `(nn__matrix__matvec_transposed W x out rows cols)` — `out = Wᵀx`: W is rows × cols as stored, x has
- * rows elements and out has cols. */
-static sys__heap_node nn__matrix__zzabi_apply_matvec_transposed(const sys__heap_node* argv, unsigned argc,
-                                                         sys__engine__ctx* ctx) {
-    if (argc != 5u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    uint64_t w_at = 0, x_at = 0, d_at = 0, w_room = 0, x_room = 0, d_room = 0;
-    if (argv[3].dtype != SYS__KIND__VALUE_INT || argv[4].dtype != SYS__KIND__VALUE_INT
-     || !nn__primitives__room(&argv[0], &w_at, &w_room)
-     || !nn__primitives__room(&argv[1], &x_at, &x_room)
-     || !nn__primitives__room(&argv[2], &d_at, &d_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t rows = argv[3].args[0], cols = argv[4].args[0];
-    if (rows == 0ull || cols == 0ull) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-    if (rows > 0xFFFFFFFFFFFFFFFFull / cols) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-    if (!nn__primitives__fits(rows * cols, w_room)
-     || !nn__primitives__fits(rows, x_room)
-     || !nn__primitives__fits(cols, d_room)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
-
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    doors->matrix_matvec_transposed((uint16_t*)(uintptr_t)d_at, (const uint16_t*)(uintptr_t)w_at, (const uint16_t*)(uintptr_t)x_at,
-                                    rows, cols, ctx->fault_word);
-    return nn__doors_answer(&argv[2]);
-}
-
-SYS__ENGINE__ABI__BRIDGE(nn__rmsnorm__zzabi_adapter,                    nn__rmsnorm__zzabi_apply)
-SYS__ENGINE__ABI__BRIDGE(nn__rmsnorm__zzabi_adapter_fp32,               nn__rmsnorm__zzabi_apply_fp32)
-SYS__ENGINE__ABI__BRIDGE(nn__softmax__zzabi_adapter,                    nn__softmax__zzabi_apply)
-SYS__ENGINE__ABI__BRIDGE(nn__sigmoid__zzabi_adapter,                    nn__sigmoid__zzabi_apply)
-SYS__ENGINE__ABI__BRIDGE(nn__matrix__zzabi_adapter_transpose,           nn__matrix__zzabi_apply_transpose)
-SYS__ENGINE__ABI__BRIDGE(nn__matrix__zzabi_adapter_matvec_transposed,   nn__matrix__zzabi_apply_matvec_transposed)
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__rmsnorm)
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__rmsnorm_fp16_fp16_fp16)
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__rmsnorm_fp32_fp16_fp16)
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_PRIMITIVES__ABI_CUH */

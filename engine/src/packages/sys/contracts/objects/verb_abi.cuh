@@ -5,10 +5,10 @@
 
 /* ══ ⛔⛔⛔ THE CEILING — AND IT IS A BOUND ON *FIXED-ARITY* VERBS ONLY, WHICH IS THE WHOLE PROBLEM ═══
  *
- * The census puts the widest FIXED-arity verb at 9 (`nn__attention__decode`), and the ceiling is 12 so the
+ * The census puts the widest FIXED-arity verb at 9 (`nn__vector__attention_decode`), and the ceiling is 12 so the
  * next wider verb does not meet it the day it is written; on the host it is an array of 12 nodes, 768 bytes
  * of stack. ⛔ BUT THE LANGUAGE HAS
- * VARIADIC VERBS AND THEY HAVE NO BOUND AT ALL: `begin`, `prog1`, `remove_bindings` and `let` take as
+ * VARIADIC VERBS AND THEY HAVE NO BOUND AT ALL: `begin`, `prog1`, `sys__bindings__remove` and `let` take as
  * many cells as a program hands them, and the composer really does emit wide ones.
  *
  * ⛔⛔ `MEASURED`, AND IT IS A DESIGN LIMIT RATHER THAN A TUNING KNOB:
@@ -52,7 +52,7 @@ typedef struct {
     uint32_t* fault_word;      /* ⚖ "start with the word" — atomicOr'd, read at a sync point */
     /* ⛔⛔ THE ARENA — the computing base a verb carves a new object out of. `MEASURED` over every
      * `sys` verb body in this shape (`grep -n 'ctx->' cpu/opcodes/opcodes_abi.cuh`): all but two ignore
-     * it, and those two, `sys__clone` and `sys__create`, USE it.
+     * it, and those two, `sys__list__clone` and `sys__object__create`, USE it.
      * ⇒ ★★ THE EXCEPTION IS NOT A LONG TAIL, IT IS THE ALLOCATORS. "All but two ignore it" reads as a
      *   rounding error; the two are every verb in the tier that makes something.
      * ⛳ AND `nn` WANTS IT FOR THE SAME REASON THE MOMENT A BUFFER COMES FROM THE POOL rather than

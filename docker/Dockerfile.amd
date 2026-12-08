@@ -53,11 +53,12 @@ ARG AMD_ARCHES=
 COPY install.sh /tmp/install.sh
 RUN SILVANN_DIR=/opt/silvann SILVANN_BIN=/usr/local/bin \
     SILVANN_SOURCE=${SILVANN_SOURCE} SILVANN_REF=${SILVANN_REF} \
-    SILVANN_SILICON_FAMILIES="x86_avx2 amd_rocm10" SILVANN_HIP_ARCHES=${AMD_ARCHES} SILVANN_NONFREE=0 \
+    SILVANN_SILICON_FAMILIES="x86_avx2 x86_base amd_rocm10" SILVANN_HIP_ARCHES=${AMD_ARCHES} SILVANN_NONFREE=0 \
     bash /tmp/install.sh \
  && cd /opt/silvann \
  && test -f lib/silicon_families/libsilvann_amd_rocm10.so \
  && test -f lib/silicon_families/libsilvann_x86_avx2.so \
+ && test -f lib/silicon_families/libsilvann_x86_base.so \
  && commit=$(git rev-parse HEAD) \
  && { [ -z "${SILVANN_COMMIT}" ] || [ "$commit" = "${SILVANN_COMMIT}" ] \
       || { echo "SILVANN_REF is at $commit, not SILVANN_COMMIT ${SILVANN_COMMIT}"; exit 1; }; } \

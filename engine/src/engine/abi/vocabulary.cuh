@@ -19,28 +19,37 @@
  * ⛔ THE KIND TABLE AND THE VERB TABLE ARE ONE GATHER OVER ONE ROSTER. A table that read one package's
  *   list would let a kind registered anywhere but the language dispatch correctly and arrive here
  *   unnamed — a table that names one package is a table that has to be edited when another arrives. */
-typedef struct { const char*        name; unsigned long long id; } EngineAbiVerb;
-typedef struct { const char*        name; unsigned int       id; } EngineAbiKind;
+typedef struct { const char*        name; unsigned long long id; } engine__verb_row;
+typedef struct { const char*        name; unsigned int       id; } engine__kind_row;
 
-#define ENG__ABI__VERB_ROW(PKG, BASE, SPELLING, APPLY, NAME, ...)  { SPELLING, (unsigned long long)NAME },
-#define ENG__ABI__VERB_GATHER(ID, NAME, ...)  NAME##__LANGUAGE_CONTRACT__VERBS(ENG__ABI__VERB_ROW, NAME)
-static const EngineAbiVerb eng__abi__zzprivate_verbs[] = { PACKAGE_LIST(ENG__ABI__VERB_GATHER) };
-#undef ENG__ABI__VERB_GATHER
-#undef ENG__ABI__VERB_ROW
+#define ENGINE__MACHINE__VERB_ROW(PKG, BASE, SPELLING, APPLY, NAME, ...)  { SPELLING, (unsigned long long)NAME },
+#define ENGINE__MACHINE__VERB_GATHER(ID, NAME, ...)  NAME##__LANGUAGE_CONTRACT__VERBS(ENGINE__MACHINE__VERB_ROW, NAME)
+static const engine__verb_row engine__machine__zzprivate_verbs[] = { PACKAGE_LIST(ENGINE__MACHINE__VERB_GATHER) };
+#undef ENGINE__MACHINE__VERB_GATHER
+#undef ENGINE__MACHINE__VERB_ROW
 
-#define ENG__ABI__KIND_ROW(PKG, BASE, SPELLING, NAME)  { SPELLING, (unsigned int)NAME },
-#define ENG__ABI__KIND_GATHER(ID, NAME, ...)  NAME##__LANGUAGE_CONTRACT__KINDS(ENG__ABI__KIND_ROW, NAME)
-static const EngineAbiKind eng__abi__zzprivate_kinds[] = { PACKAGE_LIST(ENG__ABI__KIND_GATHER) };
-#undef ENG__ABI__KIND_GATHER
-#undef ENG__ABI__KIND_ROW
+#define ENGINE__MACHINE__KIND_ROW(PKG, BASE, SPELLING, NAME)  { SPELLING, (unsigned int)NAME },
+#define ENGINE__MACHINE__KIND_GATHER(ID, NAME, ...)  NAME##__LANGUAGE_CONTRACT__KINDS(ENGINE__MACHINE__KIND_ROW, NAME)
+static const engine__kind_row engine__machine__zzprivate_kinds[] = { PACKAGE_LIST(ENGINE__MACHINE__KIND_GATHER) };
+#undef ENGINE__MACHINE__KIND_GATHER
+#undef ENGINE__MACHINE__KIND_ROW
+
+/* ⛳ AND THE CONSTANTS — the names a package publishes for its numbers (a vector's datatype), gathered as the verbs are:
+ * the composer writes the number where a program writes the name. ▶ nn's `language_contract__constants.cuh`. */
+typedef struct { const char*        name; unsigned long long value; } engine__constant_row;
+#define ENGINE__MACHINE__CONSTANT_ROW(PKG, SPELLING, VALUE)  { SPELLING, (unsigned long long)(VALUE) },
+#define ENGINE__MACHINE__CONSTANT_GATHER(ID, NAME, ...)  NAME##__LANGUAGE_CONTRACT__CONSTANTS(ENGINE__MACHINE__CONSTANT_ROW, NAME)
+static const engine__constant_row engine__machine__zzprivate_constants[] = { PACKAGE_LIST(ENGINE__MACHINE__CONSTANT_GATHER) { 0, 0ull } };
+#undef ENGINE__MACHINE__CONSTANT_GATHER
+#undef ENGINE__MACHINE__CONSTANT_ROW
 
 /* ⛳ AND THE ROSTER ITSELF, WHICH IS THE ONE TABLE HERE THAT NEEDS NO GATHER — a package's id and name
  * are columns of `PACKAGE_LIST` already, so this reads the roster directly rather than asking every
- * package for rows. ▶ `eng_abi_package_count` below for what asked for it. */
-typedef struct { const char*        name; unsigned int       id; } EngineAbiPackage;
-#define ENG__ABI__PACKAGE_ROW(ID, NAME, ...)  { #NAME, (unsigned int)(ID) },
-static const EngineAbiPackage eng__abi__zzprivate_packages[] = { PACKAGE_LIST(ENG__ABI__PACKAGE_ROW) };
-#undef ENG__ABI__PACKAGE_ROW
+ * package for rows. ▶ `engine_abi__package__count` below for what asked for it. */
+typedef struct { const char*        name; unsigned int       id; } engine__package_row;
+#define ENGINE__MACHINE__PACKAGE_ROW(ID, NAME, ...)  { #NAME, (unsigned int)(ID) },
+static const engine__package_row engine__machine__zzprivate_packages[] = { PACKAGE_LIST(ENGINE__MACHINE__PACKAGE_ROW) };
+#undef ENGINE__MACHINE__PACKAGE_ROW
 
 extern "C" {
 
@@ -48,24 +57,35 @@ extern "C" {
  * A caller wants all of them once, to build whatever map its own language uses, so counting and indexing
  * is the whole surface. A name-to-id lookup would make the caller ask one question at a time for an
  * answer that never changes, and would put a string comparison on a path that has no need of one. */
-unsigned int       eng_abi_verb_count(void) {
-    return (unsigned int)(sizeof eng__abi__zzprivate_verbs / sizeof eng__abi__zzprivate_verbs[0]);
+unsigned int       engine_abi__verb__count(void) {
+    return (unsigned int)(sizeof engine__machine__zzprivate_verbs / sizeof engine__machine__zzprivate_verbs[0]);
 }
-const char*        eng_abi_verb_name(unsigned int at) {
-    return (at < eng_abi_verb_count()) ? eng__abi__zzprivate_verbs[at].name : 0;
+const char*        engine_abi__verb__name(unsigned int at) {
+    return (at < engine_abi__verb__count()) ? engine__machine__zzprivate_verbs[at].name : 0;
 }
-unsigned long long eng_abi_verb_id(unsigned int at) {
-    return (at < eng_abi_verb_count()) ? eng__abi__zzprivate_verbs[at].id : 0ull;
+unsigned long long engine_abi__verb__id(unsigned int at) {
+    return (at < engine_abi__verb__count()) ? engine__machine__zzprivate_verbs[at].id : 0ull;
 }
 
-unsigned int       eng_abi_kind_count(void) {
-    return (unsigned int)(sizeof eng__abi__zzprivate_kinds / sizeof eng__abi__zzprivate_kinds[0]);
+unsigned int       engine_abi__kind__count(void) {
+    return (unsigned int)(sizeof engine__machine__zzprivate_kinds / sizeof engine__machine__zzprivate_kinds[0]);
 }
-const char*        eng_abi_kind_name(unsigned int at) {
-    return (at < eng_abi_kind_count()) ? eng__abi__zzprivate_kinds[at].name : 0;
+const char*        engine_abi__kind__name(unsigned int at) {
+    return (at < engine_abi__kind__count()) ? engine__machine__zzprivate_kinds[at].name : 0;
 }
-unsigned int       eng_abi_kind_id(unsigned int at) {
-    return (at < eng_abi_kind_count()) ? eng__abi__zzprivate_kinds[at].id : 0u;
+unsigned int       engine_abi__kind__id(unsigned int at) {
+    return (at < engine_abi__kind__count()) ? engine__machine__zzprivate_kinds[at].id : 0u;
+}
+
+/* The constants: counted without the table's closing row, which is there so a build with none compiles. */
+unsigned int       engine_abi__constant__count(void) {
+    return (unsigned int)(sizeof engine__machine__zzprivate_constants / sizeof engine__machine__zzprivate_constants[0]) - 1u;
+}
+const char*        engine_abi__constant__name(unsigned int at) {
+    return (at < engine_abi__constant__count()) ? engine__machine__zzprivate_constants[at].name : 0;
+}
+unsigned long long engine_abi__constant__value(unsigned int at) {
+    return (at < engine_abi__constant__count()) ? engine__machine__zzprivate_constants[at].value : 0ull;
 }
 
 /* ── AND THE PACKAGES, FOR THE SAME REASON THE WORDS AND THE KINDS ARE HERE ──────────────────────────
@@ -96,14 +116,14 @@ unsigned int       eng_abi_kind_id(unsigned int at) {
  * ⛳ COUNTING AND INDEXING IS THE WHOLE SURFACE, exactly as above — a caller wants all of them once, to
  * build the map its own language uses, and a name-to-id lookup here would put a string comparison on the
  * boot path for an answer that never changes. */
-unsigned int       eng_abi_package_count(void) {
-    return (unsigned int)(sizeof eng__abi__zzprivate_packages / sizeof eng__abi__zzprivate_packages[0]);
+unsigned int       engine_abi__package__count(void) {
+    return (unsigned int)(sizeof engine__machine__zzprivate_packages / sizeof engine__machine__zzprivate_packages[0]);
 }
-const char*        eng_abi_package_name(unsigned int at) {
-    return (at < eng_abi_package_count()) ? eng__abi__zzprivate_packages[at].name : 0;
+const char*        engine_abi__package__name(unsigned int at) {
+    return (at < engine_abi__package__count()) ? engine__machine__zzprivate_packages[at].name : 0;
 }
-unsigned int       eng_abi_package_id(unsigned int at) {
-    return (at < eng_abi_package_count()) ? eng__abi__zzprivate_packages[at].id : 0u;
+unsigned int       engine_abi__package__id(unsigned int at) {
+    return (at < engine_abi__package__count()) ? engine__machine__zzprivate_packages[at].id : 0u;
 }
 
 }  /* extern "C" */

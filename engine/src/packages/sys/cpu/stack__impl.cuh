@@ -230,7 +230,7 @@ static __device__ inline sys__stack_chunk* sys__stack_chunk__zzprivate_create(co
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 static __device__ inline sys__stack_chunk* sys__stack_chunk__zzpackage_transfer(sys__stack_chunk* chunk, const sys__heap_node* value) {
     /* ⛳ ONLY THE PER-CALL MISTAKE IS CHECKED HERE. A forgotten value is something this call can get wrong;
-     * an unpublished heap base address and a block that never started are conditions of the launch, and they are
+     * an unpublished heap base address and a worker that never started are conditions of the launch, and they are
      * checked where they are established — by `sys__heap__make`, which is the only thing here that
      * can meet them and says which one it met: HPNP or HPNB, naming the cause whenever it lands — so
      * paying for the question on every push would buy nothing. */
@@ -242,7 +242,7 @@ static __device__ inline sys__stack_chunk* sys__stack_chunk__zzpackage_transfer(
      * Nothing is locked at this tier, and what arrives here does not all arrive under a lock either:
      * `sys__stack__push` holds the stack's, while `sys__stack__zzengine_compute_stack_push` and
      * `sys__stack__transfer` hold nothing at all, because the stacks they drive cannot be named by a
-     * second block — the paragraphs over those two verbs carry that argument.
+     * second worker — the paragraphs over those two verbs carry that argument.
      * ⛔ WHICH MAKES A NEW CALLER A DECISION AND NOT AN ADDITION: an unlocked push racing a pop corrupts
      * the cursor, and a caller that hands over a stack somebody else can reach is what would do it. */
 
@@ -576,7 +576,7 @@ static __device__ inline bool sys__stack__push(const sys__heap_node* stack_refer
  * here and kept in its thread's own slot — its offset is never written anywhere another thread could
  * read, so no second thread can name it. `push` above is the verb for a stack a caller has published
  * and it keeps its lock; this one is for a stack that has not been.
- * ⛳ THAT IS A REACHABILITY CLAIM — *"no second THREAD"*, not "no second block": the offset is never
+ * ⛳ THAT IS A REACHABILITY CLAIM — *"no second THREAD"*, not "no second worker": the offset is never
  * written anywhere another reader could find it, and reachability does not care what the readers are.
  * ⛔ WHAT WOULD MAKE THAT FALSE, because it is a property of the CALLERS and not of this function: a
  * caller passing the offset of a stack that something else can reach. The lock cannot come back
@@ -592,8 +592,8 @@ static __device__ inline bool sys__stack__push(const sys__heap_node* stack_refer
  * and the two facts are separate:
  *
  * ⭐ NO LOCK, FOR THE REASON `transfer` BELOW TAKES NONE: there is nobody to exclude. `places` lives
- *   inside one call of the evaluator, its offset is never written anywhere another block could read, and
- *   it is made and ended there. Each block that evaluates makes its own, so this stays true when more
+ *   inside one call of the evaluator, its offset is never written anywhere another worker could read, and
+ *   it is made and ended there. Each worker that evaluates makes its own, so this stays true when more
  *   than one of them runs.
  * ⭐ NO HOLD, BECAUSE THE CHAIN ALREADY HAS ONE. An entry names a form the evaluator descended out of —
  *   and that form is still named by ITS parent's cell, all the way up to the program the engine holds.
@@ -794,8 +794,8 @@ static __device__ inline sys__heap_node sys__stack__peek(const sys__heap_node* s
  * ⛳ AND ITS FAILURE IS THE BAD KIND: a missing retain here is a USE AFTER FREE, where a missing release
  * elsewhere is a leak. It performs no event, so there is nothing to reconcile and no counter that would
  * notice — which is why it is marked and why nothing outside this package may call it.
- * ⛔ THE LOCK GOES WITH THE HOLD, AND ONLY BECAUSE NO OTHER RUNNER THREAD CAN REACH THIS STACK between
- * the read and the caller's own hold. A caller whose stack another block can name uses the ordinary
+ * ⛔ THE LOCK GOES WITH THE HOLD, AND ONLY BECAUSE NO OTHER EVALUATOR THREAD CAN REACH THIS STACK between
+ * the read and the caller's own hold. A caller whose stack another worker can name uses the ordinary
  * `peek`. */
 static __device__ inline sys__heap_node sys__stack__zzpackage_peek_borrowed(const sys__heap_node* stack_reference) {
     sys__heap_node* stack_fields = sys__stack__zzprivate_fields(stack_reference);

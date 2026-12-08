@@ -64,7 +64,7 @@ static bool nn__ngram__zzprivate_read(int fd, void* to, uint64_t bytes, uint64_t
     }
     uint64_t done = 0ull;
     while (done < bytes) {
-        const int64_t got = sys__os__file_read_at(fd, (char*)to + done, (size_t)(bytes - done), offset + done);
+        const int64_t got = sys_os__file__read_at(fd, (char*)to + done, (size_t)(bytes - done), offset + done);
         if (got <= 0) return false;
         done += (uint64_t)got;
     }
@@ -90,8 +90,8 @@ static inline int64_t nn__ngram__zzprivate_int(uint64_t table, uint64_t i, bool*
     return (int64_t)n.args[0];
 }
 
-/* `(nn__ngram__rows tok back table out)` -> `out`. ▶ `contracts/objects/ngram.cuh`. */
-static sys__heap_node nn__ngram__zzabi_apply_rows(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+/* `(nn__matrix__engram_lookup token back table out)` -> `out`. ▶ `contracts/objects/ngram.cuh`. */
+static sys__heap_node nn_abi__matrix__engram_lookup(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
     if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     uint64_t back_at = 0, back_room = 0, out_at = 0, out_room = 0;
     if (argv[0].dtype != SYS__KIND__VALUE_INT || !nn__primitives__room(&argv[1], &back_at, &back_room)
@@ -128,7 +128,7 @@ static sys__heap_node nn__ngram__zzabi_apply_rows(const sys__heap_node* argv, un
     }
     /* ⭐ THE LOOK BACK: the position's token, then the ones before it newest first — `back` holds them oldest first */
     int32_t back[NN__NGRAM__N_MAX];
-    if (!sys__gpu__memory_read(ctx->family, back, (const void*)(uintptr_t)back_at, 4u * (size_t)(N - 1)))
+    if (!sys__memory__read(ctx->family, back, (const void*)(uintptr_t)back_at, 4u * (size_t)(N - 1)))
         return sys__engine__abi__error(NN__NGRAM__FAULT_TABLE);
     int64_t v[NN__NGRAM__N_MAX];
     bool dead = false;
@@ -168,22 +168,22 @@ static sys__heap_node nn__ngram__zzabi_apply_rows(const sys__heap_node* argv, un
     uint16_t* halves = (uint16_t*)malloc((size_t)(2u * values));
     if (raw == 0 || halves == 0) { free(raw); free(halves); return sys__engine__abi__error(NN__NGRAM__FAULT_READ); }
     nn__ngram__share share[NN__NGRAM__READERS];
-    sys__os__thread th[NN__NGRAM__READERS];
+    sys_os__thread th[NN__NGRAM__READERS];
     bool started[NN__NGRAM__READERS];
     const bool threads = file != 0ull || scale_file != 0ull;       /* a file to wait on: its reads all in flight */
     for (unsigned r = 0u; r < NN__NGRAM__READERS; ++r) {
         nn__ngram__share* s = &share[r];
-        s->data_fd = file != 0ull ? sys__file__zzabi_descriptor(file) : -1;
-        s->scale_fd = scale_file != 0ull ? sys__file__zzabi_descriptor(scale_file) : -1;
+        s->data_fd = file != 0ull ? sys_base__file__descriptor(file) : -1;
+        s->scale_fd = scale_file != 0ull ? sys_base__file__descriptor(scale_file) : -1;
         s->data_at = data_at; s->scale_at = scale_at; s->row_bytes = (uint64_t)row_bytes; s->scale_bytes = scale_bytes;
         s->rows = rows; s->first = r; s->ids = ids; s->values = raw; s->scales = raw + values; s->ok = false;
         /* the first share is this thread's own, read while the others are */
-        started[r] = threads && r > 0u && (uint64_t)r < rows && sys__os__thread_start(&th[r], nn__ngram__zzprivate_reader, s);
+        started[r] = threads && r > 0u && (uint64_t)r < rows && sys_os__thread__start(&th[r], nn__ngram__zzprivate_reader, s);
     }
     for (unsigned r = 0u; r < NN__NGRAM__READERS; ++r)            /* a share no thread took is read here */
         if (!started[r] && (uint64_t)r < rows) (void)nn__ngram__zzprivate_reader(&share[r]);
     for (unsigned r = 0u; r < NN__NGRAM__READERS; ++r)
-        if (started[r]) sys__os__thread_join(th[r]);
+        if (started[r]) sys_os__thread__join(th[r]);
     for (unsigned r = 0u; r < NN__NGRAM__READERS && (uint64_t)r < rows; ++r) ok = ok && share[r].ok;
     /* ⭐ DEQUANTISED AS THE HOST DOES: a value times its scale in floats, then the half nearest */
     bool over = false;
@@ -193,18 +193,18 @@ static sys__heap_node nn__ngram__zzabi_apply_rows(const sys__heap_node* argv, un
             halves[j * (uint64_t)row_bytes + i] = nn__primitives__zzpackage_float_to_half(
                 nn__ngram__zzprivate_e4m3(raw[j * (uint64_t)row_bytes + i]) * s, &over);
         }
-    ok = ok && sys__gpu__memory_write(ctx->family, (void*)(uintptr_t)out_at, halves, (size_t)(2u * values));
+    ok = ok && sys__memory__write(ctx->family, (void*)(uintptr_t)out_at, halves, (size_t)(2u * values));
     free(raw);
     free(halves);
     if (!ok) return sys__engine__abi__error(NN__NGRAM__FAULT_READ);
     /* ⭐ `back` MOVED ON: the oldest out, the position's token in */
     for (int64_t s = 0; s + 1 < N - 1; ++s) back[s] = back[s + 1];
     back[N - 2] = (int32_t)(int64_t)argv[0].args[0];
-    if (!sys__gpu__memory_write(ctx->family, (void*)(uintptr_t)back_at, back, 4u * (size_t)(N - 1)))
+    if (!sys__memory__write(ctx->family, (void*)(uintptr_t)back_at, back, 4u * (size_t)(N - 1)))
         return sys__engine__abi__error(NN__NGRAM__FAULT_TABLE);
     if (over) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_OVERFLOW);
-    return nn__doors_answer(&argv[3]);
+    return nn_abi__answer__operand(&argv[3]);
 }
-SYS__ENGINE__ABI__BRIDGE(nn__ngram__zzabi_adapter_rows, nn__ngram__zzabi_apply_rows)
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__engram_lookup)
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_NGRAM__ABI_CUH */

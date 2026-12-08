@@ -12,7 +12,7 @@
 /* ══ THE VAE ON A WORKER — a picture kept a pixel a row (H x W pixels of C halves), every layer a convolution or the
  * middle's attention (▶ `cpu/opcodes/vae__abi.cuh`; the arithmetic, diffusers' `AutoencoderKLQwenImage21` on one frame).
  *
- * `(ai_qwen_image__conv x y table H W)` -> `y`: the convolution of `x` (H x W of C) into `y`, by nn's `unfold_rows` and
+ * `(ai_qwen_image__conv x y table H W)` -> `y`: the convolution of `x` (H x W of C) into `y`, by nn's `nn__convolution__unfold_rows` and
  *   the product of its rows a chunk at a time, plus the bias. Its options, in the table:
  *     NORM     the input normed (RMS, γ) and through SiLU first — a resnet's half, the decoder's last layer
  *     UP       2: the input upsampled 2 x 2 by its nearest pixel first (the decoder's upsampling and its convolution)

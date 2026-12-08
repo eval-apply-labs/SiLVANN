@@ -9,6 +9,7 @@
 #include "../../sys/cpu/settings.cuh"          /* the arena's size, read on the card this time */
 #include "../../sys/cpu/list__header.cuh"      /* the handed list is an ordinary list, with the ordinary atomics */
 #include "../contracts/objects/expert.cuh" /* its constants and fault words */
+#include "../contracts/objects/primitives.cuh" /* a view's shape: a page's planes are untyped bytes */
 #define NN__EXPERT__KEY_UP(n)    "nn__expert__type" #n "__up_bytes"
 #define NN__EXPERT__KEY_DOWN(n)  "nn__expert__type" #n "__down_bytes"
 #define NN__EXPERT__KEY_SLOTS(n) "nn__expert__type" #n "__slots"
@@ -127,13 +128,13 @@ static __device__ inline uint64_t nn__expert__types(void) {
 
 /* One field of one row. ⛳ ONE READER FOR ALL FOUR, because the only thing that differs is the argument —
  * and writing four walks would be four places for the bounds test to be got subtly differently. */
-static __device__ inline uint64_t nn__expert__zzprivate_type_word(uint64_t type, unsigned which) {
+static __device__ inline uint64_t nn__expert__zzprivate_type_word(uint64_t type, unsigned element) {
     const uint64_t array = nn__expert__zzprivate_types_array();
     if (array == 0ull) return 0ull;
     if (type >= sys__node_array__length(array)) return 0ull;
     const sys__heap_node row = sys__node_array__get(array, type);
     if (row.dtype != SYS__KIND__VALUE_INT) return 0ull;
-    return row.args[which];
+    return row.args[element];
 }
 
 static __device__ inline uint64_t nn__expert__type_at(uint64_t type) {
@@ -168,9 +169,9 @@ static __device__ inline uint64_t nn__expert__zzprivate_lent(uint64_t type) {
     const sys__heap_node rec = sys__node_array__borrow(row.args[0], type);
     return rec.dtype == SYS__KIND__OBJECT_REFERENCE ? rec.args[0] : 0ull;
 }
-static __device__ inline uint64_t nn__expert__zzprivate_lent_word(uint64_t record, uint64_t which) {
-    if (record == 0ull || which >= sys__node_array__length(record)) return 0ull;
-    const sys__heap_node n = sys__node_array__borrow(record, which);
+static __device__ inline uint64_t nn__expert__zzprivate_lent_word(uint64_t record, uint64_t element) {
+    if (record == 0ull || element >= sys__node_array__length(record)) return 0ull;
+    const sys__heap_node n = sys__node_array__borrow(record, element);
     return n.dtype == SYS__KIND__VALUE_INT ? n.args[0] : 0ull;
 }
 
@@ -267,14 +268,14 @@ static __device__ inline bool nn__expert__type_slot_of(uint64_t type, uint64_t a
 
 /* One word of one row, written back. ⛳ Read-modify-write of the whole node, because that is the only door
  * `node_array` has — and the row is six words, so the cost is the same either way. */
-static __device__ inline bool nn__expert__zzprivate_type_word_set(uint64_t type, unsigned which,
+static __device__ inline bool nn__expert__zzprivate_type_word_set(uint64_t type, unsigned element,
                                                                   uint64_t value) {
     const uint64_t array = nn__expert__zzprivate_types_array();
     if (array == 0ull) return false;
     if (type >= sys__node_array__length(array)) return false;
     sys__heap_node row = sys__node_array__get(array, type);
     if (row.dtype != SYS__KIND__VALUE_INT) return false;
-    row.args[which] = value;
+    row.args[element] = value;
     return sys__node_array__set(array, type, &row);
 }
 
@@ -1075,7 +1076,9 @@ static __device__ inline bool nn__expert__zzpackage_stand_handed(void) {
 
 /* ══ ⭐⭐ THE LOAD PROTOCOL — ▶ `expert__header.cuh` for the four-line shape the host drives ═══════════ */
 
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_reserve(sys__heap_node* base,
+/* `(nn__element_cache__reserve nn__element_cache__type:int) -> int` — takes a free slot of that type for the host to fill:
+ * answers the slot's card address and lists it as pending; refused when the type has no free slot. */
+static __device__ SYS__NOINLINE void nn_abi__element_cache__reserve(sys__heap_node* base,
                                                                         uint64_t form) {
     (void)base;
     if (sys__sublist__length(form) != 2ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
@@ -1105,8 +1108,15 @@ static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_reserve(sys__he
     answer.args[0] = at;
     sys__opcodes__becomes(form, &answer);
 }
+SYS__ENGINE__FORM__ENTRY(nn_abi__element_cache__reserve)
 
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_assign(sys__heap_node* base,
+/* `(nn__element_cache__assign_address layer:int nn__element_cache__type:int element:int address:int) -> nothing` — the
+ * address assigned to the key `[layer][type][element]`: a reserved slot, its bytes already written by the host, is
+ * recorded as holding that element, so a view of the key finds it, and the slot leaves the pending list. Nothing is
+ * copied: `address` is the card address `reserve` answered, never a place on disk. An address never reserved, or
+ * reserved for another type, refused. ⚖ 2026-12-06 *"i would call it assign_address, so we know that it is the address
+ * that is assigned to the layer/type/element combination and not the other way around"*. */
+static __device__ SYS__NOINLINE void nn_abi__element_cache__assign_address(sys__heap_node* base,
                                                                        uint64_t form) {
     (void)base;
     if (sys__sublist__length(form) != 5ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
@@ -1144,8 +1154,11 @@ static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_assign(sys__hea
     const sys__heap_node done = sys__heap_node__nothing();
     sys__opcodes__becomes(form, &done);
 }
+SYS__ENGINE__FORM__ENTRY(nn_abi__element_cache__assign_address)
 
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_revoke(sys__heap_node* base,
+/* `(nn__element_cache__revoke address:int) -> nothing` — gives a reserved slot back to its type unfilled, off the pending
+ * list; an address never reserved refused. */
+static __device__ SYS__NOINLINE void nn_abi__element_cache__revoke(sys__heap_node* base,
                                                                        uint64_t form) {
     (void)base;
     if (sys__sublist__length(form) != 2ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
@@ -1166,10 +1179,12 @@ static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_revoke(sys__hea
     const sys__heap_node done = sys__heap_node__nothing();
     sys__opcodes__becomes(form, &done);
 }
+SYS__ENGINE__FORM__ENTRY(nn_abi__element_cache__revoke)
 
-/* ⭐ HOW MANY HANDLES ARE OUT. ⛳ A loader that published everything it reserved reads ZERO, so this one
- * number is the whole diagnostic — which is what "the leak is a list anyone can read" buys. */
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_handed(sys__heap_node* base,
+/* `(nn__element_cache__pending) -> int` — how many reserved slots are neither assigned nor revoked: 0 when every
+ * reservation was settled. ⛳ A loader that published everything it reserved reads ZERO, so this one number is the whole
+ * diagnostic — which is what "the leak is a list anyone can read" buys. */
+static __device__ SYS__NOINLINE void nn_abi__element_cache__pending(sys__heap_node* base,
                                                                        uint64_t form) {
     (void)base;
     if (sys__sublist__length(form) != 1ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
@@ -1178,10 +1193,12 @@ static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_handed(sys__hea
     answer.args[0] = nn__expert__handed_count();
     sys__opcodes__becomes(form, &answer);
 }
+SYS__ENGINE__FORM__ENTRY(nn_abi__element_cache__pending)
 
-/* ⭐⭐ THE WORD THAT MAKES A LAYER EXIST — ▶ the header for why the protocol above could not work
- * without it. */
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_layer(sys__heap_node* base,
+/* `(nn__element_cache__layer_create layer:int nn__element_cache__type:int elements:int) -> nothing` — makes a layer's row
+ * of the index for one type, `elements` wide: only the loader knows the width. A second make refused. ▶ the header for
+ * why the protocol above could not work without it. */
+static __device__ SYS__NOINLINE void nn_abi__element_cache__layer_create(sys__heap_node* base,
                                                                       uint64_t form) {
     (void)base;
     if (sys__sublist__length(form) != 4ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
@@ -1200,9 +1217,13 @@ static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_layer(sys__heap
     const sys__heap_node done = sys__heap_node__nothing();
     sys__opcodes__becomes(form, &done);
 }
+SYS__ENGINE__FORM__ENTRY(nn_abi__element_cache__layer_create)
 
-/* ⭐⭐ THE JOIN — ▶ `expert__header.cuh` for why this is a kind and why it is minted from the index. */
-static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_plane(sys__heap_node* base,
+/* `(nn__element_cache__view layer:int nn__element_cache__type:int element:int offset:int bytes:int) -> buffer` — a view of
+ * `bytes` bytes, `offset` bytes into the slot holding `[layer][type][element]`: one tensor of a slot (a weight's codes or
+ * its scales, a layer's keys) read where it lies, the element looked up in the index. A span past the slot refused.
+ * ▶ `expert__header.cuh` for why this is a kind and why it is minted from the index. */
+static __device__ SYS__NOINLINE void nn_abi__element_cache__view(sys__heap_node* base,
                                                                       uint64_t form) {
     (void)base;
     if (sys__sublist__length(form) != 6ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
@@ -1251,7 +1272,7 @@ static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_plane(sys__heap
     made[1] = sys__heap_node__nothing();
     made[1].dtype = SYS__KIND__VALUE_INT; made[1].num_args = 0u; made[1].op_code = 0ull;
     made[1].args[NN__WEIGHTS__AT]    = at + o.args[0];
-    made[1].args[NN__WEIGHTS__BYTES] = n.args[0];
+    made[1].args[NN__WEIGHTS__SHAPE] = NN__SHAPE_OF_BYTES(n.args[0]);
     /* ⛳ A PAGE VIEW HOLDS NOTHING, AND THE ZERO IS WRITTEN RATHER THAN LEFT — ▶ `NN__WEIGHTS__HELD`.
      * A page outlives every name for it, so there is nobody to give a hold back to. */
     made[1].args[NN__WEIGHTS__HELD]  = 0ull;
@@ -1266,6 +1287,7 @@ static __device__ SYS__NOINLINE void nn__expert__zzpackage_apply_plane(sys__heap
     sys__opcodes__becomes(form, &ref);
     (void)sys__heap_object__release(where);
 }
+SYS__ENGINE__FORM__ENTRY(nn_abi__element_cache__view)
 
 /* ── ⭐⭐ WHAT A VIEW HANDS OVER WHEN ITS LAST HOLD GOES ──────────────────────────────────────────────
  * ⛔⛔ IT LETS GO OF NOTHING ITSELF. Every release hook in this tree MOVES what it held onto the chain
@@ -1298,10 +1320,10 @@ static __device__ inline uint64_t nn__expert__zzprivate_link_capacity(uint64_t t
     return (n - 1ull) * NN__EXPERT__LINKS_PER_PAGE + sys__node_array__length(last.args[0]);
 }
 
-static __device__ inline bool nn__expert__zzprivate_lent_set(uint64_t record, uint64_t which, uint64_t value) {
+static __device__ inline bool nn__expert__zzprivate_lent_set(uint64_t record, uint64_t element, uint64_t value) {
     sys__heap_node n = sys__heap_node__nothing();
     n.dtype = SYS__KIND__VALUE_INT; n.num_args = 0u; n.op_code = 0ull; n.args[0] = value;
-    return sys__node_array__set(record, which, &n);
+    return sys__node_array__set(record, element, &n);
 }
 
 static __device__ inline bool nn__expert__lend(uint64_t type, uint64_t regions, uint64_t depth, const uint64_t* ends) {

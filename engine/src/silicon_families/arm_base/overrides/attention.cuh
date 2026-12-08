@@ -19,8 +19,8 @@
  *                element's sum adds the positions one after another from the first, a multiply-add each, as nn's body does
  *                where its compiler fuses `sum += p · v` — so a mix is nn's bytes (`MEASURED` the door bench on the Razer
  *                Edge, clang 21: every mix's outputs worst 0 ulp from nn's host body, measurements/2026-11-11_nn175_arm_doors_razer_edge.md).
- * The decode's mix (`attention_residual_mix`, `_tq`), the prompt's (`attention_causal_mix`) and the one-call answer
- * (`attention_mix`) are one body, so a position decoded and the same position read as a prompt row mix alike.
+ * The decode's mix (`nn__vector__attention_residual_mix`, `_tq`), the prompt's (`nn__matrix__attention_causal_mix`) and the one-call answer
+ * (`nn__vector__attention_mix`) are one body, so a position decoded and the same position read as a prompt row mix alike.
  * The scores take heads whole runs of 32 up to 512 wide and a group's queries at most 4,096 floats, a mix heads whole runs
  * of 16, both the 4- and 8-bit tiers; anything else is the generic door. */
 #define ARM_BASE__ZZPRIVATE_ATTEND_SPAN  16u     /* positions a block of the decode's scores takes */
@@ -58,10 +58,10 @@ typedef struct arm_base__attend_levels { uint8x16_t lo, hi; const uint16_t* lev8
 static inline arm_base__attend_levels arm_base__zzprivate_attend_levels(uint64_t d) {
     arm_base__attend_levels t;
     uint8_t lo[16], hi[16];
-    const uint16_t* lev4 = nn__turboquant__zzabi_levels(4u);
+    const uint16_t* lev4 = nn_base__turboquant__levels(4u);
     for (int i = 0; i < 16; ++i) { lo[i] = (uint8_t)lev4[i]; hi[i] = (uint8_t)(lev4[i] >> 8); }
     t.lo = vld1q_u8(lo); t.hi = vld1q_u8(hi);
-    t.lev8 = d == 8u ? nn__turboquant__zzabi_levels(8u) : 0;
+    t.lev8 = d == 8u ? nn_base__turboquant__levels(8u) : 0;
     return t;
 }
 static inline void arm_base__zzprivate_attend_row_tq(float* out, const uint8_t* codes, uint16_t scale_h, uint64_t d, uint64_t e0,
@@ -88,7 +88,7 @@ static inline void arm_base__zzprivate_attend_row_tq(float* out, const uint8_t* 
     }
 }
 
-/* ── THE DECODE'S WEIGHTS — `attention_weights`, `attention_weights_tq`: the scores, then each head's softmax half ─── */
+/* ── THE DECODE'S WEIGHTS — `nn__vector__attention_weights`, `nn__vector__attention_weights_tq`: the scores, then each head's softmax half ─── */
 typedef struct arm_base__attend_call {
     float* p; float* res; const uint16_t* q; const uint16_t* k; const uint8_t* codes; const uint16_t* scales;
     uint64_t q_heads, kv_heads, head_dim, length, d;
@@ -136,18 +136,18 @@ static inline void arm_base__zzprivate_attend_weights(arm_base__attend_call* c) 
     arm_base__zzpackage_run((uint32_t)(c->kv_heads * runs), arm_base__zzprivate_attend_scores, c);
     arm_base__zzpackage_run((uint32_t)c->q_heads, arm_base__zzprivate_attend_softmax, c);
 }
-static void arm_base__override_attention_weights(float* p, float* res, const uint16_t* q, const uint16_t* k, uint64_t q_heads,
+static void nn_arm_base__vector__attention_weights(float* p, float* res, const uint16_t* q, const uint16_t* k, uint64_t q_heads,
                                                  uint64_t kv_heads, uint64_t head_dim, uint64_t length) {
     if (!arm_base__zzprivate_attend_fit(q_heads, kv_heads, head_dim) || length == 0u) {
-        nn__attention__zzabi_launch_weights(p, res, q, k, q_heads, kv_heads, head_dim, length); return;
+        nn_base__vector__attention_weights(p, res, q, k, q_heads, kv_heads, head_dim, length); return;
     }
     arm_base__attend_call c = { p, res, q, k, 0, 0, q_heads, kv_heads, head_dim, length, 0u };
     arm_base__zzprivate_attend_weights(&c);
 }
-static void arm_base__override_attention_weights_tq(float* p, float* res, const uint16_t* q, const uint8_t* codes, const uint16_t* scales,
+static void nn_arm_base__vector__attention_weights_tq(float* p, float* res, const uint16_t* q, const uint8_t* codes, const uint16_t* scales,
                                                     uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length, uint64_t d) {
     if (!arm_base__zzprivate_attend_fit(q_heads, kv_heads, head_dim) || length == 0u || (d != 4u && d != 8u)) {
-        nn__attention__zzabi_launch_weights_tq(p, res, q, codes, scales, q_heads, kv_heads, head_dim, length, d); return;
+        nn_base__vector__attention_weights_tq(p, res, q, codes, scales, q_heads, kv_heads, head_dim, length, d); return;
     }
     arm_base__attend_call c = { p, res, q, 0, codes, scales, q_heads, kv_heads, head_dim, length, d };
     arm_base__zzprivate_attend_weights(&c);
@@ -205,7 +205,7 @@ static void arm_base__zzprivate_mix(void* a) {
                 float sums[16];
                 for (int e = 0; e < 4; ++e) vst1q_f32(sums + 4 * e, s[j][e]);
                 uint16_t* oh = c->o + i * hd + e0;
-                for (int e = 0; e < 16; ++e) oh[e] = nn__kernels__zzabi_to_half(sums[e], c->over);
+                for (int e = 0; e < 16; ++e) oh[e] = nn_base__half__from_float(sums[e], c->over);
             }
         }
     }
@@ -217,41 +217,41 @@ static inline void arm_base__zzprivate_mix_run(const arm_base__mix_call* c) {
     (void)arm_base__zzpackage_start();
     arm_base__zzpackage_run((uint32_t)(c->rows * c->kv_heads * (c->head_dim / 16u)), arm_base__zzprivate_mix, (void*)(uintptr_t)c);
 }
-static void arm_base__override_attention_residual_mix(float* res, const float* p, const uint16_t* v, uint64_t q_heads, uint64_t kv_heads,
+static void nn_arm_base__vector__attention_residual_mix(float* res, const float* p, const uint16_t* v, uint64_t q_heads, uint64_t kv_heads,
                                                       uint64_t head_dim, uint64_t length) {
     if (!arm_base__zzprivate_mix_fit(q_heads, kv_heads, head_dim) || length == 0u) {
-        nn__attention__zzabi_launch_residual_mix(res, p, v, q_heads, kv_heads, head_dim, length); return;
+        nn_base__vector__attention_residual_mix(res, p, v, q_heads, kv_heads, head_dim, length); return;
     }
     const arm_base__mix_call c = { p, v, 0, 0, res, 0, 0, q_heads, kv_heads, head_dim, length - 1u, 1u, length, 0u };
     arm_base__zzprivate_mix_run(&c);
 }
-static void arm_base__override_attention_residual_mix_tq(float* res, const float* p, const uint8_t* codes, const uint16_t* scales,
+static void nn_arm_base__vector__attention_residual_mix_tq(float* res, const float* p, const uint8_t* codes, const uint16_t* scales,
                                                          uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length,
                                                          uint64_t d) {
     if (!arm_base__zzprivate_mix_fit(q_heads, kv_heads, head_dim) || length == 0u || (d != 4u && d != 8u)) {
-        nn__attention__zzabi_launch_residual_mix_tq(res, p, codes, scales, q_heads, kv_heads, head_dim, length, d); return;
+        nn_base__vector__attention_residual_mix_tq(res, p, codes, scales, q_heads, kv_heads, head_dim, length, d); return;
     }
     const arm_base__mix_call c = { p, 0, codes, scales, res, 0, 0, q_heads, kv_heads, head_dim, length - 1u, 1u, length, d };
     arm_base__zzprivate_mix_run(&c);
 }
-static void arm_base__override_attention_causal_mix(uint16_t* o, const float* p, const uint16_t* v, uint64_t q_heads, uint64_t kv_heads,
+static void nn_arm_base__matrix__attention_causal_mix(uint16_t* o, const float* p, const uint16_t* v, uint64_t q_heads, uint64_t kv_heads,
                                                     uint64_t head_dim, uint64_t first, uint64_t rows, unsigned int* over) {
     if (!arm_base__zzprivate_mix_fit(q_heads, kv_heads, head_dim) || rows == 0u) {
-        nn__attention__zzabi_launch_causal_mix(o, p, v, q_heads, kv_heads, head_dim, first, rows, over); return;
+        nn_base__matrix__attention_causal_mix(o, p, v, q_heads, kv_heads, head_dim, first, rows, over); return;
     }
     const arm_base__mix_call c = { p, v, 0, 0, 0, o, over, q_heads, kv_heads, head_dim, first, rows, first + rows, 0u };
     arm_base__zzprivate_mix_run(&c);
 }
-static void arm_base__override_attention_mix(uint16_t* o, const float* p, const uint16_t* v, uint64_t q_heads, uint64_t kv_heads,
+static void nn_arm_base__vector__attention_mix(uint16_t* o, const float* p, const uint16_t* v, uint64_t q_heads, uint64_t kv_heads,
                                              uint64_t head_dim, uint64_t length, unsigned int* over) {
     if (!arm_base__zzprivate_mix_fit(q_heads, kv_heads, head_dim) || length == 0u) {
-        nn__attention__zzabi_launch_mix(o, p, v, q_heads, kv_heads, head_dim, length, over); return;
+        nn_base__vector__attention_mix(o, p, v, q_heads, kv_heads, head_dim, length, over); return;
     }
     const arm_base__mix_call c = { p, v, 0, 0, 0, o, over, q_heads, kv_heads, head_dim, length - 1u, 1u, length, 0u };
     arm_base__zzprivate_mix_run(&c);
 }
 
-/* ── THE PROMPT'S SCORES — `attention_causal_scores_grouped`: `rows` queries at positions `first ..`, each over the cache
+/* ── THE PROMPT'S SCORES — `nn__matrix__attention_causal_scores_grouped`: `rows` queries at positions `first ..`, each over the cache
  * up to its own position, row `r` head `h`'s at `p + (r·q_heads + h)·(first + rows)` and nothing past its length written.
  * A block a (kv head, run of 16 positions): the run's keys widened once onto the stack, then each query of the group in
  * every row that reaches the run widened once and its dots taken with the keys it reaches. */
@@ -276,10 +276,10 @@ static void arm_base__zzprivate_causal_scores(void* a) {
         }
     }
 }
-static void arm_base__override_attention_causal_scores_grouped(float* p, const uint16_t* q, const uint16_t* k, uint64_t q_heads,
+static void nn_arm_base__matrix__attention_causal_scores_grouped(float* p, const uint16_t* q, const uint16_t* k, uint64_t q_heads,
                                                                uint64_t kv_heads, uint64_t head_dim, uint64_t first, uint64_t rows) {
     if (!arm_base__zzprivate_attend_fit(q_heads, kv_heads, head_dim) || rows == 0u) {
-        nn__attention__zzabi_launch_causal_scores_grouped(p, q, k, q_heads, kv_heads, head_dim, first, rows); return;
+        nn_base__matrix__attention_causal_scores_grouped(p, q, k, q_heads, kv_heads, head_dim, first, rows); return;
     }
     (void)arm_base__zzpackage_start();
     arm_base__causal_call c = { p, q, k, q_heads, kv_heads, head_dim, first, rows };

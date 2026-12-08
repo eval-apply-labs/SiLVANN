@@ -96,21 +96,21 @@
  * else. ⇒ ★ THE FILE IS THE CONTRACT; THE LISTS ARE ITS SECTIONS. That gives one place to look, which is
  * what "one contract per package" is actually asking for, without making the mechanism pay for it.
  *
- * ── ONE THREAD PER BLOCK, WHICH IS THE CONDITION EVERYTHING HERE RUNS UNDER ─────────────────────────
+ * ── ONE THREAD PER WORKER, WHICH IS THE CONDITION EVERYTHING HERE RUNS UNDER ─────────────────────────
  * ⚖ **RULED:** *"everything but the status will be dealt in a single threaded way."* Every verb in every
- * package is called by ONE thread of a block; the exceptions are the words that swap, and they say so.
+ * package is called by ONE thread of a worker; the exceptions are the words that swap, and they say so.
  * The election is `threadIdx.x == 0`, IN EVERY BLOCK: each kernel in `engine/abi.cuh` returns every lane
- * but thread zero and then branches on `sys__silicon__block_id()`, so a package verb runs on one thread
- * of ANY block. It is the engine's convention and it happens ABOVE the packages — so there is nothing
+ * but thread zero and then branches on `sys__silicon__worker_id()`, so a package verb runs on one thread
+ * of ANY worker. It is the engine's convention and it happens ABOVE the packages — so there is nothing
  * here to enforce and no guard to look for.
- * ⛔ WHAT IT IS NOT IS AN ELECTION OF ONE BLOCK. `block_id() != 0u || threadIdx.x != 0u` is the BOOT's,
+ * ⛔ WHAT IT IS NOT IS AN ELECTION OF ONE BLOCK. `worker_id() != 0u || threadIdx.x != 0u` is the BOOT's,
  * for the three steps that must happen once for the whole launch (`engine/boot.cuh`). Everywhere else
- * block zero is one block among many: `k_reside` parks it in `await_instructions` alongside the rest,
- * `k_dispatch` and `k_grid` put package work on the blocks that are NOT zero, and `start_blocks` runs
+ * worker zero is one worker among many: `k_reside` parks it in `await_instructions` alongside the rest,
+ * `k_dispatch` and `k_grid` put package work on the workers that are NOT zero, and `start_workers` runs
  * from thread zero of every block. ⇒ ★ SINGLE-THREADED IS A CLAIM ABOUT A BLOCK'S LANES AND NOT ABOUT
  * THE GRID. Device-global state a package owns is reached by as many threads as there are blocks, and
- * reading this line as "block zero only" is how such state comes to be treated as uncontended.
- * ⛳ AND THE BLOCK ID IS ASKED FOR RATHER THAN READ: `sys__silicon__block_id()` is the only spelling
+ * reading this line as "worker zero only" is how such state comes to be treated as uncontended.
+ * ⛳ AND THE WORKER ID IS ASKED FOR RATHER THAN READ: `sys__silicon__worker_id()` is the only spelling
  * the engine uses, because `blockIdx` is a backend's word and lives behind the silicon seam.
  *
  * ⛳ IT IS STATED HERE BECAUSE IT IS A PRECONDITION ON CALLERS AND HAD NO HOME. The silicon seam tells a
@@ -158,7 +158,11 @@
  * says how that is known). This is the row set this tree is written against.
  * ⛳ AND A SUBSTITUTED PACKAGE KEEPS ITS ROW: pointing a name's path at `nn_v2` leaves `nn/` on disk, and the
  *   enrolment skips a folder whose name is already a row's, so the old folder is not enrolled a second
- *   time under the same name. */
+ *   time under the same name.
+ * ⛳ A HELD ROW IS WRITTEN INSIDE A COMMENT: the package keeps its id and its folder, and the build leaves it out
+ *   — the preprocessor drops the comment, and the enrolment reads the row as listed. ⚖ 2026-12-05 *"the families
+ *   get rebuilt from the macro composability … the model families get commented out for now in v2"*: the model
+ *   packages are held until nn's composites generate them. */
 #define PACKAGE_LIST(X) \
     X(0, sys, "sys") \
     X(1, nn, "nn") \
@@ -213,6 +217,15 @@ static inline void package_ids_are_unique(int which) {
 }
 #undef PACKAGE_ID_CASE
 
+/* And the check that the built rows' ids run 0 .. package_count - 1 with none missing (⚖ 2026-12-08 *"yes, add the
+ * guard"*): a package's id indexes what `package_count` sizes — the engine's rooms, a family's dispatchers — so a held
+ * row before a built one puts the built one past their end, and nothing at run time says so. With the ids unique
+ * (above), every id below the count is every id from 0. */
+#define PACKAGE_ID_BELOW_COUNT(id, name, ...) \
+    static_assert((id) < package_count, "the package " #name "'s id is past the built rows' count: a row before it is held");
+PACKAGE_LIST(PACKAGE_ID_BELOW_COUNT)
+#undef PACKAGE_ID_BELOW_COUNT
+
 /* And the packing for the words a package publishes, which is the same arrangement as its kinds one
  * category over: a package numbers its verbs from zero and the machinery puts the package in the top
  * bits, so two packages cannot collide and neither writes the other's number.
@@ -245,7 +258,7 @@ static inline void package_ids_are_unique(int which) {
  *   The tag is applied when the opcode list is gathered, not written into each row. That is not a style
  *   choice: a row can be forgotten, and a forgotten row is an untagged opcode that collides silently.
  *   A list cannot forget; a sweep can.
- *   The OBJECTS arms are now shaped like `ENG__ABI__KIND_ROW`/`ENG__ABI__VERB_ROW` in `engine/abi.cuh`,
+ *   The OBJECTS arms are now shaped like `ENGINE__MACHINE__KIND_ROW`/`ENGINE__MACHINE__VERB_ROW` in `engine/abi.cuh`,
  *   which have always published the generated `NAME` rather than re-deriving it from `BASE`.
  * ⛔⛔ AND THE GATE THAT EXISTS TO CATCH DOUBLE TAGGING COULD NOT SEE THIS ONE — `MEASURED`,
  *   and it is why the defect survived to be found by reading. `row_tag_at_gather` flags a row whose base

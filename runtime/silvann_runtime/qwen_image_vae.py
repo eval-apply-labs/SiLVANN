@@ -348,8 +348,8 @@ class CardVae:
 
     def _tables(self):
         m = self.m
-        wp = lambda key: "(nn__expert__plane 0 %d 0 %d %d)" % ((self.T_W,) + self.WREC[key])
-        sp = lambda key: "(nn__expert__plane 0 %d 0 %d %d)" % ((self.T_S,) + self.SREC[key])
+        wp = lambda key: "(nn__element_cache__view 0 %d 0 %d %d)" % ((self.T_W,) + self.WREC[key])
+        sp = lambda key: "(nn__element_cache__view 0 %d 0 %d %d)" % ((self.T_S,) + self.SREC[key])
         for name, (w, b, g, o) in self.CONVS.items():
             O, Cc, kh, kw = w.shape
             pt, pb, pl, pr = o["pad"]

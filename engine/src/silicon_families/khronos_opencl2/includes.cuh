@@ -18,7 +18,7 @@
  *   to be the most popular so it is worth it to have opencl2 at least, so you can also support amd"*, and of which
  *   cards: *"any GPU, last chance"*. Every card but NVIDIA's (`sm_*`: NVIDIA's own family takes them, and NVIDIA's
  *   OpenCL has no fine-grained SVM) and the processors' (`x86_avx2`, `x86_base`, `host`, Arm's) is this family's, and runs here when its OpenCL is
- *   2.0 with fine-grained SVM (`device_count`) — an AMD or Intel GPU on Windows, named by OpenCL's loader. A card off
+ *   2.0 with fine-grained SVM (`sys__device__count`) — an AMD or Intel GPU on Windows, named by OpenCL's loader. A card off
  *   the list is a developer preview. One without fine-grained SVM is reported, not run: the 1.2 families are of the same
  *   vendor, so they are not asked once this one is open — so a card whose OpenCL is 1.2 (NN-96's best guess,
  *   `silicon_families__opencl1_only`: every NVIDIA card, Intel before Gen9, AMD's TeraScale and GCN 1) is never this

@@ -2,9 +2,9 @@
 #define SILVANN__PACKAGES_AI_DEEPSEEK_4_CPU_OPCODES_LAYER__ABI_CUH
 /* ══ DEEPSEEK-V4.1'S LAYER, A VERB A DEVICE SEAM ═════════════════════════════════════════════════════════════
  * The four residual streams go in and come out in place, as floats: a sink token's pass fp16's range (▶ nn's THE STREAMS
- * AS FLOATS). A site's verb writes its own mix of them (`hyper_pre_fp32`), collapses them by the mix the site before it
- * wrote (`hyper_collapse_fp32`), norms the input into halves, runs the sublayer and mixes the streams again with its
- * output by its own mix (`hyper_post_fp32`) — the attention site whole in one verb, the MoE site cut in three where the
+ * AS FLOATS). A site's verb writes its own mix of them (`nn__vector__attention_hyper_connection_pre_fp32`), collapses them by the mix the site before it
+ * wrote (`nn__vector__attention_hyper_connection_collapse_fp32`), norms the input into halves, runs the sublayer and mixes the streams again with its
+ * output by its own mix (`nn__vector__attention_hyper_connection_post_fp32`) — the attention site whole in one verb, the MoE site cut in three where the
  * routed experts run on another worker. Every matrix is a TurboQuant record rotated along its input, so each is handed
  * its input rotated; the router is lossless and reads it as it is.
  * ▶ `contracts/objects/layer.cuh` for the tables. */
@@ -23,17 +23,17 @@ static inline bool ai_deepseek_4__layer__zzprivate_open(const sys__heap_node* ar
 /* The site's input: its own mix of the streams written into `own`, the streams collapsed by the earlier site's `pre` (in
  * `earlier`) into `xin` (floats, as large as the streams), then normed into `h` (halves). The mix's own collapse lands in
  * `xin` first and is written over. A position's mixes are its table's OWN and EARLIER; a chunk's rows bring their own. */
-static inline void ai_deepseek_4__layer__zzprivate_collapse(const nn__doors* doors, unsigned int* over, const uint64_t* at,
+static inline void ai_deepseek_4__layer__zzprivate_collapse(const nn__dispatcher* nn, unsigned int* over, const uint64_t* at,
                                                             uint64_t own, uint64_t earlier, uint64_t streams, uint64_t xin,
                                                             uint64_t h, uint64_t H, uint64_t M, uint64_t iters, float eps,
                                                             float hc_eps) {
-    doors->hyper_logits_fp32((float*)(uintptr_t)own + NN__HYPER__MIX(M), (const float*)(uintptr_t)streams,
+    nn->nn__vector__attention_hyper_connection_logits_fp32((float*)(uintptr_t)own + NN__HYPER__MIX(M), (const float*)(uintptr_t)streams,
                              (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__HC_FN], H, M, eps);
-    doors->hyper_pre_fp32((float*)(uintptr_t)xin, (float*)(uintptr_t)own, (const float*)(uintptr_t)streams,
+    nn->nn__vector__attention_hyper_connection_pre_fp32((float*)(uintptr_t)xin, (float*)(uintptr_t)own, (const float*)(uintptr_t)streams,
                           (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__HC_BASE], (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__HC_SCALE], H, M,
                           iters, hc_eps);
-    doors->hyper_collapse_fp32((float*)(uintptr_t)xin, (const float*)(uintptr_t)earlier, (const float*)(uintptr_t)streams, H, M);
-    doors->rmsnorm_fp32((uint16_t*)(uintptr_t)h, (const float*)(uintptr_t)xin, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__NORM], H, eps,
+    nn->nn__vector__attention_hyper_connection_collapse_fp32((float*)(uintptr_t)xin, (const float*)(uintptr_t)earlier, (const float*)(uintptr_t)streams, H, M);
+    nn->nn__vector__rmsnorm_fp32_fp16_fp16((uint16_t*)(uintptr_t)h, (const float*)(uintptr_t)xin, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__NORM], H, eps,
                         over);
 }
 
@@ -43,10 +43,10 @@ static inline bool ai_deepseek_4__layer__zzprivate_mixes(const uint64_t* room, u
         && room[AI_DEEPSEEK_4__OWN] >= AI_DEEPSEEK_4__MIX_BYTES && room[AI_DEEPSEEK_4__EARLIER] >= 4ull * M;
 }
 
-static inline void ai_deepseek_4__layer__zzprivate_gemv(const nn__doors* doors, unsigned int* over, uint64_t codes, uint64_t c_room,
+static inline void ai_deepseek_4__layer__zzprivate_gemv(const nn__dispatcher* nn, unsigned int* over, uint64_t codes, uint64_t c_room,
                                                         uint64_t luts, uint64_t l_room, uint64_t out, uint64_t x, uint64_t d,
                                                         uint64_t rows, uint64_t cols) {
-    doors->turboquant_gemv((uint16_t*)(uintptr_t)out, (const uint8_t*)(uintptr_t)codes, c_room, (const uint8_t*)(uintptr_t)luts, l_room,
+    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16((uint16_t*)(uintptr_t)out, (const uint8_t*)(uintptr_t)codes, c_room, (const uint8_t*)(uintptr_t)luts, l_room,
                            (const uint16_t*)(uintptr_t)x, d, rows, cols, over);
 }
 
@@ -156,20 +156,20 @@ static inline unsigned ai_deepseek_4__attention__zzprivate_mask_first(uint64_t t
 
 /* The source's compressor's maps on the site's rotated input `hr`: its latent into `kv` and, past ratio 1, its gate after
  * it (`HD` halves each) — a position's; a chunk's rows run them as one GEMM (▶ `ai_deepseek_4__attention_rows`). */
-static void ai_deepseek_4__attention__zzprivate_project(const nn__doors* doors, unsigned int* over, const ai_deepseek_4__compressed* c,
+static void ai_deepseek_4__attention__zzprivate_project(const nn__dispatcher* nn, unsigned int* over, const ai_deepseek_4__compressed* c,
                                                         uint64_t hr, uint64_t kv, uint64_t H, uint64_t HD) {
     const uint64_t* at = c->at;
     const uint64_t* room = c->room;
     if (c->ratio == 1u) {
-        ai_deepseek_4__layer__zzprivate_gemv(doors, over, at[AI_DEEPSEEK_4__CMP__WKV], room[AI_DEEPSEEK_4__CMP__WKV], at[AI_DEEPSEEK_4__CMP__WKV + 1u],
+        ai_deepseek_4__layer__zzprivate_gemv(nn, over, at[AI_DEEPSEEK_4__CMP__WKV], room[AI_DEEPSEEK_4__CMP__WKV], at[AI_DEEPSEEK_4__CMP__WKV + 1u],
                                              room[AI_DEEPSEEK_4__CMP__WKV + 1u], kv, hr, c->d[0], HD, H);
         return;
     }
-    nn__turboquant__groups g = {};
+    nn__matrix_groups g = {};
     ai_deepseek_4__table__zzpackage_group(&g, 0u, at, AI_DEEPSEEK_4__CMP__WKV, HD, c->d[0], 0u);
     ai_deepseek_4__table__zzpackage_group(&g, 1u, at, AI_DEEPSEEK_4__CMP__WGATE, HD, c->d[1], HD);
     g.count = 2u;
-    doors->turboquant_gemv_groups((uint16_t*)(uintptr_t)kv, g, (const uint16_t*)(uintptr_t)hr, H, over);
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)kv, g, (const uint16_t*)(uintptr_t)hr, H, over);
 }
 
 /* The source's step at `pos` with its latent `kv` and, past ratio 1, its gate `gate`: both into the group's ring row
@@ -177,7 +177,7 @@ static void ai_deepseek_4__attention__zzprivate_project(const nn__doors* doors, 
  * place bias) — normed, its tail turned at the group's first position, and written at the cache's row `pos / ratio`.
  * Ratio 1 is the latent of the position itself, normed and turned. `work` holds `2 · HD + dim` halves: the pooled latent,
  * then the index key's rotated latent and the key. */
-static void ai_deepseek_4__attention__zzprivate_place(const nn__doors* doors, unsigned int* over, const ai_deepseek_4__compressed* c,
+static void ai_deepseek_4__attention__zzprivate_place(const nn__dispatcher* nn, unsigned int* over, const ai_deepseek_4__compressed* c,
                                                       uint64_t kv, uint64_t gate, uint64_t work, uint64_t HD, uint64_t RD, uint64_t pos,
                                                       uint64_t angles, float eps) {
     const uint64_t r = c->ratio, slot = pos % r, row = c->cache + 2u * (pos / r) * HD, tail = 2u * (HD - RD);
@@ -185,40 +185,40 @@ static void ai_deepseek_4__attention__zzprivate_place(const nn__doors* doors, un
     const uint64_t* room = c->room;
     uint64_t latent = kv;
     if (r != 1u) {
-        doors->vector_copy((uint16_t*)(uintptr_t)(c->ring + 2u * slot * HD), (const uint16_t*)(uintptr_t)kv, HD);
-        doors->vector_copy((uint16_t*)(uintptr_t)(c->ring + 2u * (r + slot) * HD), (const uint16_t*)(uintptr_t)gate, HD);
+        nn->nn__vector__copy((uint16_t*)(uintptr_t)(c->ring + 2u * slot * HD), (const uint16_t*)(uintptr_t)kv, HD);
+        nn->nn__vector__copy((uint16_t*)(uintptr_t)(c->ring + 2u * (r + slot) * HD), (const uint16_t*)(uintptr_t)gate, HD);
         if (slot + 1u != r) return;
-        doors->index_pool((uint16_t*)(uintptr_t)work, (const uint16_t*)(uintptr_t)c->ring, (const uint16_t*)(uintptr_t)(c->ring + 2u * r * HD),
+        nn->nn__vector__attention_index_pool((uint16_t*)(uintptr_t)work, (const uint16_t*)(uintptr_t)c->ring, (const uint16_t*)(uintptr_t)(c->ring + 2u * r * HD),
                           (const uint16_t*)(uintptr_t)c->zero, 0u, 1u, HD, r, over);
         latent = work;
     }
-    doors->rmsnorm((uint16_t*)(uintptr_t)row, (const uint16_t*)(uintptr_t)latent, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__CMP__NORM], HD, eps,
+    nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)row, (const uint16_t*)(uintptr_t)latent, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__CMP__NORM], HD, eps,
                    over);
     const uint64_t first = pos + 1u - r;
     if (c->indexed) {
         /* the latent's index key, from the latent before its rope: through `wk`, normed, its tail turned at the group's
            first position — at row `pos / r` of the source's keys */
         const uint64_t lr = work + 2u * HD, ik = lr + 2u * HD, key = at[AI_DEEPSEEK_4__IDX__KEYS] + 2u * (pos / r) * c->dim;
-        doors->hadamard_rotate((uint16_t*)(uintptr_t)lr, (const uint16_t*)(uintptr_t)row, (const uint16_t*)(uintptr_t)c->signs, HD, over);
-        ai_deepseek_4__layer__zzprivate_gemv(doors, over, at[AI_DEEPSEEK_4__IDX__WK], room[AI_DEEPSEEK_4__IDX__WK], at[AI_DEEPSEEK_4__IDX__WK + 1u],
+        nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)lr, (const uint16_t*)(uintptr_t)row, (const uint16_t*)(uintptr_t)c->signs, HD, over);
+        ai_deepseek_4__layer__zzprivate_gemv(nn, over, at[AI_DEEPSEEK_4__IDX__WK], room[AI_DEEPSEEK_4__IDX__WK], at[AI_DEEPSEEK_4__IDX__WK + 1u],
                                              room[AI_DEEPSEEK_4__IDX__WK + 1u], ik, lr, c->di[2], c->dim, HD);
-        doors->rmsnorm((uint16_t*)(uintptr_t)key, (const uint16_t*)(uintptr_t)ik, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__IDX__KNORM], c->dim,
+        nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)key, (const uint16_t*)(uintptr_t)ik, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__IDX__KNORM], c->dim,
                        eps, over);
-        doors->rope_interleaved((uint16_t*)(uintptr_t)(key + 2u * (c->dim - RD)), (const uint16_t*)(uintptr_t)(key + 2u * (c->dim - RD)),
+        nn->nn__vector__rotate_adjacent_pairs((uint16_t*)(uintptr_t)(key + 2u * (c->dim - RD)), (const uint16_t*)(uintptr_t)(key + 2u * (c->dim - RD)),
                                 (const float*)(uintptr_t)(angles + 4u * first * RD), 1u, c->dim, RD, 0u, over);
     }
-    doors->rope_interleaved((uint16_t*)(uintptr_t)(row + tail), (const uint16_t*)(uintptr_t)(row + tail),
+    nn->nn__vector__rotate_adjacent_pairs((uint16_t*)(uintptr_t)(row + tail), (const uint16_t*)(uintptr_t)(row + tail),
                             (const float*)(uintptr_t)(angles + 4u * first * RD), 1u, HD, RD, 0u, over);
 }
 
 /* The index source's query and a weight a head at a position: `iq` from the query's rank normed and rotated (`qnr`), `iw`
  * from the site's rotated input — a position's; a chunk's rows run them as one GEMM each. */
-static void ai_deepseek_4__attention__zzprivate_index_project(const nn__doors* doors, unsigned int* over, const ai_deepseek_4__compressed* c,
+static void ai_deepseek_4__attention__zzprivate_index_project(const nn__dispatcher* nn, unsigned int* over, const ai_deepseek_4__compressed* c,
                                                               uint64_t qnr, uint64_t hr, uint64_t iq, uint64_t iw, uint64_t QR, uint64_t H) {
-    ai_deepseek_4__layer__zzprivate_gemv(doors, over, c->at[AI_DEEPSEEK_4__IDX__WQB], c->room[AI_DEEPSEEK_4__IDX__WQB],
+    ai_deepseek_4__layer__zzprivate_gemv(nn, over, c->at[AI_DEEPSEEK_4__IDX__WQB], c->room[AI_DEEPSEEK_4__IDX__WQB],
                                          c->at[AI_DEEPSEEK_4__IDX__WQB + 1u], c->room[AI_DEEPSEEK_4__IDX__WQB + 1u], iq, qnr, c->di[0],
                                          c->heads * c->dim, QR);
-    ai_deepseek_4__layer__zzprivate_gemv(doors, over, c->at[AI_DEEPSEEK_4__IDX__WP], c->room[AI_DEEPSEEK_4__IDX__WP],
+    ai_deepseek_4__layer__zzprivate_gemv(nn, over, c->at[AI_DEEPSEEK_4__IDX__WP], c->room[AI_DEEPSEEK_4__IDX__WP],
                                          c->at[AI_DEEPSEEK_4__IDX__WP + 1u], c->room[AI_DEEPSEEK_4__IDX__WP + 1u], iw, hr, c->di[1], c->heads, H);
 }
 
@@ -229,7 +229,7 @@ static void ai_deepseek_4__attention__zzprivate_index_project(const nn__doors* d
  *   and weights `iw` into `sel` and the layers after it read there; past the candidate blocks' reach the candidate source
  *   writes `cand` and an index source after it chooses within it; every head over the rows with its sink; the answer's
  *   tails turned back. A position's verb and a chunk's rows, a row at a time in position order, both run it. */
-static void ai_deepseek_4__attention__zzprivate_core(const nn__doors* doors, unsigned int* over, const uint64_t* at, const float* r,
+static void ai_deepseek_4__attention__zzprivate_core(const nn__dispatcher* nn, unsigned int* over, const uint64_t* at, const float* r,
                                                      const ai_deepseek_4__compressed* cmp, uint64_t q, uint64_t kv, uint64_t ck, uint64_t cg,
                                                      uint64_t cwork, uint64_t iq, uint64_t iw, uint64_t sel, uint64_t cand, uint64_t o, uint64_t pos,
                                                      uint64_t heads, uint64_t HD, uint64_t RD, uint64_t W) {
@@ -237,31 +237,31 @@ static void ai_deepseek_4__attention__zzprivate_core(const nn__doors* doors, uns
     const uint64_t len = pos + 1u < W ? pos + 1u : W;
     const uint64_t row = ring + 2u * (pos % W) * HD, tail = 2u * (HD - RD), cs = at[AI_DEEPSEEK_4__ATT__ANGLES] + 4u * pos * RD;
     /* the position's row of the ring: the latent normed, its tail turned — the key and the value of every head */
-    doors->rmsnorm((uint16_t*)(uintptr_t)row, (const uint16_t*)(uintptr_t)kv, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ATT__KV_NORM], HD,
+    nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)row, (const uint16_t*)(uintptr_t)kv, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ATT__KV_NORM], HD,
                    r[AI_DEEPSEEK_4__ATT__EPS], over);
-    doors->rope_interleaved((uint16_t*)(uintptr_t)(row + tail), (const uint16_t*)(uintptr_t)(row + tail), (const float*)(uintptr_t)cs, 1u, HD,
+    nn->nn__vector__rotate_adjacent_pairs((uint16_t*)(uintptr_t)(row + tail), (const uint16_t*)(uintptr_t)(row + tail), (const float*)(uintptr_t)cs, 1u, HD,
                             RD, 0u, over);
-    doors->rope_interleaved((uint16_t*)(uintptr_t)(q + tail), (const uint16_t*)(uintptr_t)(q + tail), (const float*)(uintptr_t)cs, heads, HD,
+    nn->nn__vector__rotate_adjacent_pairs((uint16_t*)(uintptr_t)(q + tail), (const uint16_t*)(uintptr_t)(q + tail), (const float*)(uintptr_t)cs, heads, HD,
                             RD, 0u, over);
     /* the compressed latents: the source writes its group's when it completes; every compressing layer attends them */
     uint64_t rows = ring, attend = len;
     if (cmp->ratio != 0u) {
         if (cmp->source)
-            ai_deepseek_4__attention__zzprivate_place(doors, over, cmp, ck, cg, cwork, HD, RD, pos, at[AI_DEEPSEEK_4__ATT__ANGLES],
+            ai_deepseek_4__attention__zzprivate_place(nn, over, cmp, ck, cg, cwork, HD, RD, pos, at[AI_DEEPSEEK_4__ATT__ANGLES],
                                                       r[AI_DEEPSEEK_4__ATT__EPS]);
         const uint64_t latents = (pos + 1u) / cmp->ratio;
-        doors->vector_copy((uint16_t*)(uintptr_t)cmp->gather, (const uint16_t*)(uintptr_t)ring, len * HD);
+        nn->nn__vector__copy((uint16_t*)(uintptr_t)cmp->gather, (const uint16_t*)(uintptr_t)ring, len * HD);
         if (latents <= cmp->topk) {
             if (latents != 0u)
-                doors->vector_copy((uint16_t*)(uintptr_t)(cmp->gather + 2u * len * HD), (const uint16_t*)(uintptr_t)cmp->cache, latents * HD);
+                nn->nn__vector__copy((uint16_t*)(uintptr_t)(cmp->gather + 2u * len * HD), (const uint16_t*)(uintptr_t)cmp->cache, latents * HD);
             attend = len + latents;
         } else {
             /* ⭐ THE INDEXER: an index source scores every latent and keeps the best `topk`; the layers after it reuse them */
             if (cmp->indexer) {
                 const uint64_t IH = cmp->heads, ID = cmp->dim;
-                doors->rope_interleaved((uint16_t*)(uintptr_t)(iq + 2u * (ID - RD)), (const uint16_t*)(uintptr_t)(iq + 2u * (ID - RD)),
+                nn->nn__vector__rotate_adjacent_pairs((uint16_t*)(uintptr_t)(iq + 2u * (ID - RD)), (const uint16_t*)(uintptr_t)(iq + 2u * (ID - RD)),
                                         (const float*)(uintptr_t)cs, IH, ID, RD, 0u, over);
-                doors->index_scores((float*)(uintptr_t)cmp->at[AI_DEEPSEEK_4__IDX__SCORES], (const uint16_t*)(uintptr_t)iq,
+                nn->nn__vector__attention_index_scores((float*)(uintptr_t)cmp->at[AI_DEEPSEEK_4__IDX__SCORES], (const uint16_t*)(uintptr_t)iq,
                                     (const uint16_t*)(uintptr_t)iw, (const uint16_t*)(uintptr_t)cmp->at[AI_DEEPSEEK_4__IDX__KEYS], IH, ID, latents,
                                     1.0f / sqrtf((float)ID));
                 const uint64_t scored = cmp->at[AI_DEEPSEEK_4__IDX__SCORES], block = cmp->cand_block;
@@ -270,36 +270,36 @@ static void ai_deepseek_4__attention__zzprivate_core(const nn__doors* doors, uns
                     /* ⭐ LEVEL TWO, an index source after the candidate source: its own scores, only the candidates' —
                      *   gathered (a float, two halves, a candidate), the top `topk` of them, turned back into latents */
                     const uint64_t n = (cmp->cand_blocks - 1u) * block + latents - last * block, picked = cmp->cscratch + 4u * reach;
-                    doors->index_gather((uint16_t*)(uintptr_t)cmp->cscratch, (const uint16_t*)(uintptr_t)scored, (const uint32_t*)(uintptr_t)cand,
+                    nn->nn__vector__attention_index_gather((uint16_t*)(uintptr_t)cmp->cscratch, (const uint16_t*)(uintptr_t)scored, (const uint32_t*)(uintptr_t)cand,
                                         n, 2u);
-                    doors->index_select((uint32_t*)(uintptr_t)picked, (uint32_t*)(uintptr_t)(picked + 4u * cmp->topk),
+                    nn->nn__vector__attention_index_select((uint32_t*)(uintptr_t)picked, (uint32_t*)(uintptr_t)(picked + 4u * cmp->topk),
                                         (const float*)(uintptr_t)cmp->cscratch, n, cmp->topk, 1u, n, 0u);
-                    doors->index_gather((uint16_t*)(uintptr_t)sel, (const uint16_t*)(uintptr_t)cand, (const uint32_t*)(uintptr_t)picked,
+                    nn->nn__vector__attention_index_gather((uint16_t*)(uintptr_t)sel, (const uint16_t*)(uintptr_t)cand, (const uint32_t*)(uintptr_t)picked,
                                         cmp->topk, 2u);
-                    doors->vector_copy((uint16_t*)(uintptr_t)(sel + 4u * cmp->topk), (const uint16_t*)(uintptr_t)(picked + 4u * cmp->topk), 2u);
+                    nn->nn__vector__copy((uint16_t*)(uintptr_t)(sel + 4u * cmp->topk), (const uint16_t*)(uintptr_t)(picked + 4u * cmp->topk), 2u);
                 } else {
-                    doors->index_select((uint32_t*)(uintptr_t)sel, (uint32_t*)(uintptr_t)(sel + 4u * cmp->topk), (const float*)(uintptr_t)scored,
+                    nn->nn__vector__attention_index_select((uint32_t*)(uintptr_t)sel, (uint32_t*)(uintptr_t)(sel + 4u * cmp->topk), (const float*)(uintptr_t)scored,
                                         latents, cmp->topk, 1u, latents, 0u);
                 }
                 if (cmp->cand_role == 1u && latents > reach) {
                     /* ⭐ LEVEL ONE, at the candidate source: the full blocks before the newest scored by their best latent,
                      *   the best `blocks` - 1 of them, then the newest — written as their latents, in order */
-                    doors->index_blocks((float*)(uintptr_t)cmp->cscratch, (const float*)(uintptr_t)scored, last * block, block);
-                    doors->index_select((uint32_t*)(uintptr_t)cand, (uint32_t*)(uintptr_t)(cand + 4u * reach), (const float*)(uintptr_t)cmp->cscratch,
+                    nn->nn__vector__attention_index_blocks((float*)(uintptr_t)cmp->cscratch, (const float*)(uintptr_t)scored, last * block, block);
+                    nn->nn__vector__attention_index_select((uint32_t*)(uintptr_t)cand, (uint32_t*)(uintptr_t)(cand + 4u * reach), (const float*)(uintptr_t)cmp->cscratch,
                                         last, cmp->cand_blocks - 1u, block, last * block, latents - last * block);
                 }
             }
-            doors->index_gather((uint16_t*)(uintptr_t)(cmp->gather + 2u * len * HD), (const uint16_t*)(uintptr_t)cmp->cache,
+            nn->nn__vector__attention_index_gather((uint16_t*)(uintptr_t)(cmp->gather + 2u * len * HD), (const uint16_t*)(uintptr_t)cmp->cache,
                                 (const uint32_t*)(uintptr_t)sel, cmp->topk, HD);
             attend = len + cmp->topk;
         }
         rows = cmp->gather;
     }
     /* every head over its rows, one kv head: the scores at 1/√head_dim, the sink, the rows mixed */
-    doors->attention_scores_grouped((float*)(uintptr_t)scores, (const uint16_t*)(uintptr_t)q, (const uint16_t*)(uintptr_t)rows, heads, 1u, HD, attend);
-    doors->attention_softmax_sink((float*)(uintptr_t)scores, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ATT__SINK], heads, attend);
-    doors->attention_mix((uint16_t*)(uintptr_t)o, (const float*)(uintptr_t)scores, (const uint16_t*)(uintptr_t)rows, heads, 1u, HD, attend, over);
-    doors->rope_interleaved((uint16_t*)(uintptr_t)(o + tail), (const uint16_t*)(uintptr_t)(o + tail), (const float*)(uintptr_t)cs, heads, HD,
+    nn->nn__vector__attention_score((float*)(uintptr_t)scores, (const uint16_t*)(uintptr_t)q, (const uint16_t*)(uintptr_t)rows, heads, 1u, HD, attend);
+    nn->nn__vector__attention_softmax_sink((float*)(uintptr_t)scores, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ATT__SINK], heads, attend);
+    nn->nn__vector__attention_mix((uint16_t*)(uintptr_t)o, (const float*)(uintptr_t)scores, (const uint16_t*)(uintptr_t)rows, heads, 1u, HD, attend, over);
+    nn->nn__vector__rotate_adjacent_pairs((uint16_t*)(uintptr_t)(o + tail), (const uint16_t*)(uintptr_t)(o + tail), (const float*)(uintptr_t)cs, heads, HD,
                             RD, 1u, over);
 }
 
@@ -373,41 +373,41 @@ static uint64_t ai_deepseek_4__attention__zzprivate_row(const sys__heap_node* ar
     const uint64_t ck = y + 2u * H, cg = ck + 2u * HD, cwork = cg + 2u * HD;
     const uint64_t iq = ck + 2u * (4u * HD + cmp->dim), iw = iq + 2u * cmp->heads * cmp->dim;
     const uint64_t signs = at[AI_DEEPSEEK_4__ATT__SIGNS];
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return NN__PRIMITIVES__FAULT_NO_DEVICE;
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return NN__PRIMITIVES__FAULT_NO_DEVICE;
     unsigned int* over = ctx->fault_word;
 
-    ai_deepseek_4__layer__zzprivate_collapse(doors, over, at, at[AI_DEEPSEEK_4__OWN], at[AI_DEEPSEEK_4__EARLIER], streams, xin, h, H, M,
+    ai_deepseek_4__layer__zzprivate_collapse(nn, over, at, at[AI_DEEPSEEK_4__OWN], at[AI_DEEPSEEK_4__EARLIER], streams, xin, h, H, M,
                                              s.v[AI_DEEPSEEK_4__ATT__ITERS], s.r[AI_DEEPSEEK_4__ATT__EPS], s.r[AI_DEEPSEEK_4__ATT__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, H, over);
-    nn__turboquant__groups g = {};
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, H, over);
+    nn__matrix_groups g = {};
     ai_deepseek_4__table__zzpackage_group(&g, 0u, at, AI_DEEPSEEK_4__ATT__WQA, QR, d[0], 0u);
     ai_deepseek_4__table__zzpackage_group(&g, 1u, at, AI_DEEPSEEK_4__ATT__WKV, HD, d[1], QR);
     g.count = 2u;
-    doors->turboquant_gemv_groups((uint16_t*)(uintptr_t)qa, g, (const uint16_t*)(uintptr_t)hr, H, over);
-    doors->rmsnorm((uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)qa, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ATT__Q_NORM], QR,
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)qa, g, (const uint16_t*)(uintptr_t)hr, H, over);
+    nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)qa, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ATT__Q_NORM], QR,
                    s.r[AI_DEEPSEEK_4__ATT__EPS], over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)qnr, (const uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)signs, QR, over);
-    ai_deepseek_4__layer__zzprivate_gemv(doors, over, at[AI_DEEPSEEK_4__ATT__WQB], room[AI_DEEPSEEK_4__ATT__WQB], at[AI_DEEPSEEK_4__ATT__WQB + 1u],
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)qnr, (const uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)signs, QR, over);
+    ai_deepseek_4__layer__zzprivate_gemv(nn, over, at[AI_DEEPSEEK_4__ATT__WQB], room[AI_DEEPSEEK_4__ATT__WQB], at[AI_DEEPSEEK_4__ATT__WQB + 1u],
                                          room[AI_DEEPSEEK_4__ATT__WQB + 1u], q, qnr, d[2], QW, QR);
     /* the source's compressor's maps, and past `topk` latents the index source's query and weights */
-    if (cmp->ratio != 0u && cmp->source) ai_deepseek_4__attention__zzprivate_project(doors, over, cmp, hr, ck, H, HD);
+    if (cmp->ratio != 0u && cmp->source) ai_deepseek_4__attention__zzprivate_project(nn, over, cmp, hr, ck, H, HD);
     if (cmp->ratio != 0u && cmp->indexer && (pos + 1u) / cmp->ratio > cmp->topk)
-        ai_deepseek_4__attention__zzprivate_index_project(doors, over, cmp, qnr, hr, iq, iw, QR, H);
-    ai_deepseek_4__attention__zzprivate_core(doors, over, at, s.r, cmp, q, kv, ck, cg, cwork, iq, iw, cmp->at[AI_DEEPSEEK_4__IDX__SELECT],
+        ai_deepseek_4__attention__zzprivate_index_project(nn, over, cmp, qnr, hr, iq, iw, QR, H);
+    ai_deepseek_4__attention__zzprivate_core(nn, over, at, s.r, cmp, q, kv, ck, cg, cwork, iq, iw, cmp->at[AI_DEEPSEEK_4__IDX__SELECT],
                                              cmp->cand, o, pos, heads, HD, RD, W);
     /* ⭐ THE OUTPUT, LOW-RANK IN GROUPS: group `j`'s heads (`GW` halves of the answer) through its own `OR` rows of wo_a —
      *   one record of `G · OR` rows, so group `j`'s rows start `j · OR` rows in, its codes and its scales alike */
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)orot, (const uint16_t*)(uintptr_t)o, (const uint16_t*)(uintptr_t)signs, QW, over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)orot, (const uint16_t*)(uintptr_t)o, (const uint16_t*)(uintptr_t)signs, QW, over);
     const uint64_t woa = at[AI_DEEPSEEK_4__ATT__WOA], woa_l = at[AI_DEEPSEEK_4__ATT__WOA + 1u], row_bytes = room[AI_DEEPSEEK_4__ATT__WOA] / ON;
     for (uint64_t j = 0u; j < G; ++j)
-        ai_deepseek_4__layer__zzprivate_gemv(doors, over, woa + j * OR * row_bytes, OR * row_bytes, woa_l + 2u * j * OR, 2u * OR,
+        ai_deepseek_4__layer__zzprivate_gemv(nn, over, woa + j * OR * row_bytes, OR * row_bytes, woa_l + 2u * j * OR, 2u * OR,
                                              og + 2u * j * OR, orot + 2u * j * GW, d[3], OR, GW);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)ogr, (const uint16_t*)(uintptr_t)og, (const uint16_t*)(uintptr_t)signs, ON, over);
-    ai_deepseek_4__layer__zzprivate_gemv(doors, over, at[AI_DEEPSEEK_4__ATT__WOB], room[AI_DEEPSEEK_4__ATT__WOB], at[AI_DEEPSEEK_4__ATT__WOB + 1u],
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)ogr, (const uint16_t*)(uintptr_t)og, (const uint16_t*)(uintptr_t)signs, ON, over);
+    ai_deepseek_4__layer__zzprivate_gemv(nn, over, at[AI_DEEPSEEK_4__ATT__WOB], room[AI_DEEPSEEK_4__ATT__WOB], at[AI_DEEPSEEK_4__ATT__WOB + 1u],
                                          room[AI_DEEPSEEK_4__ATT__WOB + 1u], y, ogr, d[4], H, ON);
     /* the mask on wo_b's answer, this card's columns of it: the group's sum below adds the cards' parts as it adds wo_b's */
-    const uint64_t mf = ai_deepseek_4__table__zzpackage_masked(doors, over, argv[1].args[0],
+    const uint64_t mf = ai_deepseek_4__table__zzpackage_masked(nn, over, argv[1].args[0],
                                                                ai_deepseek_4__attention__zzprivate_mask_first(argv[1].args[0]), y, ogr, H, ON,
                                                                AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     if (mf != 0u) return mf;
@@ -415,11 +415,11 @@ static uint64_t ai_deepseek_4__attention__zzprivate_row(const sys__heap_node* ar
      *   output, in the group's own buffer (▶ `ai_deepseek_4__layer__zzprivate_tp`) */
     uint64_t out = y;
     if (tp != 0) {
-        const uint64_t f = nn__partials__reduce_onto(ctx, doors, tp[0], y, tp[1], H, 0u);
+        const uint64_t f = nn__partials__reduce_onto(ctx, nn, tp[0], y, tp[1], H, 0u);
         if (f != 0u) return f;
         out = tp[1];
     }
-    doors->hyper_post_fp32((float*)(uintptr_t)streams, (const float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)out,
+    nn->nn__vector__attention_hyper_connection_post_fp32((float*)(uintptr_t)streams, (const float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)out,
                            (const float*)(uintptr_t)at[AI_DEEPSEEK_4__OWN], H, M);
     return 0u;
 }
@@ -468,18 +468,18 @@ static sys__heap_node ai_deepseek_4__route__zzabi_apply(const sys__heap_node* ar
         return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     /* scratch: the shared expert's answer, kept for `close` · xin (floats) · h · the router's logits */
     const uint64_t scratch = at[AI_DEEPSEEK_4__MOE__SCRATCH], xin = scratch + 2u * H, h = xin + 4u * H, logits = h + 2u * H;
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
-    ai_deepseek_4__layer__zzprivate_collapse(doors, over, at, at[AI_DEEPSEEK_4__OWN], at[AI_DEEPSEEK_4__EARLIER], streams, xin, h, H, M,
+    ai_deepseek_4__layer__zzprivate_collapse(nn, over, at, at[AI_DEEPSEEK_4__OWN], at[AI_DEEPSEEK_4__EARLIER], streams, xin, h, H, M,
                                              v[AI_DEEPSEEK_4__MOE__ITERS], r[AI_DEEPSEEK_4__MOE__EPS], r[AI_DEEPSEEK_4__MOE__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)hand, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__SIGNS], H, over);
-    doors->expert_multiply_fp16((uint16_t*)(uintptr_t)logits, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__ROUTER], (const uint16_t*)(uintptr_t)h,
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)hand, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__SIGNS], H, over);
+    nn->nn__expert__multiply_fp16((uint16_t*)(uintptr_t)logits, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__ROUTER], (const uint16_t*)(uintptr_t)h,
                                 E, H, over);
-    const uint64_t landed = nn__routed__top_k_scored(ctx, doors, argv[3].args[0], hand + 2u * H, logits, at[AI_DEEPSEEK_4__MOE__BIAS],
+    const uint64_t landed = nn__routed__top_k_scored(ctx, nn, argv[3].args[0], hand + 2u * H, logits, at[AI_DEEPSEEK_4__MOE__BIAS],
                                                      r[AI_DEEPSEEK_4__MOE__SCALE], E, K, NN__VECTOR__SCORE_SQRT_SOFTPLUS, 0);
     if (landed != 0u) return sys__engine__abi__error(landed);
-    return nn__doors_answer(&argv[2]);
+    return nn_abi__answer__operand(&argv[2]);
 }
 
 /* `(ai_deepseek_4__shared hand table)` -> `hand`. The shared expert on the hand's input, its answer into the scratch's first
@@ -499,22 +499,22 @@ static sys__heap_node ai_deepseek_4__shared__zzabi_apply(const sys__heap_node* a
     if (!nn__primitives__fits(H, h_room)) return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     const uint64_t sh = at[AI_DEEPSEEK_4__MOE__SCRATCH], gu = sh + 2u * (4u * H + E), act = gu + 4u * I, actr = act + 2u * I;
     const uint64_t signs = at[AI_DEEPSEEK_4__MOE__SIGNS];
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
-    nn__turboquant__groups g = {};
+    nn__matrix_groups g = {};
     ai_deepseek_4__table__zzpackage_group(&g, 0u, at, AI_DEEPSEEK_4__MOE__GATE, I, d[0], 0u);
     ai_deepseek_4__table__zzpackage_group(&g, 1u, at, AI_DEEPSEEK_4__MOE__UP, I, d[1], I);
     g.count = 2u;
-    doors->turboquant_gemv_groups((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)hand, H, over);
-    doors->swiglu_clamped((uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)gu, 1u, I, r[AI_DEEPSEEK_4__MOE__LIMIT], over);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)signs, I, over);
-    ai_deepseek_4__layer__zzprivate_gemv(doors, over, at[AI_DEEPSEEK_4__MOE__DOWN], room[AI_DEEPSEEK_4__MOE__DOWN], at[AI_DEEPSEEK_4__MOE__DOWN + 1u],
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)hand, H, over);
+    nn->nn__vector__clamp_silu_multiply((uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)gu, 1u, I, r[AI_DEEPSEEK_4__MOE__LIMIT], over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)signs, I, over);
+    ai_deepseek_4__layer__zzprivate_gemv(nn, over, at[AI_DEEPSEEK_4__MOE__DOWN], room[AI_DEEPSEEK_4__MOE__DOWN], at[AI_DEEPSEEK_4__MOE__DOWN + 1u],
                                          room[AI_DEEPSEEK_4__MOE__DOWN + 1u], sh, actr, d[2], H, I);
-    const uint64_t mf = ai_deepseek_4__table__zzpackage_masked(doors, over, argv[1].args[0], AI_DEEPSEEK_4__MOE__MASK, sh, actr, H, I,
+    const uint64_t mf = ai_deepseek_4__table__zzpackage_masked(nn, over, argv[1].args[0], AI_DEEPSEEK_4__MOE__MASK, sh, actr, H, I,
                                                                AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     if (mf != 0u) return sys__engine__abi__error(mf);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* `(ai_deepseek_4__close streams table routed)` -> `streams`. The routed experts' sum added to the shared expert's, and the
@@ -532,21 +532,21 @@ static sys__heap_node ai_deepseek_4__close__zzabi_apply(const sys__heap_node* ar
         return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     const uint64_t sh = at[AI_DEEPSEEK_4__MOE__SCRATCH];
     uint64_t y = sh + 2u * H;
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     uint64_t tp[3] = {0u, 0u, 0u};
     if (argc == 5u && !ai_deepseek_4__layer__zzprivate_tp(argv, 3u, H, tp)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    doors->vector_add((uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)sh, (const uint16_t*)(uintptr_t)routed, H, ctx->fault_word);
+    nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)sh, (const uint16_t*)(uintptr_t)routed, H, ctx->fault_word);
     /* under tensor parallelism: this card's part of the shared expert and its share of the routed — the CPU's sum on one
      *   card, zeros on the others — and the group's sum of them is the site's output */
     if (argc == 5u) {
-        const uint64_t f = nn__partials__reduce_onto(ctx, doors, tp[0], y, tp[1], H, 0u);
+        const uint64_t f = nn__partials__reduce_onto(ctx, nn, tp[0], y, tp[1], H, 0u);
         if (f != 0u) return sys__engine__abi__error(f);
         y = tp[1];
     }
-    doors->hyper_post_fp32((float*)(uintptr_t)streams, (const float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)y,
+    nn->nn__vector__attention_hyper_connection_post_fp32((float*)(uintptr_t)streams, (const float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)y,
                            (const float*)(uintptr_t)at[AI_DEEPSEEK_4__OWN], H, M);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* The experts table's backing, when it has one: none is `file` zero. False when the cell is there and not a backing. */
@@ -606,15 +606,15 @@ static sys__heap_node ai_deepseek_4__experts__zzabi_apply(const sys__heap_node* 
     const bool holds = argc == 5u;
     if (holds && (!sys__heap_node__carries_reference(argv[4].dtype) || !nn__expert_tier__of(argv[4].args[0], rt.layer, &tier)))
         return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    const uint64_t f = nn__routed__position(ctx, doors, &rt, hand, argv[1].args[0], holds ? &tier : 0, routed, 0);
-    return f != 0u ? sys__engine__abi__error(f) : nn__doors_answer(&argv[3]);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const uint64_t f = nn__routed__position(ctx, nn, &rt, hand, argv[1].args[0], holds ? &tier : 0, routed, 0);
+    return f != 0u ? sys__engine__abi__error(f) : nn_abi__answer__operand(&argv[3]);
 }
 
 /* ══ ⭐ A PROMPT AS ROWS — EACH SITE OVER A CHUNK ══════════════════════════════════════════════════════════════════
  * A chunk runs a layer at a time. Every matrix of a site runs ONCE over the chunk, through nn's expert-major GEMM
- * (`expert_groups`, `expert_rows`) with each row its own pair, so its weights are read once a chunk and not once a row;
+ * (`nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16`, `nn__expert__rows`) with each row its own pair, so its weights are read once a chunk and not once a row;
  * the rotations and the query's norm are one launch each over every row. A row at a time, in position order, runs what
  * it reads of the rows before it (▶ `ai_deepseek_4__attention__zzprivate_core`): its latent into the window's ring, the
  * compressor's group, the indexer's choice, every head over its rows — and the streams' collapse and mix, whose doors
@@ -637,12 +637,12 @@ static inline uint64_t ai_deepseek_4__rows__zzprivate_take(uint64_t* next, uint6
 /* Where the rows' outputs `y` (`n` rows of `H` halves) are placed from (`out`): `y` itself, or under a group (`tp`) the
  * group's sum of every card's rows, one reduce, in the group's buffer (▶ `ai_deepseek_4__layer__zzprivate_tp`). 0, or the
  * fault. */
-static inline uint64_t ai_deepseek_4__rows__zzprivate_sum(sys__engine__ctx* ctx, const nn__doors* doors, uint64_t y, uint64_t n,
+static inline uint64_t ai_deepseek_4__rows__zzprivate_sum(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t y, uint64_t n,
                                                           uint64_t H, const uint64_t* tp, uint64_t* out) {
     *out = y;
     if (tp == 0) return 0u;
     if (!nn__primitives__fits(n * H, tp[2])) return AI_DEEPSEEK_4__LAYER__FAULT_ROOM;
-    const uint64_t f = nn__partials__reduce_onto(ctx, doors, tp[0], y, tp[1], n * H, 0u);
+    const uint64_t f = nn__partials__reduce_onto(ctx, nn, tp[0], y, tp[1], n * H, 0u);
     if (f != 0u) return f;
     *out = tp[1];
     return 0u;
@@ -651,30 +651,30 @@ static inline uint64_t ai_deepseek_4__rows__zzprivate_sum(sys__engine__ctx* ctx,
 /* The chunk's pairs, a row of `x` and a row of `out` each: `n` of `(t, t)`; `n` of `(t, 2t)` and `n` of `(t, 2t + 1)` — a
  * gate's answer and an up's side by side a row, as the clamped swiglu reads them; then for each of the attention output's
  * `groups` maps `n` of `(t · groups + j, t · groups + j)` — row `t`'s heads of group `j` into its rows of the groups'
- * answer. Written on the worker (nn's `expert_pairs_rows`), queued like the site's launches: a copy from the host would
+ * answer. Written on the worker (nn's `nn__expert__pairs_rows`), queued like the site's launches: a copy from the host would
  * wait for every launch before it, at each site of each chunk. */
 #define AI_DEEPSEEK_4__ROWS__PAIRS(n, groups)  (8ull * (n) * (3ull + (groups)))
 static bool ai_deepseek_4__rows__zzprivate_pairs(sys__engine__ctx* ctx, uint64_t pairs, uint64_t n, uint64_t groups) {
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return false;
-    doors->expert_pairs_rows((uint32_t*)(uintptr_t)pairs, n, 1u, 0u, 1u, 0u);
-    doors->expert_pairs_rows((uint32_t*)(uintptr_t)(pairs + 8u * n), n, 1u, 0u, 2u, 0u);
-    doors->expert_pairs_rows((uint32_t*)(uintptr_t)(pairs + 16u * n), n, 1u, 0u, 2u, 1u);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return false;
+    nn->nn__expert__pairs_rows((uint32_t*)(uintptr_t)pairs, n, 1u, 0u, 1u, 0u);
+    nn->nn__expert__pairs_rows((uint32_t*)(uintptr_t)(pairs + 8u * n), n, 1u, 0u, 2u, 0u);
+    nn->nn__expert__pairs_rows((uint32_t*)(uintptr_t)(pairs + 16u * n), n, 1u, 0u, 2u, 1u);
     for (uint64_t j = 0u; j < groups; ++j)
-        doors->expert_pairs_rows((uint32_t*)(uintptr_t)(pairs + 8u * (3u + j) * n), n, groups, j, groups, j);
+        nn->nn__expert__pairs_rows((uint32_t*)(uintptr_t)(pairs + 8u * (3u + j) * n), n, groups, j, groups, j);
     return true;
 }
 
 /* `out = W x` for every row a pair names: a matrix (codes, then scales) over the rows of `x`, `cols` wide. */
-static inline void ai_deepseek_4__rows__zzprivate_gemm(const nn__doors* doors, unsigned int* over, uint64_t codes, uint64_t c_room, uint64_t luts,
+static inline void ai_deepseek_4__rows__zzprivate_gemm(const nn__dispatcher* nn, unsigned int* over, uint64_t codes, uint64_t c_room, uint64_t luts,
                                                        uint64_t l_room, uint64_t out, uint64_t x, uint64_t pairs, uint64_t n, uint64_t d,
                                                        uint64_t rows, uint64_t cols) {
-    doors->expert_rows((uint16_t*)(uintptr_t)out, (const uint8_t*)(uintptr_t)codes, c_room, (const uint8_t*)(uintptr_t)luts, l_room,
+    nn->nn__expert__rows((uint16_t*)(uintptr_t)out, (const uint8_t*)(uintptr_t)codes, c_room, (const uint8_t*)(uintptr_t)luts, l_room,
                        (const uint16_t*)(uintptr_t)x, (const uint32_t*)(uintptr_t)pairs, n, d, rows, cols, over);
 }
 
 /* A matrix as entry `i` of a grouped launch over the rows its pairs name. */
-static inline void ai_deepseek_4__rows__zzprivate_group(nn__expert__groups* g, unsigned i, uint64_t codes, uint64_t luts, uint64_t rows,
+static inline void ai_deepseek_4__rows__zzprivate_group(nn__expert_groups* g, unsigned i, uint64_t codes, uint64_t luts, uint64_t rows,
                                                         uint64_t d, uint64_t out_at, uint64_t pairs_at, uint64_t pairs) {
     g->codes[i] = codes; g->luts[i] = luts; g->out_rows[i] = rows; g->d[i] = d;
     g->out_at[i] = out_at; g->pairs_at[i] = pairs_at; g->pairs[i] = pairs;
@@ -733,82 +733,82 @@ static sys__heap_node ai_deepseek_4__attention_rows__zzabi_apply(const sys__heap
     const uint64_t y = h, ogr = q, kv = qa + 2u * n * QR;
     const uint64_t xin = at[AI_DEEPSEEK_4__ATT__SCRATCH], cwork = xin + 4u * H, signs = at[AI_DEEPSEEK_4__ATT__SIGNS];
     const float eps = s.r[AI_DEEPSEEK_4__ATT__EPS];
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     if (!ai_deepseek_4__rows__zzprivate_pairs(ctx, pairs, n, G)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
 
     for (uint64_t t = 0u; t < n; ++t)
-        ai_deepseek_4__layer__zzprivate_collapse(doors, over, at, amixes + t * mix, bmixes + t * mix, streams + t * SB, xin, h + 2u * t * H,
+        ai_deepseek_4__layer__zzprivate_collapse(nn, over, at, amixes + t * mix, bmixes + t * mix, streams + t * SB, xin, h + 2u * t * H,
                                                  H, M, s.v[AI_DEEPSEEK_4__ATT__ITERS], eps, s.r[AI_DEEPSEEK_4__ATT__HC_EPS]);
     /* the matrices over every row: wq_a and wkv together, the query's rank normed and rotated, wq_b, and the source's and
        the index source's own */
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, n * H, over);
-    nn__expert__groups g = {};
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)hr, (const uint16_t*)(uintptr_t)h, (const uint16_t*)(uintptr_t)signs, n * H, over);
+    nn__expert_groups g = {};
     ai_deepseek_4__rows__zzprivate_group(&g, 0u, at[AI_DEEPSEEK_4__ATT__WQA], at[AI_DEEPSEEK_4__ATT__WQA + 1u], QR, d[0], 0u, 0u, n);
     ai_deepseek_4__rows__zzprivate_group(&g, 1u, at[AI_DEEPSEEK_4__ATT__WKV], at[AI_DEEPSEEK_4__ATT__WKV + 1u], HD, d[1], n * QR, 0u, n);
     g.count = 2u;
-    doors->expert_groups((uint16_t*)(uintptr_t)qa, g, (const uint16_t*)(uintptr_t)hr, (const uint32_t*)(uintptr_t)pairs, H, over);
-    doors->rmsnorm_rows((uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)qa, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ATT__Q_NORM], QR, n,
+    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16((uint16_t*)(uintptr_t)qa, g, (const uint16_t*)(uintptr_t)hr, (const uint32_t*)(uintptr_t)pairs, H, over);
+    nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)qa, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ATT__Q_NORM], QR, n,
                         QR, QR, eps, over);
-    doors->hadamard_ladder_rows((uint16_t*)(uintptr_t)qnr, (const uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)signs, QR, n, over);
-    ai_deepseek_4__rows__zzprivate_gemm(doors, over, at[AI_DEEPSEEK_4__ATT__WQB], room[AI_DEEPSEEK_4__ATT__WQB], at[AI_DEEPSEEK_4__ATT__WQB + 1u],
+    nn->nn__matrix__hadamard_ladder((uint16_t*)(uintptr_t)qnr, (const uint16_t*)(uintptr_t)qn, (const uint16_t*)(uintptr_t)signs, QR, n, over);
+    ai_deepseek_4__rows__zzprivate_gemm(nn, over, at[AI_DEEPSEEK_4__ATT__WQB], room[AI_DEEPSEEK_4__ATT__WQB], at[AI_DEEPSEEK_4__ATT__WQB + 1u],
                                         room[AI_DEEPSEEK_4__ATT__WQB + 1u], q, qnr, pairs, n, d[2], QW, QR);
     if (source && cmp->ratio == 1u) {
-        ai_deepseek_4__rows__zzprivate_gemm(doors, over, cmp->at[AI_DEEPSEEK_4__CMP__WKV], cmp->room[AI_DEEPSEEK_4__CMP__WKV],
+        ai_deepseek_4__rows__zzprivate_gemm(nn, over, cmp->at[AI_DEEPSEEK_4__CMP__WKV], cmp->room[AI_DEEPSEEK_4__CMP__WKV],
                                             cmp->at[AI_DEEPSEEK_4__CMP__WKV + 1u], cmp->room[AI_DEEPSEEK_4__CMP__WKV + 1u], ck, hr, pairs, n,
                                             cmp->d[0], HD, H);
     } else if (source) {
-        nn__expert__groups c = {};
+        nn__expert_groups c = {};
         ai_deepseek_4__rows__zzprivate_group(&c, 0u, cmp->at[AI_DEEPSEEK_4__CMP__WKV], cmp->at[AI_DEEPSEEK_4__CMP__WKV + 1u], HD, cmp->d[0], 0u,
                                              0u, n);
         ai_deepseek_4__rows__zzprivate_group(&c, 1u, cmp->at[AI_DEEPSEEK_4__CMP__WGATE], cmp->at[AI_DEEPSEEK_4__CMP__WGATE + 1u], HD, cmp->d[1],
                                              n * HD, 0u, n);
         c.count = 2u;
-        doors->expert_groups((uint16_t*)(uintptr_t)ck, c, (const uint16_t*)(uintptr_t)hr, (const uint32_t*)(uintptr_t)pairs, H, over);
+        nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16((uint16_t*)(uintptr_t)ck, c, (const uint16_t*)(uintptr_t)hr, (const uint32_t*)(uintptr_t)pairs, H, over);
     }
     if (indexing) {
-        ai_deepseek_4__rows__zzprivate_gemm(doors, over, cmp->at[AI_DEEPSEEK_4__IDX__WQB], cmp->room[AI_DEEPSEEK_4__IDX__WQB],
+        ai_deepseek_4__rows__zzprivate_gemm(nn, over, cmp->at[AI_DEEPSEEK_4__IDX__WQB], cmp->room[AI_DEEPSEEK_4__IDX__WQB],
                                             cmp->at[AI_DEEPSEEK_4__IDX__WQB + 1u], cmp->room[AI_DEEPSEEK_4__IDX__WQB + 1u], iq, qnr, pairs, n,
                                             cmp->di[0], IH * ID, QR);
-        ai_deepseek_4__rows__zzprivate_gemm(doors, over, cmp->at[AI_DEEPSEEK_4__IDX__WP], cmp->room[AI_DEEPSEEK_4__IDX__WP],
+        ai_deepseek_4__rows__zzprivate_gemm(nn, over, cmp->at[AI_DEEPSEEK_4__IDX__WP], cmp->room[AI_DEEPSEEK_4__IDX__WP],
                                             cmp->at[AI_DEEPSEEK_4__IDX__WP + 1u], cmp->room[AI_DEEPSEEK_4__IDX__WP + 1u], iw, hr, pairs, n,
                                             cmp->di[1], IH, H);
     }
     /* a row at a time, in position order: what it reads of the rows before it */
     for (uint64_t t = 0u; t < n; ++t)
-        ai_deepseek_4__attention__zzprivate_core(doors, over, at, s.r, cmp, q + 2u * t * QW, kv + 2u * t * HD, ck + 2u * t * HD,
+        ai_deepseek_4__attention__zzprivate_core(nn, over, at, s.r, cmp, q + 2u * t * QW, kv + 2u * t * HD, ck + 2u * t * HD,
                                                  ck + 2u * (n + t) * HD, cwork, iq + 2u * t * IH * ID, iw + 2u * t * IH,
                                                  cmp->at[AI_DEEPSEEK_4__IDX__SELECT] + t * sel_bytes,
                                                  cmp->cand_role != 0u ? cmp->cand + t * cand_bytes : 0u, q + 2u * t * QW, first + t, heads,
                                                  HD, RD, W);
     /* ⭐ THE OUTPUT over every row: row `t`'s group `j` of heads, `GW` wide, through group `j`'s `OR` rows of wo_a — the
      *   answer viewed as `n · G` rows of `GW`, the groups' as `n · G` rows of `OR` — then wo_b */
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)orot, (const uint16_t*)(uintptr_t)q, (const uint16_t*)(uintptr_t)signs, n * QW, over);
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)orot, (const uint16_t*)(uintptr_t)q, (const uint16_t*)(uintptr_t)signs, n * QW, over);
     const uint64_t woa = at[AI_DEEPSEEK_4__ATT__WOA], woa_l = at[AI_DEEPSEEK_4__ATT__WOA + 1u], row_bytes = room[AI_DEEPSEEK_4__ATT__WOA] / ON;
-    for (uint64_t j0 = 0u; j0 < G; j0 += NN__EXPERT__GROUPS_MAX) {
-        nn__expert__groups o = {};
-        for (uint64_t j = j0; j < G && j - j0 < NN__EXPERT__GROUPS_MAX; ++j, ++o.count)
+    for (uint64_t j0 = 0u; j0 < G; j0 += NN__EXPERT_GROUPS__MAX) {
+        nn__expert_groups o = {};
+        for (uint64_t j = j0; j < G && j - j0 < NN__EXPERT_GROUPS__MAX; ++j, ++o.count)
             ai_deepseek_4__rows__zzprivate_group(&o, (unsigned)(j - j0), woa + j * OR * row_bytes, woa_l + 2u * j * OR, OR, d[3], 0u,
                                                  (3u + j) * n, n);
-        doors->expert_groups((uint16_t*)(uintptr_t)og, o, (const uint16_t*)(uintptr_t)orot, (const uint32_t*)(uintptr_t)pairs, GW, over);
+        nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16((uint16_t*)(uintptr_t)og, o, (const uint16_t*)(uintptr_t)orot, (const uint32_t*)(uintptr_t)pairs, GW, over);
     }
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)ogr, (const uint16_t*)(uintptr_t)og, (const uint16_t*)(uintptr_t)signs, n * ON, over);
-    ai_deepseek_4__rows__zzprivate_gemm(doors, over, at[AI_DEEPSEEK_4__ATT__WOB], room[AI_DEEPSEEK_4__ATT__WOB], at[AI_DEEPSEEK_4__ATT__WOB + 1u],
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)ogr, (const uint16_t*)(uintptr_t)og, (const uint16_t*)(uintptr_t)signs, n * ON, over);
+    ai_deepseek_4__rows__zzprivate_gemm(nn, over, at[AI_DEEPSEEK_4__ATT__WOB], room[AI_DEEPSEEK_4__ATT__WOB], at[AI_DEEPSEEK_4__ATT__WOB + 1u],
                                         room[AI_DEEPSEEK_4__ATT__WOB + 1u], y, ogr, pairs, n, d[4], H, ON);
     const unsigned mask_first = ai_deepseek_4__attention__zzprivate_mask_first(argv[1].args[0]);
     for (uint64_t t = 0u; t < n; ++t) {
-        const uint64_t mf = ai_deepseek_4__table__zzpackage_masked(doors, over, argv[1].args[0], mask_first, y + 2u * t * H, ogr + 2u * t * ON, H,
+        const uint64_t mf = ai_deepseek_4__table__zzpackage_masked(nn, over, argv[1].args[0], mask_first, y + 2u * t * H, ogr + 2u * t * ON, H,
                                                                    ON, AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
         if (mf != 0u) return sys__engine__abi__error(mf);
     }
     uint64_t out = y;
-    const uint64_t f = ai_deepseek_4__rows__zzprivate_sum(ctx, doors, y, n, H, argc == 9u ? tp : 0, &out);
+    const uint64_t f = ai_deepseek_4__rows__zzprivate_sum(ctx, nn, y, n, H, argc == 9u ? tp : 0, &out);
     if (f != 0u) return sys__engine__abi__error(f);
     /* every row's streams by its own mix's post and comb, every row at once (NN-234), each element a row at a time's to the bit */
-    doors->hyper_post_fp32_rows((float*)(uintptr_t)streams, (const float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)out,
+    nn->nn__matrix__attention_hyper_connection_post_fp32((float*)(uintptr_t)streams, (const float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)out,
                                 (const float*)(uintptr_t)amixes + M, mix / 4u, (const float*)(uintptr_t)amixes + 2u * M, mix / 4u, H, M, n);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* `(ai_deepseek_4__route_rows streams table hands n amixes bmixes xrows work)` -> `hands`. For each of `n` rows: the
@@ -838,25 +838,25 @@ static sys__heap_node ai_deepseek_4__route_rows__zzabi_apply(const sys__heap_nod
         return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     /* scratch: the shared expert's answer (a position's) · xin (floats) · h · the router's logits; `work` the rows' `h` */
     const uint64_t scratch = at[AI_DEEPSEEK_4__MOE__SCRATCH], xin = scratch + 2u * H, logits = xin + 6u * H;
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
     for (uint64_t t = 0u; t < n; ++t)
-        ai_deepseek_4__layer__zzprivate_collapse(doors, over, at, bmixes + t * mix, amixes + t * mix, streams + t * 4u * M * H, xin,
+        ai_deepseek_4__layer__zzprivate_collapse(nn, over, at, bmixes + t * mix, amixes + t * mix, streams + t * 4u * M * H, xin,
                                                  work + 2u * t * H, H, M, v[AI_DEEPSEEK_4__MOE__ITERS], r[AI_DEEPSEEK_4__MOE__EPS],
                                                  r[AI_DEEPSEEK_4__MOE__HC_EPS]);
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)xrows, (const uint16_t*)(uintptr_t)work, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__SIGNS],
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)xrows, (const uint16_t*)(uintptr_t)work, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__SIGNS],
                            n * H, over);
     for (uint64_t t = 0u; t < n; ++t) {
         const uint64_t hand = hands + t * hand_bytes;
-        doors->vector_copy((uint16_t*)(uintptr_t)hand, (const uint16_t*)(uintptr_t)(xrows + 2u * t * H), H);
-        doors->expert_multiply_fp16((uint16_t*)(uintptr_t)logits, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__ROUTER],
+        nn->nn__vector__copy((uint16_t*)(uintptr_t)hand, (const uint16_t*)(uintptr_t)(xrows + 2u * t * H), H);
+        nn->nn__expert__multiply_fp16((uint16_t*)(uintptr_t)logits, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__ROUTER],
                                     (const uint16_t*)(uintptr_t)(work + 2u * t * H), E, H, over);
-        doors->vector_top_k_scored((uint64_t*)(uintptr_t)(hand + AI_DEEPSEEK_4__HAND_PICKS(H, K)), 1ull, (uint16_t*)(uintptr_t)(hand + 2u * H),
+        nn->nn__vector__top_k_scored((uint64_t*)(uintptr_t)(hand + AI_DEEPSEEK_4__HAND_PICKS(H, K)), 1ull, (uint16_t*)(uintptr_t)(hand + 2u * H),
                                    (const uint16_t*)(uintptr_t)logits, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__BIAS], E, K,
                                    r[AI_DEEPSEEK_4__MOE__SCALE], NN__VECTOR__SCORE_SQRT_SOFTPLUS);
     }
-    return nn__doors_answer(&argv[2]);
+    return nn_abi__answer__operand(&argv[2]);
 }
 
 /* `(ai_deepseek_4__close_rows streams table xrows routed n bmixes work [group sums])` -> `streams`. The MoE site's end over
@@ -889,36 +889,36 @@ static sys__heap_node ai_deepseek_4__close_rows__zzabi_apply(const sys__heap_nod
     const uint64_t actr = ai_deepseek_4__rows__zzprivate_take(&next, end, 2u * n * I);
     const uint64_t sh = ai_deepseek_4__rows__zzprivate_take(&next, end, 2u * n * H);
     if (pairs == 0u || gu == 0u || act == 0u || actr == 0u || sh == 0u) return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_ROOM);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     if (!ai_deepseek_4__rows__zzprivate_pairs(ctx, pairs, n, 0u)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
-    nn__expert__groups g = {};
+    nn__expert_groups g = {};
     ai_deepseek_4__rows__zzprivate_group(&g, 0u, at[AI_DEEPSEEK_4__MOE__GATE], at[AI_DEEPSEEK_4__MOE__GATE + 1u], I, d[0], 0u, n, n);
     ai_deepseek_4__rows__zzprivate_group(&g, 1u, at[AI_DEEPSEEK_4__MOE__UP], at[AI_DEEPSEEK_4__MOE__UP + 1u], I, d[1], 0u, 2u * n, n);
     g.count = 2u;
-    doors->expert_groups((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xrows, (const uint32_t*)(uintptr_t)pairs, H, over);
-    doors->swiglu_clamped((uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)gu, n, I, r[AI_DEEPSEEK_4__MOE__LIMIT], over);
-    doors->hadamard_ladder_rows((uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__SIGNS],
+    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xrows, (const uint32_t*)(uintptr_t)pairs, H, over);
+    nn->nn__vector__clamp_silu_multiply((uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)gu, n, I, r[AI_DEEPSEEK_4__MOE__LIMIT], over);
+    nn->nn__matrix__hadamard_ladder((uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__SIGNS],
                                 I, n, over);
-    ai_deepseek_4__rows__zzprivate_gemm(doors, over, at[AI_DEEPSEEK_4__MOE__DOWN], room[AI_DEEPSEEK_4__MOE__DOWN], at[AI_DEEPSEEK_4__MOE__DOWN + 1u],
+    ai_deepseek_4__rows__zzprivate_gemm(nn, over, at[AI_DEEPSEEK_4__MOE__DOWN], room[AI_DEEPSEEK_4__MOE__DOWN], at[AI_DEEPSEEK_4__MOE__DOWN + 1u],
                                         room[AI_DEEPSEEK_4__MOE__DOWN + 1u], sh, actr, pairs, n, d[2], H, I);
     for (uint64_t t = 0u; t < n; ++t) {
         const uint64_t y = sh + 2u * t * H;
-        const uint64_t mf = ai_deepseek_4__table__zzpackage_masked(doors, over, argv[1].args[0], AI_DEEPSEEK_4__MOE__MASK, y, actr + 2u * t * I, H,
+        const uint64_t mf = ai_deepseek_4__table__zzpackage_masked(nn, over, argv[1].args[0], AI_DEEPSEEK_4__MOE__MASK, y, actr + 2u * t * I, H,
                                                                    I, AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
         if (mf != 0u) return sys__engine__abi__error(mf);
-        doors->vector_add((uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)(routed + 2u * t * H), H, over);
+        nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)(routed + 2u * t * H), H, over);
     }
     uint64_t tp[3] = {0u, 0u, 0u};
     if (argc == 9u && !ai_deepseek_4__layer__zzprivate_tp(argv, 7u, 1u, tp)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
     uint64_t out = sh;
-    const uint64_t f = ai_deepseek_4__rows__zzprivate_sum(ctx, doors, sh, n, H, argc == 9u ? tp : 0, &out);
+    const uint64_t f = ai_deepseek_4__rows__zzprivate_sum(ctx, nn, sh, n, H, argc == 9u ? tp : 0, &out);
     if (f != 0u) return sys__engine__abi__error(f);
     /* every row's streams by its own mix's post and comb, every row at once (NN-234), each element a row at a time's to the bit */
-    doors->hyper_post_fp32_rows((float*)(uintptr_t)streams, (const float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)out,
+    nn->nn__matrix__attention_hyper_connection_post_fp32((float*)(uintptr_t)streams, (const float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)out,
                                 (const float*)(uintptr_t)bmixes + M, mix / 4u, (const float*)(uintptr_t)bmixes + 2u * M, mix / 4u, H, M, n);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* `(ai_deepseek_4__experts_rows hands table routed n [nn__expert_tier])` -> `routed`: for each of `n` hand rows, Σ w_j ·
@@ -948,10 +948,10 @@ static sys__heap_node ai_deepseek_4__experts_rows__zzabi_apply(const sys__heap_n
     const bool holds = argc == 5u;
     if (holds && (!sys__heap_node__carries_reference(argv[4].dtype) || !nn__expert_tier__of(argv[4].args[0], rt.layer, &tier)))
         return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    const uint64_t f = nn__routed__rows(ctx, doors, &rt, hands, n, holds ? &tier : 0, routed, 0, 0);
-    return f != 0u ? sys__engine__abi__error(f) : nn__doors_answer(&argv[2]);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const uint64_t f = nn__routed__rows(ctx, nn, &rt, hands, n, holds ? &tier : 0, routed, 0, 0);
+    return f != 0u ? sys__engine__abi__error(f) : nn_abi__answer__operand(&argv[2]);
 }
 
 /* `(ai_deepseek_4__engram streams table)` -> `streams`. The looked-up rows rotated, through their map into a key a stream
@@ -971,16 +971,16 @@ static sys__heap_node ai_deepseek_4__engram__zzabi_apply(const sys__heap_node* a
      || !nn__primitives__fits(M * H, room[AI_DEEPSEEK_4__ENG__W]) || room[AI_DEEPSEEK_4__ENG__SCRATCH] < 2u * (IN + (M + 1u) * H))
         return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     const uint64_t rr = at[AI_DEEPSEEK_4__ENG__SCRATCH], kv = rr + 2u * IN;
-    const nn__doors* doors = nn__doors_for(ctx);
-    if (doors == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
-    doors->hadamard_rotate((uint16_t*)(uintptr_t)rr, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ENG__ROWS],
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)rr, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ENG__ROWS],
                            (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ENG__SIGNS], IN, over);
-    ai_deepseek_4__layer__zzprivate_gemv(doors, over, at[AI_DEEPSEEK_4__ENG__WKV], room[AI_DEEPSEEK_4__ENG__WKV], at[AI_DEEPSEEK_4__ENG__WKV + 1u],
+    ai_deepseek_4__layer__zzprivate_gemv(nn, over, at[AI_DEEPSEEK_4__ENG__WKV], room[AI_DEEPSEEK_4__ENG__WKV], at[AI_DEEPSEEK_4__ENG__WKV + 1u],
                                          room[AI_DEEPSEEK_4__ENG__WKV + 1u], kv, rr, v[AI_DEEPSEEK_4__ENG__D], (M + 1u) * H, IN);
-    doors->engram_gate_fp32((float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)kv, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ENG__W], H,
+    nn->nn__vector__engram_gate_fp32((float*)(uintptr_t)streams, (const uint16_t*)(uintptr_t)kv, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ENG__W], H,
                             M, r[AI_DEEPSEEK_4__ENG__EPS]);
-    return nn__doors_answer(&argv[0]);
+    return nn_abi__answer__operand(&argv[0]);
 }
 
 /* `(ai_deepseek_4__attention streams table pos [group sum])` -> `streams`. With a tensor-parallel group, the table is this
@@ -991,7 +991,7 @@ static sys__heap_node ai_deepseek_4__attention__zzabi_apply(const sys__heap_node
     uint64_t tp[3] = {0u, 0u, 0u};
     if (argc == 5u && !ai_deepseek_4__layer__zzprivate_tp(argv, 3u, 1u, tp)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
     const uint64_t f = ai_deepseek_4__attention__zzprivate_row(argv, ctx, argv[2].args[0], argc == 5u ? tp : 0);
-    return f != 0u ? sys__engine__abi__error(f) : nn__doors_answer(&argv[0]);
+    return f != 0u ? sys__engine__abi__error(f) : nn_abi__answer__operand(&argv[0]);
 }
 
 SYS__ENGINE__ABI__BRIDGE(ai_deepseek_4__attention__zzabi_adapter, ai_deepseek_4__attention__zzabi_apply)

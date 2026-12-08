@@ -51,25 +51,25 @@
  *                   a pointer kept past it dangles: until the allocator hands the room on, the cleared
  *                   witness answers NO_STACK, and after that whatever the new tenant wrote there.
  *
- * ── MORE THAN ONE RUNNER ────────────────────────────────────────────────────────────────────────────
+ * ── MORE THAN ONE WORKER ────────────────────────────────────────────────────────────────────────────
  * The host evaluator runs a thread a card and one for the orchestrator, and each of them claims and frees
  * heap chunks, so pushes and pops meet. A push moves the index and writes a slot, a pop moves it and
- * reads one, and both work at the same end: in whichever order the two steps are done, a third runner can
+ * reads one, and both work at the same end: in whichever order the two steps are done, a third worker can
  * arrive between them. The `lock` word makes them one step. A compare-and-swap takes it, another gives it
- * back, and between the two are the index and one slot. A runner that misses backs off by
- * `LOCK_BACKOFF_CYCLES` plus its block id, so two that missed together do not retry together, and gives
+ * back, and between the two are the index and one slot. A worker that misses backs off by
+ * `LOCK_BACKOFF_CYCLES` plus its worker id, so two that missed together do not retry together, and gives
  * up after `LOCK_TRIES` with LOCK — the bounded wait every lock in this package has (▶
  * `sys__heap_object__lock`). The hold is a few instructions, but a holder can be descheduled or
- * interrupted inside it, and then every runner that wants the stack waits until it runs again. So the
+ * interrupted inside it, and then every worker that wants the stack waits until it runs again. So the
  * bound is set past any such pause, not past the hold: a wait that reaches it is a defect
  * (▶ `contracts/defaults.cuh` for the number and what measured it).
  *
  * The word names its holder. Taking it writes the asking thread's token, a number the thread draws once
  * and no other live thread holds, and giving it back swaps that token, and only that token, back to
- * zero. It is not the block id, because two threads can serve one block id. So a thread giving back a
+ * zero. It is not the worker id, because two threads can serve one worker id. So a thread giving back a
  * lock it does not hold raises LOCK and leaves the word naming the one that does; a thread asking again
  * for a lock it holds raises HELD at once, where it would otherwise wait out the bound on itself; and a
- * debugger looking at a stuck stack reads in the word which thread has it. Two threads serving one block
+ * debugger looking at a stuck stack reads in the word which thread has it. Two threads serving one worker
  * id back off alike, and the bound is what still ends their wait.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 

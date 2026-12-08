@@ -94,7 +94,7 @@
 static __device__ inline uint64_t sys__list__create(void);
 
 /* A list of these cells, in this order, in one call. ⚖ ARCHITECT: *"maybe we need to expose a c method
- * called sys__list__create_executable ... which gives us back a sys__heap_node so it can be used in
+ * called sys__list__from_cells ... which gives us back a sys__heap_node so it can be used in
  * another sublist."*
  * ⭐⭐ SO A PROGRAM IS BUILT A LIST AT A TIME RATHER THAN A CELL AT A TIME. Everything outside this engine
  * reaches it through one door and every crossing of that door costs the same whatever it carries, so what
@@ -112,7 +112,7 @@ static __device__ inline uint64_t sys__list__create(void);
  * ⛳ AND A REFUSAL TAKES NOTHING EITHER: the part-built list dies, which undoes exactly what this call
  * did, and the caller owns every cell it handed over. There is never "some of them".
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
-static __device__ inline uint64_t sys__list__create_executable(const sys__heap_node* cells, uint64_t count);
+static __device__ inline uint64_t sys__list__from_cells(const sys__heap_node* cells, uint64_t count);
 
 /* A list of its own with the same values, for somebody who will change theirs. Every value that names an
  * object is held once more, because the copy is a second owner of it — the values are shared, the
@@ -147,7 +147,7 @@ static __device__ inline uint64_t sys__sublist__clone(uint64_t sublist);
  * notice rather than to speed up a scan of eight. */
 static __device__ inline uint64_t sys__sublist__deep_clone(uint64_t sublist);
 
-/* ⭐⭐ THE LIST'S CLONE COLUMN — the adapter that lets the `sys__clone` VERB reach the deep copy.
+/* ⭐⭐ THE LIST'S CLONE COLUMN — the adapter that lets the `sys__list__clone` VERB reach the deep copy.
  *
  * ⚖ *"sys_clone is there to provide a way to objects like vectors or lists or arrays to be cloned and
  *   handed over, so you can use a local copy"* — so a list answers `clone` with the deep copy above.
@@ -162,7 +162,7 @@ static __device__ inline uint64_t sys__list__zzpackage_clone_object(sys__heap_no
                                                                      sys__heap_node* computing_base);
 
 /* A flat table of the values, from this view to the end, that anybody may read and nobody may write. It
- * is what to hand a reader in another block: nothing is ever written to it, so any number of them may
+ * is what to hand a reader in another worker: nothing is ever written to it, so any number of them may
  * look at once with nothing coordinating them and nothing to lock.
  * ⛳ IT IS A PICTURE AND NOT A WINDOW — what the list does afterwards does not appear in it, which is
  * exactly what makes it safe to read from anywhere. */
@@ -176,7 +176,7 @@ static __device__ inline uint64_t sys__sublist__create_viewonly_array(uint64_t s
  *
  * ⭐⭐ WHAT IT IS FOR: SOMETHING MANY READERS COPY AT ONCE. A procedure's body runs by being copied, and a
  * body kept as a list is read through a walk, copied through two maps, and has a hold taken and given back
- * on every list inside it by every caller — so sixty blocks copying one body queue on the same counts. A
+ * on every list inside it by every caller — so sixty workers copying one body queue on the same counts. A
  * picture is read by addition, and the copy back takes no hold on it at all: whoever holds the picture
  * holds everything below it. ⚖ *"by not being mutable they require no lock so you could give it to all
  * 60 cus and each cu would do their local deep copy without conflicts."*
@@ -208,7 +208,7 @@ static __device__ inline uint64_t sys__sublist__deep_copy_to_node_array(uint64_t
 static __device__ inline uint64_t sys__list__deep_copy_from_node_array(uint64_t array_base);
 
 /* The same, for a copy the EVALUATOR will run. ⭐ A sub-form may come back as a `FROZEN_LIST` naming the
- * array it would be thawed from, and `eng__eval` makes it a list at the moment it descends — so a form
+ * array it would be thawed from, and `engine__eval` makes it a list at the moment it descends — so a form
  * that is never reached, the untaken arm of an `if` among them, is never built at all.
  * ⛔ ONLY THE EVALUATOR MAY BE HANDED ONE. Nothing else in the tree has an arm for that tag. */
 static __device__ inline uint64_t sys__list__thaw_running(uint64_t array_base);
@@ -354,13 +354,13 @@ static __device__ inline uint64_t sys__sublist__discard(uint64_t sublist, uint64
  * having raised. */
 static __device__ inline sys__heap_node sys__sublist__extract(uint64_t sublist, uint64_t n);
 
-/* ── A LIST SEVERAL BLOCKS SHARE ─────────────────────────────────────────────────────────────────────
+/* ── A LIST SEVERAL WORKERS SHARE ─────────────────────────────────────────────────────────────────────
  * ⚖ ARCHITECT 2026-11-03: *"just make a method called sys__list__shared_append that uses the lock and the
- * retry internally"* — the scheduler's queue a list every block appends to and one worker takes from
+ * retry internally"* — the scheduler's queue a list every worker appends to and one worker takes from
  * (▶ `scheduler__header.cuh`).
  * ⛔ A LIST IS ONE OWNER'S (above), and these are the exception, kept narrow: each takes the list's own
  * object lock for the length of one append, one take or one count — of a value or of a group of them — and
- * hands it back, so nothing reads a list another block is half way through changing. A list they take empty
+ * hands it back, so nothing reads a list another worker is half way through changing. A list they take empty
  * keeps its last chunk for the next append, so a list that empties and fills again turn by turn makes and
  * gives back nothing. A list reached through these is reached through nothing
  * else while it is shared. The wait is the patient one (`sys__heap_object__zzpackage_lock_shared`): contended
@@ -378,9 +378,9 @@ static __device__ inline bool           sys__list__shared_append_cells(uint64_t 
 static __device__ inline bool           sys__list__shared_take_cells(uint64_t list, sys__heap_node* out, uint64_t n);
 /* How many values it holds, now. */
 static __device__ inline uint64_t       sys__list__shared_length(uint64_t list);
-/* Whether it held anything when it was looked at, read without the lock — a hint for a block polling a list
+/* Whether it held anything when it was looked at, read without the lock — a hint for a worker polling a list
  * only it takes from: a yes may find nothing by the time it takes (the take says so), a no is the next look's
- * to correct, and the look writes nothing, so a poller never holds up the blocks appending. */
+ * to correct, and the look writes nothing, so a poller never holds up the workers appending. */
 static __device__ inline bool           sys__list__shared_waiting(uint64_t list);
 /* Out of the list, under one hold of its lock, the groups of `n` cells — a request's — whose cell `at` is the integer
  * `word`, at most `most` of them, into `out` (`n` × `most` cells), their holds with them; the others left in their order.

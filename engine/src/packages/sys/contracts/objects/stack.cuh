@@ -21,7 +21,7 @@
 #define SYS__STACK_CHUNK__HEAD_CURSOR  1u   /* args[1] of the head: how many values are in this chunk */
 #define SYS__STACK_CHUNK__HEAD_PREVIOUS    2u   /* args[2] of the head: the chunk before this one, 0 for none */
 
-/* A stack chunk is a fixed run of nodes carved out of the chunk the block is carving ARRAYS from, 
+/* A stack chunk is a fixed run of nodes carved out of the chunk the worker is carving ARRAYS from, 
  * which also supplies lists and other array chunk consumer.
  * We do need to inherit their size, both to recycle the allocator and to maintain an aligned memory address.
  * A stack that wants to be bigger takes another chunk, which is what the previous is for.

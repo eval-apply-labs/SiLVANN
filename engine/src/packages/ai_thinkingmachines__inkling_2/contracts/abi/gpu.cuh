@@ -7,9 +7,9 @@
  * in each family. */
 #define ai_thinkingmachines__inkling_2__CONTRACT__DOORS(X, PKG)
 #ifndef __OPENCL_C_VERSION__
-typedef struct ai_thinkingmachines__inkling_2__doors {
+typedef struct ai_thinkingmachines__inkling_2__dispatcher {
     uint32_t size;                                   /* sizeof this table as the family built it */
-} ai_thinkingmachines__inkling_2__doors;
+} ai_thinkingmachines__inkling_2__dispatcher;
 #endif
 
 #endif /* SILVANN__PACKAGES_AI_THINKINGMACHINES__INKLING_2_CONTRACTS_ABI_GPU_CUH */

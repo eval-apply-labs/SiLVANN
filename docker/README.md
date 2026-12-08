@@ -112,7 +112,7 @@ An AMD card:
 
 ```bash
 podman run -d --name silvann --userns=keep-id --group-add keep-groups --device /dev/kfd --device /dev/dri \
-       -p 127.0.0.1:8080:8080 -v ~/SiLVANN:/data ghcr.io/eval-apply-labs/silvann:1-amd
+       -p 127.0.0.1:8080:8080 -v ~/SiLVANN:/data ghcr.io/eval-apply-labs/silvann:2-amd
 ```
 
 (Where the machine holds AMD cards the image is not built for, hide them: `-e ROCR_VISIBLE_DEVICES=<the numbers of
@@ -122,7 +122,7 @@ An NVIDIA card:
 
 ```bash
 podman run -d --name silvann --userns=keep-id --device nvidia.com/gpu=all \
-       -p 127.0.0.1:8080:8080 -v ~/SiLVANN:/data ghcr.io/eval-apply-labs/silvann:1-nvidia
+       -p 127.0.0.1:8080:8080 -v ~/SiLVANN:/data ghcr.io/eval-apply-labs/silvann:2-nvidia
 ```
 
 No card: either command without its `--device` and `--group-add` flags. To update: `podman pull` the image,
@@ -186,10 +186,11 @@ server imports what is there as it starts.
 
 | image | for |
 |---|---|
-| `ghcr.io/eval-apply-labs/silvann:1-amd` | AMD's Instinct MI50 and MI60 and Radeon VII (gfx906), Instinct MI100 and later (gfx908, gfx90a, gfx942, gfx950), Radeon RX 7000 (gfx1100 – gfx1102, from 1.13) and Radeon RX 9060 and 9070 (gfx1200, gfx1201), with ROCm 7.2.4's runtime; and the CPU |
-| `ghcr.io/eval-apply-labs/silvann:1-nvidia` | NVIDIA cards CUDA 12.9 builds for (the GeForce RTX 20 to 50 series among them); and the CPU |
+| `ghcr.io/eval-apply-labs/silvann:2-amd` | AMD's Instinct MI50 and MI60 and Radeon VII (gfx906), Instinct MI100 and later (gfx908, gfx90a, gfx942, gfx950), Radeon RX 7000 (gfx1100 – gfx1102, from 1.13) and Radeon RX 9060 and 9070 (gfx1200, gfx1201), with ROCm 7.2.4's runtime; and the CPU |
+| `ghcr.io/eval-apply-labs/silvann:2-nvidia` | NVIDIA cards CUDA 12.9 builds for (the GeForce RTX 20 to 50 series among them); and the CPU |
 
-`:1-amd` and `:1-nvidia` are the newest release of major version 1; `:1.5.0-amd` and the like stay that release.
+`:2-amd` and `:2-nvidia` are the newest release of major version 2 — major 1's, `:1-amd` and `:1-nvidia`, stay at its
+last release; `:2.0.0-amd` and the like stay that release.
 1.4.4 had two AMD images, `:1-amd-rocm6` and `:1-amd-rocm7`: there is one AMD image from 1.5.0 and those two names
 ended with 1.6.0 — [`setup.sh`](setup.sh)'s `update` moves a container made with either to `:1-amd`, and a command of
 your own names `:1-amd` in their place. The image with ROCm 6's runtime ended with 1.4.4 (`:1.4.4-amd-rocm6`): the

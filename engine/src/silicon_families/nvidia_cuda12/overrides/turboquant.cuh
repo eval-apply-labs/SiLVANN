@@ -37,8 +37,8 @@
 #define NVIDIA_CUDA12__ZZPRIVATE_GEMV_BOUNDS __launch_bounds__(256)
 
 typedef struct nvidia_cuda12__gemv_job {
-    uint64_t codes[NN__TURBOQUANT__GROUPS_MAX], luts[NN__TURBOQUANT__GROUPS_MAX], rows[NN__TURBOQUANT__GROUPS_MAX];
-    uint64_t d[NN__TURBOQUANT__GROUPS_MAX], out_at[NN__TURBOQUANT__GROUPS_MAX], first[NN__TURBOQUANT__GROUPS_MAX + 1];
+    uint64_t codes[NN__MATRIX_GROUPS__MAX], luts[NN__MATRIX_GROUPS__MAX], rows[NN__MATRIX_GROUPS__MAX];
+    uint64_t d[NN__MATRIX_GROUPS__MAX], out_at[NN__MATRIX_GROUPS__MAX], first[NN__MATRIX_GROUPS__MAX + 1];
     uint64_t count, cols, sum;                      /* `sum`: each matrix over its own `x`, weighted onto `residual` */
     uint64_t split;                                 /* warps a tile's columns are split between; 1 in a sum */
     /* A group whose matrices take splits of their own (▶ `gemvs`): `classes` runs of matrices, one split each, class `c`
@@ -69,27 +69,27 @@ static __device__ __forceinline__ uint64_t nvidia_cuda12__zzprivate_slice(uint64
  *   lane whose quarter lies past the row's end loads no codes and multiplies by a zero `x`, read nowhere, so its
  *   products add nothing. Inkling 2's experts' down, 1,152 columns at 4 bits, is 4.5 slices; its message gates, 64 at 8,
  *   half of one. A row of whole slices has every lane inside it, and its walk and sums are those it always had. */
-static __device__ __forceinline__ bool nvidia_cuda12__zzprivate_lane_on(uint64_t cols, uint64_t D, uint64_t k, uint32_t t) {
-    return (k + (D == 4u ? 64u : 32u) * (t + 1u)) <= cols;
+static __device__ __forceinline__ bool nvidia_cuda12__zzprivate_lane_on(uint64_t columns, uint64_t D, uint64_t key, uint32_t t) {
+    return (key + (D == 4u ? 64u : 32u) * (t + 1u)) <= columns;
 }
-static __device__ __forceinline__ bool nvidia_cuda12__zzprivate_before(nvidia_cuda12__gemv_walk w, nvidia_cuda12__gemv_walk stop) {
-    return w.m < stop.m || (w.m == stop.m && w.k < stop.k);
+static __device__ __forceinline__ bool nvidia_cuda12__zzprivate_before(nvidia_cuda12__gemv_walk weight, nvidia_cuda12__gemv_walk stop) {
+    return weight.m < stop.m || (weight.m == stop.m && weight.k < stop.k);
 }
 /* The codes of rows `g` and `g + 8` of tile `r0` at `w`, or zeros once the walk has reached `stop`. */
-static __device__ __forceinline__ void nvidia_cuda12__zzprivate_fetch(const nvidia_cuda12__gemv_job* j, nvidia_cuda12__gemv_walk w,
-                                                                       nvidia_cuda12__gemv_walk stop, uint64_t r0, uint32_t g, uint32_t t,
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_fetch(const nvidia_cuda12__gemv_job* j, nvidia_cuda12__gemv_walk weight,
+                                                                       nvidia_cuda12__gemv_walk stop, uint64_t r0, uint32_t gate, uint32_t t,
                                                                        uint32_t c[2][8]) {
-    const bool on = nvidia_cuda12__zzprivate_before(w, stop);
-    const uint64_t m = w.m < j->count ? w.m : j->count - 1u, D = j->d[m], row_bytes = j->cols * D / 8u;
+    const bool on = nvidia_cuda12__zzprivate_before(weight, stop);
+    const uint64_t m = weight.m < j->count ? weight.m : j->count - 1u, D = j->d[m], row_bytes = j->cols * D / 8u;
     const uint8_t* codes = (const uint8_t*)(uintptr_t)j->codes[m];
-    const uint64_t at = w.k * D / 8u + 32u * t;
+    const uint64_t at = weight.k * D / 8u + 32u * t;
     const bool in = on && at + 32u <= row_bytes;          /* the lane's quarter inside the row (▶ `lane_on`) */
-    nvidia_cuda12__zzprivate_codes32(in && r0 + g < j->rows[m] ? codes + (r0 + g) * row_bytes : 0, at, c, 0u);
-    nvidia_cuda12__zzprivate_codes32(in && r0 + g + 8u < j->rows[m] ? codes + (r0 + g + 8u) * row_bytes : 0, at, c, 1u);
+    nvidia_cuda12__zzprivate_codes32(in && r0 + gate < j->rows[m] ? codes + (r0 + gate) * row_bytes : 0, at, c, 0u);
+    nvidia_cuda12__zzprivate_codes32(in && r0 + gate + 8u < j->rows[m] ? codes + (r0 + gate + 8u) * row_bytes : 0, at, c, 1u);
 }
-static __device__ __forceinline__ void nvidia_cuda12__zzprivate_advance(const nvidia_cuda12__gemv_job* j, nvidia_cuda12__gemv_walk* w) {
-    w->k += nvidia_cuda12__zzprivate_slice(j->d[w->m]);
-    if (w->k >= j->cols) { w->k = 0u; w->m += 1u; }
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_advance(const nvidia_cuda12__gemv_job* j, nvidia_cuda12__gemv_walk* weight) {
+    weight->k += nvidia_cuda12__zzprivate_slice(j->d[weight->m]);
+    if (weight->k >= j->cols) { weight->k = 0u; weight->m += 1u; }
 }
 /* ⭐ THE 4-BIT LEVELS BY THEIR MIRROR (NN-168) — where nn's sixteen 4-bit levels are eight magnitudes and their
  *   negatives, level(15 - k) level(k) with the sign bit flipped, a code `k`'s level is magnitude `j` — k ^ 7 where its
@@ -101,7 +101,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_advance(const nv
  *   (`scripts/nn_gaussian_tables.py`: an even count of quantiles of a symmetric density), but nothing promises it, so
  *   the kernel checks it once and decodes as `levels4_pairs` where it is not. */
 static __device__ __forceinline__ bool nvidia_cuda12__zzprivate_levels4_mirror(uint32_t ml[2], uint32_t mh[2]) {
-    const uint16_t* lev4 = nn__turboquant__zzabi_levels(4u);
+    const uint16_t* lev4 = nn_base__turboquant__levels(4u);
     bool mirrored = true;
 #pragma unroll
     for (uint32_t w = 0u; w < 2u; ++w) {
@@ -116,17 +116,17 @@ static __device__ __forceinline__ bool nvidia_cuda12__zzprivate_levels4_mirror(u
     }
     return mirrored;
 }
-static __device__ __forceinline__ void nvidia_cuda12__zzprivate_levels4_mirror_pairs(uint32_t q, const uint32_t ml[2], const uint32_t mh[2],
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_levels4_mirror_pairs(uint32_t query, const uint32_t ml[2], const uint32_t mh[2],
                                                                                      uint32_t h[4]) {
-    const uint32_t clear = ~q & 0x88888888u;                   /* a code's top bit, where it is clear */
-    const uint32_t j = q ^ (clear - (clear >> 3));             /* k ^ 7 there; the top bit the permute ignores */
-    const uint32_t x = q << 4;                                 /* codes 0, 2, 4 and 6's top bits at their bytes' top */
+    const uint32_t clear = ~query & 0x88888888u;                   /* a code's top bit, where it is clear */
+    const uint32_t j = query ^ (clear - (clear >> 3));             /* k ^ 7 there; the top bit the permute ignores */
+    const uint32_t x = query << 4;                                 /* codes 0, 2, 4 and 6's top bits at their bytes' top */
     uint32_t lo[2], hi[2];
 #pragma unroll
     for (uint32_t i = 0u; i < 2u; ++i) {
         const uint32_t s = j >> (16u * i);
         uint32_t set;                                          /* 0xFF where a code's top bit is set */
-        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(set) : "r"(x), "r"(q), "r"(i == 0u ? 0xD9C8u : 0xFBEAu));
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(set) : "r"(x), "r"(query), "r"(i == 0u ? 0xD9C8u : 0xFBEAu));
         lo[i] = __byte_perm(ml[0], ml[1], s);
         hi[i] = __byte_perm(mh[0], mh[1], s) ^ (~set & 0x80808080u);
     }
@@ -134,11 +134,11 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_levels4_mirror_p
     h[2] = __byte_perm(lo[1], hi[1], 0x5140u); h[3] = __byte_perm(lo[1], hi[1], 0x7362u);
 }
 /* One 4-bit slice's products into `acc` by the mirror: as `slice_mma` at 4 bits, the A operands from `levels4_mirror_pairs`. */
-static __device__ __forceinline__ void nvidia_cuda12__zzprivate_slice_mma_mirror(const uint32_t c[2][8], const uint16_t* x, uint32_t t,
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_slice_mma_mirror(const uint32_t c[2][8], const uint16_t* values, uint32_t t,
                                                                                   const uint32_t ml[2], const uint32_t mh[2], float acc[4],
                                                                                   bool on) {
     uint32_t xw[32];
-    const uint4* xs = (const uint4*)(const void*)(x + 64u * t);
+    const uint4* xs = (const uint4*)(const void*)(values + 64u * t);
 #pragma unroll
     for (uint32_t q = 0u; q < 8u; ++q) {
         const uint4 v = on ? xs[q] : make_uint4(0u, 0u, 0u, 0u);
@@ -155,12 +155,12 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_slice_mma_mirror
 }
 
 /* One slice's products into `acc`, at width `D`: each step's A operands decoded from the codes, `x`'s 16U columns the B. */
-static __device__ __forceinline__ void nvidia_cuda12__zzprivate_slice_mma(const uint32_t D, const uint32_t c[2][8], const uint16_t* x,
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_slice_mma(const uint32_t D, const uint32_t c[2][8], const uint16_t* values,
                                                                            uint32_t t, const uint32_t tl[4], const uint32_t th[4],
                                                                            const uint16_t* lev8, float acc[4], bool on) {
     const uint32_t U = D == 4u ? 4u : 2u, W = 8u * U;
     uint32_t xw[32];
-    const uint4* xs = (const uint4*)(const void*)(x + 16u * U * t);
+    const uint4* xs = (const uint4*)(const void*)(values + 16u * U * t);
 #pragma unroll
     for (uint32_t q = 0u; q < W / 4u; ++q) {
         const uint4 v = on ? xs[q] : make_uint4(0u, 0u, 0u, 0u);
@@ -240,7 +240,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_groups_rows(cons
         nvidia_cuda12__zzprivate_fetch(j, ahead, stop, r0, g, t, c1);
         if (nvidia_cuda12__zzprivate_before(ahead, stop)) nvidia_cuda12__zzprivate_advance(j, &ahead);
         if (!staged) {
-            for (uint32_t e = lane; e < 256u; e += lanes) lev8[e] = nn__turboquant__zzabi_levels(8u)[e];
+            for (uint32_t e = lane; e < 256u; e += lanes) lev8[e] = nn_base__turboquant__levels(8u)[e];
             __syncthreads();
             staged = true;
         }
@@ -273,7 +273,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_groups_rows(cons
 #pragma unroll
                 for (uint32_t h = 0u; h < 2u; ++h) {
                     const uint64_t r = r0 + g + 8u * h;
-                    if (r < j->rows[0]) j->out[r] = nn__kernels__zzabi_to_half(nn__silicon__half_to_float(j->residual[r]) + part[h], j->over);
+                    if (r < j->rows[0]) j->out[r] = nn_base__half__from_float(nn__silicon__half_to_float(j->residual[r]) + part[h], j->over);
                 }
             continue;
         }
@@ -293,7 +293,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_groups_rows(cons
 #pragma unroll
             for (uint32_t h = 0u; h < 2u; ++h) {
                 const uint64_t r = r0 + g + 8u * h;
-                if (r < j->rows[i]) j->out[j->out_at[i] + r] = nn__kernels__zzabi_to_half(acc[2u * h] * nvidia_cuda12__zzprivate_scale(lut, r), j->over);
+                if (r < j->rows[i]) j->out[j->out_at[i] + r] = nn_base__half__from_float(acc[2u * h] * nvidia_cuda12__zzprivate_scale(lut, r), j->over);
             }
         }
     }
@@ -312,10 +312,10 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_GEMV_BOUNDS void nvidia_cuda12__zzpri
  *   measurements/2026-11-10_nn168_a40.md): the 27B's MLP down onto the residual from 439-445 GB/s to 457-462, the rate
  *   the same matrix reaches on its own. ⛳ THE BARRIERS as `groups_rows`': once after staging nn's levels, once before
  *   a tile's parts are added and once after. */
-static __device__ __forceinline__ void nvidia_cuda12__zzprivate_advance_part(const nvidia_cuda12__gemv_job* j, nvidia_cuda12__gemv_walk* w,
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_advance_part(const nvidia_cuda12__gemv_job* j, nvidia_cuda12__gemv_walk* weight,
                                                                               uint64_t k0, uint64_t k1) {
-    w->k += nvidia_cuda12__zzprivate_slice(j->d[w->m]);
-    if (w->k >= k1) { w->k = k0; w->m += 1u; }
+    weight->k += nvidia_cuda12__zzprivate_slice(j->d[weight->m]);
+    if (weight->k >= k1) { weight->k = k0; weight->m += 1u; }
 }
 static __device__ __forceinline__ void nvidia_cuda12__zzprivate_groups_sum_rows(const nvidia_cuda12__gemv_job* j) {
     __shared__ uint16_t lev8[256];
@@ -348,7 +348,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_groups_sum_rows(
         nvidia_cuda12__zzprivate_fetch(j, ahead, stop, r0, g, t, c1);
         if (nvidia_cuda12__zzprivate_before(ahead, stop)) nvidia_cuda12__zzprivate_advance_part(j, &ahead, k0, k1);
         if (!staged) {
-            for (uint32_t e = lane; e < 256u; e += lanes) lev8[e] = nn__turboquant__zzabi_levels(8u)[e];
+            for (uint32_t e = lane; e < 256u; e += lanes) lev8[e] = nn_base__turboquant__levels(8u)[e];
             __syncthreads();
             staged = true;
         }
@@ -384,7 +384,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_groups_sum_rows(
                 float sum = parts[warp][g + 8u * h];
                 for (uint32_t q = 1u; q < S; ++q) sum += parts[warp + q][g + 8u * h];
                 const uint64_t r = r0 + g + 8u * h;
-                if (r < rows) j->out[r] = nn__kernels__zzabi_to_half(nn__silicon__half_to_float(j->residual[r]) + sum, j->over);
+                if (r < rows) j->out[r] = nn_base__half__from_float(nn__silicon__half_to_float(j->residual[r]) + sum, j->over);
             }
         __syncthreads();
     }
@@ -463,7 +463,7 @@ static inline void nvidia_cuda12__zzprivate_gemvs_launch(nvidia_cuda12__gemv_job
 }
 
 static inline bool nvidia_cuda12__zzprivate_gemvs(nvidia_cuda12__gemv_job* j) {
-    if (j->count == 0u || j->count > NN__TURBOQUANT__GROUPS_MAX || j->cols == 0u || ((uint64_t)(uintptr_t)j->x) % 16u != 0u)
+    if (j->count == 0u || j->count > NN__MATRIX_GROUPS__MAX || j->cols == 0u || ((uint64_t)(uintptr_t)j->x) % 16u != 0u)
         return false;
     uint64_t fewest = ~0ull;                               /* the fewest slices a row of any matrix */
     for (uint64_t i = 0u; i < j->count; ++i) {
@@ -494,7 +494,7 @@ static inline bool nvidia_cuda12__zzprivate_gemvs(nvidia_cuda12__gemv_job* j) {
      *   slices choose — a split chosen from the group's tiles together would part a matrix's bytes from its own door's.
      *   Still one launch: the matrices that choose alike are a class, in the group's order, and each block takes one
      *   class's tiles at that class's split (▶ `groups_rows`). ⚖ 2026-11-11 *"ok for the 168"*. */
-    uint32_t split[NN__TURBOQUANT__GROUPS_MAX];
+    uint32_t split[NN__MATRIX_GROUPS__MAX];
     bool alike = true;
     for (uint64_t i = 0u; i < j->count; ++i) {
         split[i] = nvidia_cuda12__zzprivate_split(j->first[i + 1u] - j->first[i], (j->cols + (j->d[i] == 4u ? 255u : 127u)) / (j->d[i] == 4u ? 256u : 128u),
@@ -506,7 +506,7 @@ static inline bool nvidia_cuda12__zzprivate_gemvs(nvidia_cuda12__gemv_job* j) {
         return true;
     }
     nvidia_cuda12__gemv_job k = *j;
-    bool sent[NN__TURBOQUANT__GROUPS_MAX] = {};
+    bool sent[NN__MATRIX_GROUPS__MAX] = {};
     uint32_t most = 1u;
     uint64_t slots = 0u;
     k.count = 0u; k.first[0] = 0u; k.classes = 0u; k.class_tile[0] = 0u;
@@ -553,14 +553,14 @@ static inline bool nvidia_cuda12__zzprivate_gemvs(nvidia_cuda12__gemv_job* j) {
  *   same every call. Rows of whole groups of eight, the matrix and `x` on sixteen bytes (▶ the door). */
 #define NVIDIA_CUDA12__ZZPRIVATE_ROUTER_BOUNDS __launch_bounds__(256)
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_ROUTER_BOUNDS void nvidia_cuda12__zzprivate_router_gemv(uint16_t* out, const uint8_t* weights,
-                                                                                              const uint16_t* x, uint64_t rows,
-                                                                                              uint64_t cols, unsigned int* over) {
+                                                                                              const uint16_t* values, uint64_t rows,
+                                                                                              uint64_t columns, unsigned int* overflowed) {
     const uint32_t W = NVIDIA_CUDA12__ZZPACKAGE_WARP, lane = (uint32_t)nn__silicon__lane() % W;
-    const uint64_t warps = nn__silicon__lanes() / W, runs = cols / 8u;
-    const uint4* xr = (const uint4*)(const void*)x;
+    const uint64_t warps = nn__silicon__lanes() / W, runs = columns / 8u;
+    const uint4* xr = (const uint4*)(const void*)values;
     for (uint64_t r = (uint64_t)nn__silicon__block() * warps + nn__silicon__lane() / W; r < rows;
          r += (uint64_t)nn__silicon__blocks() * warps) {
-        const uint4* row = (const uint4*)(const void*)(weights + r * cols * 2u);
+        const uint4* row = (const uint4*)(const void*)(weights + r * columns * 2u);
         float q[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         for (uint64_t j0 = lane; j0 < runs; j0 += 4u * W) {
             uint4 c[4], xv[4];
@@ -585,52 +585,52 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_ROUTER_BOUNDS void nvidia_cuda12__zzp
         for (uint32_t s = 0u; s < 4u; ++s)
 #pragma unroll
             for (uint32_t off = 1u; off < W; off <<= 1) q[s] += __shfl_xor_sync(0xFFFFFFFFu, q[s], (int)off);
-        if (lane == 0u) out[r] = nn__kernels__zzabi_to_half((q[0] + q[1]) + (q[2] + q[3]), over);
+        if (lane == 0u) out[r] = nn_base__half__from_float((q[0] + q[1]) + (q[2] + q[3]), overflowed);
     }
 }
 
-static void nvidia_cuda12__override_turboquant_gemv(uint16_t* out, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
-                                                    uint64_t l_room, const uint16_t* x, uint64_t d, uint64_t rows, uint64_t cols,
-                                                    unsigned int* over) {
-    if (d == 16u && rows != 0u && cols != 0u && cols % 8u == 0u && rows <= w_room / (cols * 2u)
-     && ((uint64_t)(uintptr_t)weights) % 16u == 0u && ((uint64_t)(uintptr_t)x) % 16u == 0u) {
+static void nn_nvidia_cuda12__vector__matrix_multiply_vector_tq_tqfp16_fp16(uint16_t* out, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales,
+                                                    uint64_t scales_room, const uint16_t* values, uint64_t bits, uint64_t rows, uint64_t columns,
+                                                    unsigned int* overflowed) {
+    if (bits == 16u && rows != 0u && columns != 0u && columns % 8u == 0u && rows <= weights_room / (columns * 2u)
+     && ((uint64_t)(uintptr_t)weights) % 16u == 0u && ((uint64_t)(uintptr_t)values) % 16u == 0u) {
         const uint64_t want = (rows + 7u) / 8u;
         const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
-        void* args[] = { &out, &weights, &x, &rows, &cols, &over };
-        const size_t sizes[] = { sizeof out, sizeof weights, sizeof x, sizeof rows, sizeof cols, sizeof over };
+        void* args[] = { &out, &weights, &values, &rows, &columns, &overflowed };
+        const size_t sizes[] = { sizeof out, sizeof weights, sizeof values, sizeof rows, sizeof columns, sizeof overflowed };
         nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_router_gemv, "nvidia_cuda12__zzprivate_router_gemv", blocks, 256u, args, sizes, 6u);
         return;
     }
-    const uint64_t row_bytes = cols * d / 8u;
-    if (row_bytes != 0u && rows <= w_room / row_bytes && rows <= l_room / 2u) {
+    const uint64_t row_bytes = columns * bits / 8u;
+    if (row_bytes != 0u && rows <= weights_room / row_bytes && rows <= scales_room / 2u) {
         nvidia_cuda12__gemv_job j = {};
-        j.codes[0] = (uint64_t)(uintptr_t)weights; j.luts[0] = (uint64_t)(uintptr_t)luts; j.rows[0] = rows; j.d[0] = d; j.out_at[0] = 0u;
-        j.count = 1u; j.cols = cols; j.sum = 0u; j.out = out; j.x = x; j.w = 0; j.residual = 0; j.over = over;
+        j.codes[0] = (uint64_t)(uintptr_t)weights; j.luts[0] = (uint64_t)(uintptr_t)scales; j.rows[0] = rows; j.d[0] = bits; j.out_at[0] = 0u;
+        j.count = 1u; j.cols = columns; j.sum = 0u; j.out = out; j.x = values; j.w = 0; j.residual = 0; j.over = overflowed;
         if (nvidia_cuda12__zzprivate_gemvs(&j)) return;
     }
-    nn__turboquant__zzabi_launch_gemv(out, weights, w_room, luts, l_room, x, d, rows, cols, over);
+    nn_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed);
 }
 
-static void nvidia_cuda12__override_turboquant_gemv_groups(uint16_t* out, nn__turboquant__groups g, const uint16_t* x, uint64_t cols,
-                                                           unsigned int* over) {
+static void nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+                                                           unsigned int* overflowed) {
     nvidia_cuda12__gemv_job j = {};
-    for (uint64_t i = 0u; i < g.count && i < NN__TURBOQUANT__GROUPS_MAX; ++i) {
-        j.codes[i] = g.codes[i]; j.luts[i] = g.luts[i]; j.rows[i] = g.rows[i]; j.d[i] = g.d[i]; j.out_at[i] = g.out_at[i];
+    for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
+        j.codes[i] = gate.codes[i]; j.luts[i] = gate.luts[i]; j.rows[i] = gate.rows[i]; j.d[i] = gate.d[i]; j.out_at[i] = gate.out_at[i];
     }
-    j.count = g.count; j.cols = cols; j.sum = 0u; j.out = out; j.x = x; j.w = 0; j.residual = 0; j.over = over;
+    j.count = gate.count; j.cols = columns; j.sum = 0u; j.out = out; j.x = values; j.w = 0; j.residual = 0; j.over = overflowed;
     if (nvidia_cuda12__zzprivate_gemvs(&j)) return;
-    nn__turboquant__zzabi_launch_gemv_groups(out, g, x, cols, over);
+    nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, gate, values, columns, overflowed);
 }
 
-static void nvidia_cuda12__override_turboquant_gemv_groups_sum(uint16_t* out, nn__turboquant__groups g, const uint16_t* x, const uint16_t* w,
-                                                               const uint16_t* residual, uint64_t rows, uint64_t cols, unsigned int* over) {
+static void nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
+                                                               const uint16_t* residual, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
     nvidia_cuda12__gemv_job j = {};
-    for (uint64_t i = 0u; i < g.count && i < NN__TURBOQUANT__GROUPS_MAX; ++i) {
-        j.codes[i] = g.codes[i]; j.luts[i] = g.luts[i]; j.rows[i] = rows; j.d[i] = g.d[i]; j.out_at[i] = g.out_at[i];
+    for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
+        j.codes[i] = gate.codes[i]; j.luts[i] = gate.luts[i]; j.rows[i] = rows; j.d[i] = gate.d[i]; j.out_at[i] = gate.out_at[i];
     }
-    j.count = g.count; j.cols = cols; j.sum = 1u; j.out = out; j.x = x; j.w = w; j.residual = residual; j.over = over;
+    j.count = gate.count; j.cols = columns; j.sum = 1u; j.out = out; j.x = values; j.w = weight; j.residual = residual; j.over = overflowed;
     if (nvidia_cuda12__zzprivate_gemvs(&j)) return;
-    nn__turboquant__zzabi_launch_gemv_groups_sum(out, g, x, w, residual, rows, cols, over);
+    nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out, gate, values, weight, residual, rows, columns, overflowed);
 }
 
 /* ⭐ THE GROUPS OVER `n` INPUTS — `x`'s rows `cols` apart, their answers `out_stride` apart, or with `out_stride` 0 each
@@ -640,12 +640,12 @@ static void nvidia_cuda12__override_turboquant_gemv_groups_sum(uint16_t* out, nn
  *   inputs; the tensor cores' product has eight columns, and the one-input door fills all eight with the same `x`, so the
  *   same tile could take eight inputs at once — not written yet (`REASONED`: each column of the product is summed alone,
  *   so an input's answer would stay the one-input door's). */
-static void nvidia_cuda12__override_turboquant_gemv_groups_n(uint16_t* out, nn__turboquant__groups g, const uint16_t* x, uint64_t cols,
-                                                             uint64_t n, uint64_t out_stride, unsigned int* over) {
-    for (uint64_t k = 0u; k < n; ++k) {
+static void nn_nvidia_cuda12__matrix__matrix_multiply_grouped_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+                                                             uint64_t length, uint64_t out_stride, unsigned int* overflowed) {
+    for (uint64_t k = 0u; k < length; ++k) {
         uint16_t* o = out;
-        const nn__turboquant__groups gk = nn__turboquant__groups_input(&g, &o, k, out_stride);
-        nvidia_cuda12__override_turboquant_gemv_groups(o, gk, x + k * cols, cols, over);
+        const nn__matrix_groups gk = nn__matrix_groups__input(&gate, &o, k, out_stride);
+        nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(o, gk, values + k * columns, columns, overflowed);
     }
 }
 
@@ -670,10 +670,10 @@ static __device__ __forceinline__ uint32_t nvidia_cuda12__zzprivate_levels4_i8(c
     return (low & ~top) | (high & top);
 }
 #define NVIDIA_CUDA12__ZZPRIVATE_INT8_BOUNDS __launch_bounds__(256)
-static __global__ NVIDIA_CUDA12__ZZPRIVATE_INT8_BOUNDS void nvidia_cuda12__zzprivate_int8_4(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                               const uint16_t* x, uint64_t rows, uint64_t cols,
-                                                                               unsigned int* over) {
-    const int8_t* table = nn__turboquant__zzabi_levels_i8(4u);
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_INT8_BOUNDS void nvidia_cuda12__zzprivate_int8_4(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                               const uint16_t* values, uint64_t rows, uint64_t cols,
+                                                                               unsigned int* overflowed) {
+    const int8_t* table = nn_base__turboquant__levels_int8(4u);
     uint32_t lev[4];
 #pragma unroll
     for (uint32_t w = 0u; w < 4u; ++w)
@@ -687,7 +687,7 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_INT8_BOUNDS void nvidia_cuda12__zzpri
 #pragma unroll
     for (uint32_t k = 0u; k < NVIDIA_CUDA12__ZZPRIVATE_INT8_HELD; ++k) {
         const uint64_t b = lane + (uint64_t)k * NVIDIA_CUDA12__ZZPACKAGE_WARP;
-        s[k] = b < blocks ? nn__turboquant__zzabi_quantise(x, b * 32u, q[k]) : 0.0f;
+        s[k] = b < blocks ? nn_base__turboquant__quantise(values, b * 32u, q[k]) : 0.0f;
     }
     for (uint64_t r = (uint64_t)nn__silicon__block() * NVIDIA_CUDA12__ZZPRIVATE_INT8_WARPS + warp; r < rows;
          r += (uint64_t)nn__silicon__blocks() * NVIDIA_CUDA12__ZZPRIVATE_INT8_WARPS) {
@@ -712,8 +712,8 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_INT8_BOUNDS void nvidia_cuda12__zzpri
         }
         part = nvidia_cuda12__zzpackage_warp_sum(part);
         if (lane == 0u) {
-            const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)luts[r * 2ull] | ((uint32_t)luts[r * 2ull + 1ull] << 8)));
-            out[r] = nvidia_cuda12__zzpackage_to_half(part * scale / 127.0f, over);
+            const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)));
+            out[r] = nvidia_cuda12__zzpackage_to_half(part * scale / 127.0f, overflowed);
         }
     }
 }
@@ -728,13 +728,13 @@ static inline uint64_t nvidia_cuda12__zzprivate_int8_resident(void) {
                               NVIDIA_CUDA12__ZZPRIVATE_INT8_WARPS * NVIDIA_CUDA12__ZZPACKAGE_WARP, 0) != cudaSuccess) blocks[d] = 0;
     return sms[d] > 0 && blocks[d] > 0 ? (uint64_t)sms[d] * (uint64_t)blocks[d] : 0u;
 }
-static void nvidia_cuda12__override_turboquant_gemv_int8(uint16_t* out, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
-                                                         uint64_t l_room, const uint16_t* x, uint64_t d, uint64_t rows, uint64_t cols,
-                                                         unsigned int* over) {
-    const uint64_t row_bytes = cols * d / 8u;
-    if (d != 4u || cols == 0u || cols % 32u != 0u || cols > 32u * NVIDIA_CUDA12__ZZPACKAGE_WARP * NVIDIA_CUDA12__ZZPRIVATE_INT8_HELD
-     || ((uint64_t)(uintptr_t)weights) % 8u != 0u || rows > w_room / row_bytes || rows > l_room / 2u) {
-        nn__turboquant__zzabi_launch_gemv_int8(out, weights, w_room, luts, l_room, x, d, rows, cols, over);
+static void nn_nvidia_cuda12__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(uint16_t* out, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales,
+                                                         uint64_t scales_room, const uint16_t* values, uint64_t bits, uint64_t rows, uint64_t columns,
+                                                         unsigned int* overflowed) {
+    const uint64_t row_bytes = columns * bits / 8u;
+    if (bits != 4u || columns == 0u || columns % 32u != 0u || columns > 32u * NVIDIA_CUDA12__ZZPACKAGE_WARP * NVIDIA_CUDA12__ZZPRIVATE_INT8_HELD
+     || ((uint64_t)(uintptr_t)weights) % 8u != 0u || rows > weights_room / row_bytes || rows > scales_room / 2u) {
+        nn_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed);
         return;
     }
     if (rows == 0u) return;
@@ -742,8 +742,8 @@ static void nvidia_cuda12__override_turboquant_gemv_int8(uint16_t* out, const ui
     const uint64_t most = nvidia_cuda12__zzprivate_int8_resident();
     const uint64_t cap = most != 0u && most < NN__KERNELS__BLOCKS_MAX ? most : NN__KERNELS__BLOCKS_MAX;
     const uint32_t blocks = (uint32_t)(want < cap ? want : cap);
-    void* args[] = { &out, &weights, &luts, &x, &rows, &cols, &over };
-    const size_t sizes[] = { sizeof out, sizeof weights, sizeof luts, sizeof x, sizeof rows, sizeof cols, sizeof over };
+    void* args[] = { &out, &weights, &scales, &values, &rows, &columns, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof weights, sizeof scales, sizeof values, sizeof rows, sizeof columns, sizeof overflowed };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_int8_4, "nvidia_cuda12__zzprivate_int8_4", blocks,
                         NVIDIA_CUDA12__ZZPRIVATE_INT8_WARPS * NVIDIA_CUDA12__ZZPACKAGE_WARP, args, sizes, 7u);
 }

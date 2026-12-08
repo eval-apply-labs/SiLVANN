@@ -864,7 +864,8 @@ def _read_per_expert(raw, idx, name, expert):
     stem, kind = name.rsplit(".", 1)                         # `…mlp.experts`, `down_proj` | `gate_up_proj`
     parts = {"down_proj": ("down_proj",), "gate_up_proj": ("gate_proj", "up_proj")}[kind]
     key = lambda e, part: "%s.%d.%s.weight" % (stem, e, part)
-    one = lambda e: np.concatenate([_read_from(raw, pm[key(e, part)], key(e, part)) for part in parts], axis=0)
+    one = lambda e: np.concatenate([_read_from(raw, pm[key(e, part)], stored_name(idx, key(e, part))) for part in parts],
+                                   axis=0)
     if expert is not None:
         return one(expert)
     n = 0

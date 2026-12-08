@@ -360,14 +360,14 @@ static __device__ inline void sys__node_array__next(sys__node_array_walk* w) {
 }
 
 /* ── PLACING ONE IN ROOM SOMEBODY ELSE OWNS ──────────────────────────────────────────────────────────
- * The same array, in memory the caller names instead of memory the asking block was carving from.
+ * The same array, in memory the caller names instead of memory the asking worker was carving from.
  *
- * ⭐⭐ WHY THIS EXISTS, AND IT IS ONE CASE RATHER THAN A GENERAL FACILITY. Carving from a block's
- *   provider means asking which chunk that block is carving from, and the answer lives in the block's
+ * ⭐⭐ WHY THIS EXISTS, AND IT IS ONE CASE RATHER THAN A GENERAL FACILITY. Carving from a worker's
+ *   provider means asking which chunk that worker is carving from, and the answer lives in the worker's
  *   computing base. Anything whose ADDRESS has to be known before a computing base can be found cannot
  *   be made that way — it would need the answer in order to be built, and the answer is what it is being
  *   built to hold. The boot path meets exactly that circle once and this is how it gets out of it, the
- *   same way the block's own base gets out of its.
+ *   same way the worker's own base gets out of its.
  * ⛔ THE ROOM MUST LIE INSIDE THE MEMORY THE ALLOCATOR WAS PUBLISHED OVER, and that is a real
  *   precondition rather than a preference: what comes back is a heap OFFSET, and an offset is a
  *   subtraction from the base the allocator was handed. Room outside it produces a number that reads
@@ -411,7 +411,7 @@ static __device__ SYS__NOINLINE void sys__node_array__zzpackage_release_internal
      *
      * ⛔ IT MOVES AND DOES NOT LET GO, AND THE DIFFERENCE IS NOT VOCABULARY. Releasing here would unwind
      * from inside this function, one C frame for every level of structure below it, and an array of
-     * arrays of arrays is then a blown runner-thread stack. Moving keeps the
+     * arrays of arrays is then a blown evaluator-thread stack. Moving keeps the
      * unwinding one loop at one depth however deep the structure is — and it costs no arithmetic at all,
      * because the count does not change when the owner does.
      *

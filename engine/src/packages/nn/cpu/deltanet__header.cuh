@@ -37,7 +37,7 @@
  * `nn__vector__scale` takes its factor — designs the underflow out instead of bounding it.
  * ⛔⛔ AND THE ARGUMENT IS THE **LOG** DECAY, `g` ITSELF, NOT `exp(g)` — ⚖ RULED, and this is
  * the half that makes the rest work. A scalar float could carry `exp(g)` safely, but a PROGRAM has to
- * GET it: the only route from a buffer to a scalar is `nn__vector__at`, and computing `exp(g)` into a
+ * GET it: the only route from a buffer to a scalar is `nn__result__element_at`, and computing `exp(g)` into a
  * half buffer first stores **zero** for every head below 5.96e-08. `g` is -91.58 and half holds it
  * exactly. ⇒ ★★ IT IS NOT ENOUGH FOR A VALUE TO BE REPRESENTABLE WHERE IT IS SPENT; IT HAS TO BE
  * REPRESENTABLE EVERYWHERE IT TRAVELS. The exponential is taken inside, in float, beside the multiply.
@@ -81,7 +81,7 @@
  * ⇒ ★★ A FUSION THAT REORDERS OPERATIONS IS ONLY FREE WHERE SOMETHING IS LINEAR, AND THE CALLER IS THE
  * ONE WHO HAS TO KNOW WHICH SOMETHING. */
 
-/* `(nn__deltanet__readout S x out k_dim v_dim)` — `out[j] = Σ_i S[i][j] * x[i]`, steps ② and ⑤.
+/* `(nn__vector__deltanet_readout S x out k_dim v_dim)` — `out[j] = Σ_i S[i][j] * x[i]`, steps ② and ⑤.
  * ⭐ ONE VERB FOR BOTH BECAUSE THEY ARE ONE OPERATION: ② passes `k` and reads the state's prediction
  * for this key, ⑤ passes `q` and reads the answer. Nothing about the contraction differs.
  * ⛔ IT CONTRACTS OVER THE **ROWS**, WHICH IS THE TRANSPOSED DIRECTION FOR A ROW-MAJOR `[k_dim x v_dim]`

@@ -66,7 +66,7 @@
 #define AI_QWEN_3__AT__K_NORM       10u
 #define AI_QWEN_3__AT__K_CACHE      11u   /* [position][kv head][head dim], fp16 — written in place */
 #define AI_QWEN_3__AT__V_CACHE      12u
-#define AI_QWEN_3__AT__ANGLES       13u   /* this position's cos and sin (fp32), from nn__rope__angles */
+#define AI_QWEN_3__AT__ANGLES       13u   /* this position's cos and sin (fp32), from nn__vector__rope_angles */
 #define AI_QWEN_3__AT__SCORES       14u   /* fp32, q_heads x the cache's positions */
 #define AI_QWEN_3__AT__SIGNS        15u
 #define AI_QWEN_3__AT__SCRATCH      16u
@@ -132,5 +132,10 @@
  * `ai_qwen_3__attention_rows` reads such a table, its answers unscaled by any gate; the one-position and the tiered verbs
  * refuse it. A table that stops short of it, or has a 0 there, is gated (Qwen 3.5). */
 #define AI_QWEN_3__AT__UNGATED      51u
+
+/* ⭐ NO QUERY OR KEY NORM — an optional cell after it: 1 where a head's query and key go to the rotary as q_proj and k_proj
+ * give them (MiniCPM5's attention), rather than through Q_NORM and K_NORM — whose planes are then not read. A table that
+ * stops short of it, or has a 0 there, norms them (Qwen 3, Qwen 3.5). */
+#define AI_QWEN_3__AT__PLAIN_QK     52u
 
 #endif /* SILVANN__PACKAGES_AI_QWEN_3_CONTRACTS_OBJECTS_MIXER_CUH */

@@ -13,16 +13,16 @@
 #include "error.cuh"                     /* an answer that could not be computed, as a value */
 #include "bindings__header.cuh"          /* an environment that moves is one computation's alone */
 #include "garbage_collection__header.cuh" /* the collection mode, which moves with its computation */
-#include "silicon/silicon__header.cuh"    /* which block the step runs on */
+#include "silicon/silicon__header.cuh"    /* which worker the step runs on */
 
-/* The row's array: a slot a block, an empty list in each slot, or 0 having let go of what it made. ⛳ NAMED BY
+/* The row's array: a slot a worker, an empty list in each slot, or 0 having let go of what it made. ⛳ NAMED BY
  * OFFSET, as the computing bases' row is: the array is made once and lives as long as the heap, its one hold kept
- * for good, so reading a block's list is two words and no count — the hottest reader is every idle block, every
+ * for good, so reading a worker's list is two words and no count — the hottest reader is every idle worker, every
  * turn of its loop. */
-static __device__ inline uint64_t sys__scheduler__zzprivate_row_array(uint64_t blocks) {
-    const uint64_t array = sys__node_array__create(blocks);
+static __device__ inline uint64_t sys__scheduler__zzprivate_row_array(uint64_t workers) {
+    const uint64_t array = sys__node_array__create(workers);
     if (array == 0ull) return 0ull;
-    for (uint64_t b = 0ull; b < blocks; ++b) {
+    for (uint64_t b = 0ull; b < workers; ++b) {
         const uint64_t list = sys__list__create();
         if (list == 0ull) { (void)sys__heap_object__release(array); return 0ull; }
         const sys__heap_node held = sys__heap_object__reference_to(list);
@@ -33,16 +33,16 @@ static __device__ inline uint64_t sys__scheduler__zzprivate_row_array(uint64_t b
     return array;
 }
 
-/* ⭐ A BLOCK'S DOOR — ⚖ ARCHITECT *"a semaphore will do"*: a block that has had nothing to do for a while dozes on its
+/* ⭐ A WORKER'S DOOR — ⚖ ARCHITECT *"a semaphore will do"*: a worker that has had nothing to do for a while dozes on its
  * own condition (`zzengine_doze`), and whoever queues a request for it rings it (`zzprivate_ring`) — and so does the
- * block that fills an answer a step of its is parked on — so an idle block keeps no core and wakes when there is work. `asleep` says whether to ring: the queuer looks at it once it has
+ * worker that fills an answer a step of its is parked on — so an idle worker keeps no core and wakes when there is work. `asleep` says whether to ring: the queuer looks at it once it has
  * queued, behind a fence, and the dozer sets it before its last look at the queue, under the door's lock — so either
  * the queuer sees it asleep and rings, or the dozer sees the request; the lock keeps the ring from passing a doze not
- * yet begun. The wait is bounded, so a block that missed a ring looks again. */
+ * yet begun. The wait is bounded, so a worker that missed a ring looks again. */
 typedef struct {
     unsigned int       asleep;
-    sys__os__lock      lock;
-    sys__os__condition bell;
+    sys_os__lock      lock;
+    sys_os__condition bell;
 } sys__scheduler_door;
 static sys__scheduler_door sys__scheduler__zzprivate_doors[SYS__SCHEDULER__DOORS];
 
@@ -51,56 +51,56 @@ static __device__ inline void sys__scheduler__zzprivate_ring(uint32_t cu) {
     sys__scheduler_door* door = &sys__scheduler__zzprivate_doors[cu];
     sys__silicon__publish();                                   /* the request out before the look at the door */
     if (sys__silicon__read_u32(&door->asleep) == 0u) return;
-    sys__os__lock_take(&door->lock);
-    sys__os__condition_wake_all(&door->bell);
-    sys__os__lock_give(&door->lock);
+    sys_os__lock__take(&door->lock);
+    sys_os__condition__wake_all(&door->bell);
+    sys_os__lock__give(&door->lock);
 }
 
-/* Whether block `me` has a parked step whose gate has filled (▶ the parked steps, below); the list of holds it lets go
+/* Whether worker `me` has a parked step whose gate has filled (▶ the parked steps, below); the list of holds it lets go
  * of for another (▶ "A HOLD LET GO OF AT HOME", below). */
 static __device__ inline bool sys__scheduler__zzprivate_parked_ready(uint32_t me);
-static __device__ inline uint64_t sys__scheduler__zzprivate_homes(uint32_t block);
+static __device__ inline uint64_t sys__scheduler__zzprivate_homes(uint32_t worker);
 
 static __device__ inline void sys__scheduler__zzengine_doze(uint32_t me, uint64_t ns) {
     if (me >= SYS__SCHEDULER__DOORS) {                        /* no door: a short nap, and a look again */
         const struct timespec nap = { 0, 100000L };
-        sys__os__sleep(&nap);
+        sys_os__thread__sleep(&nap);
         return;
     }
     sys__scheduler_door* door = &sys__scheduler__zzprivate_doors[me];
-    sys__os__lock_take(&door->lock);
+    sys_os__lock__take(&door->lock);
     (void)sys__silicon__cas_u32(&door->asleep, 0u, 1u);        /* asleep before the last look, a fence on its own */
     const uint64_t queue = sys__scheduler__queue(me);
     const uint64_t homes = sys__scheduler__zzprivate_homes(me);
     if (queue != 0ull && !sys__list__shared_waiting(queue) && !sys__scheduler__zzprivate_parked_ready(me)
         && (homes == 0ull || !sys__list__shared_waiting(homes)))
-        sys__os__condition_wait_for(&door->bell, &door->lock, ns);
+        sys_os__condition__wait_for(&door->bell, &door->lock, ns);
     (void)sys__silicon__cas_u32(&door->asleep, 1u, 0u);
-    sys__os__lock_give(&door->lock);
+    sys_os__lock__give(&door->lock);
 }
 
-static __device__ inline void sys__scheduler__zzengine_ring_all(uint32_t blocks) {
-    for (uint32_t b = 0u; b < blocks && b < SYS__SCHEDULER__DOORS; ++b) {
-        sys__os__lock_take(&sys__scheduler__zzprivate_doors[b].lock);
-        sys__os__condition_wake_all(&sys__scheduler__zzprivate_doors[b].bell);
-        sys__os__lock_give(&sys__scheduler__zzprivate_doors[b].lock);
+static __device__ inline void sys__scheduler__zzengine_ring_all(uint32_t workers) {
+    for (uint32_t b = 0u; b < workers && b < SYS__SCHEDULER__DOORS; ++b) {
+        sys_os__lock__take(&sys__scheduler__zzprivate_doors[b].lock);
+        sys_os__condition__wake_all(&sys__scheduler__zzprivate_doors[b].bell);
+        sys_os__lock__give(&sys__scheduler__zzprivate_doors[b].lock);
     }
 }
 
 static __device__ SYS__NOINLINE bool sys__scheduler__zzpackage_stand_up(void) {
     for (uint32_t b = 0u; b < SYS__SCHEDULER__DOORS; ++b) {
         sys__scheduler__zzprivate_doors[b].asleep = 0u;
-        sys__os__lock_init(&sys__scheduler__zzprivate_doors[b].lock);
-        sys__os__condition_init(&sys__scheduler__zzprivate_doors[b].bell);
+        sys_os__lock__init(&sys__scheduler__zzprivate_doors[b].lock);
+        sys_os__condition__init(&sys__scheduler__zzprivate_doors[b].bell);
     }
-    /* As many as there are computing bases: a block is a base, and the host's slot after them one whose queue nothing
+    /* As many as there are computing bases: a worker is a base, and the host's slot after them one whose queue nothing
      * serves. */
     const sys__heap_node bases = sys__system_register__get(SYS__SYSTEM_REGISTER__COMPUTING_BASE_ARRAY);
-    const uint64_t blocks = (bases.dtype == SYS__KIND__VALUE_INT && bases.args[0] != 0ull)
+    const uint64_t workers = (bases.dtype == SYS__KIND__VALUE_INT && bases.args[0] != 0ull)
                           ? sys__node_array__length(bases.args[0]) : 0ull;
-    const uint64_t queues = blocks != 0ull ? sys__scheduler__zzprivate_row_array(blocks) : 0ull;
-    /* and a list a block of the holds it lets go of for another (▶ `sys__scheduler__decommission_on`), the same shape */
-    const uint64_t homes  = queues != 0ull ? sys__scheduler__zzprivate_row_array(blocks) : 0ull;
+    const uint64_t queues = workers != 0ull ? sys__scheduler__zzprivate_row_array(workers) : 0ull;
+    /* and a list a worker of the holds it lets go of for another (▶ `sys__scheduler__decommission_on`), the same shape */
+    const uint64_t homes  = queues != 0ull ? sys__scheduler__zzprivate_row_array(workers) : 0ull;
     const bool up = queues != 0ull && homes != 0ull
                  && sys__system_register__set(SYS__SYSTEM_REGISTER__SCHEDULER_QUEUE_ARRAY, SYS__KIND__VALUE_INT, queues)
                  && sys__system_register__set(SYS__SYSTEM_REGISTER__SCHEDULER_DECOMMISSION_ARRAY, SYS__KIND__VALUE_INT,
@@ -112,27 +112,27 @@ static __device__ SYS__NOINLINE bool sys__scheduler__zzpackage_stand_up(void) {
     return true;
 }
 
-/* A block's list out of a row the caller read: the slot, borrowed, or 0. */
-static __device__ inline uint64_t sys__scheduler__zzprivate_list(sys__heap_node where, uint32_t block) {
+/* A worker's list out of a row the caller read: the slot, borrowed, or 0. */
+static __device__ inline uint64_t sys__scheduler__zzprivate_list(sys__heap_node where, uint32_t worker) {
     if (where.dtype != SYS__KIND__VALUE_INT || where.args[0] == 0ull) return 0ull;
-    if ((uint64_t)block >= sys__node_array__length(where.args[0])) return 0ull;
-    const sys__heap_node slot = sys__node_array__borrow(where.args[0], (uint64_t)block);
+    if ((uint64_t)worker >= sys__node_array__length(where.args[0])) return 0ull;
+    const sys__heap_node slot = sys__node_array__borrow(where.args[0], (uint64_t)worker);
     return slot.dtype == SYS__KIND__OBJECT_REFERENCE ? slot.args[0] : 0ull;
 }
 
-static __device__ inline uint64_t sys__scheduler__queue(uint32_t block) {
-    return sys__scheduler__zzprivate_list(sys__system_register__get(SYS__SYSTEM_REGISTER__SCHEDULER_QUEUE_ARRAY), block);
+static __device__ inline uint64_t sys__scheduler__queue(uint32_t worker) {
+    return sys__scheduler__zzprivate_list(sys__system_register__get(SYS__SYSTEM_REGISTER__SCHEDULER_QUEUE_ARRAY), worker);
 }
 
 /* ── A HOLD LET GO OF AT HOME (NN-181) ────────────────────────────────────────────────────────────────────────────
- * ⛳ THE BLOCK'S OWN LIST, BESIDE ITS QUEUE AND NOT ON IT: a request is a computation, run in a base and answered; this
- *   is one hold, let go of between computations, with nothing run and nothing to answer, so a block running a program
- *   lets nothing go until it is free, and a block whose queue is a kill's to clear clears none of these. The list
- *   takes its own hold on the append and the take hands it to the runner, which lets go of it on its own thread: the
+ * ⛳ THE WORKER'S OWN LIST, BESIDE ITS QUEUE AND NOT ON IT: a request is a computation, run in a base and answered; this
+ *   is one hold, let go of between computations, with nothing run and nothing to answer, so a worker running a program
+ *   lets nothing go until it is free, and a worker whose queue is a kill's to clear clears none of these. The list
+ *   takes its own hold on the append and the take hands it to the worker, which lets go of it on its own thread: the
  *   object's release runs there as it would have where its last hold went, and finds itself at home. */
-static __device__ inline uint64_t sys__scheduler__zzprivate_homes(uint32_t block) {
+static __device__ inline uint64_t sys__scheduler__zzprivate_homes(uint32_t worker) {
     return sys__scheduler__zzprivate_list(sys__system_register__get(SYS__SYSTEM_REGISTER__SCHEDULER_DECOMMISSION_ARRAY),
-                                          block);
+                                          worker);
 }
 
 static __device__ inline bool sys__scheduler__decommission_on(uint32_t cu, uint64_t object) {
@@ -141,13 +141,13 @@ static __device__ inline bool sys__scheduler__decommission_on(uint32_t cu, uint6
     const sys__heap_node held = sys__heap_object__reference_to(object);
     /* one value, so a refusal has nothing to take back: an object's release may call this, and lets go of nothing */
     if (!sys__list__shared_append(homes, &held)) return false;
-    sys__scheduler__zzprivate_ring(cu);                    /* a block dozing wakes to let it go */
+    sys__scheduler__zzprivate_ring(cu);                    /* a worker dozing wakes to let it go */
     return true;
 }
 
 static __device__ inline uint32_t sys__scheduler__zzengine_decommissions(uint32_t me) {
     const uint64_t homes = sys__scheduler__zzprivate_homes(me);
-    /* ⭐ THE LOOK WRITES NOTHING, as the queue's does: every idle turn of every block makes it */
+    /* ⭐ THE LOOK WRITES NOTHING, as the queue's does: every idle turn of every worker makes it */
     if (homes == 0ull || !sys__list__shared_waiting(homes)) return 0u;
     uint32_t went = 0u;
     for (;;) {
@@ -159,23 +159,23 @@ static __device__ inline uint32_t sys__scheduler__zzengine_decommissions(uint32_
     return went;
 }
 
-/* The blocks that keep a row of their own here, the doors' width: a block past it parks nothing. */
-#define SYS__SCHEDULER__BLOCK_ROWS SYS__SCHEDULER__DOORS
+/* The workers that keep a row of their own here, the doors' width: a worker past it parks nothing. */
+#define SYS__SCHEDULER__WORKER_ROWS SYS__SCHEDULER__DOORS
 
 /* ── STEPS PARKED UNTIL THEIR GATE FILLS ───────────────────────────────────────────────────────────────────
  * ⚖ 2026-11-05 *"if we are waiting on a computation and sys_result still says waiting we can shove the computation at the
  * back of the current thread computation queue and make the other progress... after all we are still waiting on a heap
  * object and that does not change shape"*. A step queued with a gate (`sys__scheduler__continue cu names program
- * '(ra rb)`) runs once every answer its gate names is READY. A block that takes one before then parks it here — a row a block, its runner's alone,
+ * '(ra rb)`) runs once every answer its gate names is READY. A worker that takes one before then parks it here — a row a worker, its worker's alone,
  * so it takes no lock — and goes on to what is queued behind it; each turn it looks at its parked steps' gates, one
- * word each, and runs the oldest that filled before it takes from its queue again. The block that fills the answer rings
- * the parked block's door (▶ `answer.cuh`, `sys__answer__zzpackage_wait_on`), so a block with nothing else to do sleeps.
- * A block past the row's width parks nothing: its gated step goes back on its queue, behind what came after it.
- * `zzprivate_gate`: the gate of the step a block is running, held until it is put away — its names bound in the step's
+ * word each, and runs the oldest that filled before it takes from its queue again. The worker that fills the answer rings
+ * the parked worker's door (▶ `answer.cuh`, `sys__answer__zzpackage_wait_on`), so a worker with nothing else to do sleeps.
+ * A worker past the row's width parks nothing: its gated step goes back on its queue, behind what came after it.
+ * `zzprivate_gate`: the gate of the step a worker is running, held until it is put away — its names bound in the step's
  * environment meanwhile (`zzengine_bind_gate`). */
-static sys__heap_node sys__scheduler__zzprivate_parked[SYS__SCHEDULER__BLOCK_ROWS][SYS__SCHEDULER__PARKED][SYS__SCHEDULER__REQUEST_CELLS];
-static uint32_t sys__scheduler__zzprivate_parked_n[SYS__SCHEDULER__BLOCK_ROWS];
-static uint64_t sys__scheduler__zzprivate_gate[SYS__SCHEDULER__BLOCK_ROWS];
+static sys__heap_node sys__scheduler__zzprivate_parked[SYS__SCHEDULER__WORKER_ROWS][SYS__SCHEDULER__PARKED][SYS__SCHEDULER__REQUEST_CELLS];
+static uint32_t sys__scheduler__zzprivate_parked_n[SYS__SCHEDULER__WORKER_ROWS];
+static uint64_t sys__scheduler__zzprivate_gate[SYS__SCHEDULER__WORKER_ROWS];
 
 /* A gate's answers: an array of pairs, the name at 2i and the answer at 2i + 1 (▶ `sys__scheduler__continue`). */
 static __device__ inline uint64_t sys__scheduler__zzprivate_gate_pairs(uint64_t gate) {
@@ -197,9 +197,9 @@ static __device__ inline bool sys__scheduler__zzprivate_open(const sys__heap_nod
     return true;
 }
 
-/* The first of block `me`'s parked steps whose gate filled — the oldest — or how many it has parked. */
+/* The first of worker `me`'s parked steps whose gate filled — the oldest — or how many it has parked. */
 static __device__ inline uint32_t sys__scheduler__zzprivate_first_open(uint32_t me) {
-    if (me >= SYS__SCHEDULER__BLOCK_ROWS) return 0u;
+    if (me >= SYS__SCHEDULER__WORKER_ROWS) return 0u;
     const uint32_t n = sys__scheduler__zzprivate_parked_n[me];
     for (uint32_t i = 0u; i < n; ++i)
         if (sys__scheduler__zzprivate_open(sys__scheduler__zzprivate_parked[me][i])) return i;
@@ -207,17 +207,17 @@ static __device__ inline uint32_t sys__scheduler__zzprivate_first_open(uint32_t 
 }
 
 static __device__ inline bool sys__scheduler__zzprivate_parked_ready(uint32_t me) {
-    return me < SYS__SCHEDULER__BLOCK_ROWS
+    return me < SYS__SCHEDULER__WORKER_ROWS
         && sys__scheduler__zzprivate_first_open(me) < sys__scheduler__zzprivate_parked_n[me];
 }
 
 static __device__ inline uint32_t sys__scheduler__zzengine_parked(uint32_t me) {
-    return me < SYS__SCHEDULER__BLOCK_ROWS ? sys__scheduler__zzprivate_parked_n[me] : 0u;
+    return me < SYS__SCHEDULER__WORKER_ROWS ? sys__scheduler__zzprivate_parked_n[me] : 0u;
 }
 
-/* A taken request parked, its holds with it, and its gate told this block waits — or false, with no room. */
+/* A taken request parked, its holds with it, and its gate told this worker waits — or false, with no room. */
 static __device__ inline bool sys__scheduler__zzprivate_park(uint32_t me, const sys__heap_node* cells) {
-    if (me >= SYS__SCHEDULER__BLOCK_ROWS || sys__scheduler__zzprivate_parked_n[me] >= SYS__SCHEDULER__PARKED) return false;
+    if (me >= SYS__SCHEDULER__WORKER_ROWS || sys__scheduler__zzprivate_parked_n[me] >= SYS__SCHEDULER__PARKED) return false;
     sys__heap_node* at = sys__scheduler__zzprivate_parked[me][sys__scheduler__zzprivate_parked_n[me]];
     for (uint32_t k = 0u; k < SYS__SCHEDULER__REQUEST_CELLS; ++k) at[k] = cells[k];
     sys__scheduler__zzprivate_parked_n[me] += 1u;
@@ -245,7 +245,7 @@ static __device__ inline void sys__scheduler__zzprivate_let_go(const sys__heap_n
 }
 
 static __device__ inline uint64_t sys__scheduler__zzpackage_gate(uint32_t me) {
-    return me < SYS__SCHEDULER__BLOCK_ROWS ? sys__scheduler__zzprivate_gate[me] : 0ull;
+    return me < SYS__SCHEDULER__WORKER_ROWS ? sys__scheduler__zzprivate_gate[me] : 0ull;
 }
 
 /* ⭐ THE NAMES A STEP WAITED FOR, BOUND IN ITS ENVIRONMENT TO WHAT THEY CAME TO (⚖ 2026-11-05 *"names also contains the
@@ -256,12 +256,12 @@ static __device__ inline uint64_t sys__scheduler__zzpackage_gate(uint32_t me) {
  * the result itself, one jump from the name and not two — a scope of its own holding it, left again once the
  * evaluation ends, before `finish` lets the environment go. The answer is the gate's to hold until the step is put
  * away. */
-static bool sys__scheduler__zzprivate_gate_bound[SYS__SCHEDULER__BLOCK_ROWS];
+static bool sys__scheduler__zzprivate_gate_bound[SYS__SCHEDULER__WORKER_ROWS];
 
 static __device__ inline void sys__scheduler__zzengine_bind_gate(sys__heap_node* base, uint32_t me, bool enter) {
     const uint64_t gate = sys__scheduler__zzpackage_gate(me);
     const uint64_t n = sys__scheduler__zzprivate_gate_pairs(gate);
-    if (n == 0ull || base == 0 || me >= SYS__SCHEDULER__BLOCK_ROWS) return;
+    if (n == 0ull || base == 0 || me >= SYS__SCHEDULER__WORKER_ROWS) return;
     /* ⛳ LEFT ONLY WHERE ENTERED: a step that could not begin has no environment of its own to leave them in. */
     if (sys__scheduler__zzprivate_gate_bound[me] == enter) return;
     sys__scheduler__zzprivate_gate_bound[me] = enter;
@@ -282,7 +282,7 @@ static __device__ inline void sys__scheduler__zzengine_bind_gate(sys__heap_node*
 }
 
 static __device__ inline void sys__scheduler__zzprivate_forget_gate(uint32_t me) {
-    if (me >= SYS__SCHEDULER__BLOCK_ROWS) return;
+    if (me >= SYS__SCHEDULER__WORKER_ROWS) return;
     const uint64_t was = sys__scheduler__zzprivate_gate[me];
     sys__scheduler__zzprivate_gate[me] = 0ull;
     if (was != 0ull) (void)sys__heap_object__release(was);
@@ -303,11 +303,11 @@ static __device__ inline void sys__scheduler__zzprivate_drain(uint64_t places) {
  * 2026-11-06 *"cool"* (the overnight's plan). A request carries the process it is of: the asker's — every request a
  * computation makes and every step it goes on as, moved or continued — or a new one where nothing running asked (the
  * host's doors). `(sys__scheduler__kill pid)` takes the process's requests off every queue, their answers filled with
- * SCKL, and remembers it: a block refuses a request of it taken later and drops its steps parked; a step of it still
+ * SCKL, and remembers it: a worker refuses a request of it taken later and drops its steps parked; a step of it still
  * running is ended at its next move or slice, its answer SCKL, and an answer it fills at its end is SCKL too. What it
  * did is never undone: preemptive, not protected. The last KILLED_KEPT kills are remembered; a process is a 32-bit
  * number. */
-static __thread unsigned int sys__scheduler__zzprivate_pid = 0u;   /* the process of the step this runner runs, or 0 */
+static __thread unsigned int sys__scheduler__zzprivate_pid = 0u;   /* the process of the step this worker runs, or 0 */
 static unsigned int sys__scheduler__zzprivate_pids = 0u;           /* processes made so far */
 static unsigned int sys__scheduler__zzprivate_killed[SYS__SCHEDULER__KILLED_KEPT];
 static unsigned int sys__scheduler__zzprivate_kills = 0u;          /* kills made: the next one's slot, modulo KEPT */
@@ -331,7 +331,7 @@ static __device__ inline unsigned int sys__scheduler__zzprivate_pid_to_give(void
     return mine != 0u ? mine : sys__silicon__add_u32(&sys__scheduler__zzprivate_pids, 1u) + 1u;
 }
 
-/* An answer of a process killed filled with SCKL, and every block with a step parked on it rung. */
+/* An answer of a process killed filled with SCKL, and every worker with a step parked on it rung. */
 static __device__ inline void sys__scheduler__zzprivate_killed_into(uint64_t answer) {
     if (answer == 0ull || !sys__answer__is(answer)) return;
     const uint64_t made = sys__error__make(SYS__SCHEDULER__FAULT_KILLED);
@@ -372,9 +372,9 @@ static __device__ inline uint64_t sys__scheduler__zzprivate_request_pid(const sy
  * completes its internal computation. this way we are sure that the evaluator processing them does not detach, but it
  * reopens the issue"*. A computation inside `(sys__scheduler__compute_inline 'form)` is never given up at a slice: a
  * program whose steps keep a worker's scratch between verbs — a model's do — runs them inline, so another program on
- * its block cannot write that scratch between two of its verbs (`MEASURED`: two of DeepSeek's seats on one card,
+ * its worker cannot write that scratch between two of its verbs (`MEASURED`: two of DeepSeek's seats on one card,
  * preempted mid-step at a slice of 1 us, and one answered another's tokens — measurements/2026-11-06_kill_node03.md).
- * ⛔ IT REOPENS WHAT THE SLICE CLOSED, INSIDE IT: a form that never ends there holds its block. A kill still ends it
+ * ⛔ IT REOPENS WHAT THE SLICE CLOSED, INSIDE IT: a form that never ends there holds its worker. A kill still ends it
  * at its next slice, as the kill is read before the slice gives anything up (`eval.cuh`). ⛳ A DEPTH, NOT A FLAG, so
  * a section inside another leaves the outer one inline; it goes with a computation that moves, beside its collection
  * mode, and a step begins at 0. */
@@ -394,7 +394,7 @@ static __device__ inline bool sys__scheduler__preemptive(void) {
 
 /* ── A REQUEST, ON ITS WAY AND BACK ────────────────────────────────────────────────────────────────────── */
 
-/* A request on block `cu`'s queue, its value for `answer`, already armed. */
+/* A request on worker `cu`'s queue, its value for `answer`, already armed. */
 static __device__ inline bool sys__scheduler__zzprivate_queue(uint32_t cu, uint64_t bindings, uint64_t program,
                                                              uint64_t answer, uint64_t gate, uint64_t carried) {
     const uint64_t queue = sys__scheduler__queue(cu);
@@ -409,7 +409,7 @@ static __device__ inline bool sys__scheduler__zzprivate_queue(uint32_t cu, uint6
         return false;
     }
     /* ⭐ THE REQUEST IS ITS SIX CELLS ON THE QUEUE, put on under one hold of its lock, so the worker takes all
-     * six or none: nothing is made for it, and nothing written on one block is let go on another. */
+     * six or none: nothing is made for it, and nothing written on one worker is let go on another. */
     sys__heap_node cells[SYS__SCHEDULER__REQUEST_CELLS];
     cells[SYS__SCHEDULER__REQUEST_ANSWER]   = sys__heap_object__reference_to(answer);
     cells[SYS__SCHEDULER__REQUEST_BINDINGS] = sys__heap_object__reference_to(bindings);
@@ -445,10 +445,10 @@ static __device__ inline bool sys__scheduler__continue(sys__heap_node* base, uin
         }
     }
     const uint64_t in = names != 0ull ? names : base->args[SYS__COMPUTING_BASE__BINDINGS];
-    /* ⛔ ITS OWN NAMES ON ANOTHER BLOCK ARE TWO PROGRAMS ON ONE ENVIRONMENT — the next step there may start while this
+    /* ⛔ ITS OWN NAMES ON ANOTHER WORKER ARE TWO PROGRAMS ON ONE ENVIRONMENT — the next step there may start while this
      *   one runs on — so the environment is no longer one computation's, and never moves (▶ `continue_on`). On its own
-     *   block the next step starts only once this one has ended. */
-    if (names == 0ull && cu != (uint32_t)sys__silicon__block_id()) sys__bindings__zzpackage_set_alone(in, false);
+     *   worker the next step starts only once this one has ended. */
+    if (names == 0ull && cu != (uint32_t)sys__silicon__worker_id()) sys__bindings__zzpackage_set_alone(in, false);
     if (!sys__scheduler__zzprivate_queue(cu, in, program, answer, n != 0ull ? gate : 0ull, 0ull)) return false;
     /* ⭐ THE STEP FILLS NOTHING NOW: the queue holds the answer for the next step, and this base lets its own go. */
     sys__computing_base__zzengine_set_answer(base, SYS__SCHEDULER__CONTINUED);
@@ -461,14 +461,14 @@ static __device__ inline bool sys__scheduler__continue(sys__heap_node* base, uin
  * the rest of the compute somewhere else and to send it on the back of your own queue"* · *"actually program should be
  * non specified in the code, it has to be itself so it has to be (sys__scheduler__continue_on cu) and the bindings and
  * the program are implicit. this guarantees no double live bindings"*.
- * The verb names the block and nothing else; the evaluator, once the verb's form holds its `#t`, hands over what it
+ * The verb names the worker and nothing else; the evaluator, once the verb's form holds its `#t`, hands over what it
  * holds — the program it is rewriting, the places from its root to that form, its environment — and stops. Nothing
- * names a second program, so no second program ever runs in that environment. The block that takes the request runs
+ * names a second program, so no second program ever runs in that environment. The worker that takes the request runs
  * the same evaluation on from the same form: the evaluator rewrites each form with its value, so the program as it
- * stands is the rest of the computation. What was its block's while it ran there and is its own goes in the same
+ * stands is the rest of the computation. What was its worker's while it ran there and is its own goes in the same
  * array: its collection mode. The answers it holds are bound in its environment, as the names its gate bound are, and
  * go with it. */
-static __thread uint64_t sys__scheduler__zzprivate_handed = 0ull;          /* the block it moves to, plus one, or 0 */
+static __thread uint64_t sys__scheduler__zzprivate_handed = 0ull;          /* the worker it moves to, plus one, or 0 */
 static __thread uint64_t sys__scheduler__zzprivate_resume_places = 0ull;   /* a moved computation's places, held */
 static __thread uint64_t sys__scheduler__zzprivate_resume_current = 0ull;  /* and its form, held by them */
 
@@ -476,12 +476,12 @@ static __thread uint64_t sys__scheduler__zzprivate_resume_current = 0ull;  /* an
  * ⚖ 2026-11-07 *"the only place that needs attention and that must not wait on things is an opcode, so as long as we
  * specify that and that c opcodes do not wait but return and let the wait be done in lisp then we are good. we can also
  * say that sys__wait sends the computation to the back of the queue if the object is not available"* (NN-158).
- * `(sys__wait_for_result a)` on an answer not there yet leaves its form as it stands and hands the computation to its own block's
- * queue, as `continue_on` would, with `a` its gate: the block parks a gated step until its gate fills and runs it then,
+ * `(sys__answer__wait a)` on an answer not there yet leaves its form as it stands and hands the computation to its own worker's
+ * queue, as `continue_on` would, with `a` its gate: the worker parks a gated step until its gate fills and runs it then,
  * before what was queued after it (`zzengine_next`), and there the same form is applied again and answers the value.
- * Nothing spins, and the block runs what else waits meanwhile. ⛔ ONLY WHAT MAY MOVE IS PARKED — an answer to fill, an
+ * Nothing spins, and the worker runs what else waits meanwhile. ⛔ ONLY WHAT MAY MOVE IS PARKED — an answer to fill, an
  * environment of its own, not inside `compute_inline` (a model's step keeps a worker's scratch between verbs) — and a
- * step whose park found no room once waits where it stands for the rest of it: `sys__wait_for_result` applied again would only try
+ * step whose park found no room once waits where it stands for the rest of it: `sys__answer__wait` applied again would only try
  * again. Those wait as they always did, bounded, and a wait that runs out answers ANSR. */
 static __thread uint64_t sys__scheduler__zzprivate_park_gate = 0ull;   /* the answer a hand-off parks on, held, or 0 */
 static __thread bool     sys__scheduler__zzprivate_park_refused = false;   /* this step's park found no room */
@@ -497,7 +497,7 @@ static __device__ inline void sys__scheduler__zzpackage_park_on(uint64_t answer)
     if (sys__scheduler__zzprivate_park_gate != 0ull) (void)sys__heap_object__release(sys__scheduler__zzprivate_park_gate);
     (void)sys__heap_object__retain(answer);
     sys__scheduler__zzprivate_park_gate = answer;
-    sys__scheduler__zzprivate_handed = (uint64_t)(uint32_t)sys__silicon__block_id() + 1ull;
+    sys__scheduler__zzprivate_handed = (uint64_t)(uint32_t)sys__silicon__worker_id() + 1ull;
 }
 
 static __device__ inline bool sys__scheduler__continue_on(sys__heap_node* base, uint32_t cu) {
@@ -524,7 +524,7 @@ static __device__ inline uint64_t sys__scheduler__zzengine_handed(void) {
 
 static __device__ inline bool sys__scheduler__zzengine_move(sys__heap_node* base, uint32_t cu, uint64_t program,
                                                             uint64_t places, uint64_t current) {
-    const uint32_t me = (uint32_t)sys__silicon__block_id();
+    const uint32_t me = (uint32_t)sys__silicon__worker_id();
     const uint64_t answer = sys__computing_base__zzengine_answer(base);
     /* ⭐ A WAIT PARKED MOVES WITH ITS ANSWER FOR A GATE: one pair, no name to bind — the step waits on it and binds nothing */
     const uint64_t waits_on = sys__scheduler__zzprivate_park_gate;
@@ -574,14 +574,14 @@ static __device__ inline bool sys__scheduler__zzengine_move(sys__heap_node* base
      *   below reads or writes them, and the evaluator only lets its holds go. */
     sys__computing_base__zzengine_set_answer(base, SYS__SCHEDULER__CONTINUED);
     (void)sys__heap_object__release(answer);
-    if (me < SYS__SCHEDULER__BLOCK_ROWS) sys__scheduler__zzprivate_gate_bound[me] = false;   /* its names went with it */
+    if (me < SYS__SCHEDULER__WORKER_ROWS) sys__scheduler__zzprivate_gate_bound[me] = false;   /* its names went with it */
     if (mode) (void)sys__garbage_collection__manual(false);                    /* the mode went too */
     sys__scheduler__zzprivate_inline = 0u;                                     /* and how deep inline it stood */
     return true;
 }
 
-/* What a moved computation carried, made block `me`'s as its step is taken: its mode and where its evaluation stands,
- * kept for `eng__eval` to take. False for a request that did not move. */
+/* What a moved computation carried, made worker `me`'s as its step is taken: its mode and where its evaluation stands,
+ * kept for `engine__eval` to take. False for a request that did not move. */
 static __device__ inline bool sys__scheduler__zzprivate_unpack(uint32_t me, const sys__heap_node* carried) {
     if (!sys__heap_node__carries_reference(carried->dtype) || !sys__node_array__is(carried->args[0])) return false;
     const uint64_t from = carried->args[0];
@@ -626,14 +626,14 @@ static __device__ inline void sys__scheduler__zzprivate_forget_resume(void) {
  * slice in microseconds (▶ `ticks_of_us`): 0, or absent, and nothing is preempted, the engine's own default; the
  * runtime boots every machine with a slice of 50 ms (⚖ 2026-11-07 *"set the slice to 0.05s by default"*, python's
  * `Machine.boot`). Otherwise the evaluator reads the clock after every verb, and once a computation has run that
- * many cycles since its evaluation began it does what `(sys__scheduler__continue_on <its own block>)` does: it goes to
- * the back of its block's queue, and the next step there runs. ⭐ THE SLICE STARTS WITH EVERY EVALUATION — a new
- * computation's, and a moved one's where it goes on — so each gets a whole one. ⛳ IT GIVES THE BLOCK UP ONLY TO
+ * many cycles since its evaluation began it does what `(sys__scheduler__continue_on <its own worker>)` does: it goes to
+ * the back of its worker's queue, and the next step there runs. ⭐ THE SLICE STARTS WITH EVERY EVALUATION — a new
+ * computation's, and a moved one's where it goes on — so each gets a whole one. ⛳ IT GIVES THE WORKER UP ONLY TO
  * SOMEBODY: with nothing else waiting there a computation runs a slice more where it is, since moving would only bring
  * it back. And only what may move is preempted: a step with an answer to fill and an environment of its own — never the
  * host's, never a package's init. ⛔ PREEMPTIVE, NOT PROTECTED: a slice is as fine as the longest verb, which runs to its
  * end; and a program whose steps share a worker's scratch between verbs — the models' do, a seat's layer in the
- * worker's buffers — must not run preempted beside another on that block: the flag is a machine's, said at its boot. */
+ * worker's buffers — must not run preempted beside another on that worker: the flag is a machine's, said at its boot. */
 static uint64_t sys__scheduler__zzprivate_slice = 0ull;
 
 static __device__ inline void sys__scheduler__zzpackage_set_slice(uint64_t cycles) {
@@ -651,7 +651,7 @@ static __device__ inline uint64_t sys__scheduler__zzengine_clock(void) {
     return __builtin_ia32_rdtsc();
 #else
     struct timespec now;
-    sys__os__clock(&now);
+    sys_os__clock__read(&now);
     return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
 #endif
 }
@@ -662,11 +662,11 @@ static __device__ inline uint64_t sys__scheduler__zzengine_clock(void) {
 static inline uint64_t sys__scheduler__zzpackage_ticks_of_us(uint64_t us) {
 #if defined(__x86_64__) || defined(__i386__)
     struct timespec from, now;
-    sys__os__clock(&from);
+    sys_os__clock__read(&from);
     const uint64_t first = __builtin_ia32_rdtsc();
     uint64_t ns = 0ull;
     while (ns < 2000000ull) {
-        sys__os__clock(&now);
+        sys_os__clock__read(&now);
         ns = (uint64_t)(now.tv_sec - from.tv_sec) * 1000000000ull + (uint64_t)now.tv_nsec - (uint64_t)from.tv_nsec;
     }
     const uint64_t ticks = __builtin_ia32_rdtsc() - first;
@@ -678,7 +678,7 @@ static inline uint64_t sys__scheduler__zzpackage_ticks_of_us(uint64_t us) {
 
 static __device__ inline bool sys__scheduler__zzengine_should_yield(sys__heap_node* base) {
     if (sys__scheduler__zzprivate_inline != 0u) return false;                  /* ⛔ inline: never given up here */
-    const uint32_t me = (uint32_t)sys__silicon__block_id();
+    const uint32_t me = (uint32_t)sys__silicon__worker_id();
     const uint64_t queue = sys__scheduler__queue(me);
     if (queue == 0ull) return false;
     if (!sys__list__shared_waiting(queue) && !sys__scheduler__zzprivate_parked_ready(me)) return false;
@@ -689,7 +689,7 @@ static __device__ inline bool sys__scheduler__zzengine_should_yield(sys__heap_no
 
 static __device__ inline uint64_t sys__scheduler__kill(uint64_t pid) {
     if (pid == 0ull || pid > 0xFFFFFFFFull) return 0ull;
-    /* ⛳ REMEMBERED FIRST, THE QUEUES AFTER: a request of it put on meanwhile is refused at the queue, or by its block */
+    /* ⛳ REMEMBERED FIRST, THE QUEUES AFTER: a request of it put on meanwhile is refused at the queue, or by its worker */
     if (!sys__scheduler__zzpackage_killed(pid)) {
         const unsigned int at = sys__silicon__add_u32(&sys__scheduler__zzprivate_kills, 1u) % SYS__SCHEDULER__KILLED_KEPT;
         unsigned int* slot = &sys__scheduler__zzprivate_killed[at];
@@ -716,7 +716,7 @@ static __device__ inline uint64_t sys__scheduler__kill(uint64_t pid) {
 /* ── A PROCESS FOR THE HOST, AND ONE ASKED TO STOP (NN-160) ─────────────────────────────────────────────────
  * ⚖ 2026-11-07 the design agreed: *"1 and it keeps it from a shared heap object that holds the counter, so pids are
  * unique"* · *"the process is the request of doing work, that continues itself until it produces a final result. so
- * stopping will block whatever is in flight, return an error to that process's result as its value"* · *"a stop completes
+ * stopping will worker whatever is in flight, return an error to that process's result as its value"* · *"a stop completes
  * the current token and a pkill tears it down… maybe the stop is a more mild let binding checked once per token?"*.
  * The host takes a process from the counter every process is made from, so no two are one, and makes its requests as it
  * (`process_as`: this thread's, inherited by what they ask and go on as). Two levels: the kill above — whatever of it is
@@ -770,9 +770,9 @@ static __device__ inline bool sys__scheduler__zzengine_killed(sys__heap_node* ba
     return true;
 }
 
-/* A block's parked steps of a process killed, refused: they wait on answers that may never fill. */
+/* A worker's parked steps of a process killed, refused: they wait on answers that may never fill. */
 static __device__ inline void sys__scheduler__zzprivate_drop_killed_parked(uint32_t me) {
-    if (me >= SYS__SCHEDULER__BLOCK_ROWS || sys__silicon__read_u32(&sys__scheduler__zzprivate_kills) == 0u) return;
+    if (me >= SYS__SCHEDULER__WORKER_ROWS || sys__silicon__read_u32(&sys__scheduler__zzprivate_kills) == 0u) return;
     for (uint32_t i = 0u; i < sys__scheduler__zzprivate_parked_n[me];) {
         if (!sys__scheduler__zzpackage_killed(sys__scheduler__zzprivate_request_pid(sys__scheduler__zzprivate_parked[me][i]))) {
             ++i;
@@ -785,15 +785,15 @@ static __device__ inline void sys__scheduler__zzprivate_drop_killed_parked(uint3
 }
 
 static __device__ inline bool sys__scheduler__zzengine_next(sys__heap_node* base, uint32_t me) {
-    (void)sys__scheduler__zzengine_decommissions(me);       /* what another block handed back, let go of here first */
+    (void)sys__scheduler__zzengine_decommissions(me);       /* what another worker handed back, let go of here first */
     const uint64_t queue = sys__scheduler__queue(me);
-    /* ⭐ THE LOOKS WRITE NOTHING: every idle turn of every block makes them, and a lock taken to count would bounce
-     * the queue's line between the poller and every block appending to it. A parked step's gate is one word read. */
+    /* ⭐ THE LOOKS WRITE NOTHING: every idle turn of every worker makes them, and a lock taken to count would bounce
+     * the queue's line between the poller and every worker appending to it. A parked step's gate is one word read. */
     if (queue == 0ull) return false;
     sys__scheduler__zzprivate_drop_killed_parked(me);
     if (!sys__scheduler__zzprivate_parked_ready(me) && !sys__list__shared_waiting(queue)) return false;
     /* ⛳ THE BASE FIRST, THE REQUEST AFTER: a request is taken only once there is a base to run it in, so none is
-     * ever taken with nowhere to go but back to the end of the queue. Only this block takes its own parked steps; a
+     * ever taken with nowhere to go but back to the end of the queue. Only this worker takes its own parked steps; a
      * kill takes from its queue too (▶ `sys__scheduler__kill`), so what it saw may be gone once the base is held —
      * the take then finds nothing, and the base goes back free. */
     if (sys__computing_base__claim(base, SYS__SCHEDULER__HOLDER) == 0) return false;
@@ -804,7 +804,7 @@ static __device__ inline bool sys__scheduler__zzengine_next(sys__heap_node* base
         /* ⭐ A PARKED STEP WHOSE GATE FILLED GOES FIRST, the oldest: it was queued before anything still on the
          * queue. */
         const uint32_t first = sys__scheduler__zzprivate_first_open(me);
-        if (me < SYS__SCHEDULER__BLOCK_ROWS && first < sys__scheduler__zzprivate_parked_n[me]) {
+        if (me < SYS__SCHEDULER__WORKER_ROWS && first < sys__scheduler__zzprivate_parked_n[me]) {
             sys__scheduler__zzprivate_unpark(me, first, taken);
             got = true;
         }
@@ -812,7 +812,7 @@ static __device__ inline bool sys__scheduler__zzengine_next(sys__heap_node* base
             if (!sys__list__shared_take_cells(queue, taken, SYS__SCHEDULER__REQUEST_CELLS)) break;
             if (sys__scheduler__zzprivate_open(taken)) { got = true; break; }
             /* ⭐ GATED, AND ITS ANSWER NOT FILLED YET: parked, and the request behind it looked at. Its gate told this
-             * block waits, then looked at once more — filled in between, and the filer may have read the bits before
+             * worker waits, then looked at once more — filled in between, and the filer may have read the bits before
              * this one. */
             if (sys__scheduler__zzprivate_park(me, taken)) {
                 if (sys__scheduler__zzprivate_open(taken)) {
@@ -837,7 +837,7 @@ static __device__ inline bool sys__scheduler__zzengine_next(sys__heap_node* base
     const uint64_t names   = taken[SYS__SCHEDULER__REQUEST_BINDINGS].args[0];
     const uint64_t program = taken[SYS__SCHEDULER__REQUEST_PROGRAM].args[0];
     /* ⛳ THE QUEUE'S HOLD ON THE ANSWER IS THE BASE'S NOW, kept until the value is filed; its hold on the gate is the
-     *   block's, its names bound in the step's environment until it is put away. */
+     *   worker's, its names bound in the step's environment until it is put away. */
     sys__computing_base__zzengine_set_answer(base, taken[SYS__SCHEDULER__REQUEST_ANSWER].args[0]);
     sys__scheduler__zzprivate_pid = (unsigned int)sys__scheduler__zzprivate_request_pid(taken);   /* the step's process */
     sys__scheduler__zzprivate_inline = 0u;                         /* inline nowhere, unless it moved here so (unpack) */
@@ -845,12 +845,12 @@ static __device__ inline bool sys__scheduler__zzengine_next(sys__heap_node* base
     sys__scheduler__zzprivate_forget_gate(me);
     const sys__heap_node gate = taken[SYS__SCHEDULER__REQUEST_GATE];
     if (sys__heap_node__carries_reference(gate.dtype) && gate.args[0] != 0ull) {
-        if (me < SYS__SCHEDULER__BLOCK_ROWS) sys__scheduler__zzprivate_gate[me] = gate.args[0];
+        if (me < SYS__SCHEDULER__WORKER_ROWS) sys__scheduler__zzprivate_gate[me] = gate.args[0];
         else (void)sys__heap_object__release(gate.args[0]);
     }
     /* `init` takes its own holds, so the queue's go back; a half request leaves the base at ERROR, which the post on
      * the next turn says to its answer. */
-    /* ⭐ A COMPUTATION THAT MOVED HERE BRINGS WHERE IT STANDS AND WHAT WAS ITS LAST BLOCK'S, and both are this one's now:
+    /* ⭐ A COMPUTATION THAT MOVED HERE BRINGS WHERE IT STANDS AND WHAT WAS ITS LAST WORKER'S, and both are this one's now:
      *   its program is under way, run as it stands. */
     sys__scheduler__zzprivate_forget_resume();
     const sys__heap_node carried = taken[SYS__SCHEDULER__REQUEST_CARRIED];
@@ -873,8 +873,8 @@ static __device__ inline bool sys__scheduler__zzengine_post(sys__heap_node* base
         sys__scheduler__zzprivate_killed_into(answer);
         return true;
     }
-    /* ⭐ THE VALUE GOES INTO THE ANSWER, which takes a hold of its own: nothing is made for it on this block. Then every
-     * block with a step parked on it is rung, so one asleep wakes to run it. */
+    /* ⭐ THE VALUE GOES INTO THE ANSWER, which takes a hold of its own: nothing is made for it on this worker. Then every
+     * worker with a step parked on it is rung, so one asleep wakes to run it. */
     if (!sys__answer__zzpackage_file(answer, &value)) {
         sys__fault__raise(0ull, SYS__SCHEDULER__FAULT_LOST);
         return true;
@@ -886,7 +886,7 @@ static __device__ inline bool sys__scheduler__zzengine_post(sys__heap_node* base
 }
 
 static __device__ inline void sys__scheduler__zzengine_put_away(sys__heap_node* base, uint32_t me) {
-    /* ⛳ THE ANSWER WORD IS CLEARED BEFORE THE BASE GOES BACK FREE, so the next request this block takes finds it blank;
+    /* ⛳ THE ANSWER WORD IS CLEARED BEFORE THE BASE GOES BACK FREE, so the next request this worker takes finds it blank;
      *   its hold is let go of after, the answer filled while the base still held it. */
     const uint64_t answer = sys__computing_base__zzengine_answer(base);
     sys__computing_base__zzengine_set_answer(base, 0ull);
@@ -909,8 +909,8 @@ static __device__ inline bool sys__scheduler__zzengine_post_error(sys__heap_node
     if (sys__computing_base__zzengine_answer(base) == 0ull) return false;
     if (sys__computing_base__status(base) != SYS__COMPUTING_BASE__ERROR) return false;
     /* ⭐ AN ERROR IS A VALUE: the answer is filled with what went wrong rather than left waiting. */
-    const uint64_t why  = sys__computing_base__fault(base);
-    const uint64_t made = sys__error__make(why != 0ull ? why : SYS__SCHEDULER__FAULT_LOST);
+    const uint64_t fault_reason = sys__computing_base__fault(base);
+    const uint64_t made         = sys__error__make(fault_reason != 0ull ? fault_reason : SYS__SCHEDULER__FAULT_LOST);
     const sys__heap_node value = made != 0ull ? sys__heap_object__reference_to(made) : sys__heap_node__nothing();
     (void)sys__scheduler__zzengine_post(base, me, value);
     if (made != 0ull) (void)sys__heap_object__release(made);

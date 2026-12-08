@@ -17,17 +17,17 @@
  * *"several readers of one answer"* · *"sys__result r only tells us if the computing is still waiting or if the result
  * is ready"*.
  *
- * A program asks a block for a value and names where the value goes (`sys__scheduler__add`), so nothing has to find it
+ * A program asks a worker for a value and names where the value goes (`sys__scheduler__add`), so nothing has to find it
  * afterwards: whoever holds the answer reads it. It is a value like any other — bound, passed in a picture's names,
  * handed to another computation — and it lives as long as somebody holds it: the asker, each reader, and the request
  * on its way, which keeps it until the value is filed. An asker that walks away leaves nothing behind.
  *
  *     EMPTY     made, asked of nobody
  *     WAITING   asked: a computation will fill it        `arm`, when the request is queued
- *     READY     filled, the value there for every reader  `file`, by the block that finished the computation
+ *     READY     filled, the value there for every reader  `file`, by the worker that finished the computation
  *
  * ⭐ READING THE STATE TAKES NO LOCK. A reader polls one word of the answer's own head, so nothing anybody else waits
- * for makes it look. The writes take the answer's lock — the arming by its asker, the filing by the block that
+ * for makes it look. The writes take the answer's lock — the arming by its asker, the filing by the worker that
  * finished, each once a request — and so does reading the value, because a reader takes a hold of it: the value is
  * replaced only when the answer is asked again, and the hold is taken where the replacing cannot run under it.
  * ⭐ READING DOES NOT TAKE THE VALUE AWAY. Every reader is handed a hold of its own, and the answer keeps the value
@@ -127,14 +127,14 @@ static __device__ inline sys__heap_node sys__answer__read(uint64_t answer) {
 /* ── WHO IS WAITING FOR IT ──────────────────────────────────────────────────────────────────────────────
  * ⚖ 2026-11-05 *"if we are waiting on a computation and sys_result still says waiting we can shove the computation at the
  * back of the current thread computation queue and make the other progress... after all we are still waiting on a heap
- * object and that does not change shape"*: a block that parks a step until this answer fills says so here, a bit its
- * own, and the block that files the value rings each one's door (▶ `sys__scheduler__zzengine_post`). The bit is set
+ * object and that does not change shape"*: a worker that parks a step until this answer fills says so here, a bit its
+ * own, and the worker that files the value rings each one's door (▶ `sys__scheduler__zzengine_post`). The bit is set
  * before the parker's last look at the state, and the state is READY before the filer reads the bits — so either the
  * filer rings, or the parker sees it filled. */
-static __device__ inline void sys__answer__zzpackage_wait_on(uint64_t answer, uint32_t block) {
-    if (!sys__answer__is(answer) || block >= 64u) return;
-    unsigned int* word = (unsigned int*)&sys__heap_node__zzpackage_head(answer)->args[SYS__ANSWER__WAITERS] + (block >> 5);
-    const unsigned int bit = 1u << (block & 31u);
+static __device__ inline void sys__answer__zzpackage_wait_on(uint64_t answer, uint32_t worker) {
+    if (!sys__answer__is(answer) || worker >= 64u) return;
+    unsigned int* word = (unsigned int*)&sys__heap_node__zzpackage_head(answer)->args[SYS__ANSWER__WAITERS] + (worker >> 5);
+    const unsigned int bit = 1u << (worker & 31u);
     for (;;) {
         const unsigned int was = sys__silicon__read_u32(word);
         if ((was & bit) != 0u || sys__silicon__cas_u32(word, was, was | bit) == was) return;

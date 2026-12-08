@@ -2,7 +2,7 @@
 #define SILVANN__PACKAGES_NN_CONTRACTS_OBJECTS_RESULT_CUH
 /* ══ A VALUE A CARD HANDS BACK — ONE STAMPED 64-BIT WORD ══════════════════════════════════════════════
  * ⚖ RULED (shape B): a verb whose answer is a value — argmax, dot_product, at — writes it into
- * an `out` buffer like every other verb and answers that buffer; `nn__buffer__read` turns it into a value
+ * an `out` buffer like every other verb and answers that buffer; `nn__result__read` turns it into a value
  * when the program needs one. The word is
  *
  *     bits 63..56   the kind:  NN__RESULT__INT or NN__RESULT__FLOAT

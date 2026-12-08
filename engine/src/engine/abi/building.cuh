@@ -9,7 +9,7 @@
  * hold, so a string a caller merely made would die under the program and leave its name pointing at
  * whatever the room holds next. These two doors are where a caller's cells enter the machine, so this is
  * where they are asked — one hash and one lookup per spelled name, and nothing for any other cell. */
-static __device__ inline bool eng__abi__zzprivate_names_interned(const sys__heap_node* cells, uint64_t count) {
+static __device__ inline bool engine__machine__zzprivate_names_interned(const sys__heap_node* cells, uint64_t count) {
     for (uint64_t i = 0ull; i < count; ++i)
         if (sys__bindings__spelled(cells[i].dtype) && !sys__symbol__interned(cells[i].args[0])) return false;
     return true;
@@ -18,7 +18,7 @@ static __device__ inline bool eng__abi__zzprivate_names_interned(const sys__heap
 /* A string's text — and its sixty-four hash bytes into `hash` when it is not null — copied straight into the
  * caller's buffers, answering the length; all ones when the text does not fit `capacity`, in which case
  * nothing is written. The machine is this process, so there is no room in between to pass through. */
-static inline uint64_t eng__abi__zzprivate_copy_string(uint64_t string, unsigned char* text, uint64_t capacity,
+static inline uint64_t engine__machine__zzprivate_copy_string(uint64_t string, unsigned char* text, uint64_t capacity,
                                                        unsigned char* hash) {
     const uint64_t length = sys__string__length(string);
     if (length > capacity || (length != 0ull && text == 0)) return ~0ull;
@@ -31,10 +31,10 @@ static inline uint64_t eng__abi__zzprivate_copy_string(uint64_t string, unsigned
 extern "C" {
 
 /* An empty list, ready to have cells put in it. Zero means it could not be made. */
-unsigned long long eng_abi_list_create(void) {
-    if (!eng__abi__zzpackage_live()) return 0ull;
+unsigned long long engine_abi__list__create(void) {
+    if (!engine__machine__zzpackage_live()) return 0ull;
     uint64_t got = 0ull;
-    ENG__ABI__AS_THE_HOST(got = sys__list__create());
+    ENGINE__MACHINE__AS_THE_HOST(got = sys__list__create());
     return got;
 }
 
@@ -44,23 +44,23 @@ unsigned long long eng_abi_list_create(void) {
  * an OPCODE and ONE VALUE, differing only in which fields carry anything. So they collapse into one
  * call and the caller says which by the kind it passes. ⇒ ★ SIX CONSTRUCTORS WERE SIX WAYS OF FILLING
  * THE SAME THREE FIELDS. */
-int eng_abi_list_append(unsigned long long list, unsigned int dtype,
+int engine_abi__list__append(unsigned long long list, unsigned int dtype,
                         unsigned long long op_code, unsigned long long value) {
-    if (!eng__abi__zzpackage_live() || list == 0ull) return 0;
+    if (!engine__machine__zzpackage_live() || list == 0ull) return 0;
     sys__heap_node cell;
     memset(&cell, 0, sizeof cell);          /* every field, because a node carries more than it is given */
     cell.dtype   = (sys__kind)dtype;
     cell.op_code = op_code;
     cell.args[0] = value;
     bool got = false;
-    ENG__ABI__AS_THE_HOST(got = eng__abi__zzprivate_names_interned(&cell, 1ull) && sys__sublist__append(list, &cell));
+    ENGINE__MACHINE__AS_THE_HOST(got = engine__machine__zzprivate_names_interned(&cell, 1ull) && sys__sublist__append(list, &cell));
     return got ? 1 : 0;
 }
 
 /* ⭐ A CELL, MADE WHERE THE CALLER IS. Every cell a program is written with is a kind, a verb and one
  * value, so making one crosses nothing and costs nothing — and it is what lets a caller write a program
  * without knowing how a node is laid out. */
-sys__heap_node eng_abi_cell(unsigned int dtype, unsigned long long op_code, unsigned long long value) {
+sys__heap_node engine_abi__cell__make(unsigned int dtype, unsigned long long op_code, unsigned long long value) {
     sys__heap_node cell;
     memset(&cell, 0, sizeof cell);
     cell.dtype   = (sys__kind)dtype;
@@ -71,21 +71,21 @@ sys__heap_node eng_abi_cell(unsigned int dtype, unsigned long long op_code, unsi
 
 /* A whole list in ONE crossing, answered as the cell that names it — so nesting is putting this answer
  * into the cells of the next call. ⚖ ARCHITECT: *"maybe we need to expose a c method called
- * sys__list__create_executable ... which gives us back a sys__heap_node so it can be used in another
+ * sys__list__from_cells ... which gives us back a sys__heap_node so it can be used in another
  * sublist."*
  * ⭐ WHICH IS WHAT MAKES A PROGRAM CHEAP TO BUILD FROM OUTSIDE: the cost of building one is how many times
  * the door is crossed, and this crosses once per form rather than once per cell.
  * ⛔ IT TAKES NOTHING FROM THE CALLER, on a refusal as well — the package states that contract and this
  * adds nothing to it. A caller that nested one form into another owns BOTH afterwards and gives the inner
  * one back; the outer list holds its own. That is what `append` has always done, and the two now agree. */
-int eng_abi_create_executable(const sys__heap_node* cells, unsigned int count, sys__heap_node* answer) {
+int engine_abi__list__from_cells(const sys__heap_node* cells, unsigned int count, sys__heap_node* answer) {
     if (answer == 0) return 0;
     memset(answer, 0, sizeof *answer);
     answer->dtype = SYS__KIND__VALUE_NULL;
-    if (!eng__abi__zzpackage_live() || cells == 0 || count == 0u) return 0;
+    if (!engine__machine__zzpackage_live() || cells == 0 || count == 0u) return 0;
     uint64_t got = 0ull;
-    ENG__ABI__AS_THE_HOST(got = eng__abi__zzprivate_names_interned(cells, count)
-                                   ? sys__list__create_executable(cells, count) : 0ull);
+    ENGINE__MACHINE__AS_THE_HOST(got = engine__machine__zzprivate_names_interned(cells, count)
+                                   ? sys__list__from_cells(cells, count) : 0ull);
     if (got == 0ull) return 0;
     answer->dtype   = SYS__KIND__OBJECT_REFERENCE;
     answer->args[0] = got;
@@ -112,13 +112,13 @@ int eng_abi_create_executable(const sys__heap_node* cells, unsigned int count, s
  * ⛳ A LIST REACHED TWICE, A LIST INSIDE ITSELF, AN EMPTY ONE, OR ONE TOO LONG TO FIT A CHUNK — the package
  * refuses each of them and says which. This answers only that there is no picture; which refusal it was is
  * a question about what was raised, and has a different door. */
-int eng_abi_freeze(sys__heap_node program, sys__heap_node* answer) {
+int engine_abi__picture__freeze(sys__heap_node program, sys__heap_node* answer) {
     if (answer == 0) return 0;
     memset(answer, 0, sizeof *answer);
     answer->dtype = SYS__KIND__VALUE_NULL;
-    if (!eng__abi__zzpackage_live() || program.args[0] == 0ull) return 0;
+    if (!engine__machine__zzpackage_live() || program.args[0] == 0ull) return 0;
     uint64_t got = 0ull;
-    ENG__ABI__AS_THE_HOST(got = sys__sublist__deep_copy_to_node_array(program.args[0]));
+    ENGINE__MACHINE__AS_THE_HOST(got = sys__sublist__deep_copy_to_node_array(program.args[0]));
     if (got == 0ull) return 0;
     answer->dtype   = SYS__KIND__QUOTED_ARRAY;
     answer->args[0] = got;
@@ -129,13 +129,13 @@ int eng_abi_freeze(sys__heap_node program, sys__heap_node* answer) {
  * ⛔ THE ANSWER TAKES NO HOLD ON THE PICTURE, which is precisely what lets many callers thaw one picture at
  * the same time — and it is also why the picture is still the caller's to let go of afterwards. Letting go
  * of it while a thaw is running takes the ground out from under that thaw. */
-int eng_abi_thaw(sys__heap_node picture, sys__heap_node* answer) {
+int engine_abi__picture__thaw(sys__heap_node picture, sys__heap_node* answer) {
     if (answer == 0) return 0;
     memset(answer, 0, sizeof *answer);
     answer->dtype = SYS__KIND__VALUE_NULL;
-    if (!eng__abi__zzpackage_live() || picture.args[0] == 0ull) return 0;
+    if (!engine__machine__zzpackage_live() || picture.args[0] == 0ull) return 0;
     uint64_t got = 0ull;
-    ENG__ABI__AS_THE_HOST(got = sys__list__deep_copy_from_node_array(picture.args[0]));
+    ENGINE__MACHINE__AS_THE_HOST(got = sys__list__deep_copy_from_node_array(picture.args[0]));
     if (got == 0ull) return 0;
     answer->dtype   = SYS__KIND__OBJECT_REFERENCE;
     answer->args[0] = got;
@@ -148,33 +148,33 @@ int eng_abi_thaw(sys__heap_node picture, sys__heap_node* answer) {
  * ⛳ ZERO MEANS IT DIED, which is indistinguishable here from a refusal — both answer nothing is left.
  * A caller that needs to tell them apart is asking whether a fault was raised, which is a different
  * question and has a different door. */
-unsigned int eng_abi_release(unsigned long long offset) {
-    if (!eng__abi__zzpackage_live() || offset == 0ull) return 0u;
+unsigned int engine_abi__heap_object__release(unsigned long long offset) {
+    if (!engine__machine__zzpackage_live() || offset == 0ull) return 0u;
     uint64_t got = 0ull;
-    ENG__ABI__AS_THE_HOST(got = (uint64_t)sys__heap_object__release(offset));
+    ENGINE__MACHINE__AS_THE_HOST(got = (uint64_t)sys__heap_object__release(offset));
     return (unsigned int)got;
 }
 
 /* An environment with room for `symbols` names. `base` is the view a reader shares rather than clones;
  * zero means it has none, which is what an outermost environment has. */
-unsigned long long eng_abi_bindings_create(unsigned long long symbols, unsigned long long base) {
-    if (!eng__abi__zzpackage_live()) return 0ull;
+unsigned long long engine_abi__bindings__create(unsigned long long symbols, unsigned long long base) {
+    if (!engine__machine__zzpackage_live()) return 0ull;
     uint64_t got = 0ull;
-    ENG__ABI__AS_THE_HOST(got = sys__bindings__create(symbols, base));
+    ENGINE__MACHINE__AS_THE_HOST(got = sys__bindings__create(symbols, base));
     return got;
 }
 
 /* How many numbered names an environment holds — the number a composer gives names below and spells names
  * at or above. Zero is a refusal: nothing is an environment of no names. */
-unsigned long long eng_abi_bindings_symbols(unsigned long long bindings) {
-    if (!eng__abi__zzpackage_live() || bindings == 0ull) return 0ull;
+unsigned long long engine_abi__bindings__symbols(unsigned long long bindings) {
+    if (!engine__machine__zzpackage_live() || bindings == 0ull) return 0ull;
     uint64_t got = 0ull;
-    ENG__ABI__AS_THE_HOST(got = sys__bindings__symbols(bindings));
+    ENGINE__MACHINE__AS_THE_HOST(got = sys__bindings__symbols(bindings));
     return got;
 }
 
 /* The widest an environment can be, which is what a composer with no environment spells names against. */
-unsigned long long eng_abi_bindings_width_max(void) {
+unsigned long long engine_abi__bindings__width_max(void) {
     return SYS__BINDINGS__WIDTH_MAX;
 }
 
@@ -185,14 +185,14 @@ unsigned long long eng_abi_bindings_width_max(void) {
  * like anything else this interface hands out.
  * ⛳ TEXT TOO LONG TO FIT ONE STRING IS STILL HANDED OVER: the package refuses it before it reads a byte, and
  * that refusal is what puts the reason on the fault channel. */
-int eng_abi_string_create(const unsigned char* bytes, unsigned long long length, sys__heap_node* answer) {
+int engine_abi__string__create(const unsigned char* bytes, unsigned long long length, sys__heap_node* answer) {
     if (answer == 0) return 0;
     memset(answer, 0, sizeof *answer);
     answer->dtype = SYS__KIND__VALUE_NULL;
-    if (!eng__abi__zzpackage_live() || (bytes == 0 && length != 0ull)) return 0;
+    if (!engine__machine__zzpackage_live() || (bytes == 0 && length != 0ull)) return 0;
     const unsigned char none = 0u;                  /* empty text still hands the package somewhere to look */
     uint64_t got = 0ull;
-    ENG__ABI__AS_THE_HOST(got = sys__string__create((const uint8_t*)(bytes ? bytes : &none), length));
+    ENGINE__MACHINE__AS_THE_HOST(got = sys__string__create((const uint8_t*)(bytes ? bytes : &none), length));
     if (got == 0ull) return 0;
     answer->dtype   = SYS__KIND__OBJECT_REFERENCE;
     answer->args[0] = got;
@@ -202,15 +202,15 @@ int eng_abi_string_create(const unsigned char* bytes, unsigned long long length,
 /* What a string holds: its length, its sixty-four hash bytes and its text. Refused when the reference is
  * not a string, or when `capacity` is smaller than the text — nothing is written past what the caller
  * said it has. `hash` may be null for a caller that does not want it. */
-int eng_abi_string_read(unsigned long long string, unsigned char* text, unsigned long long capacity,
+int engine_abi__string__read(unsigned long long string, unsigned char* text, unsigned long long capacity,
                         unsigned char* hash, unsigned long long* length) {
     if (length == 0) return 0;
     *length = 0ull;
-    if (!eng__abi__zzpackage_live() || string == 0ull) return 0;
+    if (!engine__machine__zzpackage_live() || string == 0ull) return 0;
     /* ⛳ A REFERENCE THAT IS NOT A STRING ANSWERS ALL ONES, because zero is a length an empty string has. */
     uint64_t got = ~0ull;
-    ENG__ABI__AS_THE_HOST(if (sys__string__is(string))
-                                 got = eng__abi__zzprivate_copy_string(string, text, capacity, hash));
+    ENGINE__MACHINE__AS_THE_HOST(if (sys__string__is(string))
+                                 got = engine__machine__zzprivate_copy_string(string, text, capacity, hash));
     if (got == ~0ull) return 0;
     *length = got;
     return 1;
@@ -223,28 +223,28 @@ int eng_abi_string_read(unsigned long long string, unsigned char* text, unsigned
 /* The number a name is known by on this machine, dealt the first time it is asked for, and — into `string`
  * when it is not null — the interned string a cell spells the name with. All ones means it was refused,
  * and the fault channel says why; `string` is then zero. */
-unsigned long long eng_abi_intern(const unsigned char* bytes, unsigned long long length,
+unsigned long long engine_abi__symbol__intern(const unsigned char* bytes, unsigned long long length,
                                   unsigned long long* string) {
     if (string != 0) *string = 0ull;
-    if (!eng__abi__zzpackage_live() || (bytes == 0 && length != 0ull)) return ~0ull;
+    if (!engine__machine__zzpackage_live() || (bytes == 0 && length != 0ull)) return ~0ull;
     const unsigned char none = 0u;                  /* empty text still hands the package somewhere to look */
     uint64_t got[2] = { ~0ull, 0ull };
-    ENG__ABI__AS_THE_HOST(got[0] = sys__symbol__intern((const uint8_t*)(bytes ? bytes : &none), length, &got[1]));
+    ENGINE__MACHINE__AS_THE_HOST(got[0] = sys__symbol__intern((const uint8_t*)(bytes ? bytes : &none), length, &got[1]));
     if (string != 0) *string = got[1];
     return got[0];
 }
 
 /* A number's name, as text. Refused when nothing was dealt that number, or when `capacity` is too small. */
-int eng_abi_symbol_name(unsigned long long symbol, unsigned char* text, unsigned long long capacity,
+int engine_abi__symbol__name(unsigned long long symbol, unsigned char* text, unsigned long long capacity,
                         unsigned long long* length) {
     if (length == 0) return 0;
     *length = 0ull;
-    if (!eng__abi__zzpackage_live()) return 0;
+    if (!engine__machine__zzpackage_live()) return 0;
     uint64_t got = ~0ull;
-    ENG__ABI__AS_THE_HOST(
+    ENGINE__MACHINE__AS_THE_HOST(
         const sys__heap_node name = sys__symbol__name(symbol);
         if (name.dtype == SYS__KIND__OBJECT_REFERENCE) {
-            got = eng__abi__zzprivate_copy_string(name.args[0], text, capacity, 0);
+            got = engine__machine__zzprivate_copy_string(name.args[0], text, capacity, 0);
             (void)sys__heap_object__release(name.args[0]);
         });
     if (got == ~0ull) return 0;

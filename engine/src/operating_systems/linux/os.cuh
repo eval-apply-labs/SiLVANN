@@ -19,45 +19,45 @@
 #include <time.h>
 #include <unistd.h>
 
-/* ══ LINUX'S ANSWERS TO `sys__os__*` — POSIX, AND LINUX'S OWN `/proc` AND `/sys` ══════════════════════════════════
+/* ══ LINUX'S ANSWERS TO `sys_os__*` — POSIX, AND LINUX'S OWN `/proc` AND `/sys` ══════════════════════════════════
  * Each call is the POSIX or Linux one it names, inline, so a caller moved onto the layer compiles to what it compiled
  * to before.
  * ▶ the contract: `packages/sys/contracts/abi/os.cuh`. */
-typedef pthread_t       sys__os__thread;
-typedef pthread_mutex_t sys__os__lock;
-typedef pthread_cond_t  sys__os__condition;
-typedef pthread_once_t  sys__os__once;
-typedef pthread_key_t   sys__os__key;
-typedef void*           sys__os__library;
-typedef int             sys__os__file;
-typedef cpu_set_t       sys__os__cpus;
-#define SYS__OS__CPUS_MOST       CPU_SETSIZE
-#define SYS__OS__LIBRARY_SUFFIX  ".so"
-#define SYS__OS__NVIDIA_DRIVER   "libcuda.so.1"
-#define SYS__OS__LOCK_INIT       PTHREAD_MUTEX_INITIALIZER
-#define SYS__OS__CONDITION_INIT  PTHREAD_COND_INITIALIZER
-#define SYS__OS__ONCE_INIT       PTHREAD_ONCE_INIT
-#define SYS__OS__EXPORT          __attribute__((visibility("default")))
+typedef pthread_t       sys_os__thread;
+typedef pthread_mutex_t sys_os__lock;
+typedef pthread_cond_t  sys_os__condition;
+typedef pthread_once_t  sys_os__once;
+typedef pthread_key_t   sys_os__key;
+typedef void*           sys_os__library;
+typedef int             sys_os__file;
+typedef cpu_set_t       sys_os__cpus;
+#define SYS_OS__CPUS_MOST       CPU_SETSIZE
+#define SYS_OS__LIBRARY_SUFFIX  ".so"
+#define SYS_OS__NVIDIA_DRIVER   "libcuda.so.1"
+#define SYS_OS__LOCK_INIT       PTHREAD_MUTEX_INITIALIZER
+#define SYS_OS__CONDITION_INIT  PTHREAD_COND_INITIALIZER
+#define SYS_OS__ONCE_INIT       PTHREAD_ONCE_INIT
+#define SYS_OS__EXPORT          __attribute__((visibility("default")))
 
 #include "../../packages/sys/contracts/abi/os.cuh"
 
-static inline bool sys__os__thread_start(sys__os__thread* thread, sys__os__thread_body body, void* arg) {
+static inline bool sys_os__thread__start(sys_os__thread* thread, sys_os__thread_body body, void* arg) {
     return pthread_create(thread, 0, body, arg) == 0;
 }
-static inline void sys__os__thread_join(sys__os__thread thread)   { (void)pthread_join(thread, 0); }
-static inline void sys__os__thread_detach(sys__os__thread thread) { (void)pthread_detach(thread); }
+static inline void sys_os__thread__join(sys_os__thread thread)   { (void)pthread_join(thread, 0); }
+static inline void sys_os__thread__detach(sys_os__thread thread) { (void)pthread_detach(thread); }
 
-static inline void sys__os__lock_init(sys__os__lock* lock) { (void)pthread_mutex_init(lock, 0); }
-static inline void sys__os__lock_take(sys__os__lock* lock) { (void)pthread_mutex_lock(lock); }
-static inline bool sys__os__lock_try(sys__os__lock* lock)  { return pthread_mutex_trylock(lock) == 0; }
-static inline void sys__os__lock_give(sys__os__lock* lock) { (void)pthread_mutex_unlock(lock); }
+static inline void sys_os__lock__init(sys_os__lock* lock) { (void)pthread_mutex_init(lock, 0); }
+static inline void sys_os__lock__take(sys_os__lock* lock) { (void)pthread_mutex_lock(lock); }
+static inline bool sys_os__lock__try(sys_os__lock* lock)  { return pthread_mutex_trylock(lock) == 0; }
+static inline void sys_os__lock__give(sys_os__lock* lock) { (void)pthread_mutex_unlock(lock); }
 
-static inline void sys__os__condition_init(sys__os__condition* condition) { (void)pthread_cond_init(condition, 0); }
-static inline void sys__os__condition_wait(sys__os__condition* condition, sys__os__lock* lock) {
+static inline void sys_os__condition__init(sys_os__condition* condition) { (void)pthread_cond_init(condition, 0); }
+static inline void sys_os__condition__wait(sys_os__condition* condition, sys_os__lock* lock) {
     (void)pthread_cond_wait(condition, lock);
 }
 /* ⛳ THE DEADLINE ON THE CONDITION'S OWN CLOCK, which is the system's wall clock for one made by the initializer. */
-static inline void sys__os__condition_wait_for(sys__os__condition* condition, sys__os__lock* lock, uint64_t ns) {
+static inline void sys_os__condition__wait_for(sys_os__condition* condition, sys_os__lock* lock, uint64_t ns) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     const uint64_t at = (uint64_t)until.tv_nsec + ns;
@@ -65,90 +65,90 @@ static inline void sys__os__condition_wait_for(sys__os__condition* condition, sy
     until.tv_nsec = (long)(at % 1000000000ull);
     (void)pthread_cond_timedwait(condition, lock, &until);
 }
-static inline void sys__os__condition_wake_one(sys__os__condition* condition) { (void)pthread_cond_signal(condition); }
-static inline void sys__os__condition_wake_all(sys__os__condition* condition) { (void)pthread_cond_broadcast(condition); }
+static inline void sys_os__condition__wake_one(sys_os__condition* condition) { (void)pthread_cond_signal(condition); }
+static inline void sys_os__condition__wake_all(sys_os__condition* condition) { (void)pthread_cond_broadcast(condition); }
 
-static inline void sys__os__once_run(sys__os__once* once, sys__os__once_body body) { (void)pthread_once(once, body); }
+static inline void sys_os__once__run(sys_os__once* once, sys_os__once_body body) { (void)pthread_once(once, body); }
 
-static inline bool sys__os__key_make(sys__os__key* key, sys__os__key_exit at_exit) { return pthread_key_create(key, at_exit) == 0; }
-static inline void sys__os__key_set(sys__os__key key, void* value) { (void)pthread_setspecific(key, value); }
+static inline bool sys_os__key__make(sys_os__key* key, sys_os__key_exit at_exit) { return pthread_key_create(key, at_exit) == 0; }
+static inline void sys_os__key__set(sys_os__key key, void* value) { (void)pthread_setspecific(key, value); }
 
-static inline sys__os__library sys__os__library_open(const char* path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
-static inline void* sys__os__library_find(sys__os__library library, const char* name) { return dlsym(library, name); }
-static inline const char* sys__os__library_why(void) { return dlerror(); }
-static inline const char* sys__os__library_path_of(const void* address) {
+static inline sys_os__library sys_os__library__open(const char* path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
+static inline void* sys_os__library__find(sys_os__library library, const char* name) { return dlsym(library, name); }
+static inline const char* sys_os__library__why(void) { return dlerror(); }
+static inline const char* sys_os__library__path_of(const void* address) {
     Dl_info info;
     return dladdr(address, &info) == 0 ? 0 : info.dli_fname;
 }
-static inline bool sys__os__path_exists(const char* path) {
+static inline bool sys_os__path__exists(const char* path) {
     struct stat st;
     return stat(path, &st) == 0;
 }
-static inline bool sys__os__path_is_directory(const char* path) {
+static inline bool sys_os__path__is_directory(const char* path) {
     struct stat st;
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
-static inline uintptr_t sys__os__library_base_of(const void* address) {
+static inline uintptr_t sys_os__library__base_of(const void* address) {
     Dl_info info;
     return dladdr(address, &info) ? (uintptr_t)info.dli_fbase : 0u;
 }
 
-static inline void sys__os__clock(struct timespec* now) { clock_gettime(CLOCK_MONOTONIC, now); }
-static inline void sys__os__sleep(const struct timespec* how_long) { nanosleep(how_long, 0); }
-static inline void sys__os__yield(void) { sched_yield(); }
+static inline void sys_os__clock__read(struct timespec* now) { clock_gettime(CLOCK_MONOTONIC, now); }
+static inline void sys_os__thread__sleep(const struct timespec* how_long) { nanosleep(how_long, 0); }
+static inline void sys_os__thread__yield(void) { sched_yield(); }
 
 /* ⛳ ALWAYS INLINE, the three of them: `MEASURED` 2026-10-18 (precision), left to GCC the engine module's package
  *   initialisation compiled differently once `file.cuh` called them — its own inlining weighed one call deeper — and
  *   forced, the module is the file it was before the layer, byte for byte. */
-static inline __attribute__((always_inline)) sys__os__file sys__os__file_open(const char* path, bool direct) {
+static inline __attribute__((always_inline)) sys_os__file sys_os__file__open(const char* path, bool direct) {
     return open(path, direct ? O_RDONLY | O_CLOEXEC | O_DIRECT : O_RDONLY | O_CLOEXEC);
 }
-static inline __attribute__((always_inline)) void sys__os__file_close(sys__os__file file) { (void)close(file); }
-static inline __attribute__((always_inline)) int64_t sys__os__file_read_at(sys__os__file file, void* to, size_t bytes,
-                                                                          uint64_t offset) {
+static inline __attribute__((always_inline)) void sys_os__file__close(sys_os__file file) { (void)close(file); }
+static inline __attribute__((always_inline)) int64_t sys_os__file__read_at(sys_os__file file, void* to, size_t bytes,
+                                                                           uint64_t offset) {
     return pread(file, to, bytes, (off_t)offset);
 }
 
-static inline void* sys__os__memory_map(size_t bytes) {
+static inline void* sys_os__memory__map(size_t bytes) {
     void* base = mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     return base == MAP_FAILED ? 0 : base;
 }
-static inline void sys__os__memory_unmap(void* base, size_t bytes) { (void)munmap(base, bytes); }
-static inline bool sys__os__memory_guard(void* at, size_t bytes) { return mprotect(at, bytes, PROT_NONE) == 0; }
+static inline void sys_os__memory__unmap(void* base, size_t bytes) { (void)munmap(base, bytes); }
+static inline bool sys_os__memory__guard(void* at, size_t bytes) { return mprotect(at, bytes, PROT_NONE) == 0; }
 /* `mbind` by its number: the C library has no wrapper for it, and libnuma is not linked */
-static inline bool sys__os__memory_interleave(void* base, size_t bytes, const unsigned long* nodes, unsigned long most) {
+static inline bool sys_os__memory__interleave(void* base, size_t bytes, const unsigned long* nodes, unsigned long most) {
     return syscall(SYS_mbind, base, bytes, 3 /* MPOL_INTERLEAVE */, nodes, most, 0u) == 0;
 }
-static inline bool sys__os__memory_bind(void* base, size_t bytes, const unsigned long* nodes, unsigned long most) {
+static inline bool sys_os__memory__bind(void* base, size_t bytes, const unsigned long* nodes, unsigned long most) {
     return syscall(SYS_mbind, base, bytes, 2 /* MPOL_BIND */, nodes, most, 0u) == 0;
 }
 /* `errno` as the failed `mbind` left it: EPERM where a seccomp filter refuses the call (`MEASURED` in a vast.ai
  * container without CAP_SYS_NICE, measurements/2026-11-10_nn140_2xa40.md), ENOSYS where the kernel has no NUMA policy.
  * A node without the memory, or not one the process may use, is EINVAL or ENOMEM, and stays a failure. */
-static inline bool sys__os__memory_policy_refused(void) { return errno == EPERM || errno == ENOSYS; }
+static inline bool sys_os__memory__policy_refused(void) { return errno == EPERM || errno == ENOSYS; }
 /* `posix_memalign`, which glibc and Android's bionic both have (bionic's `aligned_alloc` begins at API 28) */
-static inline void* sys__os__memory_aligned(size_t alignment, size_t bytes) {
+static inline void* sys_os__memory__aligned(size_t alignment, size_t bytes) {
     void* at = 0;
     return posix_memalign(&at, alignment, bytes) == 0 ? at : 0;
 }
-static inline void sys__os__memory_aligned_free(void* at) { free(at); }
+static inline void sys_os__memory__aligned_free(void* at) { free(at); }
 
-static inline void sys__os__cpus_clear(sys__os__cpus* set) { CPU_ZERO(set); }
-static inline void sys__os__cpus_add(sys__os__cpus* set, int cpu) { CPU_SET(cpu, set); }
-static inline bool sys__os__cpus_has(const sys__os__cpus* set, int cpu) { return CPU_ISSET(cpu, set); }
-static inline int  sys__os__cpus_count(const sys__os__cpus* set) { return CPU_COUNT(set); }
-static inline bool sys__os__cpus_of_thread(sys__os__cpus* set) { return sched_getaffinity(0, sizeof *set, set) == 0; }
-static inline bool sys__os__cpus_to_thread(const sys__os__cpus* set) { return sched_setaffinity(0, sizeof *set, set) == 0; }
+static inline void sys_os__cpus__clear(sys_os__cpus* set) { CPU_ZERO(set); }
+static inline void sys_os__cpus__add(sys_os__cpus* set, int cpu) { CPU_SET(cpu, set); }
+static inline bool sys_os__cpus__has(const sys_os__cpus* set, int cpu) { return CPU_ISSET(cpu, set); }
+static inline int  sys_os__cpus__count(const sys_os__cpus* set) { return CPU_COUNT(set); }
+static inline bool sys_os__cpus__of_thread(sys_os__cpus* set) { return sched_getaffinity(0, sizeof *set, set) == 0; }
+static inline bool sys_os__cpus__to_thread(const sys_os__cpus* set) { return sched_setaffinity(0, sizeof *set, set) == 0; }
 /* Linux keeps an affinity a thread, and `sched_setaffinity(0, …)` sets the calling thread's — bionic has no
  * `pthread_setaffinity_np` */
-static inline void sys__os__cpu_pin_thread(int cpu) {
+static inline void sys_os__cpu__pin_thread(int cpu) {
     cpu_set_t set; CPU_ZERO(&set); CPU_SET(cpu, &set);
     (void)sched_setaffinity(0, sizeof set, &set);
 }
-static inline int sys__os__cpu_now(void) { return sched_getcpu(); }
+static inline int sys_os__cpu__now(void) { return sched_getcpu(); }
 /* ⛳ THE TOPOLOGY IS `/sys/devices/system/cpu`: a CPU's node is the `node<n>` link in its folder, its package and core
  *   two numbers in its `topology/`. A container without `/sys` answers -1 for each. */
-static inline int sys__os__cpu_node(int cpu) {
+static inline int sys_os__cpu__node(int cpu) {
     char path[128];
     for (int n = 0; n < 64; ++n) {
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/node%d", cpu, n);
@@ -156,20 +156,20 @@ static inline int sys__os__cpu_node(int cpu) {
     }
     return -1;
 }
-static inline int sys__os__zzprivate_read_int(const char* path) {
+static inline int sys_os__zzprivate_read_int(const char* path) {
     FILE* f = fopen(path, "r"); int v = -1;
     if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); }
     return v;
 }
-static inline void sys__os__cpu_core(int cpu, int* package, int* core) {
+static inline void sys_os__cpu__core(int cpu, int* package, int* core) {
     char path[128];
     snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu);
-    *package = sys__os__zzprivate_read_int(path);
+    *package = sys_os__zzprivate_read_int(path);
     snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/core_id", cpu);
-    *core = sys__os__zzprivate_read_int(path);
+    *core = sys_os__zzprivate_read_int(path);
 }
 /* each CPU's line of `/proc/stat`: busy is user, nice, system, irq, softirq and steal; total adds idle and iowait */
-static inline void sys__os__cpu_ticks(unsigned long long* busy, unsigned long long* total, int most) {
+static inline void sys_os__cpu__ticks(unsigned long long* busy, unsigned long long* total, int most) {
     FILE* f = fopen("/proc/stat", "r"); char line[512];
     if (!f) return;
     while (fgets(line, sizeof line, f)) {
@@ -181,30 +181,30 @@ static inline void sys__os__cpu_ticks(unsigned long long* busy, unsigned long lo
     }
     fclose(f);
 }
-/* A CPU's speed: the scheduler's `cpu_capacity` where the kernel keeps it (1024 the fastest CPU, each other in proportion —
+/* A CPU's speed: the scheduler's `cpu__capacity` where the kernel keeps it (1024 the fastest CPU, each other in proportion —
  * an Arm processor's big and little cores), else its highest clock in kHz (`cpufreq/cpuinfo_max_freq`); -1 where
  * neither can be read. */
-static inline int sys__os__cpu_capacity(int cpu) {
+static inline int sys_os__cpu__capacity(int cpu) {
     char path[128];
     snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
-    const int capacity = sys__os__zzprivate_read_int(path);
+    const int capacity = sys_os__zzprivate_read_int(path);
     if (capacity > 0) return capacity;
     snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
-    const int khz = sys__os__zzprivate_read_int(path);
+    const int khz = sys_os__zzprivate_read_int(path);
     return khz > 0 ? khz : -1;
 }
-static inline long sys__os__cpu_l2_bytes(void) { return sysconf(_SC_LEVEL2_CACHE_SIZE); }
+static inline long sys_os__cpu__l2_bytes(void) { return sysconf(_SC_LEVEL2_CACHE_SIZE); }
 
 /* Always inline, as the file's calls are: `MEASURED`, left to GCC the engine module's pybind setup compiled differently.
  * Spelled through a name, so a definition below reads as one. */
-#define SYS__OS__ZZPRIVATE_ALWAYS __attribute__((always_inline))
+#define SYS_OS__ZZPRIVATE_ALWAYS __attribute__((always_inline))
 
 /* ⛳ OPENCL'S LOADER, ASKED FOR ONE VENDOR'S GPUS (`pci_vendor`): each named by its OpenCL device name, as Windows'
- *   `cards` names every GPU's — an AMD card's is its `gfx`, Intel's its product — up to `most`, in the order the loader
+ *   `cards__names` names every GPU's — an AMD card's is its `gfx`, Intel's its product — up to `most`, in the order the loader
  *   lists them. Loaded by name and left loaded for the family that opens next. The calls' types are OpenCL's, spelled
  *   here without its headers. */
-static inline SYS__OS__ZZPRIVATE_ALWAYS uint32_t sys__os__zzprivate_opencl_gpus(char* names, uint32_t name_bytes, uint32_t most,
-                                                                                uint32_t pci_vendor) {
+static inline SYS_OS__ZZPRIVATE_ALWAYS uint32_t sys_os__zzprivate_opencl_gpus(char* names, uint32_t name_bytes, uint32_t most,
+                                                                              uint32_t pci_vendor) {
     if (most == 0u) return 0u;
     typedef int32_t (*platforms_fn)(uint32_t, void**, uint32_t*);
     typedef int32_t (*devices_fn)(void*, uint64_t, uint32_t, void**, uint32_t*);
@@ -249,7 +249,7 @@ static inline SYS__OS__ZZPRIVATE_ALWAYS uint32_t sys__os__zzprivate_opencl_gpus(
  *   the Razer Edge, read by an app's own user where the folder itself is not listed (`MEASURED` in Termux,
  *   measurements/2026-11-11_nn187_adreno_family_razer_edge.md). An Android phone's one GPU; no runtime is started to
  *   learn it. */
-static inline __attribute__((always_inline)) uint32_t sys__os__cards(char* names, uint32_t name_bytes, uint32_t most) {
+static inline __attribute__((always_inline)) uint32_t sys_os__cards__names(char* names, uint32_t name_bytes, uint32_t most) {
     uint32_t n = 0u;
     for (uint32_t node = 0u; node < 256u && n < most; ++node) {
         char path[96];
@@ -265,7 +265,7 @@ static inline __attribute__((always_inline)) uint32_t sys__os__cards(char* names
         snprintf(names + (size_t)(n++) * name_bytes, name_bytes, "gfx%llu%llx%llx",
                  version / 10000ull, (version / 100ull) % 100ull, version % 100ull);
     }
-    if (n == 0u && access("/dev/dxg", F_OK) == 0) n = sys__os__zzprivate_opencl_gpus(names, name_bytes, most, 0x1002u);
+    if (n == 0u && access("/dev/dxg", F_OK) == 0) n = sys_os__zzprivate_opencl_gpus(names, name_bytes, most, 0x1002u);
     FILE* kgsl = n < most ? fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r") : 0;
     if (kgsl != 0) {
         char model[64];
@@ -280,7 +280,7 @@ static inline __attribute__((always_inline)) uint32_t sys__os__cards(char* names
 /* ⛳ LINUX'S INTEL GPUS, BY OPENCL'S LOADER — the kernel's topology above is AMD's driver's alone. Asked only where the
  *   system shows a display device of Intel's (PCI vendor 0x8086, `/sys/class/drm/card<n>/device/vendor`), read before any
  *   library is loaded; then OpenCL's loader names Intel's devices (above). */
-static inline __attribute__((always_inline)) uint32_t sys__os__intel_gpus(char* names, uint32_t name_bytes, uint32_t most) {
+static inline __attribute__((always_inline)) uint32_t sys_os__cards__intel_names(char* names, uint32_t name_bytes, uint32_t most) {
     bool intel = false;
     for (int card = 0; card < 16 && !intel; ++card) {
         char path[64];
@@ -291,7 +291,7 @@ static inline __attribute__((always_inline)) uint32_t sys__os__intel_gpus(char* 
         if (fscanf(f, "%x", &vendor) == 1 && vendor == 0x8086u) intel = true;
         fclose(f);
     }
-    return intel ? sys__os__zzprivate_opencl_gpus(names, name_bytes, most, 0x8086u) : 0u;
+    return intel ? sys_os__zzprivate_opencl_gpus(names, name_bytes, most, 0x8086u) : 0u;
 }
 
 #endif /* SILVANN__OPERATING_SYSTEMS_LINUX_OS_CUH */

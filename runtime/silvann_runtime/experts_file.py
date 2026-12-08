@@ -18,12 +18,13 @@ SPLIT IN PLACE: over two sockets the folder's own `experts/part1of2.bin` and `pa
 from its layers' files (▶ `experts_split.settle`) — `shares` hands the loaders below where each layer lies in them.
 """
 import hashlib
+import re
 import json
 import os
 
 import numpy as np
 
-from .machine import EngineError
+from .machine import EngineError, x86_avx512
 from .model_folder import Refused, retired_value
 from .system import BINARY, WINDOWS, lock, lockable, memory, resident, spans, write_at
 
@@ -208,6 +209,29 @@ def choose(experts_from, need, video=0):
     if experts_from == "auto":
         return "ram" if in_ram(need, video=video) else "disk"
     return experts_from
+
+
+def int8(experts_int8, machine, applies=True):
+    """`experts_int8` as a config says it, or where it leaves it out (`None`) the CPU's own: the products in integers where
+    the experts are the CPU's (`applies`) and its family multiplies with AVX or AVX2 — x86_base, and x86_avx2 on a processor
+    without AVX-512 (`machine.x86_avx512`) — and exact where x86_avx2 runs its AVX-512 bodies, and on Arm. ⚖ 2026-12-03
+    *"it feels like i should make the int8 auto select as true with avx and avx2 but maybe as false with avx512/vnni"*,
+    2026-12-04 *"go with the int8 split"*. `MEASURED` a token's eight experts drawn from 8,000 MB on one Gold 6252 socket
+    (measurements/2026-12-03_nn223_gemm_peak_dl380.md ③): AVX2's integers 1.7× its exact, AVX-512's (VNNI) 1.17 – 1.29×;
+    node03's Broadwell ~2× (measurements/2026-12-03_nn252_x86_base_experts_node03.md ⑥); x86_base's integer bodies are
+    SSSE3's, nn's own bytes (NN-252)."""
+    if experts_int8 is None:
+        cpu = getattr(machine, "cpu", None)
+        return bool(applies) and (cpu == "x86_base" or cpu == "x86_avx2" and not x86_avx512())
+    return bool(experts_int8)
+
+
+def cpu_device(machine, need=0):
+    """The CPU worker's device: 0, the whole machine — its pool on every socket's cores, its large memory interleaved over
+    the nodes (▶ x86_avx2's `memory_allocate`). `need`: the bytes of experts the worker holds in RAM."""
+    return 0
+
+
 
 
 def of_part(value, part):
@@ -466,7 +490,7 @@ def register_of(setting, where, tier, silicon=None):
 
 def register_experts(m, on, cards, addresses, size, required=False):
     """`experts_register`'s registration once the experts are loaded — each at `addresses`, `size` bytes — on every card
-    worker in `cards` (▶ nn's `nn__expert__register`), the spans rounded out to whole pages, so no page is registered twice.
+    worker in `cards` (▶ nn's `nn__expert_tier__register`), the spans rounded out to whole pages, so no page is registered twice.
     The GB registered, 0 when off or where the system refused it (a promotion then staged); `required` refuses instead."""
     if not on:
         return 0.0
@@ -482,7 +506,7 @@ def register_experts(m, on, cards, addresses, size, required=False):
         for k in cards:
             m.act_as(k)
             for lo, hi in out:
-                m.must("(nn__expert__register %d %d)" % (lo, hi - lo), "the CPUs' experts registered with card %d" % k)
+                m.must("(nn__expert_tier__register %d %d)" % (lo, hi - lo), "the CPUs' experts registered with card %d" % k)
     except EngineError as ex:
         if required:
             raise Refused("experts_register: the card would not register the experts — %s" % ex)

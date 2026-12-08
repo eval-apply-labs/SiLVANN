@@ -187,8 +187,11 @@ static __device__ inline void sys__heap_object__apply(uint64_t verb, sys__heap_n
          * is `DTYPE`, and every arm in this tree begins with `PKG`. `MEASURED`: a run of
          * `scripts/src_c_subset_gate.py` prints `ARMS 0 row consumer(s)`, so it sees neither this arm nor
          * the kind arms. The rule is in this comment or it is nowhere. */
+/* ⛳ THE FUNCTION A ROW NAMES IS ITS PACKAGE'S TO READ: `<package>__LANGUAGE_CONTRACT__ADAPTER(APPLY)` — the row's own
+ *   function where a package names its adapters, the adapter the bridge made beside an entry where it names entries
+ *   (nn's `nn_abi__vector__add` runs as `nn_abi__vector__add_adapter`, ▶ `SYS__ENGINE__ABI__ENTRY`). */
 #define SYS__HEAP_OBJECT__ZZPACKAGE_VERB_ARM(PKG, BASE, NAME, APPLY, ...) \
-        case PACKAGE_VERB(PKG, BASE): APPLY(base, form); return;
+        case PACKAGE_VERB(PKG, BASE): PKG##__LANGUAGE_CONTRACT__ADAPTER(APPLY)(base, form); return;
 #define SYS__HEAP_OBJECT__ZZPACKAGE_VERB_GATHER(NAME)   NAME##__LANGUAGE_CONTRACT__VERBS(SYS__HEAP_OBJECT__ZZPACKAGE_VERB_ARM, NAME)
 #define SYS__HEAP_OBJECT__ZZPACKAGE_VERB_GATHER_ROW(ID, NAME, ...)  SYS__HEAP_OBJECT__ZZPACKAGE_VERB_GATHER(NAME)
         PACKAGE_LIST(SYS__HEAP_OBJECT__ZZPACKAGE_VERB_GATHER_ROW)
@@ -302,8 +305,8 @@ static __device__ inline bool sys__heap_object__zzprivate_reference_decrement(ui
  * second lock underneath would only ever be taken by whoever already held the first. **So no two of these
  * are ever held at once, and there is no order to get wrong.**
  *
- * ⛔⛔ WHAT IT EXCLUDES IS RUNNER THREADS. A block is one runner thread, so the contenders are other
- * blocks; nothing in the runtime detects a holder that never lets go — which is why the wait below is
+ * ⛔⛔ WHAT IT EXCLUDES IS EVALUATOR THREADS. A worker is one thread, so the contenders are other
+ * workers; nothing in the runtime detects a holder that never lets go — which is why the wait below is
  * BOUNDED and raises rather than spinning.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 
@@ -316,15 +319,15 @@ static __device__ inline unsigned int* sys__heap_object__zzprivate_lock_word(sys
 
 /* Ask for the object, and do not come back until you have it or it is hopeless.
  *
- * ⚖ ARCHITECT, on what to do when the swap fails: *"make it wait 10 clock cycles plus its block id, so
+ * ⚖ ARCHITECT, on what to do when the swap fails: *"make it wait 10 clock cycles plus its worker id, so
  * waits happen at different speed and we resolve a potential deadlock."* That is the whole reason for the
- * block index in the delay — not fairness and not throughput. Two blocks that back off by the same amount
+ * worker index in the delay — not fairness and not throughput. Two workers that back off by the same amount
  * retry together forever; two that back off by different amounts cannot.
  *
- * ⛳ AND WHY THERE IS A TRY COUNT. An unbounded spin is a runner that hangs with no suspect; a bound
+ * ⛳ AND WHY THERE IS A TRY COUNT. An unbounded spin is a worker that hangs with no suspect; a bound
  * turns that into a fault with a name and a program counter. The number is a `REASONED` guess at
  * "longer than any legitimate holder", not a measurement — it has not yet been under contention between
- * runners. */
+ * workers. */
 static __device__ inline bool sys__heap_object__lock(uint64_t offset) {
     if (!sys__heap_object__zzpackage_addressable(offset)) {
         sys__fault__raise(0ull, SYS__HEAP_OBJECT__FAULT_LOCK);
@@ -334,13 +337,13 @@ static __device__ inline bool sys__heap_object__lock(uint64_t offset) {
     for (uint32_t t = 0u; t < SYS__HEAP_OBJECT__LOCK_TRIES; ++t) {
         if (sys__silicon__cas_u32(word, SYS__HEAP_OBJECT__LOCK_FREE, SYS__HEAP_OBJECT__LOCK_HELD) == SYS__HEAP_OBJECT__LOCK_FREE)
             return true;
-        sys__silicon__wait_cycles(SYS__HEAP_OBJECT__LOCK_BACKOFF_CYCLES + sys__silicon__block_id());
+        sys__silicon__wait_cycles(SYS__HEAP_OBJECT__LOCK_BACKOFF_CYCLES + sys__silicon__worker_id());
     }
     sys__fault__raise(0ull, SYS__HEAP_OBJECT__FAULT_LOCK);
     return false;
 }
 
-/* The same lock, waited for patiently: a SHARED object's — one several blocks write by design — tried up to
+/* The same lock, waited for patiently: a SHARED object's — one several workers write by design — tried up to
  * `SYS__HEAP_OBJECT__SHARED_LOCK_TRIES` times with the same skewed back-off, and raised only when that runs out.
  * Handed back with `sys__heap_object__lock_release`, as the lock is. */
 static __device__ inline bool sys__heap_object__zzpackage_lock_shared(uint64_t offset) {
@@ -352,7 +355,7 @@ static __device__ inline bool sys__heap_object__zzpackage_lock_shared(uint64_t o
     for (uint32_t t = 0u; t < SYS__HEAP_OBJECT__SHARED_LOCK_TRIES; ++t) {
         if (sys__silicon__cas_u32(word, SYS__HEAP_OBJECT__LOCK_FREE, SYS__HEAP_OBJECT__LOCK_HELD) == SYS__HEAP_OBJECT__LOCK_FREE)
             return true;
-        sys__silicon__wait_cycles(SYS__HEAP_OBJECT__LOCK_BACKOFF_CYCLES + sys__silicon__block_id());
+        sys__silicon__wait_cycles(SYS__HEAP_OBJECT__LOCK_BACKOFF_CYCLES + sys__silicon__worker_id());
     }
     sys__fault__raise(0ull, SYS__HEAP_OBJECT__FAULT_LOCK);
     return false;
@@ -401,7 +404,7 @@ static __device__ inline uint64_t sys__heap_object__clone__default(sys__heap_nod
  * back has declined it and nothing central has to know which kind did.
  *
  * The computing base is that kind, and it is not a case but a mistake. It outlives everything it
- * names, so a release reaching it is an error, and an error that then handed the block's own chunk to the
+ * names, so a release reaching it is an error, and an error that then handed the worker's own chunk to the
  * heap allocation pool would be far worse than the one that caused it. Its method raises, hands nothing
  * over and writes the count back; it is in `computing_base__impl.cuh`, with the rest of what a computing
  * base does.
@@ -540,14 +543,14 @@ static __device__ inline void sys__heap_object__zzprivate_deallocate(uint64_t of
     }
 }
 
-/* Make a copy of one, into the block's own heap: ask it how.
+/* Make a copy of one, into the worker's own heap: ask it how.
  *
  * ⛔ EVERY ROW BUT SUBLIST'S REFUSES, AND THAT IS THE POINT OF HAVING THE DISPATCH ANYWAY: it makes a
  * kind clonable a ONE ROW EDIT rather than a new mechanism, and a request for a copy of a kind that
  * refuses fails loudly instead of returning a zero a caller has to interpret.
  *
  * ⭐ IT TAKES THE COMPUTING BASE BECAUSE A CLONE IS LOCAL. 
- * The point is that a clone should live in the heap assigned to the block's computing base to minimize 
+ * The point is that a clone should live in the heap assigned to the worker's computing base to minimize 
  * contention and make reads more clustered.
  * A sender can then let go the moment a receiver has taken a reference.
  *
@@ -555,10 +558,10 @@ static __device__ inline void sys__heap_object__zzprivate_deallocate(uint64_t of
  * everything in it has died. A copy carved from the SENDER's chunk would hold that chunk open for as long
  * as the receiver kept it — the sender's reference could go and its CHUNK could not, so the whole of what
  * the sender was carving stays pinned by one value somebody else is still reading. Carving from the
- * receiver is what stops one block's liveness from being decided by another's.
+ * receiver is what stops one worker's liveness from being decided by another's.
  *
  * ⛳ AND IT ANSWERS AN OFFSET, NOT A POINTER, for the reason every reference here is one: a value has to
- * survive being copied into a cell some other block will read. */
+ * survive being copied into a cell some other worker will read. */
 static __device__ inline uint64_t sys__heap_object__clone(uint64_t offset, sys__heap_node* computing_base) {
     if (!sys__heap_object__zzpackage_addressable(offset)) {
         sys__fault__raise(0ull, SYS__HEAP_OBJECT__FAULT_NOT_A_REFERENCE);
@@ -606,7 +609,7 @@ static __device__ inline uint64_t sys__heap_object__clone(uint64_t offset, sys__
  *
  * ⛳ IT IS MADE BY THE FIRST RELEASE THAT MOVES SOMETHING, as the stack it replaces was: a release that
  *   moves nothing allocates nothing, so it cannot fail for want of room.
- * ⛳ A THREAD'S, NOT A BLOCK'S, because two threads can serve one block id (▶ the C fixed stack's thread
+ * ⛳ A THREAD'S, NOT A WORKER'S, because two threads can serve one worker id (▶ the C fixed stack's thread
  *   token). Nothing but its own thread can name it, which is why its drain excludes nobody.
  * ⛳ IT BELONGS TO ONE PUBLISH OF THE HEAP. A heap published again leaves the offset naming room in a pool that
  *   is no longer this one, so the worklist remembers the publish it was made under and is forgotten under a
@@ -627,8 +630,8 @@ static __device__ inline uint64_t sys__heap_object__clone(uint64_t offset, sys__
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 static __thread uint64_t sys__heap_object__zzprivate_worklist            = 0ull;
 static __thread uint32_t sys__heap_object__zzprivate_worklist_generation = 0u;
-static sys__os__key      sys__heap_object__zzprivate_worklist_key;
-static sys__os__once     sys__heap_object__zzprivate_worklist_once       = SYS__OS__ONCE_INIT;
+static sys_os__key      sys__heap_object__zzprivate_worklist_key;
+static sys_os__once     sys__heap_object__zzprivate_worklist_once       = SYS_OS__ONCE_INIT;
 
 /* The thread's worklist, or a fresh one if the heap has been reset: zero, and the release's transfer makes it. */
 static __device__ inline uint64_t sys__heap_object__zzprivate_worklist_kept(void) {
@@ -652,15 +655,15 @@ static void sys__heap_object__zzprivate_worklist_let_go(void* held) {
 }
 
 static void sys__heap_object__zzprivate_worklist_key_make(void) {
-    (void)sys__os__key_make(&sys__heap_object__zzprivate_worklist_key, sys__heap_object__zzprivate_worklist_let_go);
+    (void)sys_os__key__make(&sys__heap_object__zzprivate_worklist_key, sys__heap_object__zzprivate_worklist_let_go);
 }
 
 /* A drained worklist, its bottom value alone: kept as this thread's, unless the thread keeps another — a
  * release reached from inside another's drain makes its own — and then it answers false and is ended. */
 /* A worklist made as this thread's, under this publish, let go of as the thread ends. */
 static __device__ inline void sys__heap_object__zzprivate_worklist_adopt(uint64_t worklist) {
-    sys__os__once_run(&sys__heap_object__zzprivate_worklist_once, sys__heap_object__zzprivate_worklist_key_make);
-    sys__os__key_set(sys__heap_object__zzprivate_worklist_key, (void*)1);
+    sys_os__once__run(&sys__heap_object__zzprivate_worklist_once, sys__heap_object__zzprivate_worklist_key_make);
+    sys_os__key__set(sys__heap_object__zzprivate_worklist_key, (void*)1);
     sys__heap_object__zzprivate_worklist            = worklist;
     sys__heap_object__zzprivate_worklist_generation = sys__heap__zzengine_generation();
 }

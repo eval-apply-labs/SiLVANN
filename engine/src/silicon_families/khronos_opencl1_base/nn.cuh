@@ -77,12 +77,12 @@ static inline bool khronos_opencl1_base__zzprivate_read_only(cl_device_id d) {
 }
 
 /* Why a build of `p` failed, on stderr: the compiler's code and its log. */
-static inline void khronos_opencl1_base__zzprivate_say_build(cl_program p, cl_device_id device, cl_int code, const char* options) {
+static inline void khronos_opencl1_base__zzprivate_say_build(cl_program scores, cl_device_id device, cl_int code, const char* options) {
     size_t n = 0u;
-    (void)clGetProgramBuildInfo(p, device, CL_PROGRAM_BUILD_LOG, 0, 0, &n);
+    (void)clGetProgramBuildInfo(scores, device, CL_PROGRAM_BUILD_LOG, 0, 0, &n);
     char* log = (char*)malloc(n + 1u);
     if (log) {
-        (void)clGetProgramBuildInfo(p, device, CL_PROGRAM_BUILD_LOG, n, log, 0);
+        (void)clGetProgramBuildInfo(scores, device, CL_PROGRAM_BUILD_LOG, n, log, 0);
         log[n] = 0;
     }
     fprintf(stderr, KHRONOS_OPENCL1_BASE__NAME ": nn's kernels did not build (OpenCL error %d, options \"%s\"):\n%s\n", (int)code,
@@ -90,7 +90,7 @@ static inline void khronos_opencl1_base__zzprivate_say_build(cl_program p, cl_de
     free(log);
 }
 
-/* A card's program, built once, under the lock — at the card's first bind (▶ sys.cuh, `bind_device`), which refuses a
+/* A card's program, built once, under the lock — at the card's first bind (▶ sys.cuh, `sys__device__bind`), which refuses a
  * card it does not build for. A build that fails says why on stderr, once; with the family's option for large buffers
  * it is tried again without it, the card then holding no buffer past its largest. */
 static inline bool khronos_opencl1_base__zzprivate_program_up(khronos_opencl1_base__state* s, uint32_t card) {
@@ -134,7 +134,7 @@ static inline bool khronos_opencl1_base__zzprivate_program_up(khronos_opencl1_ba
     return true;
 }
 
-/* Whether the card's compiler builds this family's program: what `bind_device` asks, under the lock, once a card. */
+/* Whether the card's compiler builds this family's program: what `sys__device__bind` asks, under the lock, once a card. */
 static bool khronos_opencl1_base__zzpackage_card_builds(khronos_opencl1_base__state* s, uint32_t card) {
     return khronos_opencl1_base__zzprivate_program_up(s, card);
 }
@@ -162,14 +162,14 @@ static inline khronos_opencl1_base__kernel* khronos_opencl1_base__zzprivate_kern
  * compiles no kernel of its own, so there is no address to take.
  * ⛳ UNDER THE LOCK, because a kernel's arguments belong to the kernel object and not to the launch: two
  *   threads setting them at once would launch each other's. */
-static inline void nn__silicon__launch(const void* kernel, const char* name, uint32_t blocks, uint32_t threads,
+static inline void nn_khronos_opencl1_base__silicon__launch(const void* kernel, const char* name, uint32_t blocks, uint32_t threads,
                                        void** args, const size_t* sizes, uint32_t count) {
     (void)kernel;
     khronos_opencl1_base__state* s = khronos_opencl1_base__zzpackage_up();
     cl_command_queue q = khronos_opencl1_base__zzpackage_queue();
     if (s == 0 || q == 0) return;
-    sys__os__lock_take(&khronos_opencl1_base__zzpackage_lock);
-    const uint32_t card = khronos_opencl1_base__bound_device();
+    sys_os__lock__take(&khronos_opencl1_base__zzpackage_lock);
+    const uint32_t card = sys_khronos_opencl1_base__device__bound();
     khronos_opencl1_base__kernel* k = card < s->count ? khronos_opencl1_base__zzprivate_kernel(s, card, name) : 0;
     bool ok = k != 0;
     for (uint32_t i = 0u; ok && i < count; ++i) ok = clSetKernelArg(k->kernel, i, sizes[i], args[i]) == CL_SUCCESS;
@@ -185,49 +185,25 @@ static inline void nn__silicon__launch(const void* kernel, const char* name, uin
         cl_event* ev = 0;
         ok = clEnqueueNDRangeKernel(q, k->kernel, 1u, 0, &global, &local, 0u, 0, ev) == CL_SUCCESS;
     }
-    sys__os__lock_give(&khronos_opencl1_base__zzpackage_lock);
+    sys_os__lock__give(&khronos_opencl1_base__zzpackage_lock);
     if (!ok) {
         fprintf(stderr, KHRONOS_OPENCL1_BASE__NAME ": %s did not launch\n", name);
         khronos_opencl1_base__zzpackage_launch_refused(card);
     }
 }
+#define NN__SILICON__LAUNCH__ANSWER nn_khronos_opencl1_base__silicon__launch
 
-/* ⛳ THE ARITHMETIC IS THE KERNELS' OWN, written into their source by the build (OpenCL's `exp`, `sqrt`,
- *   `log`, `cos` and `sin`, the precise ones, and the lane functions). These host versions exist because this binary's
- *   host side includes nn's bodies too; nothing on the host calls them. */
-static __device__ inline float nn__silicon__expf(float x)  { return expf(x); }
-static __device__ inline float nn__silicon__sqrtf(float x) { return sqrtf(x); }
-static __device__ inline float nn__silicon__logf(float x)  { return logf(x); }
-static __device__ inline float nn__silicon__cosf(float x)  { return cosf(x); }
-static __device__ inline float nn__silicon__sinf(float x)  { return sinf(x); }
-/* The same for the lanes, the blocks and the combine step: on the card they are `get_local_id(0)`,
- * `get_local_size(0)`, `get_group_id(0)`, `get_num_groups(0)`, a fold through the block's shared memory and
- * `vload_half`, written into the kernels' source by the build; on the host side of this binary a body is
- * one lane of one. */
-static __device__ inline uint32_t nn__silicon__lane(void)  { return 0u; }
-static __device__ inline uint32_t nn__silicon__lanes(void) { return 1u; }
-static __device__ inline uint32_t nn__silicon__block(void)  { return 0u; }
-static __device__ inline uint32_t nn__silicon__blocks(void) { return 1u; }
-static __device__ inline float nn__silicon__lanes_sum(float part) { return part; }
-static __device__ inline void nn__silicon__lanes_sums(float* parts, uint32_t n) { (void)parts; (void)n; }
+/* ⛳ ON THE CARD THE PRIMITIVES ARE THE KERNELS' OWN, written into their source by the build: OpenCL's `exp`, `sqrt`,
+ *   `log`, `cos` and `sin`, the precise ones; `get_local_id(0)`, `get_local_size(0)`, `get_group_id(0)` and
+ *   `get_num_groups(0)`; a fold through the block's shared memory; `vload_half`. On the host side of this binary — a door's host body, where
+ *   the card's compiler did not build its kernel — a body is one lane of one, and nn's base answers it; the GEMM's tile
+ *   alone is this family's here, the card's, so the host body runs the loops its kernel runs. */
 static __device__ inline float khronos_opencl1_base__zzpackage_lanes_sum_each(float part, uint32_t width) { (void)width; return part; }
 static __device__ inline void khronos_opencl1_base__zzpackage_levels_stage(const float* table) { (void)table; }
 static __device__ inline float khronos_opencl1_base__zzpackage_level4(const float* table, uint32_t e) { return table[256u + e]; }
 static __device__ inline float khronos_opencl1_base__zzpackage_level8(const float* table, uint32_t e) { return table[e]; }
-static __device__ inline float khronos_opencl1_base__zzpackage_lanes_hadamard(float v, uint32_t width) { (void)width; return v; }
-static __device__ inline float nn__silicon__lanes_max(float part) { return part; }
-static __device__ inline nn__gemm__tile nn__silicon__gemm_tile(void) { nn__gemm__tile t = {1u, 4u}; return t; }
-static __device__ inline float nn__silicon__half_to_float(uint16_t h) {
-    const uint32_t sign = ((uint32_t)h & 0x8000u) << 16, rest = (uint32_t)h & 0x7FFFu;
-    union { uint32_t u; float f; } v;
-    if (rest >= 0x7C00u) { v.u = sign | 0x7F800000u | ((rest & 0x3FFu) << 13); }
-    else { v.u = rest << 13; v.f *= 0x1p112f; v.u |= sign; }
-    return v.f;
-}
-/* Two halves by two halves onto a float, in the order a sum over the columns has. */
-static __device__ inline float nn__silicon__dot2(uint32_t a, uint32_t b, float c) {
-    return (c + nn__silicon__half_to_float((uint16_t)(a & 0xffffu)) * nn__silicon__half_to_float((uint16_t)(b & 0xffffu)))
-         + nn__silicon__half_to_float((uint16_t)(a >> 16)) * nn__silicon__half_to_float((uint16_t)(b >> 16));
-}
+static __device__ inline float khronos_opencl1_base__zzpackage_lanes_hadamard(float vector, uint32_t width) { (void)width; return vector; }
+static __device__ inline nn__gemm_tile nn_khronos_opencl1_base__silicon__gemm_tile(void) { nn__gemm_tile t = {1u, 4u}; return t; }
+#define NN__SILICON__GEMM_TILE__ANSWER nn_khronos_opencl1_base__silicon__gemm_tile
 
 #endif /* SILVANN__SILICON_FAMILIES_KHRONOS_OPENCL1_BASE_NN_CUH */

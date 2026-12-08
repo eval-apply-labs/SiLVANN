@@ -13,7 +13,7 @@
  * The verbs here and in `opcodes_abi.cuh` are a whole small language between them: names can be given
  * values, taken away and changed, two things can be compared, two numbers added, and a program can
  * choose what to do next. Everything else a lisp has is built out of those. This file holds the helpers
- * every verb finishes with and the evaluator's own control flow — `begin`, `prog1`, `remove_bindings`;
+ * every verb finishes with and the evaluator's own control flow — `begin`, `prog1`, `sys__bindings__remove`;
  * the verbs that take their operands as `argv` are in `opcodes_abi.cuh`.
  *
  * ── WHAT AN OPCODE IS HANDED, AND WHAT IT ANSWERS ───────────────────────────────────────────────────
@@ -44,8 +44,8 @@
 /* ── WHAT EVERY ONE OF THEM DOES TO FINISH ───────────────────────────────────────────────────────────
  * Leave the form holding exactly one thing. Two helpers rather than a copy of the same three lines in
  * every verb, because the three lines are where an off-by-one would be invisible. ⛳ ONE VERB MAY LEAVE ITS FORM AS IT
- * STOOD, AND ONLY HANDING ITS COMPUTATION ON: `sys__wait_for_result` parked on an answer (`sys__scheduler__zzpackage_park_on`) —
- * the evaluator reads the hand-off after every verb and stops, and the form is applied again on the block that takes it,
+ * STOOD, AND ONLY HANDING ITS COMPUTATION ON: `sys__answer__wait` parked on an answer (`sys__scheduler__zzpackage_park_on`) —
+ * the evaluator reads the hand-off after every verb and stops, and the form is applied again on the worker that takes it,
  * once the answer is there; a park that finds no room waits where it stands the next time, and writes the form.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 
@@ -99,12 +99,12 @@ static __device__ inline sys__heap_node sys__opcodes__truth(bool yes) {
 }
 
 /* ── THE VERBS ───────────────────────────────────────────────────────────────────────────────────────
- * Each takes the form and leaves it holding what the form became. `base` is the block's computing base,
+ * Each takes the form and leaves it holding what the form became. `base` is the worker's computing base,
  * which none of these needs and all of them are handed, because a published verb has one shape.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 
-/* `(remove_bindings env 'a 'b 'c)` — leave the innermost scope for each of these names, and it takes as
- * many as you like because a scope ending is almost never one name on its own.
+/* `(sys__bindings__remove env:env 'name:name …) -> truth` — remove the last assigned layer of bindings for the specified
+ * names; `#t` when every name had one to leave.
  * ⭐ A CALL'S UNBINDING IS THE CASE THAT DECIDED IT: a procedure of four parameters ends four scopes at
  * once, in ONE list and ONE cycle of the loop, where a form per name would be four of each to call this
  * one function four times. ⚖ ARCHITECT: *"can we do a (remove_bindings (a b c d)) so we only consume one
@@ -115,7 +115,7 @@ static __device__ inline sys__heap_node sys__opcodes__truth(bool yes) {
  * name owns its own stack, so for distinct names the order is unobservable — but two scopes entered for
  * the SAME name have to be left innermost-first or the wrong one survives. Mirroring the entry order is
  * correct without having to know whether the caller repeated itself. */
-static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_remove_bindings(sys__heap_node* base, uint64_t form) {
+static __device__ SYS__NOINLINE void sys_abi__bindings__remove(sys__heap_node* base, uint64_t form) {
     (void)base;
     const uint64_t n = sys__sublist__length(form);
     if (n < 3ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
@@ -128,6 +128,7 @@ static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_remove_bindin
     const sys__heap_node said = sys__opcodes__truth(ok);
     sys__opcodes__becomes(form, &said);
 }
+SYS__ENGINE__FORM__ENTRY(sys_abi__bindings__remove)
 
 /* ══ ⭐⭐⭐ REAL NUMBERS — THE BITS, AND THE TWO DOMAINS ══════════════════════════════════════════════
  *
@@ -154,77 +155,13 @@ static __device__ inline bool sys__opcodes__zzpackage_as_real(const sys__heap_no
     return false;
 }
 
-/* ══ ⭐⭐ THE ONE-READ OPERAND FETCH — A PROOF OF CONCEPT, ARMED BY `SILVANN_ONE_READ=1` ══════════════
- *
- * ⚖ *"do try a poc about changing a opcode to c parameter assignment so you do
- * only one read, especially if the 99% of the loads get absorbed in the lds. maybe it does not make
- * much difference but if you have some time to spare we can see what kind of annoyances it
- * introduces."* And, earlier: *"even the way we cdr we should probably turn this into a single read
- * from the cdr's pointer, instead of n reads."*
- *
- * ── WHAT A 3-CELL VERB PAYS TODAY, AND WHY IT IS FIVE TRAVERSALS OF ONE LIST ────────────────────────
- * ```
- *   SYS__ENGINE__ABI__BRIDGE                 sys__sublist__length    fields + total
- *                                    sys__sublist__nth(1)    fields + total + locate-from-head + cell
- *                                    sys__sublist__nth(2)    fields + total + locate-from-head + cell
- *   sys__opcodes__becomes            sys__sublist__length    fields + total        (again)
- *                                    sys__sublist__replace   fields + total + locate-from-head + set
- * ```
- * ⭐ EVERY ONE OF THOSE LOCATES STARTS AT THE STORE'S FIRST CHUNK, and cells 0, 1 and 2 of a form are
- * ADJACENT IN ONE CHUNK in every case but a straddle. ⇒ **ONE locate can serve the arity check, both
- * operands and the answer's destination**, because they are the same four nodes.
- *
- * A cell is the PROGRAM's data and ought to cost about one access. On the host that is `UNMEASURED`.
- *
- * ⛔ WHAT IT DOES NOT TOUCH, STATED SO THE RESULT IS NOT OVER-READ: the `discard` of the tail still
- * walks, and the per-form machine cost is mostly elsewhere — descend, dispatch, refcount, pop. This is
- * an experiment about the CELLS and the locates, not about that constant.
- *
- * ⚠ THE ARITY TEST READS `w.total - w.at`, AND THAT IS A REAL DIFFERENCE FROM `length`, NOT A
- * REFACTOR: two words the walk's own open already fetched. Same answer, no read —
- * but it is the store's total rather than a fresh one, so a form mutated between the open and here
- * would be judged on the older value. Nothing mutates a form between those two lines today; that is
- * a premise, and it is the premise a reader should check first if this is ever generalised. */
-static __device__ inline bool sys__opcodes__zzprivate_operands3(uint64_t form,
-                                                                sys__heap_node** slot0,
-                                                                sys__heap_node* a,
-                                                                sys__heap_node* b) {
-    sys__list_walk w;
-    if (!sys__sublist__walk(form, 0ull, &w)) return false;
-    if (w.total < w.at || (w.total - w.at) != 3ull) return false;     /* arity, from words already read */
-    sys__heap_node* c0 = sys__list__walk_cell(&w);
-    if (c0 == 0) return false;
-    /* ⭐ THE WHOLE POINT: when all three sit in the chunk the walk already found, the other two are
-     * `c0[1]` and `c0[2]` — no second locate, no second guard read, no chunk hop. */
-    if ((w.at - w.base) + 3ull <= w.used) {
-        *slot0 = c0; *a = c0[1]; *b = c0[2];
-        return true;
-    }
-    /* A form split across two chunks. Stepping is what the cursor is for, and it is still ONE walk. */
-    sys__list__walk_step(&w);
-    const sys__heap_node* c1 = sys__list__walk_cell(&w);
-    if (c1 == 0) return false;
-    sys__list__walk_step(&w);
-    const sys__heap_node* c2 = sys__list__walk_cell(&w);
-    if (c2 == 0) return false;
-    *slot0 = c0; *a = *c1; *b = *c2;
-    return true;
-}
 
-/* ⛳ THE SHIPPING DEFAULT, OUTSIDE THE MARKER ON PURPOSE — the house rule for levers: *"THE ARMING IS
- * INTERNAL, THE DEFAULT IS SHIPPING. A lever is an override, and deleting an override leaves nothing
- * where a value is required."* Stripping the segment below leaves this `0` and the verb it selects. */
-#ifndef SILVANN_ONE_READ
-#define SILVANN_ONE_READ 0
-#endif
-
-
-/* `(begin a b c)` — do these in order and become the last one. It is what a program IS: things in a row
- * need a head or there is nothing to apply.
+/* `(sys__begin form:any …) -> any` — the forms in order, and the last one's value.
+ * It is what a program IS: things in a row need a head or there is nothing to apply.
  * ⛳ IT NEEDS NO SEQUENCING CODE OF ITS OWN, which is the point of the flat scan — by the time this runs,
  * every one of its arguments has already been reduced, in order, because that is how the scan found them.
  * All that is left is to say which of the answers is the form's. */
-static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_begin(sys__heap_node* base, uint64_t form) {
+static __device__ SYS__NOINLINE void sys_abi__begin(sys__heap_node* base, uint64_t form) {
     (void)base;
     const uint64_t n = sys__sublist__length(form);
     if (n < 2ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
@@ -233,6 +170,7 @@ static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_begin(sys__he
     sys__opcodes__becomes(form, &last);
     if (sys__heap_node__carries_reference(last.dtype)) (void)sys__heap_object__release(last.args[0]);
 }
+SYS__ENGINE__FORM__ENTRY(sys_abi__begin)
 
 /* `(while 'cond 'action)` — run the action for as long as the test answers `#t`, in ONE form, whatever the count.
  * ⚖ ARCHITECT: *"the while can also recycle the same execution list when it is true … (while cond action) then
@@ -255,7 +193,9 @@ static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_begin(sys__he
 static __device__ inline bool sys__opcodes__zzprivate_while_error(const sys__heap_node* v) {
     return v->dtype == SYS__KIND__OBJECT_REFERENCE && sys__error__is(v->args[0]);
 }
-static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_while(sys__heap_node* base, uint64_t form) {
+/* `(sys__while 'test:form 'body:form) -> truth` — the body run while the test is `#t`; `#f` when it ends, an error from
+ * the test or the body its answer instead. */
+static __device__ SYS__NOINLINE void sys_abi__while(sys__heap_node* base, uint64_t form) {
     (void)base;
     const uint64_t n = sys__sublist__length(form);
     if (n == 3ull) {
@@ -312,9 +252,10 @@ static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_while(sys__he
     sys__opcodes__becomes(form, &last);
     if (sys__heap_node__carries_reference(last.dtype)) (void)sys__heap_object__release(last.args[0]);
 }
+SYS__ENGINE__FORM__ENTRY(sys_abi__while)
 
-/* `(sys__scheduler__compute_inline 'form)` — `form`, run with this computation never given up at a slice, and its value
- * (▶ "INLINE", `scheduler__impl.cuh`).
+/* `(sys__scheduler__compute_inline 'form:form) -> any` — the form run with this computation never given up at a slice,
+ * and its value.
  * ⭐ ONE FORM, AS `while` IS: handed its own form, it lays the form's picture on the end to run and enters the section;
  * handed it back with the value, it leaves and becomes the value — an error is a value, and leaves too. A step that ends
  * any other way (a fault, a kill) is put away, and the next begins inline nowhere.
@@ -322,7 +263,7 @@ static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_while(sys__he
  *   (compute_inline 'f)       the first entry: f's picture laid on the end, frozen, the section entered
  *   (compute_inline 'f V)     V is f's value: the section left, the form becomes V
  * ``` */
-static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_compute_inline(sys__heap_node* base, uint64_t form) {
+static __device__ SYS__NOINLINE void sys_abi__scheduler__compute_inline(sys__heap_node* base, uint64_t form) {
     (void)base;
     const uint64_t n = sys__sublist__length(form);
     if (n == 2ull) {
@@ -350,15 +291,17 @@ static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_compute_inlin
     sys__opcodes__becomes(form, &value);
     if (sys__heap_node__carries_reference(value.dtype)) (void)sys__heap_object__release(value.args[0]);
 }
+SYS__ENGINE__FORM__ENTRY(sys_abi__scheduler__compute_inline)
 
-/* `(prog1 a b c)` — do these in order and become the FIRST. It is `begin`'s mirror, and it exists for one
- * shape: a value that has to survive the tidying up after it.
+/* `(sys__prog1 form:any …) -> any` — evaluate the forms in order and return the first one's value, where `begin`
+ * returns the last — a call is laid down as one, so the body's value survives the unbinding after it.
+ * It is `begin`'s mirror, and it exists for one shape: a value that has to survive the tidying up after it.
  * ⭐ WHICH IS WHAT A CALL IS. Expanding one binds the arguments where they stand and lays down the body
  * and the unbinding in a row — and `begin` would answer the UNBINDING, throwing away the very thing the
  * call was for. `prog1` keeps the body's answer while everything after it still runs.
  * ⛳ IT IS A PRIMITIVE AND NOT A COMPOSITE, which is the point: nothing here knows what a call is. It says
  * "this one is the answer" and the rest is a program the composer wrote. */
-static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_prog1(sys__heap_node* base, uint64_t form) {
+static __device__ SYS__NOINLINE void sys_abi__prog1(sys__heap_node* base, uint64_t form) {
     (void)base;
     if (sys__sublist__length(form) < 2ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
     const sys__heap_node first = sys__sublist__nth(form, 1ull);
@@ -366,5 +309,6 @@ static __device__ SYS__NOINLINE void sys__opcodes__zzpackage_apply_prog1(sys__he
     sys__opcodes__becomes(form, &first);
     if (sys__heap_node__carries_reference(first.dtype)) (void)sys__heap_object__release(first.args[0]);
 }
+SYS__ENGINE__FORM__ENTRY(sys_abi__prog1)
 
 #endif /* SILVANN__PACKAGES_SYS_CPU_OPCODES_OPCODES_CUH */

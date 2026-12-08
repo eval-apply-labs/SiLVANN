@@ -31,7 +31,7 @@
  * base are not named in this file at all; they are what the IMPLEMENTATION needs, and its own includes
  * say so.
  *
- * ── WHAT A BLOCK NEEDS, AND WHY IT IS IN TWO PLACES RATHER THAN ONE ─────────────────────────────────
+ * ── WHAT A WORKER NEEDS, AND WHY IT IS IN TWO PLACES RATHER THAN ONE ─────────────────────────────────
  * It falls into two kinds, and one structure could not hold them because they are answers to different
  * questions.
  *
@@ -39,12 +39,12 @@
  * the diagnostic counters — and that is published once, through `publish` below, into statics the
  * implementation keeps.
  *
- * The rest differs per block, and that is the computing base: which chunk this block carves objects from
+ * The rest differs per worker, and that is the computing base: which chunk this worker carves objects from
  * and which it carves arrays from. A published verb is HANDED it, the opcode shape putting the base
- * first, and the allocator underneath asks for it instead: `make` takes the block id the seam answers —
- * on the host, the runner thread's own — reads that block's base out of the system register, and
- * remembers it for as long as the block runs.
- * ⇒ ★ THE VALUE IS A PROPERTY OF THE BLOCK, AND A BLOCK IS THE ONE THING EVERY PATH INTO THE ALLOCATOR
+ * first, and the allocator underneath asks for it instead: `make` takes the worker id the seam answers —
+ * on the host, the evaluator thread's own — reads that worker's base out of the system register, and
+ * remembers it for as long as the worker runs.
+ * ⇒ ★ THE VALUE IS A PROPERTY OF THE WORKER, AND A WORKER IS THE ONE THING EVERY PATH INTO THE ALLOCATOR
  * HAS IN COMMON; threading a parameter down every intermediate call would serve the paths that begin at
  * an opcode and buy nothing on the rest.
  * ⚖ ARCHITECT: *"you should pass base directly then, it is more honest."* So the one thing that genuinely
@@ -66,29 +66,29 @@
  * Every clause is argued somewhere in the implementation; this is where they are gathered as obligations.
  *
  * WHAT THE CALLER OWES
- *   a published     `publish` before anything else, once, from the boot path — NOT from a block.
+ *   a published     `publish` before anything else, once, from the boot path — NOT from a worker.
  *   heap base address           ⛔ AND WHAT HAPPENS IF IT HAS NOT IS NOT ONE ANSWER, WHICH IS THE PART
  *                   TO READ. `make` tests first and RAISES, because it is about to read through a
- *                   pointer the publishing sets. The block-starting verbs test and answer a quiet null.
+ *                   pointer the publishing sets. The worker-starting verbs test and answer a quiet null.
  *                   The address arithmetic does not test at all — with no base published, asking for an
  *                   object's full address hands back a plausible-looking offset from zero, which is
  *                   exactly the shape the shutdown retires the base to prevent.
  *                   ⇒ ★ SO A BOOT-ORDER MISTAKE IS DIAGNOSABLE FROM THE LOG ONLY IF IT REACHED `make`.
  *                   Everything earlier is a null to interpret or a wild pointer to chase.
  *                   ⚠ AND THE FAULT WORD IS NOT A RELIABLE WITNESS EITHER: the other place that raises
- *                   it is the block start finding NO SYSTEM-REGISTER ROW, which is a different cause in
+ *                   it is the worker start finding NO SYSTEM-REGISTER ROW, which is a different cause in
  *                   the same boot. Read it as "something the boot owed is missing", not as "the heap
  *                   base address was never published".
- *   a started       a block that allocates must have a computing base, because `make` reads which chunk
- *   block           to carve from out of it. `start_block` and `start_own_block` are what put one there.
+ *   a started       a worker that allocates must have a computing base, because `make` reads which chunk
+ *   worker           to carve from out of it. `start_worker` and `start_own_worker` are what put one there.
  *   a kind with a   `make` derives the provider from the kind's row. A kind with no row is refused at run
  *   row             time, not at compile time — that is the one direction the mechanism cannot close.
- *   one thread      per block, which is not this file's condition but the whole package's — see
+ *   one thread      per worker, which is not this file's condition but the whole package's — see
  *                   `packages/manifest__header.cuh`. It matters most visibly here: a per-thread `claim_chunk`
  *                   takes one heap chunk per thread and empties the heap allocation pool on the first allocation.
  *   one give-up     per hold. `zzpackage_give_up` REFUSES at zero rather than wrapping, so an extra
  *                   release is reported rather than making the object immortal.
- *   the heap chunk  ⛔ A BLOCK MOVING OFF A FULL CHUNK MUST LET GO OF IT, and `make` does it at the
+ *   the heap chunk  ⛔ A WORKER MOVING OFF A FULL CHUNK MUST LET GO OF IT, and `make` does it at the
  *   it leaves       moment the next one is taken. Miss it and the chunk sits at one hold forever with
  *                   nothing in it — a leak no count is wrong about and nothing reports.
  *
@@ -103,7 +103,7 @@
  *                   the word: a full heap allocation pool is a CONDITION, no base is a CALLER, a geometry failure is an
  *                   assumption that has already broken somewhere else.
  *   an offset that  every reference is measured from the heap base address rather than pointing at it, so a value
- *   travels        survives being copied into a cell another block will read.
+ *   travels        survives being copied into a cell another worker will read.
  *
  * WHAT IT DOES NOT DO
  *   It does not give room back IN PIECES. Freeing an object gives up its chunk's hold and nothing else —
@@ -127,7 +127,7 @@
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 
 /* ⛳ `reserved_nodes` IS MEMORY THIS MUST ADDRESS AND MUST NEVER HAND OUT — room past the chunks, for
- * storage the boot owns and no block does. Pass 0 to reserve none. The body argues why it is a separate
+ * storage the boot owns and no worker does. Pass 0 to reserve none. The body argues why it is a separate
  * number from the chunk count rather than derivable from it. */
 static __device__ inline bool         sys__heap__publish(sys__heap_node* heap_base_address, uint32_t chunks,
                                                          sys__heap_counters* counters,
@@ -136,13 +136,13 @@ static __device__ inline uint64_t     sys__heap__offset(const sys__heap_node* ad
 static __device__ inline sys__heap_node*  sys__heap__object_full_address(uint64_t heap_offset);
 static __device__ inline uint32_t     sys__heap__chunk_of(const sys__heap_node* at);
 static __device__ inline uint32_t     sys__heap__provider(sys__kind kind);
-/* ⛳ TWO WAYS A BLOCK COMES TO HAVE A BASE, AND THE ONLY DIFFERENCE IS WHERE THE ROOM COMES FROM. One is
- * HANDED a chunk, which is how the first block gets chunk zero — the one chunk that never enters the free
+/* ⛳ TWO WAYS A WORKER COMES TO HAVE A BASE, AND THE ONLY DIFFERENCE IS WHERE THE ROOM COMES FROM. One is
+ * HANDED a chunk, which is how the first worker gets chunk zero — the one chunk that never enters the free
  * stack, and therefore the only one that can be given away from outside without racing an allocation for
- * it. Every other block TAKES its own from the stack, and taking is this file's business rather than its
+ * it. Every other worker TAKES its own from the stack, and taking is this file's business rather than its
  * caller's, so that form asks for nothing and answers the same base. */
-static __device__ inline sys__heap_node*  sys__heap__start_block(sys__heap_node* chunk);
-static __device__ inline sys__heap_node*  sys__heap__start_own_block(void);
+static __device__ inline sys__heap_node*  sys__heap__start_worker(sys__heap_node* chunk);
+static __device__ inline sys__heap_node*  sys__heap__start_own_worker(void);
 /* And the other end of `publish`: there is no pool any more. The boot's, because the boot is what knows
  * the memory is about to be handed back — the argument is beside the definition. */
 static __device__ inline void             sys__heap__zzengine_retire(void);
@@ -194,10 +194,10 @@ static __device__ inline sys__heap_node   sys__heap_node__nothing(void);
  * `give_up` is the shared decrement — the one that REFUSES at zero rather than wrapping — and every
  * count in this package moves through it, which is what makes "there is one counting" true.
  *
- * ⛳ `zzpackage_computing_base` READS THE REGISTER AND NOT A TABLE OF THE HEAP'S OWN. The per-block array
+ * ⛳ `zzpackage_computing_base` READS THE REGISTER AND NOT A TABLE OF THE HEAP'S OWN. The per-worker array
  * of bases lives in the system register's allocation — one row names the offset the bases lie at, end to
- * end — so this verb reads that row and adds the block id. The heap keeps no bases table and `publish` is
- * handed none; what an allocating block needs from the register it asks for once and then remembers.
+ * end — so this verb reads that row and adds the worker id. The heap keeps no bases table and `publish` is
+ * handed none; what an allocating worker needs from the register it asks for once and then remembers.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 static __device__ inline bool         sys__heap__zzpackage_published(void);
 /* Which publish this is: one more each time the heap is published, so something kept past a publish can tell
@@ -212,7 +212,7 @@ static __device__ inline uint64_t     sys__heap__zzpackage_total_nodes(void);
  * decided by kind, and by then the count that got there is gone. It takes no argument because there is
  * one thing to say — a verb that named its counter would be offering a choice this package does not have.
  *
- * ⛳ THE ALLOCATOR COUNTS ITS OWN TRAFFIC WITHOUT COMING THROUGH HERE, straight into the same block:
+ * ⛳ THE ALLOCATOR COUNTS ITS OWN TRAFFIC WITHOUT COMING THROUGH HERE, straight into the same worker:
  * `HEAP_CHUNK_CLAIMS` and `_REFUSED` are the chunk's numbers and answer a different question, for the
  * reason set out beside `release`. Worth having when something is wrong and worth nothing the rest of the
  * time, which is what an off-by-default switch is for: disarmed, this compiles to nothing.
@@ -237,12 +237,12 @@ static __device__ inline bool         sys__heap__zzpackage_give_up(unsigned int*
  * back. The first is marked package anyway and on purpose: they are one pair, a caller that can take a
  * hold must be able to give one up in the same vocabulary, and splitting the marker down the middle would
  * say the two halves live at different depths. */
-/* ── FORGET THE BLOCK'S REMEMBERED BASE ──────────────────────────────────────────────────────────────
- * The allocator remembers where this block's computing base is, because finding it is a chain of about
- * six loads and it cannot change while the block runs. This is how that memory is emptied.
+/* ── FORGET THE WORKER'S REMEMBERED BASE ──────────────────────────────────────────────────────────────
+ * The allocator remembers where this worker's computing base is, because finding it is a chain of about
+ * six loads and it cannot change while the worker runs. This is how that memory is emptied.
  *
  * ⛔ EVERY LAUNCH OWES IT BEFORE IT ALLOCATES, and it is public for that reason rather than because
- * anything outside the allocator has an interest in it. Block-local storage is per runner thread and
+ * anything outside the allocator has an interest in it. Worker-local storage is per evaluator thread and
  * outlives a launch, so what is remembered at the start of one is the PREVIOUS launch's base — a
  * plausible address that passes every test the carve makes, not rubbish that fails one. `REASONED` on
  * the host from that premise; the failure was observed on the device evaluator (▶ the note at the top).
@@ -251,7 +251,7 @@ static __device__ inline void         sys__heap__forget_base(void);
 
 static __device__ inline void         sys__heap_chunk__zzpackage_add(sys__heap_node* chunk);
 static __device__ inline bool         sys__heap_chunk__zzpackage_release(sys__heap_node* chunk);
-static __device__ inline sys__heap_node*  sys__heap__zzpackage_computing_base(uint32_t block_id);
+static __device__ inline sys__heap_node*  sys__heap__zzpackage_computing_base(uint32_t worker_id);
 static __device__ inline sys__heap_node*  sys__heap_node__zzpackage_head(uint64_t offset);
 /* The chunk's release method, named by its row in the kind list and called only by the dispatch. */
 static __device__ SYS__NOINLINE void sys__heap_chunk__zzpackage_release_internal(sys__heap_node* head,

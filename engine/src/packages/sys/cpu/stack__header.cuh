@@ -8,7 +8,7 @@
  * Access is strictly last-in-first-out and only the top value is accessible.
  *
  * The stack is a chain of fixed-size array chunks, sourced from the local array chunk provider
- * (reachable from the block computing base pointer) and accessed through a holder node via LIFO.
+ * (reachable from the worker computing base pointer) and accessed through a holder node via LIFO.
  * Each chunk contains SYS__STACK_CHUNK__ALLOC nodes, carved at the allocator's watermark wherever the last
  * allocation ended rather than on any boundary, and the FIRST node is not a value.
  * It is the node saying what the thing is (an stack chunk) and how many things are HOLDING IT — that
@@ -70,7 +70,7 @@
  * ⭐ NOTHING IS HANDED ANYTHING BEYOND WHAT IT OPERATES ON, AND THAT IS WHAT MAKES THESE WRITABLE AS
  * OPCODES. The counting is in the objects, so releasing needs no table, and a dying object hands over
  * what it held rather than writing it somewhere, so there is no collection list either — the release
- * loop's own local is the whole of it. What a block is carving from is reached by block index. And the chunk switch
+ * loop's own local is the whole of it. What a worker is carving from is reached by worker index. And the chunk switch
  * goes into the holder rather than into a return value — because an opcode is an expression, and one that
  * also had to be assigned back would be a second form the program must not forget.
  *
@@ -170,8 +170,8 @@
  * The stack chunks are internal by definition, so the access control is moved at the holder. A chunk is
  * reachable only through the stack that owns it, so holding the stack excludes everybody from every 
  * chunk in it — and the chunk tier takes nothing, which is why there is no pair of these held at 
- * once and no order to get wrong. A list several blocks share is held the same way, by its own three verbs
- * and nothing beneath them (▶ `list__header.cuh`, "A LIST SEVERAL BLOCKS SHARE").
+ * once and no order to get wrong. A list several workers share is held the same way, by its own three verbs
+ * and nothing beneath them (▶ `list__header.cuh`, "A LIST SEVERAL WORKERS SHARE").
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 
 /* ── THE CONTRACT ────────────────────────────────────────────────────────────────────────────────────
@@ -213,7 +213,7 @@
  *   It does not report RUNNING OUT OF ROOM in its own words. That is the heap's condition, raised where
  *   the cause is known — a stack has nothing of its own to say about it, and the list and the
  *   dictionary meet the same wall, so one condition must not read as three in a log.
- *   It does not divide a block; the lock excludes other blocks, each one runner thread, as everywhere here.
+ *   It does not divide a worker; the lock excludes other workers, each one thread, as everywhere here.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 
 /* ── THE CONTRACT, DECLARED ─────────────────────────────────────────────────────────────────────────

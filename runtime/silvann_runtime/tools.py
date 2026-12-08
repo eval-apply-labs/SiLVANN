@@ -203,7 +203,7 @@ LISP_FORMS = {
     "defun": "(defun (name param …) body …) a procedure, as (define (name param …) body …) — the engine's spelling of it, "
              "read by both. Answers #t: (defun (cube x) (* x x x)), then (cube 7).",
     "set!": "(set! name value) changes the nearest binding of a name already bound; a name nobody bound is an error.",
-    "let": "(let ((name value) …) body …) binds the names for the body, and they end with it.",
+    "let": "(let ((name value) …) body …) binds the names for the body, and they end with it; a bare name binds nil.",
     "lambda": "(lambda (param …) body …) a procedure with no name — this REPL's; the engine has none.",
     "if": "(if test then else) — the test a truth: #t or #f in the engine, anything but #f and nil here.",
     "begin": "(begin form …) each in turn, the last one's value the answer.",
@@ -285,6 +285,9 @@ def evaluate(x, env, session):
                 raise Fault("(let ((name value)…) body…)")
             inner = Env(env)
             for pair in x[1]:
+                if isinstance(pair, str) and not isinstance(pair, Text):     # a bare name binds nil, as the engine's let
+                    inner[pair] = None
+                    continue
                 if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)):
                     raise Fault("(let ((name value)…) body…)")
                 inner[pair[0]] = evaluate(pair[1], env, session)
@@ -1107,6 +1110,7 @@ def _engine_bound_inside(form, inside):
     if isinstance(form, list) and form:
         if form[0] == "let" and len(form) > 1 and isinstance(form[1], list):
             inside.update(p[0] for p in form[1] if isinstance(p, list) and p and isinstance(p[0], str))
+            inside.update(p for p in form[1] if isinstance(p, str) and not isinstance(p, Text))
         if form[0] in ("define", "defun") and len(form) > 1:
             target = form[1]
             inside.update(t for t in (target if isinstance(target, list) else [target]) if isinstance(t, str))

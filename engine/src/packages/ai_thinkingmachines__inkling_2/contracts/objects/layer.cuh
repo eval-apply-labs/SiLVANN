@@ -71,9 +71,9 @@
  * after them the hot window: from HOT_BASE, 2·HOT rows, a position's row FIRST + its place past it. HOT_BASE is the
  * position's: 0 below 2·HOT, else HOT·⌊(pos − HOT) / HOT⌋, so the window moves a HOT at a time, its newer half copied
  * down. A position attends the first positions and the hot window in halves and the rest in its codes, the query rotated
- * as the keys are and the answer rotated back: a residual a tier, merged — nn's `attention_weights` and
- * `attention_weights_tq` with their mixes, a family's tuned pairs — the hot window's with the position bias and the sink
- * (`attention_residual_sink_bias`). The bias reaches the window's 1,024 positions back, so HOT is that and a chunk's rows
+ * as the keys are and the answer rotated back: a residual a tier, merged — nn's `nn__vector__attention_weights` and
+ * `nn__vector__attention_weights_tq` with their mixes, a family's tuned pairs — the hot window's with the position bias and the sink
+ * (`nn__vector__attention_residual_sink_bias`). The bias reaches the window's 1,024 positions back, so HOT is that and a chunk's rows
  * or more, and the tiers before the hot window take none. */
 #define AI_THINKINGMACHINES__INKLING_2__APPLICATION__KEY_CODES          6u
 #define AI_THINKINGMACHINES__INKLING_2__APPLICATION__KEY_SCALES         7u

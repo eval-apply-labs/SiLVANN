@@ -105,8 +105,8 @@ static __device__ inline uint64_t nn__turboquant__family(uint64_t rate) {
 
 
 /* ⛳ THE FAULT A BAD WIDTH RAISES, PICKED ONCE SO THE TWO VERBS CANNOT DISAGREE ABOUT IT. */
-static __device__ inline uint64_t nn__turboquant__zzpackage_fault_for(uint64_t d) {
-    return nn__turboquant__rate_is_known(d) ? NN__TURBOQUANT__FAULT_BOUNDS : NN__TURBOQUANT__FAULT_RATE;
+static __device__ inline uint64_t nn__turboquant__zzpackage_fault_for(uint64_t bits) {
+    return nn__turboquant__rate_is_known(bits) ? NN__TURBOQUANT__FAULT_BOUNDS : NN__TURBOQUANT__FAULT_RATE;
 }
 
 #endif /* SILVANN__PACKAGES_NN_CPU_TURBOQUANT__IMPL_CUH */

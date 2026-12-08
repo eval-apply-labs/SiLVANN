@@ -6,6 +6,8 @@
  * ⚖ *"we could do a qwen package where we combine nn words into a qwen opcode, and then at compose time we can
  * decide what is the situation"* · ruled: wave-local fusion, a plane table, the residual inside,
  * the package named ai_qwen_3. ▶ `packages/ai_qwen_3/README.md`, "Why a layer is a few verbs". */
+/* The function the dispatch runs for one of these rows: the adapter the row names. */
+#define ai_qwen_3__LANGUAGE_CONTRACT__ADAPTER(ADAPTER)  ADAPTER
 #define ai_qwen_3__LANGUAGE_CONTRACT__VERBS(X, PKG)                                                    \
     /* ⭐⭐ THE SPARSE MoE BLOCK AND ITS RESIDUAL: `out = h1 + MoE(h1)` in nine launches of nn's doors,  */ \
     /* where the verbs it replaces make sixty-two. ▶ `cpu/opcodes/moe__abi.cuh`.                        */ \
@@ -32,7 +34,7 @@
     /* ▶ `cpu/opcodes/moe__abi.cuh`.                                                                          */ \
     X(PKG, 11, "ai_qwen_3__experts_up",   ai_qwen_3__experts_up__zzabi_adapter,      AI_QWEN_3__EXPERTS_UP) \
     X(PKG, 12, "ai_qwen_3__experts_down", ai_qwen_3__experts_down__zzabi_adapter,    AI_QWEN_3__EXPERTS_DOWN) \
-    /* 13 and 16 are retired numbers: a dense model's MLP is nn's (`nn__mlp__apply`, `nn__mlp__rows`).               */ \
+    /* 13 and 16 are retired numbers: a dense model's MLP is nn's (`nn__vector__mlp`, `nn__matrix__mlp`).               */ \
     /* ⭐⭐ THE ATTENTION OVER A CACHE IN TIERS — sink and hot fp16, warm TurboQuant 8, cold 4, every row rotated a head  */ \
     /* at a time; a position cooled as it ages. ▶ `contracts/objects/mixer.cuh`.                                     */ \
     X(PKG, 14, "ai_qwen_3__attention_tiered", ai_qwen_3__attention_tiered__zzabi_adapter, AI_QWEN_3__ATTENTION_TIERED) \

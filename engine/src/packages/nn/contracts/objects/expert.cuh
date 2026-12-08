@@ -130,7 +130,8 @@
  *
  * ⚖ A PROGRAM NAMES A DENSE TENSOR BY ITS COLLECTION, RULED 2026-09-22 (▶ `expert_lru_node_array.md` §⓪):
  * the index is `[layer][type][which]`, a band per (layer, type), and `plane` takes all three —
- * `(nn__expert__plane layer type which offset bytes)` — so a dense tensor at `[layer][type][0]` cannot
+ * `(nn__element_cache__view layer nn__element_cache__type element offset bytes)` — so a dense tensor at
+ * `[layer][type][0]` cannot
  * collide with expert 0 of the same layer, because the type separates them first. The LRU is one chain per
  * band (▶ `cpu/expert__impl.cuh`, the index's stand-up).
  *
@@ -189,7 +190,7 @@ enum { NN__EXPERT__MAX_TYPES = 0u NN__EXPERT_TYPE_SLOT_LIST(NN__EXPERT__ZZPRIVAT
 #define NN__EXPERT__FAULT_LEND   0x4E454C4Eull   /* "NELN" — lent slots a collection was not stood for, or outside its arena */
 #define NN__EXPERT__FAULT_REGISTER 0x4E455247ull /* "NERG" — RAM the family would not register, or past the spans' table */
 
-/* ⭐ THE CPUS' EXPERTS REGISTERED WITH A CARD (NN-115) — `(nn__expert__register at bytes)`: RAM this process holds (a CPU
+/* ⭐ THE CPUS' EXPERTS REGISTERED WITH A CARD (NN-115) — nn__expert_tier__register: RAM this process holds (a CPU
  * worker's slots of experts) page-locked and mapped for the calling worker's family, so a promotion whose runs lie in it is
  * copied by the card's copy engine straight from where it lies, no thread staging it first — `MEASURED`
  * (measurements/2026-10-24_nn115_link_node03.md): four threads staging copies cost the CPUs' experts 10% of a prompt and
@@ -259,7 +260,7 @@ enum { NN__EXPERT__MAX_TYPES = 0u NN__EXPERT_TYPE_SLOT_LIST(NN__EXPERT__ZZPRIVAT
  * not in memory (⚖ *"the lru as a ram construct … load the misses from disk"*). An expert is up to `SLICES`
  * byte runs of one file: run `i` of expert `e` is `bytes[i]` at `from[i] + e · stride[i]` — a stride of 0 is
  * `bytes[i]`, the experts back to back — and it lands at `into[i]` inside the expert's slot. `file` is a handle
- * from the family's `file_open`; zero is no backing. ⚖ 2026-10-19 *"ship it in 0.12.0"* (NN-97): a pack is read
+ * from the family's `sys__file__open`; zero is no backing. ⚖ 2026-10-19 *"ship it in 0.12.0"* (NN-97): a pack is read
  * where its experts lie — a Qwen layer's four slices, the experts stacked by tensor — and a slice steps by its own
  * stride, not its length, for a pack whose expert is records of its own: GLM's six, once its pack holds them in the
  * experts' order (it holds them in their names' order: expert 10 after expert 1). */
@@ -505,14 +506,15 @@ typedef struct nn__expert_tier {
  * carries a FORMAT because a subsection may cross a tier. A page slot is one span of bytes in one
  * format, decided when the expert was packed — so there is nothing here but where and how much. */
 #define NN__WEIGHTS__AT     0u   /* the address, inside some page's slot                              */
-#define NN__WEIGHTS__BYTES  1u   /* how many, and a reader needs no second lookup to know             */
+#define NN__WEIGHTS__SHAPE  1u   /* how many bytes, and of what element type (▶ `primitives.cuh`'s SHAPE): a
+                                    page's planes NONE, a vector's view its vector's type                */
 /* ⭐⭐⭐ WHAT THIS VIEW HOLDS, OR ZERO — ⚖ RULED. ARCHITECT: *"i think the view does a hold
  * once on the held object, and then other references to the view object are held by the view object
  * itself … the base method should hold and it is the developer responsibility to do a nohold only if it
  * is sensible."*
- * ⛳ SO THE KIND SERVES TWO OWNERS AND SAYS WHICH IN ONE WORD. A PAGE view (`nn__expert__plane`) stores
+ * ⛳ SO THE KIND SERVES TWO OWNERS AND SAYS WHICH IN ONE WORD. A PAGE view (`nn__element_cache__view`) stores
  * **0**: a page outlives every name for it and there is nothing to give back. A BUFFER view
- * (`nn__vector__range`) stores the buffer's handle and RETAINED it, so the pool cannot re-hand those
+ * (`nn__vector__view`) stores the buffer's handle and RETAINED it, so the pool cannot re-hand those
  * bytes while a view of them is alive.
  * ⛔ A NESTED VIEW HOLDS THE VIEW IT CAME FROM, not the buffer underneath — and the release loop drains
  * the chain, so the buffer's hold goes when the last link does. That is the architect's own description

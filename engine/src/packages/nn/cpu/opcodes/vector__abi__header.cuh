@@ -18,53 +18,80 @@
  * is where the verb BOUNDARY lives. ⇒ ★ the boundary belongs to the language, not to the package that
  * happened to need it first; a second copy here is "typedef redefinition with different types". */
 
-#define nn__vector__zzabi_error sys__engine__abi__error   /* sys/verb_abi.cuh owns it */
+#define nn_abi__vector__error sys__engine__abi__error   /* sys/verb_abi.cuh owns it */
 
-/* The verb itself, in the ruled shape: the same bounds checks and `room()` calls as every buffer verb. */
-static sys__heap_node nn__vector__zzabi_apply_add(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_zero(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_copy(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_widen(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_exp(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_softplus(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_tanh(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_l2clip(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_add_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_convolution_step(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_gate_tanh(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_l2norm(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_pointwise_mul(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_scale(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static sys__heap_node nn__vector__zzabi_apply_scale_at(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-
-/* ⛳ THE ADAPTER IS DECLARED IN THE HEADER PHASE AND DEFINED IN THE BODY PHASE, like every verb here.
+/* The verbs, in the ruled shape, and their adapters.
+ * ⛳ THE ADAPTER IS DECLARED IN THE HEADER PHASE AND DEFINED IN THE BODY PHASE, like every verb here.
  * ⛔ IT HAS TO BE: the dispatch switch is expanded inside `sys/cpu/heap_object__impl.cuh`, which the
  * registry includes BEFORE nn's bodies — so a definition alone is "use of undeclared identifier" at a
  * line in somebody else's package. */
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_add(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_zero(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_copy(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_widen(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_exp(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_softplus(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_tanh(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_l2clip(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_add_fp32(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_convolution_step(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_gate_tanh(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_l2norm(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_pointwise_mul(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_scale(sys__heap_node* base, uint64_t form);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_scale_at(sys__heap_node* base, uint64_t form);
-static sys__heap_node nn__vector__zzabi_apply_top_k(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_top_k(sys__heap_node* base, uint64_t form);
-static sys__heap_node nn__vector__zzabi_apply_top_k_biased(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_top_k_biased(sys__heap_node* base, uint64_t form);
-static sys__heap_node nn__vector__zzabi_apply_top_k_scored(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_top_k_scored(sys__heap_node* base, uint64_t form);
-static sys__heap_node nn__vector__zzabi_apply_top_k_rows(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_top_k_rows(sys__heap_node* base, uint64_t form);
-static sys__heap_node nn__vector__zzabi_apply_penalize(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-static __device__ SYS__NOINLINE void nn__vector__zzabi_adapter_penalize(sys__heap_node* base, uint64_t form);
+static sys__heap_node nn_abi__vector__add(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__add);
+static sys__heap_node nn_abi__vector__add_fp16_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__add_fp16_fp16_fp16);
+static sys__heap_node nn_abi__vector__add_fp32_fp32_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__add_fp32_fp32_fp32);
+static sys__heap_node nn_abi__vector__datatype(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__datatype);
+static sys__heap_node nn_abi__vector__zero(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__zero);
+static sys__heap_node nn_abi__vector__copy(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__copy);
+static sys__heap_node nn_abi__vector__convert_fp16_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__convert_fp16_fp32);
+static sys__heap_node nn_abi__vector__exp(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__exp);
+static sys__heap_node nn_abi__vector__exp_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__exp_fp16_fp16);
+static sys__heap_node nn_abi__vector__softplus(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__softplus);
+static sys__heap_node nn_abi__vector__softplus_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__softplus_fp16_fp16);
+static sys__heap_node nn_abi__vector__tanh(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__tanh);
+static sys__heap_node nn_abi__vector__tanh_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__tanh_fp16_fp16);
+static sys__heap_node nn_abi__vector__softmax(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__softmax);
+static sys__heap_node nn_abi__vector__softmax_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__softmax_fp16_fp16);
+static sys__heap_node nn_abi__vector__sigmoid(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__sigmoid);
+static sys__heap_node nn_abi__vector__sigmoid_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__sigmoid_fp16_fp16);
+static sys__heap_node nn_abi__vector__l2_normalize(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__l2_normalize);
+static sys__heap_node nn_abi__vector__l2_normalize_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__l2_normalize_fp16_fp16);
+static sys__heap_node nn_abi__convolution__step(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__convolution__step);
+static sys__heap_node nn_abi__vector__gate_tanh(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__gate_tanh);
+static sys__heap_node nn_abi__vector__pointwise_multiply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__pointwise_multiply);
+static sys__heap_node nn_abi__vector__pointwise_multiply_fp16_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__pointwise_multiply_fp16_fp16_fp16);
+static sys__heap_node nn_abi__vector__scale(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__scale);
+static sys__heap_node nn_abi__vector__scale_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__scale_fp16_fp16);
+static sys__heap_node nn_abi__vector__scale_by_element(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__scale_by_element);
+static sys__heap_node nn_abi__vector__scale_by_element_fp16_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__scale_by_element_fp16_fp16_fp16);
+static sys__heap_node nn_abi__vector__top_k(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__top_k);
+static sys__heap_node nn_abi__vector__top_k_biased(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__top_k_biased);
+static sys__heap_node nn_abi__vector__top_k_scored(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__top_k_scored);
+static sys__heap_node nn_abi__vector__penalize(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__penalize);
+static sys__heap_node nn_abi__matrix__l2_clip(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__l2_clip);
+static sys__heap_node nn_abi__matrix__from_vectors(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__from_vectors);
+static sys__heap_node nn_abi__matrix__top_k(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__top_k);
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_VECTOR__ABI__HEADER_CUH */

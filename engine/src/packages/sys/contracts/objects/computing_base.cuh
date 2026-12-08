@@ -11,7 +11,7 @@
  * carved apart to stop permanence pinning churn. Which of the two a kind uses is not chosen here or by a
  * caller — it is a column in the kind's row. */
 /* ⛳ AND HOW MANY OF THEM THERE ARE, WHICH IS NOT THE SAME QUESTION AS HOW MANY SLOTS THERE ARE. The
- * providers are the leading slots and nothing else is one, so a reader wanting "every chunk this block
+ * providers are the leading slots and nothing else is one, so a reader wanting "every chunk this worker
  * is carving from" counts to here rather than to the end. The heap keeps one cached head per provider
  * and walks this many at a boundary; writing `2` there would be a second place to edit when a third
  * kind of chunk arrives. */
@@ -23,7 +23,7 @@
 /* ⭐⭐ AND WHAT THE RESULT *IS*, WHICH TAKES TWO WORDS BECAUSE A VALUE IS A CELL AND NOT AN OFFSET. A
  * program reduces to a KIND and a word — an integer is a number and names nothing, a list is a reference
  * to one — so a base that carried only the offset would be handing back a room and leaving whoever
- * collected it to guess what was in it. The reducing happens in one block and the collecting in another,
+ * collected it to guess what was in it. The reducing happens in one worker and the collecting in another,
  * and the two have nothing in common except this base, so the kind has to travel with the word.
  * ⛳ IT SHARES THE PROGRAM'S SLOT FOR THE WORD, which is what that slot has always said it was for: the
  * list going in, and what it came to going out. This is the other half of the same answer. */
@@ -35,7 +35,7 @@
  * beside the slots rather than with the faults, and shares their prefix for the same reason.
  *
  * Two kinds name it, for one reason: neither is carved from a provider. A computing base is placed by hand
- * in `start_block`, before there is anywhere to remember a provider; a chunk provider is taken off the free
+ * in `start_worker`, before there is anywhere to remember a provider; a chunk provider is taken off the free
  * stack rather than carved out of anything. A row saying "objects" or "arrays" would claim a path neither
  * takes. A kind with no row at all answers this too, so an unregistered kind and a deliberately
  * unprovided one arrive at the same refusal — which is right, since neither can be made.
@@ -51,12 +51,12 @@
  * a real provider slot. */
 #define SYS__COMPUTING_BASE__UNREGISTERED 0xFFFFFFFEu
 
-/* How long `sys__wait_for_result` waits where it stands before answering ANSR — a computation that may not move: the host's, or
+/* How long `sys__answer__wait` waits where it stands before answering ANSR — a computation that may not move: the host's, or
  * one inside `compute_inline` (one that may move is parked, ▶ "A WAIT PARKED" in `cpu/scheduler__impl.cuh`).
  *
  * ⛳ IT IS A BOUND AND NOT A TIMEOUT POLICY. What it buys is that a computation which never finishes
- * cannot park the block that asked for it; `CLAUDE.md`'s own warning is that nothing in this runtime
- * detects a block that never arrives, so the only defence is never to wait forever on purpose.
+ * cannot park the worker that asked for it; `CLAUDE.md`'s own warning is that nothing in this runtime
+ * detects a worker that never arrives, so the only defence is never to wait forever on purpose.
  *
  * ⛔⛔ AND IT IS THE CLOCK'S, IN NANOSECONDS, NOT A COUNT OF TRIES. A try is a read and the back-off, and the back-off
  * costs what the processor's pause costs: a count of 12,000,000 tries ran out at 3.0 s on node03's E5-2680 v4
@@ -68,7 +68,7 @@
 #define SYS__COMPUTING_BASE__WAIT_NS 15000000000ull     /* fifteen seconds, by the clock */
 #endif
 
-/* How long an idle block waits before asking again whether anything has been scheduled for it. Turned in
+/* How long an idle worker waits before asking again whether anything has been scheduled for it. Turned in
  * `contracts/defaults.cuh`, guaranteed here — see the note on the lock's pair in `heap_object__header.cuh`
  * for why both files carry a value. */
 #ifndef SYS__COMPUTING_BASE__POLL_CYCLES
@@ -83,7 +83,7 @@
  * compare-and-swap or it does not move.
  *
  * ⛳ FREE IS ZERO ON PURPOSE, and it is the value a base ENDS at rather than the one it starts at. A node
- * fresh from the heap allocation pool holds the last tenant's leftovers in every word, this one included, so `start_block`
+ * fresh from the heap allocation pool holds the last tenant's leftovers in every word, this one included, so `start_worker`
  * says who holds it before anything reads it. What zero buys is the other end: `init`, asked for nothing,
  * blanks the word along with the rest and the base is free without a separate store saying so.
  *
@@ -91,7 +91,7 @@
  *     SCHEDULED  1            a program and bindings are in place and nobody has started
  *     OK         2            it RAN TO THE END — whatever it computed, including an error VALUE
  *     ERROR      3            FATAL: it never started, or something threw that nothing caught
- *     COMPUTING  4 + block    a block has taken it and is running — and WHICH block is the value
+ *     COMPUTING  4 + worker    a worker has taken it and is running — and WHICH worker is the value
  *
  * ⭐⭐ `OK` MEANS IT FINISHED, NOT THAT IT SUCCEEDED, AND THAT IS THE DISTINCTION THE SET TURNS ON.
  * ⚖ ARCHITECT: *"a normal error is an ok, a throwed error is error ... an unhandled error messes with the
@@ -125,14 +125,14 @@
  * computing without being held stops being a state anything can represent: taking it IS entering the
  * state, and there is no store that does one without the other.
  *
- * ⛳ WHICH IS WHY THE RESERVED VALUES SIT BELOW THE RANGE. Block ids start at zero and so does FREE, so a
- * bare index would make block 0 indistinguishable from an unassigned base. Four values are spent to keep
+ * ⛳ WHICH IS WHY THE RESERVED VALUES SIT BELOW THE RANGE. Worker ids start at zero and so does FREE, so a
+ * bare index would make worker 0 indistinguishable from an unassigned base. Four values are spent to keep
  * that from being true, out of a 32-bit word that has no other tenant. */
 #define SYS__COMPUTING_BASE__FREE       0u
 #define SYS__COMPUTING_BASE__SCHEDULED  1u
 #define SYS__COMPUTING_BASE__OK         2u
 #define SYS__COMPUTING_BASE__ERROR      3u
-#define SYS__COMPUTING_BASE__COMPUTING  4u   /* ...and every value above it: 4 + the block that took it */
+#define SYS__COMPUTING_BASE__COMPUTING  4u   /* ...and every value above it: 4 + the worker that took it */
 
 /* Raised when a base is asked to hold half a state — a program and no bindings, or the reverse. Its own
  * word, and in this file rather than with the heap's, because each file here owns the faults it raises and
@@ -152,13 +152,13 @@
 
 /* Raised when a base was scheduled with a read-only snapshot of an environment and there was no room to
  * build one over it. Its own word beside the thaw's, because they are the two things `begin` makes for
- * the block that will run the work and a reader of the log wants to know which of them came up short. */
+ * the worker that will run the work and a reader of the log wants to know which of them came up short. */
 #define SYS__COMPUTING_BASE__FAULT_NO_ENV 0x43424E45ull   /* "CBNE" */
 
-/* Raised when a program asked to compute on a block that is not there — an index past the launch, or one
+/* Raised when a program asked to compute on a worker that is not there — an index past the launch, or one
  * whose base was never started. Its own word rather than a type refusal, because a caller naming a cu
  * that does not exist has made a different mistake from one passing the wrong kind of argument, and the
- * repair is different too: one is the program, the other is how many blocks the machine was booted with. */
-#define SYS__COMPUTING_BASE__FAULT_NO_BLOCK 0x43424E42ull   /* "CBNB" */
+ * repair is different too: one is the program, the other is how many workers the machine was booted with. */
+#define SYS__COMPUTING_BASE__FAULT_NO_WORKER 0x43424E42ull   /* "CBNB" */
 
 #endif /* SILVANN__PACKAGES_SYS_CONTRACTS_OBJECTS_COMPUTING_BASE_CUH */

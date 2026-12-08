@@ -7,14 +7,13 @@
  * offset into the one table. Read on the host, a position's rows made every token a program of its own; read by this
  * verb, a run of tokens is one program.
  *
- * `(nn__ngram__rows tok back table out)` -> `out`: the rows of token `tok`'s n-grams after the tokens in `back`, as
- * halves, into `out` — then `back` moved on, `tok` its newest.
- *   tok    an integer: the position's token, negative for a place no token holds (DeepSeek's picture positions)
- *   back   a buffer of N − 1 32-bit tokens, the oldest first: the ones before `tok`, part of the conversation's state
- *   table  a node array, the cells below
- *   out    a buffer of (N − 1) · HEADS rows of ROW_BYTES halves: the n-gram of two tokens' heads first
- * The look back stops at the first place before the position, at a negative token, and — a step back or more — at the
- * STOP token: that place and every one before it read as FILL. A live token reads as itself, or as MAP's entry for it.
+ * `(nn__matrix__engram_lookup token back table out)` -> `out`: the rows of `token`'s n-grams after the tokens in `back`,
+ * as halves, into `out` — then `back` moved on, `token` its newest. tok    an integer: the position's token, negative
+ * for a place no token holds (DeepSeek's picture positions) back   a buffer of N − 1 32-bit tokens, the oldest first:
+ * the ones before `token`, part of the conversation's state table  a node array, the cells below out    a buffer of (N
+ * − 1) · HEADS rows of ROW_BYTES halves: the n-gram of two tokens' heads first The look back stops at the first place
+ * before the position, at a negative token, and — a step back or more — at the STOP token: that place and every one
+ * before it read as FILL. A live token reads as itself, or as MAP's entry for it.
  * ⛳ THE READS GO THROUGH THE SYSTEM'S CACHE — a handle's ordinary descriptor, not its direct one — since a common
  *   n-gram's rows are read again and again; NN__NGRAM__READERS threads read a position's rows at once.
  * ⭐ A TABLE IN RAM (NN-185): a source whose file is 0 is the table's bytes in this process's memory, its `_AT` cell their

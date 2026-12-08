@@ -30,20 +30,20 @@
  * no caller. ⇒ ★ A CHECK THAT ONLY FIRES ON WHAT IS EXERCISED IS BLIND EXACTLY WHERE A PORT IS THIN. */
 /* ⭐⭐⭐ THE HOST BACKEND.
  * ⚖ *"sys and the evaluator go host."* The evaluator runs on the CPU, so the seam's DEVICE-SIDE
- * verbs — the atomics, the block identity and the scratch allocator —
+ * verbs — the atomics, the worker identity and the scratch allocator —
  * have CPU implementations here.
  * ⛔ THE CARDS ARE REACHED THROUGH FAMILIES: `hipMalloc`, `hipMemcpy` and the streams live in a family
  * blob offered at runtime, never in this translation unit.
  * ⇒ ★★ "THE EVALUATOR ON THE HOST" IS NOT "NO DEVICE". The seam splits along which PROCESSOR RUNS THE
  *   CODE, not along which package it is in, and the two halves of the seam sit on opposite sides of
  *   that line. */
-/* ⭐ THE TABLE FIRST — every silicon family offers itself into it, and the published `sys__gpu__` names
- * are its forwarders. ▶ `silicon_family.cuh`. */
+/* ⭐ THE TABLE FIRST — every silicon family offers itself into it, and the calls to sys's doors are its forwarders.
+ * ▶ `silicon_family.cuh`. */
 #include "silicon_family.cuh"
 
 #ifndef SYS__SILICON__HARNESS
     #include "atomic.cuh"
-    #include "block.cuh"
+    #include "worker.cuh"
     #include "memory.cuh"
     /* ⛔⛔ AND NO FAMILY. The host's doors — `malloc` as a card — are a silicon family like the others,
      * `silicon_families/host/`, and the program includes it after the packages. What is here is the

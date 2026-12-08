@@ -68,7 +68,8 @@ import numpy as np
 
 from .model_folder import Refused
 
-QWEN = ("qwen3_5", "qwen4_exp")   # the families a Qwen template frames: <|im_start|> … <|im_end|>, the reasoning effort
+QWEN = ("qwen3_5", "qwen4_exp", "qwen4_moe")   # the families a Qwen template frames: <|im_start|> … <|im_end|>, the reasoning effort
+MINICPM = ("minicpm5",)            # Qwen's frame after a <s>, a system block only where there is a system prompt
 
 REPL = ("A Lisp REPL on the user's machine, in a working folder the user gave it: one form a call, and its value is "
         "the answer. It gives you agentic capabilities, if a task needs them: its commands act on this machine and the "
@@ -113,6 +114,14 @@ _QWEN_TOOLS = ("# Tools\n\nYou have access to the following functions:\n\n<tools
                "may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT "
                "after\n- If there is no function call available, answer the question like normal with your current "
                "knowledge and do not tell the user about function calls\n</IMPORTANT>")
+# MiniCPM5's, as its template writes them after the system prompt's own text (a blank line between), or alone
+_MINICPM_TOOLS = ("# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n%s\n"
+                  "</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, "
+                  "just answer normally and do not include any <function ... </function>.\n- When calling a function, return "
+                  "an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\""
+                  "param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or "
+                  "newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]>"
+                  "</param>")
 _DS_EFFORT = "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"   # "high", its default
 _DS_TOOLS = ("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by "
              "writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n"
@@ -140,6 +149,8 @@ class Chat:
         if self.arch.startswith(QWEN):
             self.stop.add(self.tok.token_to_id("<|im_end|>"))
             self.reasoning = _reasoning(folder.path)
+        elif self.arch.startswith(MINICPM):
+            self.stop.add(self.tok.token_to_id("<|im_end|>"))
         elif self.arch.startswith("glm5"):
             self.user = self.tok.token_to_id("<|user|>")
         elif self.arch.startswith("ministral3"):
@@ -164,6 +175,8 @@ class Chat:
         self.call_start = (self.ink["call"] if inkling else
                            self.tok.token_to_id("[TOOL_CALLS]" if mistral else "｜DSML｜" if deepseek else "<tool_call>"))
         self.call_end = None if mistral or deepseek or inkling else self.tok.token_to_id("</tool_call>")
+        if self.arch.startswith(MINICPM):                # `<function name="lisp"><param name="form">…</param></function>`
+            self.call_start, self.call_end = self.tok.token_to_id("<function"), self.tok.token_to_id("</function>")
         self.call_lead = "<" if deepseek else ""
 
     def encode(self, text):
@@ -276,6 +289,22 @@ class Chat:
                 s = "\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n" % text
             s += "<think>\n" if thinking else "<think>\n\n</think>\n\n"
             return self.encode(s)
+        if self.arch.startswith(MINICPM):
+            # as its template renders a turn: the conversation opens with <s>, a system block where there is a system
+            #   prompt or the tool — the tools' declaration after the prompt's own text —, the thinking opened or closed
+            s = ""
+            if first:
+                if files:
+                    system = (system + "\n\n" if system else "") + files
+                if tools:
+                    declared = _MINICPM_TOOLS % json.dumps(TOOL, ensure_ascii=False)
+                    system = system + "\n\n" + declared if system else declared
+                s = "<s>" + ("<|im_start|>system\n%s<|im_end|>\n" % system if system else "")
+                s += "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n" % text
+            else:
+                s = "\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n" % text
+            s += "<think>\n" if thinking else "<think>\n\n</think>\n\n"
+            return self.encode(s)
         if self.arch.startswith("deepseek_v41"):
             # a picture a content block before the text's, the release's blocks joined by a blank line (its `encoding.py`):
             #   `<｜deepseek_image｜>` a token of the picture's span (▶ vision_ds4.py)
@@ -353,6 +382,12 @@ class Chat:
             got = re.match(r"<tool_call>\s*([^<]*?)\s*<arg_key>[^<]*</arg_key><arg_value>(.*)</arg_value>\s*</tool_call>$",
                            text, re.S)
             name, form = (got.group(1), got.group(2)) if got else (None, None)
+        elif self.arch.startswith(MINICPM):
+            # its one argument's value as it is, or inside a CDATA block where it holds <, & or a newline
+            got = re.match(r"<function\s+name=\"([^\"]*)\">\s*<param\s+name=\"[^\"]*\">(.*?)</param>\s*</function>$", text, re.S)
+            name, form = (got.group(1), got.group(2)) if got else (None, None)
+            whole = re.match(r"<!\[CDATA\[(.*)\]\]>$", form, re.S) if form is not None else None
+            form = whole.group(1) if whole else form
         else:
             got = re.match(r"<tool_call>\s*<function=([^>]*)>\s*<parameter=[^>]*>\n?(.*?)\n?</parameter>\s*</function>"
                            r"\s*</tool_call>$", text, re.S)
@@ -412,7 +447,7 @@ class Chat:
     def close_call(self):
         """The tokens that end a turn after a call left unanswered (an answer stopped there), where the template has the
         turn end after the call: Qwen's `<|im_end|>` — the next turn's framing follows it."""
-        return self.encode("<|im_end|>") if self.arch.startswith(QWEN) else []
+        return self.encode("<|im_end|>") if self.arch.startswith(QWEN + MINICPM) else []
 
     def tool_response(self, answers, thinking=True, pictures=None):
         """The tokens that answer a stretch's calls, `answers` the value of each, written — and open the model's turn

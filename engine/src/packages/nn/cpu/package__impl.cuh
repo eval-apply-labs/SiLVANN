@@ -30,11 +30,11 @@
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 
 
-static __device__ SYS__NOINLINE void nn__package__zzpackage_apply_init(sys__heap_node* base, uint64_t form) {
+static __device__ SYS__NOINLINE void nn_abi__package__init(sys__heap_node* base, uint64_t form) {
     (void)base;
-    uint64_t why = 0ull;
-    const uint64_t list = sys__package__list_of(form, &why);
-    if (list == 0ull) { sys__package__refuses(form, why); return; }
+    uint64_t fault_reason = 0ull;
+    const uint64_t list = sys__package__list_of(form, &fault_reason);
+    if (list == 0ull) { sys__package__refuses(form, fault_reason); return; }
 
     /* ⛳ THE WAIT IS A REWRITE AND NOT A WAIT. If the language has not been stood up yet, this call goes
      * back at the tail and answers nothing; the driver drops the head either way, so the next call runs
@@ -181,6 +181,7 @@ static __device__ SYS__NOINLINE void nn__package__zzpackage_apply_init(sys__heap
     const sys__heap_node done = sys__heap_node__nothing();
     sys__opcodes__becomes(form, &done);
 }
+SYS__ENGINE__FORM__ENTRY(nn_abi__package__init)
 
 /* ── nn's HOST INIT: THE SPAN, SIZED BY THE CONFIG AND TAKEN BY THIS PACKAGE ─────────────────────────
  *
@@ -545,26 +546,26 @@ static inline bool nn__package__host_init(const char* config, uint64_t length, s
     if (host_said == SYS__SETTINGS__READ_MALFORMED || in_host_ram > 1ull) return false;
     if (in_host_ram == 1ull) {
         void* host = 0;
-        if (!sys__gpu__memory_allocate_host_ram_mapped(room->family, &host, &room->at, (size_t)want)) return false;
+        if (!sys__host_ram__allocate_mapped(room->family, &host, &room->at, (size_t)want)) return false;
         if (!nn__loader__zzpackage_host_room((uint64_t)(uintptr_t)room->at, want, host)) {
-            sys__gpu__memory_free_host_ram(room->family, host);
+            sys__host_ram__free(room->family, host);
             room->at = 0;
             return false;
         }
-    } else if (!sys__gpu__memory_allocate(room->family, &room->at, (size_t)want)) {
+    } else if (!sys__memory__allocate(room->family, &room->at, (size_t)want)) {
         return false;
     }
     room->bytes = want;
     /* ⭐ AND THE RAM SPAN, IN PINNED RAM THE WORKER'S CARD CAN WRITE — taken second, so a refusal here gives
      * the span back and leaves nothing half-taken. */
     if (ram_said == SYS__SETTINGS__READ_FOUND) {
-        if (!sys__gpu__memory_allocate_host_ram_mapped(room->family, &room->ram_at, &room->ram_card_at, (size_t)ram)) {
+        if (!sys__host_ram__allocate_mapped(room->family, &room->ram_at, &room->ram_card_at, (size_t)ram)) {
             void* host = nn__loader__zzpackage_host_copy((uint64_t)(uintptr_t)room->at);
             if (host != 0) {
                 (void)nn__loader__zzpackage_host_room((uint64_t)(uintptr_t)room->at, 0ull, 0);
-                sys__gpu__memory_free_host_ram(room->family, host);
+                sys__host_ram__free(room->family, host);
             } else {
-                sys__gpu__memory_free(room->family, room->at);
+                sys__memory__free(room->family, room->at);
             }
             room->at = 0; room->bytes = 0ull; room->ram_at = 0; room->ram_card_at = 0;
             return false;
@@ -584,12 +585,12 @@ static inline void nn__package__host_teardown(sys__package_room* room) {
         void* host = nn__loader__zzpackage_host_copy((uint64_t)(uintptr_t)room->at);
         if (host != 0) {                            /* a room in host RAM (NN-216): given back as it was taken */
             (void)nn__loader__zzpackage_host_room((uint64_t)(uintptr_t)room->at, 0ull, 0);
-            sys__gpu__memory_free_host_ram(room->family, host);
+            sys__host_ram__free(room->family, host);
         } else {
-            sys__gpu__memory_free(room->family, room->at);
+            sys__memory__free(room->family, room->at);
         }
     }
-    if (room->ram_at != 0) sys__gpu__memory_free_host_ram(room->family, room->ram_at);
+    if (room->ram_at != 0) sys__host_ram__free(room->family, room->ram_at);
     room->at = 0; room->bytes = 0ull;
     room->ram_at = 0; room->ram_card_at = 0; room->ram_bytes = 0ull;
 }

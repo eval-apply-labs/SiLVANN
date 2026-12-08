@@ -23,14 +23,14 @@
  * The integer sums are the generic body's exactly; the float sum over blocks is taken in another order. */
 #define AMD_ROCM_BASE__ZZPRIVATE_HELD      4u        /* blocks of x a lane holds: up to 64 · 4 · 32 = 8192 columns */
 
-static __device__ inline int32_t amd_rocm_base__zzprivate_dot4(uint32_t a, uint32_t b, int32_t c) {
+static __device__ inline int32_t amd_rocm_base__zzprivate_dot4(uint32_t first, uint32_t second, int32_t c) {
 #if defined(__gfx906__) || defined(__gfx908__)
-    return __builtin_amdgcn_sdot4((int)a, (int)b, c, false);
+    return __builtin_amdgcn_sdot4((int)first, (int)second, c, false);
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1200__) || defined(__gfx1201__)
-    return __builtin_amdgcn_sudot4(true, (int)a, true, (int)b, c, false);
+    return __builtin_amdgcn_sudot4(true, (int)first, true, (int)second, c, false);
 #else
     for (uint32_t i = 0u; i < 4u; ++i)
-        c += (int32_t)(int8_t)(uint8_t)(a >> (8u * i)) * (int32_t)(int8_t)(uint8_t)(b >> (8u * i));
+        c += (int32_t)(int8_t)(uint8_t)(first >> (8u * i)) * (int32_t)(int8_t)(uint8_t)(second >> (8u * i));
     return c;
 #endif
 }
@@ -67,10 +67,10 @@ static __device__ inline void amd_rocm_base__zzprivate_x8(const uint16_t* at, ui
     out[3] = (uint32_t)at[5] | ((uint32_t)at[7] << 16);
 }
 
-static __device__ inline void amd_rocm_base__zzprivate_int8_rows4(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                      const uint16_t* x, uint64_t rows, uint64_t cols,
-                                                                      unsigned int* over) {
-    const int8_t* table = nn__turboquant__zzabi_levels_i8(4u);
+static __device__ inline void amd_rocm_base__zzprivate_int8_rows4(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                      const uint16_t* values, uint64_t rows, uint64_t cols,
+                                                                      unsigned int* overflowed) {
+    const int8_t* table = nn_base__turboquant__levels_int8(4u);
     uint32_t lev[4];
     for (uint32_t w = 0u; w < 4u; ++w)
         lev[w] = (uint32_t)(uint8_t)table[4u * w] | ((uint32_t)(uint8_t)table[4u * w + 1u] << 8)
@@ -83,7 +83,7 @@ static __device__ inline void amd_rocm_base__zzprivate_int8_rows4(uint16_t* out,
 #pragma unroll
     for (uint32_t k = 0u; k < AMD_ROCM_BASE__ZZPRIVATE_HELD; ++k) {
         const uint64_t b = lane + (uint64_t)k * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-        s[k] = b < blocks ? nn__turboquant__zzabi_quantise(x, b * 32u, q[k]) : 0.0f;
+        s[k] = b < blocks ? nn_base__turboquant__quantise(values, b * 32u, q[k]) : 0.0f;
     }
     for (uint64_t r = nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave; r < rows;
          r += nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS) {
@@ -109,17 +109,17 @@ static __device__ inline void amd_rocm_base__zzprivate_int8_rows4(uint16_t* out,
         for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; off > 0u; off >>= 1) part += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(part, (int)off);
         if (lane == 0u) {
             const float scale = nn__silicon__half_to_float(
-                                    (uint16_t)((uint32_t)luts[r * 2ull] | ((uint32_t)luts[r * 2ull + 1ull] << 8)));
-            out[r] = nn__kernels__zzabi_to_half(part * scale / 127.0f, over);
+                                    (uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)));
+            out[r] = nn_base__half__from_float(part * scale / 127.0f, overflowed);
         }
     }
 }
 
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_int8_4(uint16_t* out, const uint8_t* weights,
-                                                                                             const uint8_t* luts, const uint16_t* x,
-                                                                                             uint64_t rows, uint64_t cols,
-                                                                                             unsigned int* over) {
-    amd_rocm_base__zzprivate_int8_rows4(out, weights, luts, x, rows, cols, over);
+                                                                                             const uint8_t* scales, const uint16_t* values,
+                                                                                             uint64_t rows, uint64_t columns,
+                                                                                             unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_int8_rows4(out, weights, scales, values, rows, columns, overflowed);
 }
 
 /* ── THE EXACT GEMV AT 4 BITS — the same row, in fp32 ──────────────────────────────────────────────────
@@ -139,14 +139,14 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
  *   read. The one barrier is before the first row, so nothing waits on it once the rows begin. */
 #define AMD_ROCM_BASE__ZZPRIVATE_X_SHARED  8192u     /* columns `x` may have: 16 KB of halves */
 /* The blocks of 32 columns a lane holds for a row of `cols`, which picks the kernel and sizes its room. */
-static __device__ __host__ inline uint64_t amd_rocm_base__zzprivate_held(uint64_t cols) {
-    return (cols / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+static __device__ __host__ inline uint64_t amd_rocm_base__zzprivate_held(uint64_t columns) {
+    return (columns / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
 }
 /* The room a block's kernel is given, sized to the call: `x`'s halves as `stage_x` lays them out, then nn's 256 8-bit
  * levels where a kernel reads them. A row of 5120 is then 12.5 KB, where a room of the widest row allowed only three
  * blocks a CU. */
-static inline size_t amd_rocm_base__zzprivate_room_bytes(uint64_t cols) {
-    return (size_t)amd_rocm_base__zzprivate_held(cols) * AMD_ROCM_BASE__ZZPRIVATE_WAVE * 64u + 512u;
+static inline size_t amd_rocm_base__zzprivate_room_bytes(uint64_t columns) {
+    return (size_t)amd_rocm_base__zzprivate_held(columns) * AMD_ROCM_BASE__ZZPRIVATE_WAVE * 64u + 512u;
 }
 /* ⭐ `x` WRITTEN WORD-MAJOR: eight columns `q` of block `b` at `xs[q * HELD * 64 + b]`, so the lanes of a wave, which hold
  *   consecutive blocks, read consecutive 16 bytes. Laid out block-major, a lane's four reads are 64 bytes from its
@@ -156,13 +156,13 @@ static inline size_t amd_rocm_base__zzprivate_room_bytes(uint64_t cols) {
  *   whatever the row's width, so every read is one register and a constant offset; the blocks past the row's end hold
  *   zeros. */
 template <uint32_t HELD>
-static __device__ inline void amd_rocm_base__zzprivate_stage_x(uint4* xs, const uint16_t* x, uint64_t cols) {
+static __device__ inline void amd_rocm_base__zzprivate_stage_x(uint4* xs, const uint16_t* values, uint64_t columns) {
     const uint32_t S = HELD * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    const uint64_t blocks = cols / 32u;
+    const uint64_t blocks = columns / 32u;
     for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 4u * S; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
         const uint32_t q = e / S, b = e % S;
         uint32_t v[4] = { 0u, 0u, 0u, 0u };
-        if (b < blocks) amd_rocm_base__zzprivate_x8(x + 32u * (uint64_t)b + 8u * q, v);
+        if (b < blocks) amd_rocm_base__zzprivate_x8(values + 32u * (uint64_t)b + 8u * q, v);
         xs[e] = make_uint4(v[0], v[1], v[2], v[3]);
     }
 }
@@ -362,8 +362,8 @@ static __device__ inline float amd_rocm_base__zzprivate_part8(amd_rocm_base__glo
 /* The value of the lane `m` away (`lane ^ m`, `m` under 32): `ds_swizzle`, whose pattern is in the instruction, where a
  * shuffle needs a register a distance holding every lane's address, live through the whole kernel. */
 template <uint32_t M>
-static __device__ inline float amd_rocm_base__zzprivate_xor(float v) {
-    return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (int)(0x1Fu | (M << 10))));
+static __device__ inline float amd_rocm_base__zzprivate_xor(float vector) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, vector), (int)(0x1Fu | (M << 10))));
 }
 static __device__ inline float amd_rocm_base__zzprivate_fold4(float p0, float p1, float p2, float p3, uint32_t lane) {
     const bool upper = (lane & 32u) != 0u, second = (lane & 16u) != 0u;
@@ -384,9 +384,9 @@ static __device__ inline uint32_t amd_rocm_base__zzprivate_fold_row(uint32_t lan
  *   lane's own number they are 64-bit products in every lane, three a row. A wave takes rows `first`, `first + step`, …
  *   four at a time, and folds each four once. */
 template <uint32_t HELD>
-static __device__ inline void amd_rocm_base__zzprivate_exact_rows4(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                       const uint16_t* x, uint64_t rows, uint64_t cols,
-                                                                       unsigned int* over) {
+static __device__ inline void amd_rocm_base__zzprivate_exact_rows4(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                       const uint16_t* values, uint64_t rows, uint64_t columns,
+                                                                       unsigned int* overflowed) {
     const uint32_t FOLD = AMD_ROCM_BASE__ZZPRIVATE_FOLD;
     extern __shared__ uint4 room[];
     uint4* xs = room;
@@ -394,8 +394,8 @@ static __device__ inline void amd_rocm_base__zzprivate_exact_rows4(uint16_t* out
     amd_rocm_base__zzpackage_tables(low, high);
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(nn__silicon__lane() / AMD_ROCM_BASE__ZZPRIVATE_WAVE));
-    const uint64_t blocks = cols / 32u, row_bytes = cols / 2u;
-    amd_rocm_base__zzprivate_stage_x<HELD>(xs, x, cols);
+    const uint64_t blocks = columns / 32u, row_bytes = columns / 2u;
+    amd_rocm_base__zzprivate_stage_x<HELD>(xs, values, columns);
     __syncthreads();
     /* the lane's last block: its own, or — where the last blocks fill no more than half the wave — its half's */
     const uint32_t used = (uint32_t)(blocks - (uint64_t)(HELD - 1u) * AMD_ROCM_BASE__ZZPRIVATE_WAVE);
@@ -436,29 +436,29 @@ static __device__ inline void amd_rocm_base__zzprivate_exact_rows4(uint16_t* out
         const uint64_t r = r0 + amd_rocm_base__zzprivate_fold_row(lane) * step;
         const bool mine = (lane & 15u) == 0u && r < rows;
         uint32_t scale_bits = 0u;
-        if (mine) scale_bits = (uint32_t)luts[r * 2ull] | ((uint32_t)luts[r * 2ull + 1ull] << 8);
+        if (mine) scale_bits = (uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8);
         const float sum = amd_rocm_base__zzprivate_fold4(p3, p2, p1, p0, lane);
-        if (mine) out[r] = nn__kernels__zzabi_to_half(sum * nn__silicon__half_to_float((uint16_t)scale_bits), over);
+        if (mine) out[r] = nn_base__half__from_float(sum * nn__silicon__half_to_float((uint16_t)scale_bits), overflowed);
     }
 }
 
 /* A kernel for each count of `x` blocks a lane holds, so a row needs only the registers its width uses. */
 
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_4_h1(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                                                 const uint16_t* x, uint64_t rows, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_exact_rows4<1u>(out, weights, luts, x, rows, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_4_h1(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                                                 const uint16_t* values, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_exact_rows4<1u>(out, weights, scales, values, rows, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_4_h2(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                                                 const uint16_t* x, uint64_t rows, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_exact_rows4<2u>(out, weights, luts, x, rows, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_4_h2(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                                                 const uint16_t* values, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_exact_rows4<2u>(out, weights, scales, values, rows, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_4_h3(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                                                 const uint16_t* x, uint64_t rows, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_exact_rows4<3u>(out, weights, luts, x, rows, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_4_h3(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                                                 const uint16_t* values, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_exact_rows4<3u>(out, weights, scales, values, rows, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_4_h4(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                                                 const uint16_t* x, uint64_t rows, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_exact_rows4<4u>(out, weights, luts, x, rows, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_4_h4(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                                                 const uint16_t* values, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_exact_rows4<4u>(out, weights, scales, values, rows, columns, overflowed);
 }
 
 /* ── THE EXACT GEMV AT 8 BITS — the 4-bit kernel's shape, a byte a code ──────────────────────────────────
@@ -467,20 +467,20 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
  * shared memory would hold needs a barrier to fill, and a card barrier belongs only in a fold. Two levels
  * make a half pair and `v_dot2_f32_f16` takes it, as at 4 bits. */
 template <uint32_t HELD>
-static __device__ inline void amd_rocm_base__zzprivate_exact_rows8(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                       const uint16_t* x, uint64_t rows, uint64_t cols,
-                                                                       unsigned int* over) {
+static __device__ inline void amd_rocm_base__zzprivate_exact_rows8(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                       const uint16_t* values, uint64_t rows, uint64_t columns,
+                                                                       unsigned int* overflowed) {
     const uint32_t FOLD = AMD_ROCM_BASE__ZZPRIVATE_FOLD;
     extern __shared__ uint4 room[];
     uint4* xs = room;
     uint16_t* table = (uint16_t*)(room + 4u * HELD * AMD_ROCM_BASE__ZZPRIVATE_WAVE);   /* nn's 8-bit levels, read here
                                                                                              rather than gathered a code at a time */
     for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 256u; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE)
-        table[e] = nn__turboquant__zzabi_levels(8u)[e];
+        table[e] = nn_base__turboquant__levels(8u)[e];
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(nn__silicon__lane() / AMD_ROCM_BASE__ZZPRIVATE_WAVE));
-    const uint64_t blocks = cols / 32u, row_bytes = cols;
-    amd_rocm_base__zzprivate_stage_x<HELD>(xs, x, cols);
+    const uint64_t blocks = columns / 32u, row_bytes = columns;
+    amd_rocm_base__zzprivate_stage_x<HELD>(xs, values, columns);
     __syncthreads();
     const bool real = lane + (HELD - 1u) * AMD_ROCM_BASE__ZZPRIVATE_WAVE < blocks;
     const uint32_t last = real ? (lane + (HELD - 1u) * AMD_ROCM_BASE__ZZPRIVATE_WAVE) * 32u : 0u;
@@ -498,37 +498,37 @@ static __device__ inline void amd_rocm_base__zzprivate_exact_rows8(uint16_t* out
         const uint64_t r = r0 + amd_rocm_base__zzprivate_fold_row(lane) * step;
         const bool mine = (lane & 15u) == 0u && r < rows;
         uint32_t scale_bits = 0u;
-        if (mine) scale_bits = (uint32_t)luts[r * 2ull] | ((uint32_t)luts[r * 2ull + 1ull] << 8);
+        if (mine) scale_bits = (uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8);
         const float sum = amd_rocm_base__zzprivate_fold4(p3, p2, p1, p0, lane);
-        if (mine) out[r] = nn__kernels__zzabi_to_half(sum * nn__silicon__half_to_float((uint16_t)scale_bits), over);
+        if (mine) out[r] = nn_base__half__from_float(sum * nn__silicon__half_to_float((uint16_t)scale_bits), overflowed);
     }
 }
 
 
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_8_h1(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                                                 const uint16_t* x, uint64_t rows, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_exact_rows8<1u>(out, weights, luts, x, rows, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_8_h1(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                                                 const uint16_t* values, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_exact_rows8<1u>(out, weights, scales, values, rows, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_8_h2(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                                                 const uint16_t* x, uint64_t rows, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_exact_rows8<2u>(out, weights, luts, x, rows, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_8_h2(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                                                 const uint16_t* values, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_exact_rows8<2u>(out, weights, scales, values, rows, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_8_h3(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                                                 const uint16_t* x, uint64_t rows, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_exact_rows8<3u>(out, weights, luts, x, rows, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_8_h3(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                                                 const uint16_t* values, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_exact_rows8<3u>(out, weights, scales, values, rows, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_8_h4(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                                                 const uint16_t* x, uint64_t rows, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_exact_rows8<4u>(out, weights, luts, x, rows, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exact_8_h4(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                                                 const uint16_t* values, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_exact_rows8<4u>(out, weights, scales, values, rows, columns, overflowed);
 }
 
 /* Whether a call is one the kernels here cover: 4 or 8 bits, whole blocks of 32 columns, rows 8-byte aligned,
  * an `x` the lanes can hold, and the rows and scales it names actually present. */
-static inline bool amd_rocm_base__zzprivate_fits(const uint8_t* weights, uint64_t w_room, uint64_t l_room, uint64_t d,
-                                                    uint64_t rows, uint64_t cols) {
-    return (d == 4u || d == 8u) && cols % 32u == 0u && cols != 0u
-        && cols <= 32u * AMD_ROCM_BASE__ZZPRIVATE_WAVE * AMD_ROCM_BASE__ZZPRIVATE_HELD
-        && ((uint64_t)(uintptr_t)weights) % 8u == 0u && rows <= w_room / (cols * d / 8u) && rows <= l_room / 2u;
+static inline bool amd_rocm_base__zzprivate_fits(const uint8_t* weights, uint64_t weights_room, uint64_t scales_room, uint64_t d,
+                                                    uint64_t rows, uint64_t columns) {
+    return (d == 4u || d == 8u) && columns % 32u == 0u && columns != 0u
+        && columns <= 32u * AMD_ROCM_BASE__ZZPRIVATE_WAVE * AMD_ROCM_BASE__ZZPRIVATE_HELD
+        && ((uint64_t)(uintptr_t)weights) % 8u == 0u && rows <= weights_room / (columns * d / 8u) && rows <= scales_room / 2u;
 }
 
 static inline uint32_t amd_rocm_base__zzprivate_blocks(const void* kernel, uint64_t rows, size_t room) {
@@ -547,13 +547,13 @@ static inline void amd_rocm_base__zzprivate_launch_room(const void* kernel, uint
 
 /* One launch of a row kernel: four rows a block, up to the most blocks a wide door starts. */
 static inline void amd_rocm_base__zzprivate_launch4(const void* kernel, const char* name, uint16_t* out, const uint8_t* weights,
-                                                       const uint8_t* luts, const uint16_t* x, uint64_t rows, uint64_t cols,
-                                                       unsigned int* over) {
-    /* the int8 kernel holds its `x` in registers and is given no room */
-    const size_t room = kernel == (const void*)amd_rocm_base__zzprivate_int8_4 ? 0u : amd_rocm_base__zzprivate_room_bytes(cols);
+                                                       const uint8_t* scales, const uint16_t* values, uint64_t rows, uint64_t columns,
+                                                       unsigned int* overflowed) {
+    /* the int8 kernel holds its `values` in registers and is given no room */
+    const size_t room = kernel == (const void*)amd_rocm_base__zzprivate_int8_4 ? 0u : amd_rocm_base__zzprivate_room_bytes(columns);
     (void)name;
     const uint32_t blocks = amd_rocm_base__zzprivate_blocks(kernel, rows, room);
-    void* args[] = { &out, &weights, &luts, &x, &rows, &cols, &over };
+    void* args[] = { &out, &weights, &scales, &values, &rows, &columns, &overflowed };
     amd_rocm_base__zzprivate_launch_room(kernel, blocks, args, room);
 }
 
@@ -568,8 +568,8 @@ static bool amd_rocm_base__zzprivate_wide_gemv(uint16_t* out, const uint8_t* wei
  *   back, measurements/2026-11-01_projection_gemv_node03.md) Flash-Next's DeltaNet in 10240 × 2560 66.6 → 48.0 µs, its
  *   attention q 12288 × 2560 77.1 → 56.8, a 12288 × 3072 81.0 → 61.1; as groups, its DeltaNet's four maps 99.6 → 84.6,
  *   a 122B-sized 16,896 × 3072 108.4 → 92.9 — every dump byte for byte. A row of 4096 fills both. */
-static inline bool amd_rocm_base__zzprivate_units_take8(uint64_t cols) {
-    const uint64_t blocks = cols / 32u;
+static inline bool amd_rocm_base__zzprivate_units_take8(uint64_t columns) {
+    const uint64_t blocks = columns / 32u;
     return blocks <= AMD_ROCM_BASE__ZZPRIVATE_WAVE || blocks % AMD_ROCM_BASE__ZZPRIVATE_WAVE == 0u;
 }
 
@@ -578,7 +578,7 @@ static bool amd_rocm_base__zzprivate_narrow(uint16_t* out, const uint8_t* weight
                                                uint64_t d, uint64_t rows, uint64_t cols, unsigned int* over);
 
 /* A call whose rows are one or two blocks a lane — below, with the groups it is built for. */
-static bool amd_rocm_base__zzprivate_units(uint16_t* out, nn__turboquant__groups g, const uint16_t* x, uint64_t cols, unsigned int* over,
+static bool amd_rocm_base__zzprivate_units(uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols, unsigned int* over,
                                               const void* per_row);
 
 /* ── THE GEMV AT 16 BITS — a matrix of plain halves, as the MoE router is packed ──────────────────────────
@@ -592,16 +592,16 @@ static bool amd_rocm_base__zzprivate_units(uint16_t* out, nn__turboquant__groups
  * gfx90a, where the compiler pairs products into packed multiplies in both, unverified). `MEASURED`
  * (rocprof over the bench): 256 x 2048, 15.7 -> 7.0 us. No barrier: a row is a wave's alone. */
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_halves(uint16_t* out, const uint8_t* weights,
-                                                                                             const uint16_t* x, uint64_t rows,
-                                                                                             uint64_t cols, unsigned int* over) {
+                                                                                             const uint16_t* values, uint64_t rows,
+                                                                                             uint64_t columns, unsigned int* overflowed) {
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
     const uint32_t wave = (uint32_t)(nn__silicon__lane() / AMD_ROCM_BASE__ZZPRIVATE_WAVE);
     const uint32_t PLAYED = 4u * AMD_ROCM_BASE__ZZPRIVATE_WAVE;      /* the generic body's lanes a row */
-    const uint64_t runs = cols / 4u;                                     /* a run is four halves, eight bytes */
-    const uint2* xr = (const uint2*)(const void*)x;
+    const uint64_t runs = columns / 4u;                                     /* a run is four halves, eight bytes */
+    const uint2* xr = (const uint2*)(const void*)values;
     for (uint64_t r = nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave; r < rows;
          r += nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS) {
-        const uint2* row = (const uint2*)(const void*)(weights + r * cols * 2u);
+        const uint2* row = (const uint2*)(const void*)(weights + r * columns * 2u);
         float q[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         /* two of each quarter's runs a step, every read issued before the first product: a quarter's runs `j0 + 64 s` and
          * `j0 + 256 + 64 s`, taken in that order */
@@ -627,77 +627,77 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
 #pragma unroll
         for (uint32_t s = 0u; s < 4u; ++s)
             for (uint32_t off = 1u; off < AMD_ROCM_BASE__ZZPRIVATE_WAVE; off <<= 1) q[s] += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(q[s], (int)off);
-        if (lane == 0u) out[r] = nn__kernels__zzabi_to_half(((q[0] + q[1]) + (q[2] + q[3])) * 1.0f, over);
+        if (lane == 0u) out[r] = nn_base__half__from_float(((q[0] + q[1]) + (q[2] + q[3])) * 1.0f, overflowed);
     }
 }
 /* Whether the halves' kernel takes the call: 16 bits, rows of whole runs, codes and `x` on 8 bytes, the rows present. */
-static inline bool amd_rocm_base__zzprivate_halves_fit(const uint8_t* weights, uint64_t w_room, const uint16_t* x, uint64_t d,
-                                                          uint64_t rows, uint64_t cols) {
-    return d == 16u && cols != 0u && cols % 4u == 0u && rows != 0u && ((uint64_t)(uintptr_t)weights) % 8u == 0u
-        && ((uint64_t)(uintptr_t)x) % 8u == 0u && rows <= w_room / (cols * 2u);
+static inline bool amd_rocm_base__zzprivate_halves_fit(const uint8_t* weights, uint64_t weights_room, const uint16_t* values, uint64_t d,
+                                                          uint64_t rows, uint64_t columns) {
+    return d == 16u && columns != 0u && columns % 4u == 0u && rows != 0u && ((uint64_t)(uintptr_t)weights) % 8u == 0u
+        && ((uint64_t)(uintptr_t)values) % 8u == 0u && rows <= weights_room / (columns * 2u);
 }
 
 /* ⭐ THE EXACT GEMV at 4 and 8 bits, and at 16; anything else is the generic door. */
-static void amd_rocm_base__override_turboquant_gemv(uint16_t* out, const uint8_t* weights, uint64_t w_room,
-                                                       const uint8_t* luts, uint64_t l_room, const uint16_t* x,
-                                                       uint64_t d, uint64_t rows, uint64_t cols, unsigned int* over) {
-    if (amd_rocm_base__zzprivate_halves_fit(weights, w_room, x, d, rows, cols)) {
+static void nn_amd_rocm_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(uint16_t* out, const uint8_t* weights, uint64_t weights_room,
+                                                       const uint8_t* scales, uint64_t scales_room, const uint16_t* values,
+                                                       uint64_t d, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    if (amd_rocm_base__zzprivate_halves_fit(weights, weights_room, values, d, rows, columns)) {
         const uint32_t blocks = amd_rocm_base__zzprivate_blocks((const void*)amd_rocm_base__zzprivate_halves, rows, 0u);
-        void* args[] = { &out, &weights, &x, &rows, &cols, &over };
+        void* args[] = { &out, &weights, &values, &rows, &columns, &overflowed };
         amd_rocm_base__zzprivate_launch_room((const void*)amd_rocm_base__zzprivate_halves, blocks, args, 0u);
         return;
     }
-    if (!amd_rocm_base__zzprivate_fits(weights, w_room, l_room, d, rows, cols)) {
-        if (!amd_rocm_base__zzprivate_wide_gemv(out, weights, w_room, luts, l_room, x, d, rows, cols, over))
-            nn__turboquant__zzabi_launch_gemv(out, weights, w_room, luts, l_room, x, d, rows, cols, over);
+    if (!amd_rocm_base__zzprivate_fits(weights, weights_room, scales_room, d, rows, columns)) {
+        if (!amd_rocm_base__zzprivate_wide_gemv(out, weights, weights_room, scales, scales_room, values, d, rows, columns, overflowed))
+            nn_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(out, weights, weights_room, scales, scales_room, values, d, rows, columns, overflowed);
         return;
     }
     /* a row of at most 32 blocks at 8 bits: several rows a wave, the units kernel's answer (▶ `narrow_rows8`) */
-    if (amd_rocm_base__zzprivate_narrow(out, weights, luts, x, d, rows, cols, over)) return;
+    if (amd_rocm_base__zzprivate_narrow(out, weights, scales, values, d, rows, columns, overflowed)) return;
     /* a row of one or two blocks a lane, and rows enough: the units kernel, the matrix one group of it — at 8 bits where
      * a lane's blocks are all whole (▶ `units_take8`) */
-    const uint64_t held_units = (cols / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    if (held_units <= 2u && (d != 8u || amd_rocm_base__zzprivate_units_take8(cols))) {
-        nn__turboquant__groups g = {};
-        g.codes[0] = (uint64_t)(uintptr_t)weights; g.luts[0] = (uint64_t)(uintptr_t)luts; g.rows[0] = rows; g.d[0] = d; g.out_at[0] = 0u;
+    const uint64_t held_units = (columns / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    if (held_units <= 2u && (d != 8u || amd_rocm_base__zzprivate_units_take8(columns))) {
+        nn__matrix_groups g = {};
+        g.codes[0] = (uint64_t)(uintptr_t)weights; g.luts[0] = (uint64_t)(uintptr_t)scales; g.rows[0] = rows; g.d[0] = d; g.out_at[0] = 0u;
         g.count = 1u;
-        const bool one = cols <= 32u * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+        const bool one = columns <= 32u * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
         const void* per_row = d == 4u ? (one ? (const void*)amd_rocm_base__zzprivate_exact_4_h1 : (const void*)amd_rocm_base__zzprivate_exact_4_h2)
                                       : (one ? (const void*)amd_rocm_base__zzprivate_exact_8_h1 : (const void*)amd_rocm_base__zzprivate_exact_8_h2);
-        if (amd_rocm_base__zzprivate_units(out, g, x, cols, over, per_row)) return;
+        if (amd_rocm_base__zzprivate_units(out, g, values, columns, overflowed, per_row)) return;
     }
     if (d == 4u) {
-        const uint64_t held = (cols / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+        const uint64_t held = (columns / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
         const void* kernel = held == 1u ? (const void*)amd_rocm_base__zzprivate_exact_4_h1
                            : held == 2u ? (const void*)amd_rocm_base__zzprivate_exact_4_h2
                            : held == 3u ? (const void*)amd_rocm_base__zzprivate_exact_4_h3
                            :              (const void*)amd_rocm_base__zzprivate_exact_4_h4;
-        amd_rocm_base__zzprivate_launch4(kernel, "amd_rocm_base__zzprivate_exact_4", out, weights, luts, x, rows, cols, over);
+        amd_rocm_base__zzprivate_launch4(kernel, "amd_rocm_base__zzprivate_exact_4", out, weights, scales, values, rows, columns, overflowed);
     }
     else {
-        const uint64_t held = (cols / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+        const uint64_t held = (columns / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
         const void* kernel = held == 1u ? (const void*)amd_rocm_base__zzprivate_exact_8_h1
                            : held == 2u ? (const void*)amd_rocm_base__zzprivate_exact_8_h2
                            : held == 3u ? (const void*)amd_rocm_base__zzprivate_exact_8_h3
                            :              (const void*)amd_rocm_base__zzprivate_exact_8_h4;
-        amd_rocm_base__zzprivate_launch4(kernel, "amd_rocm_base__zzprivate_exact_8", out, weights, luts, x, rows, cols, over);
+        amd_rocm_base__zzprivate_launch4(kernel, "amd_rocm_base__zzprivate_exact_8", out, weights, scales, values, rows, columns, overflowed);
     }
 }
 
 /* ⭐ THE int8 GEMV at 4 bits; anything else is the generic door. */
-static void amd_rocm_base__override_turboquant_gemv_int8(uint16_t* out, const uint8_t* weights, uint64_t w_room,
-                                                            const uint8_t* luts, uint64_t l_room, const uint16_t* x,
-                                                            uint64_t d, uint64_t rows, uint64_t cols, unsigned int* over) {
-    if (d != 4u || !amd_rocm_base__zzprivate_fits(weights, w_room, l_room, d, rows, cols)) {
-        nn__turboquant__zzabi_launch_gemv_int8(out, weights, w_room, luts, l_room, x, d, rows, cols, over);
+static void nn_amd_rocm_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(uint16_t* out, const uint8_t* weights, uint64_t weights_room,
+                                                            const uint8_t* scales, uint64_t scales_room, const uint16_t* values,
+                                                            uint64_t bits, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    if (bits != 4u || !amd_rocm_base__zzprivate_fits(weights, weights_room, scales_room, bits, rows, columns)) {
+        nn_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed);
         return;
     }
     amd_rocm_base__zzprivate_launch4((const void*)amd_rocm_base__zzprivate_int8_4, "amd_rocm_base__zzprivate_int8_4",
-                                        out, weights, luts, x, rows, cols, over);
+                                        out, weights, scales, values, rows, columns, overflowed);
 }
 
 /* ── THE GROUPED GEMVS — the row kernels' shape over several matrices ──────────────────────────────────
- * nn's definitions: `turboquant_gemv_groups` is a gemv a group over one `x`; `turboquant_gemv_groups_sum` is
+ * nn's definitions: `nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16` is a gemv a group over one `x`; `nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16` is
  * `out[r] = residual[r] + Σ_i w[out_at[i]] · (W_i[r] · x_i)`. Here, as the single gemvs above: a wave a row, the levels
  * found as they are there — at 4 bits in registers by `v_perm_b32`, at 8 bits from nn's table in the L1 —
  * and a wave's sum a shuffle. What is new is only which matrix a row belongs to: a wave looks its row up in
@@ -708,13 +708,13 @@ static void amd_rocm_base__override_turboquant_gemv_int8(uint16_t* out, const ui
  * (`at`), that matrix's first row and the fields a row needs, read again only when a row is past the matrix. Found from
  * the first matrix for every row, the matrix is a chain of scalar reads ahead of every row's codes. */
 typedef struct amd_rocm_base__row_cursor { uint64_t at, first, rows, d, codes, luts, out_at; } amd_rocm_base__row_cursor;
-static __device__ inline void amd_rocm_base__zzprivate_cursor_at(amd_rocm_base__row_cursor* c, const nn__turboquant__groups* g,
+static __device__ inline void amd_rocm_base__zzprivate_cursor_at(amd_rocm_base__row_cursor* c, const nn__matrix_groups* gate,
                                                                     uint64_t i, uint64_t first) {
-    c->at = i; c->first = first; c->rows = g->rows[i]; c->d = g->d[i]; c->codes = g->codes[i]; c->luts = g->luts[i]; c->out_at = g->out_at[i];
+    c->at = i; c->first = first; c->rows = gate->rows[i]; c->d = gate->d[i]; c->codes = gate->codes[i]; c->luts = gate->luts[i]; c->out_at = gate->out_at[i];
 }
-static __device__ inline void amd_rocm_base__zzprivate_seek(amd_rocm_base__row_cursor* c, const nn__turboquant__groups* g,
+static __device__ inline void amd_rocm_base__zzprivate_seek(amd_rocm_base__row_cursor* c, const nn__matrix_groups* gate,
                                                                uint64_t t) {
-    while (t - c->first >= c->rows) amd_rocm_base__zzprivate_cursor_at(c, g, c->at + 1u, c->first + c->rows);
+    while (t - c->first >= c->rows) amd_rocm_base__zzprivate_cursor_at(c, gate, c->at + 1u, c->first + c->rows);
 }
 
 /* ⭐ THE GROUPS' ROWS, AS THE EXACT GEMV'S: `x` in shared memory word-major, the rows a wave takes its scalars, two rows
@@ -724,8 +724,8 @@ static __device__ inline void amd_rocm_base__zzprivate_seek(amd_rocm_base__row_c
  *   where its answer goes and its scale until the fold. An 8-bit group's codes are looked up in nn's table and paired in
  *   the same order, a row at a time. */
 template <uint32_t HELD>
-static __device__ inline void amd_rocm_base__zzprivate_groups_rows(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                       uint64_t cols, unsigned int* over) {
+static __device__ inline void amd_rocm_base__zzprivate_groups_rows(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                       uint64_t columns, unsigned int* overflowed) {
     const uint32_t FOLD = AMD_ROCM_BASE__ZZPRIVATE_FOLD;
     extern __shared__ uint4 room[];
     uint4* xs = room;
@@ -734,11 +734,11 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_rows(uint16_t* out
     uint32_t low[2], high[2];
     amd_rocm_base__zzpackage_tables(low, high);
     for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 256u; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE)
-        table8[e] = nn__turboquant__zzabi_levels(8u)[e];
+        table8[e] = nn_base__turboquant__levels(8u)[e];
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(nn__silicon__lane() / AMD_ROCM_BASE__ZZPRIVATE_WAVE));
-    const uint64_t blocks = cols / 32u;
-    amd_rocm_base__zzprivate_stage_x<HELD>(xs, x, cols);
+    const uint64_t blocks = columns / 32u;
+    amd_rocm_base__zzprivate_stage_x<HELD>(xs, values, columns);
     __syncthreads();
     /* a row alone: the lane's own last block; two rows: the same, or its half's where the last blocks fill half the wave */
     const bool own = lane + (HELD - 1u) * AMD_ROCM_BASE__ZZPRIVATE_WAVE < blocks;
@@ -749,10 +749,10 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_rows(uint16_t* out
     const bool real = pos < used;
     const uint32_t last = pos + (HELD - 1u) * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     uint64_t total = 0ull;
-    for (uint64_t i = 0ull; i < g.count; ++i) total += g.rows[i];
+    for (uint64_t i = 0ull; i < gate.count; ++i) total += gate.rows[i];
     const uint64_t step = (uint64_t)nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS;
     amd_rocm_base__row_cursor cur;
-    amd_rocm_base__zzprivate_cursor_at(&cur, &g, 0u, 0u);
+    amd_rocm_base__zzprivate_cursor_at(&cur, &gate, 0u, 0u);
     if (HELD > 1u)
     for (uint64_t t0 = (uint64_t)nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave; t0 < total; t0 += FOLD * step) {
         float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
@@ -769,10 +769,10 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_rows(uint16_t* out
             for (uint32_t j = 0u; j < 2u; ++j) {
                 const uint64_t t = t0 + (a + j) * step;
                 if (t < total) {
-                    amd_rocm_base__zzprivate_seek(&cur, &g, t);
+                    amd_rocm_base__zzprivate_seek(&cur, &gate, t);
                     const uint64_t r = t - cur.first;
                     d[j] = (uint32_t)cur.d;
-                    row[j] = amd_rocm_base__zzprivate_global(cur.codes) + r * (cols * d[j] / 8u);
+                    row[j] = amd_rocm_base__zzprivate_global(cur.codes) + r * (columns * d[j] / 8u);
                     o[j] = cur.out_at + r;
                     s[j] = amd_rocm_base__zzprivate_global(cur.luts) + r * 2ull;
                 }
@@ -801,7 +801,7 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_rows(uint16_t* out
         uint32_t scale_bits = 0u;
         if (mine) scale_bits = (uint32_t)s[0] | ((uint32_t)s[1] << 8);
         const float sum = amd_rocm_base__zzprivate_fold4(p3, p2, p1, p0, lane);
-        if (mine) out[at] = nn__kernels__zzabi_to_half(sum * nn__silicon__half_to_float((uint16_t)scale_bits), over);
+        if (mine) out[at] = nn_base__half__from_float(sum * nn__silicon__half_to_float((uint16_t)scale_bits), overflowed);
     }
     /* ...and where a lane holds one block, a row is a kilobyte a wave at 4 bits: the four rows' matrices looked up at once,
      *   four 4-bit rows decoded together (two at 8 bits) */
@@ -816,10 +816,10 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_rows(uint16_t* out
         for (uint32_t a = 0u; a < 4u; ++a) {
             const uint64_t t = t0 + a * step;
             if (t < total) {
-                amd_rocm_base__zzprivate_seek(&cur, &g, t);
+                amd_rocm_base__zzprivate_seek(&cur, &gate, t);
                 const uint64_t r = t - cur.first;
                 d[a] = (uint32_t)cur.d;
-                row[a] = amd_rocm_base__zzprivate_global(cur.codes) + r * (cols * d[a] / 8u);
+                row[a] = amd_rocm_base__zzprivate_global(cur.codes) + r * (columns * d[a] / 8u);
                 o[a] = cur.out_at + r;
                 sc[a] = amd_rocm_base__zzprivate_global(cur.luts) + r * 2ull;
             }
@@ -858,7 +858,7 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_rows(uint16_t* out
         uint32_t scale_bits = 0u;
         if (mine) scale_bits = (uint32_t)s[0] | ((uint32_t)s[1] << 8);
         const float sum = amd_rocm_base__zzprivate_fold4(p[0], p[1], p[2], p[3], lane);
-        if (mine) out[at] = nn__kernels__zzabi_to_half(sum * nn__silicon__half_to_float((uint16_t)scale_bits), over);
+        if (mine) out[at] = nn_base__half__from_float(sum * nn__silicon__half_to_float((uint16_t)scale_bits), overflowed);
     }
 }
 
@@ -938,7 +938,7 @@ template <uint32_t HELD, uint32_t RU, uint32_t D, uint32_t NX = 1u>
 static __device__ inline void amd_rocm_base__zzprivate_groups_unit(uint16_t* out, const uint8_t* codes, const uint8_t* lut, uint64_t rows,
                                                                       uint64_t r0, uint64_t cols, const uint4* xs, const uint16_t* table8,
                                                                       const uint32_t* low, const uint32_t* high, const uint32_t* at,
-                                                                      const bool* real, uint32_t lane, unsigned int* over,
+                                                                      const bool* real, uint32_t lane, unsigned int* overflowed,
                                                                       uint64_t out_stride = 0u) {
     const uint32_t slice = AMD_ROCM_BASE__ZZPRIVATE_WAVE / RU, mine = lane / slice;   /* the row whose sum this lane writes */
     const uint64_t row_bytes = cols * D / 8u, mrow = r0 + mine < rows ? r0 + mine : rows - 1u;
@@ -1004,25 +1004,25 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_unit(uint16_t* out
 #pragma unroll
     for (uint32_t j = 0u; j < NX; ++j) {
         const float v = amd_rocm_base__zzprivate_sums<RU>(part[j], lane) * scale;
-        if (lane % slice == 0u && r0 + mine < rows) out[(uint64_t)j * out_stride + r0 + mine] = nn__kernels__zzabi_to_half(v, over);
+        if (lane % slice == 0u && r0 + mine < rows) out[(uint64_t)j * out_stride + r0 + mine] = nn_base__half__from_float(v, overflowed);
     }
 }
 template <uint32_t HELD, uint32_t NX = 1u>
-static __device__ inline void amd_rocm_base__zzprivate_groups_units(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                       uint64_t cols, unsigned int* over, uint64_t out_stride = 0u) {
+static __device__ inline void amd_rocm_base__zzprivate_groups_units(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                       uint64_t columns, unsigned int* overflowed, uint64_t out_stride = 0u) {
     extern __shared__ uint4 room[];
     uint4* xs = room;
-    uint16_t* table8 = (uint16_t*)(room + NX * (cols / 8u));  /* nn's 8-bit levels, read here rather than gathered a code at a time */
+    uint16_t* table8 = (uint16_t*)(room + NX * (columns / 8u));  /* nn's 8-bit levels, read here rather than gathered a code at a time */
     uint32_t low[2], high[2];
     amd_rocm_base__zzpackage_tables(low, high);
     for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 256u; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE)
-        table8[e] = nn__turboquant__zzabi_levels(8u)[e];
+        table8[e] = nn_base__turboquant__levels(8u)[e];
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(nn__silicon__lane() / AMD_ROCM_BASE__ZZPRIVATE_WAVE));
-    const uint64_t blocks = cols / 32u;
-    for (uint64_t e = nn__silicon__lane(); e < NX * (cols / 8u); e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
+    const uint64_t blocks = columns / 32u;
+    for (uint64_t e = nn__silicon__lane(); e < NX * (columns / 8u); e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
         uint32_t v[4];
-        amd_rocm_base__zzprivate_x8(x + 8u * e, v);                 /* the inputs one after another, `cols` apart */
+        amd_rocm_base__zzprivate_x8(values + 8u * e, v);                 /* the inputs one after another, `columns` apart */
         xs[e] = make_uint4(v[0], v[1], v[2], v[3]);
     }
     __syncthreads();
@@ -1036,25 +1036,25 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_units(uint16_t* ou
     }
     /* the units of each group in turn, the last of a group's holding what is left of it; a wave's units rise, so the group
      * it is in only ever moves forward */
-    uint64_t i = 0u, first = 0u, units = (g.rows[0] + amd_rocm_base__zzprivate_unit_rows(g.d[0]) - 1u) / amd_rocm_base__zzprivate_unit_rows(g.d[0]);
+    uint64_t i = 0u, first = 0u, units = (gate.rows[0] + amd_rocm_base__zzprivate_unit_rows(gate.d[0]) - 1u) / amd_rocm_base__zzprivate_unit_rows(gate.d[0]);
     for (uint64_t u = nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave; ; u += nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS) {
-        while (u >= first + units && i < g.count) {
+        while (u >= first + units && i < gate.count) {
             first += units;
             ++i;
-            units = i < g.count ? (g.rows[i] + amd_rocm_base__zzprivate_unit_rows(g.d[i]) - 1u) / amd_rocm_base__zzprivate_unit_rows(g.d[i]) : 0u;
+            units = i < gate.count ? (gate.rows[i] + amd_rocm_base__zzprivate_unit_rows(gate.d[i]) - 1u) / amd_rocm_base__zzprivate_unit_rows(gate.d[i]) : 0u;
         }
-        if (i >= g.count) break;
-        uint16_t* o = out + g.out_at[i];
-        const uint8_t* codes = (const uint8_t*)(uintptr_t)g.codes[i];
-        const uint8_t* lut = (const uint8_t*)(uintptr_t)g.luts[i];
-        const uint64_t st = out_stride != 0u ? out_stride : g.rows[i];   /* 0: a group's answers one input after another */
-        if (g.d[i] == 4u)
+        if (i >= gate.count) break;
+        uint16_t* o = out + gate.out_at[i];
+        const uint8_t* codes = (const uint8_t*)(uintptr_t)gate.codes[i];
+        const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
+        const uint64_t st = out_stride != 0u ? out_stride : gate.rows[i];   /* 0: a group's answers one input after another */
+        if (gate.d[i] == 4u)
             amd_rocm_base__zzprivate_groups_unit<HELD, AMD_ROCM_BASE__ZZPRIVATE_UNIT_ROWS, 4u, NX>(
-                o, codes, lut, g.rows[i], (u - first) * AMD_ROCM_BASE__ZZPRIVATE_UNIT_ROWS, cols, xs, table8, low, high, at, real, lane, over,
+                o, codes, lut, gate.rows[i], (u - first) * AMD_ROCM_BASE__ZZPRIVATE_UNIT_ROWS, columns, xs, table8, low, high, at, real, lane, overflowed,
                 st);
         else
             amd_rocm_base__zzprivate_groups_unit<HELD, AMD_ROCM_BASE__ZZPRIVATE_UNIT_ROWS / 2u, 8u, NX>(
-                o, codes, lut, g.rows[i], (u - first) * (AMD_ROCM_BASE__ZZPRIVATE_UNIT_ROWS / 2u), cols, xs, table8, low, high, at, real, lane, over,
+                o, codes, lut, gate.rows[i], (u - first) * (AMD_ROCM_BASE__ZZPRIVATE_UNIT_ROWS / 2u), columns, xs, table8, low, high, at, real, lane, overflowed,
                 st);
     }
 }
@@ -1071,8 +1071,8 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_units(uint16_t* ou
  *   128 a row. `x` is staged word-major (word `q` of block `b` at `q · (64 + T) + b`), so a wave's lanes read consecutive
  *   16 bytes. Every group at 4 bits; anything else is the units kernel's. */
 template <uint32_t T>
-static __device__ inline void amd_rocm_base__zzprivate_groups_pooled(uint16_t* out, nn__turboquant__groups g, const uint16_t* x, uint64_t cols,
-                                                                        unsigned int* over) {
+static __device__ inline void amd_rocm_base__zzprivate_groups_pooled(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t cols,
+                                                                        unsigned int* overflowed) {
     constexpr uint32_t W = AMD_ROCM_BASE__ZZPRIVATE_WAVE, B = W + T, RU = W / T;
     extern __shared__ uint4 room[];
     uint4* xs = room;
@@ -1080,7 +1080,7 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_pooled(uint16_t* o
     amd_rocm_base__zzpackage_tables(low, high);
     for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 4u * B; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * W) {
         uint32_t v[4];
-        amd_rocm_base__zzprivate_x8(x + 8u * e, v);
+        amd_rocm_base__zzprivate_x8(values + 8u * e, v);
         xs[(e % 4u) * B + e / 4u] = make_uint4(v[0], v[1], v[2], v[3]);
     }
     __syncthreads();
@@ -1089,17 +1089,17 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_pooled(uint16_t* o
     const uint32_t rest_row = lane / T, rest_block = W + lane % T;               /* this lane's pooled block */
     const uint32_t slice = W / RU, mine = lane / slice;                          /* the row whose sum this lane writes */
     const uint64_t row_bytes = cols / 2u;
-    uint64_t i = 0u, first = 0u, units = (g.rows[0] + RU - 1u) / RU;
+    uint64_t i = 0u, first = 0u, units = (gate.rows[0] + RU - 1u) / RU;
     for (uint64_t u = nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave; ; u += nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS) {
-        while (u >= first + units && i < g.count) {
+        while (u >= first + units && i < gate.count) {
             first += units;
             ++i;
-            units = i < g.count ? (g.rows[i] + RU - 1u) / RU : 0u;
+            units = i < gate.count ? (gate.rows[i] + RU - 1u) / RU : 0u;
         }
-        if (i >= g.count) break;
-        const uint8_t* codes = (const uint8_t*)(uintptr_t)g.codes[i];
-        const uint8_t* lut = (const uint8_t*)(uintptr_t)g.luts[i];
-        const uint64_t rows = g.rows[i], r0 = (u - first) * RU;
+        if (i >= gate.count) break;
+        const uint8_t* codes = (const uint8_t*)(uintptr_t)gate.codes[i];
+        const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
+        const uint64_t rows = gate.rows[i], r0 = (u - first) * RU;
         const uint64_t mrow = r0 + mine < rows ? r0 + mine : rows - 1u;
         uint64_t cur[RU][2], rest[2];                                            /* 16 bytes a block */
 #pragma unroll
@@ -1149,30 +1149,30 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_pooled(uint16_t* o
             part[a] += lane < T ? handed : 0.0f;
         }
         const float v = (RU == 8u ? amd_rocm_base__zzprivate_sums8(part, lane) : amd_rocm_base__zzprivate_sums<RU == 8u ? 4u : RU>(part, lane)) * scale;
-        if (lane % slice == 0u && r0 + mine < rows) out[g.out_at[i] + r0 + mine] = nn__kernels__zzabi_to_half(v, over);
+        if (lane % slice == 0u && r0 + mine < rows) out[gate.out_at[i] + r0 + mine] = nn_base__half__from_float(v, overflowed);
     }
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_pooled_8(uint16_t* out, nn__turboquant__groups g,
-                                                                                                     const uint16_t* x, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_pooled<8u>(out, g, x, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_pooled_8(uint16_t* out, nn__matrix_groups gate,
+                                                                                                     const uint16_t* values, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_pooled<8u>(out, gate, values, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_pooled_16(uint16_t* out, nn__turboquant__groups g,
-                                                                                                      const uint16_t* x, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_pooled<16u>(out, g, x, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_pooled_16(uint16_t* out, nn__matrix_groups gate,
+                                                                                                      const uint16_t* values, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_pooled<16u>(out, gate, values, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_pooled_32(uint16_t* out, nn__turboquant__groups g,
-                                                                                                      const uint16_t* x, uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_pooled<32u>(out, g, x, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_pooled_32(uint16_t* out, nn__matrix_groups gate,
+                                                                                                      const uint16_t* values, uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_pooled<32u>(out, gate, values, columns, overflowed);
 }
 /* The rest a call's rows pool — `T` where every group is at 4 bits and a row is 64 blocks of 32 and `T` more, `T` 8, 16
  * or 32 — or 0, where the units kernel takes them as it is. */
-static inline uint64_t amd_rocm_base__zzprivate_pooled_rest(const nn__turboquant__groups& g, uint64_t cols) {
-    const uint64_t blocks = cols / 32u;
-    if (cols % 32u != 0u || blocks <= AMD_ROCM_BASE__ZZPRIVATE_WAVE) return 0u;
+static inline uint64_t amd_rocm_base__zzprivate_pooled_rest(const nn__matrix_groups& gate, uint64_t columns) {
+    const uint64_t blocks = columns / 32u;
+    if (columns % 32u != 0u || blocks <= AMD_ROCM_BASE__ZZPRIVATE_WAVE) return 0u;
     const uint64_t t = blocks - AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     if (t != 8u && t != 16u && t != 32u) return 0u;
-    for (uint64_t i = 0u; i < g.count; ++i)
-        if (g.d[i] != 4u) return 0u;
+    for (uint64_t i = 0u; i < gate.count; ++i)
+        if (gate.d[i] != 4u) return 0u;
     return t;
 }
 
@@ -1181,11 +1181,11 @@ static inline uint64_t amd_rocm_base__zzprivate_pooled_rest(const nn__turboquant
  *   with four `v_perm_b32`, then applied to four rows' codes, where each row read it again: the 27B's down reads
  *   34 KB of `x` a row, more than the L1 keeps. */
 #define AMD_ROCM_BASE__ZZPRIVATE_SUM_ROWS  4u       /* rows a wave sums at once */
-static __device__ inline void amd_rocm_base__zzprivate_x8_order(const uint4 v, uint32_t* out) {
-    out[0] = __builtin_amdgcn_perm(v.y, v.x, 0x05040100u);   /* (x0,x2) */
-    out[1] = __builtin_amdgcn_perm(v.w, v.z, 0x05040100u);   /* (x4,x6) */
-    out[2] = __builtin_amdgcn_perm(v.y, v.x, 0x07060302u);   /* (x1,x3) */
-    out[3] = __builtin_amdgcn_perm(v.w, v.z, 0x07060302u);   /* (x5,x7) */
+static __device__ inline void amd_rocm_base__zzprivate_x8_order(const uint4 vector, uint32_t* out) {
+    out[0] = __builtin_amdgcn_perm(vector.y, vector.x, 0x05040100u);   /* (x0,x2) */
+    out[1] = __builtin_amdgcn_perm(vector.w, vector.z, 0x05040100u);   /* (x4,x6) */
+    out[2] = __builtin_amdgcn_perm(vector.y, vector.x, 0x07060302u);   /* (x1,x3) */
+    out[3] = __builtin_amdgcn_perm(vector.w, vector.z, 0x07060302u);   /* (x5,x7) */
 }
 /* Four rows' sums over one block of 32 columns: `x`'s block in levels8's order (`xp`), row `rr[a]`'s codes `row_bytes` apart.
  *   At 4 bits every row's 16 bytes are loaded before the first is decoded, so the four loads are in flight together. */
@@ -1238,31 +1238,31 @@ static __device__ inline void amd_rocm_base__zzprivate_block_rows(uint32_t d, co
  *   row's codes could be asked for. And the four rows' sums go across the wave together (`sums`), the same butterflies.
  *   `MEASURED` (test/src_gemv_27b_bench.cpp, MI50, back to back): the 27B's down 100.9 -> 91.0 us, every output the same. */
 #define AMD_ROCM_BASE__ZZPRIVATE_SUM_ROOM  1024u    /* the levels' 512 bytes, then the groups' table */
-static __device__ inline void amd_rocm_base__zzprivate_groups_sum_rows(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
+static __device__ inline void amd_rocm_base__zzprivate_groups_sum_rows(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
                                                                            const uint16_t* w, const uint16_t* residual,
-                                                                           uint64_t rows, uint64_t cols, unsigned int* over) {
+                                                                           uint64_t rows, uint64_t columns, unsigned int* overflowed) {
     const uint32_t RW = AMD_ROCM_BASE__ZZPRIVATE_SUM_ROWS;
     extern __shared__ uint4 room[];
     uint16_t* table8 = (uint16_t*)room;   /* as groups' — the one barrier is before the first row */
     uint64_t* group_codes = (uint64_t*)(room + 32u);
-    uint64_t* group_luts = group_codes + NN__TURBOQUANT__GROUPS_MAX;
-    float* group_weight = (float*)(group_luts + NN__TURBOQUANT__GROUPS_MAX);
-    uint32_t* group_d = (uint32_t*)(group_weight + NN__TURBOQUANT__GROUPS_MAX);
+    uint64_t* group_luts = group_codes + NN__MATRIX_GROUPS__MAX;
+    float* group_weight = (float*)(group_luts + NN__MATRIX_GROUPS__MAX);
+    uint32_t* group_d = (uint32_t*)(group_weight + NN__MATRIX_GROUPS__MAX);
     for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 256u; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE)
-        table8[e] = nn__turboquant__zzabi_levels(8u)[e];
-    if (nn__silicon__lane() < g.count) {
+        table8[e] = nn_base__turboquant__levels(8u)[e];
+    if (nn__silicon__lane() < gate.count) {
         const uint32_t i = (uint32_t)nn__silicon__lane();
-        group_codes[i] = g.codes[i];
-        group_luts[i] = g.luts[i];
-        group_weight[i] = nn__silicon__half_to_float(w[g.out_at[i]]);
-        group_d[i] = (uint32_t)g.d[i];
+        group_codes[i] = gate.codes[i];
+        group_luts[i] = gate.luts[i];
+        group_weight[i] = nn__silicon__half_to_float(w[gate.out_at[i]]);
+        group_d[i] = (uint32_t)gate.d[i];
     }
     __syncthreads();
     uint32_t low[2], high[2];
     amd_rocm_base__zzpackage_tables(low, high);
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
     const uint32_t wave = (uint32_t)(nn__silicon__lane() / AMD_ROCM_BASE__ZZPRIVATE_WAVE);
-    const uint32_t blocks = (uint32_t)(cols / 32u), spread = (uint32_t)g.count * blocks;
+    const uint32_t blocks = (uint32_t)(columns / 32u), spread = (uint32_t)gate.count * blocks;
     for (uint64_t r0 = (nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave) * RW; r0 < rows;
          r0 += nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS * RW) {
         float part[AMD_ROCM_BASE__ZZPRIVATE_SUM_ROWS];
@@ -1273,11 +1273,11 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_sum_rows(uint16_t*
         for (uint32_t j = lane; j < spread; j += AMD_ROCM_BASE__ZZPRIVATE_WAVE) {    /* (group, block) pairs */
             const uint32_t i = j / blocks, b = j - i * blocks;
             const uint32_t d = group_d[i];
-            const uint64_t row_bytes = cols * d / 8u;
+            const uint64_t row_bytes = columns * d / 8u;
             const uint8_t* codes = (const uint8_t*)(uintptr_t)group_codes[i];
             const uint8_t* lut = (const uint8_t*)(uintptr_t)group_luts[i];
             const float weight = group_weight[i];
-            const uint32_t* xw = (const uint32_t*)(x + (uint64_t)i * cols + (uint64_t)b * 32u);   /* `x` read in words: 4-byte aligned is enough */
+            const uint32_t* xw = (const uint32_t*)(values + (uint64_t)i * columns + (uint64_t)b * 32u);   /* `values` read in words: 4-byte aligned is enough */
             uint32_t xp[16];
 #pragma unroll
             for (uint32_t q = 0u; q < 4u; ++q)
@@ -1291,7 +1291,7 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_sum_rows(uint16_t*
         const float v = amd_rocm_base__zzprivate_sums<AMD_ROCM_BASE__ZZPRIVATE_SUM_ROWS>(part, lane);
         const uint32_t a = lane / (AMD_ROCM_BASE__ZZPRIVATE_WAVE / RW);
         if (lane % (AMD_ROCM_BASE__ZZPRIVATE_WAVE / RW) == 0u && r0 + a < rows)
-            out[r0 + a] = nn__kernels__zzabi_to_half(nn__silicon__half_to_float(residual[r0 + a]) + v, over);
+            out[r0 + a] = nn_base__half__from_float(nn__silicon__half_to_float(residual[r0 + a]) + v, overflowed);
     }
 }
 
@@ -1307,31 +1307,31 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_sum_rows(uint16_t*
  *   nn's, summed a block at a time across the groups and then across its slice: the order is this kernel's own. */
 #define AMD_ROCM_BASE__ZZPRIVATE_SUM_GB 3u          /* groups whose codes a lane asks for at once */
 template <uint32_t S>
-static __device__ inline void amd_rocm_base__zzprivate_groups_sum_slices(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                             const uint16_t* w, const uint16_t* residual,
-                                                                             uint64_t rows, uint64_t cols, unsigned int* over) {
+static __device__ inline void amd_rocm_base__zzprivate_groups_sum_slices(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                             const uint16_t* weight, const uint16_t* residual,
+                                                                             uint64_t rows, uint64_t columns, unsigned int* overflowed) {
     const uint32_t R = AMD_ROCM_BASE__ZZPRIVATE_WAVE / S, GB = AMD_ROCM_BASE__ZZPRIVATE_SUM_GB;
     extern __shared__ uint4 room[];
-    const uint32_t blocks = (uint32_t)(cols / 32u), count = (uint32_t)g.count;
-    uint4* xs = room;                                                      /* every group's `x`, four quads a block */
+    const uint32_t blocks = (uint32_t)(columns / 32u), count = (uint32_t)gate.count;
+    uint4* xs = room;                                                      /* every group's `values`, four quads a block */
     uint16_t* table8 = (uint16_t*)(room + 4u * count * blocks);
     uint64_t* group_codes = (uint64_t*)(table8 + 256u);
-    uint64_t* group_luts = group_codes + NN__TURBOQUANT__GROUPS_MAX;
-    float* group_weight = (float*)(group_luts + NN__TURBOQUANT__GROUPS_MAX);
-    uint32_t* group_d = (uint32_t*)(group_weight + NN__TURBOQUANT__GROUPS_MAX);
+    uint64_t* group_luts = group_codes + NN__MATRIX_GROUPS__MAX;
+    float* group_weight = (float*)(group_luts + NN__MATRIX_GROUPS__MAX);
+    uint32_t* group_d = (uint32_t*)(group_weight + NN__MATRIX_GROUPS__MAX);
     const uint32_t t = (uint32_t)nn__silicon__lane();
     for (uint32_t e = t; e < 256u; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE)
-        table8[e] = nn__turboquant__zzabi_levels(8u)[e];
+        table8[e] = nn_base__turboquant__levels(8u)[e];
     for (uint32_t e = t; e < 4u * count * blocks; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
         uint32_t v[4];
-        amd_rocm_base__zzprivate_x8(x + 8u * (uint64_t)e, v);
+        amd_rocm_base__zzprivate_x8(values + 8u * (uint64_t)e, v);
         xs[e] = make_uint4(v[0], v[1], v[2], v[3]);
     }
     if (t < count) {
-        group_codes[t] = g.codes[t];
-        group_luts[t] = g.luts[t];
-        group_weight[t] = nn__silicon__half_to_float(w[g.out_at[t]]);
-        group_d[t] = (uint32_t)g.d[t];
+        group_codes[t] = gate.codes[t];
+        group_luts[t] = gate.luts[t];
+        group_weight[t] = nn__silicon__half_to_float(weight[gate.out_at[t]]);
+        group_d[t] = (uint32_t)gate.d[t];
     }
     __syncthreads();
     uint32_t low[2], high[2];
@@ -1351,7 +1351,7 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_sum_slices(uint16_
                 const uint32_t i = i0 + j < count ? i0 + j : i0;
                 d[j] = (uint32_t)__builtin_amdgcn_readfirstlane((int)group_d[i]);
                 const uint8_t* lut = (const uint8_t*)(uintptr_t)group_luts[i];
-                const uint64_t* cp = (const uint64_t*)((const uint8_t*)(uintptr_t)group_codes[i] + r * (cols * d[j] / 8u) + (uint64_t)b * 4u * d[j]);
+                const uint64_t* cp = (const uint64_t*)((const uint8_t*)(uintptr_t)group_codes[i] + r * (columns * d[j] / 8u) + (uint64_t)b * 4u * d[j]);
                 c[j][0] = cp[0]; c[j][1] = cp[1];
                 c[j][2] = d[j] == 8u ? cp[2] : 0u;
                 c[j][3] = d[j] == 8u ? cp[3] : 0u;
@@ -1393,7 +1393,7 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_sum_slices(uint16_
         }
         for (uint32_t off = S / 2u; off > 0u; off >>= 1) part += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(part, (int)off);
         if (b == 0u && r0 + mine < rows)
-            out[r0 + mine] = nn__kernels__zzabi_to_half(nn__silicon__half_to_float(residual[r0 + mine]) + part, over);
+            out[r0 + mine] = nn_base__half__from_float(nn__silicon__half_to_float(residual[r0 + mine]) + part, overflowed);
     }
 }
 
@@ -1412,10 +1412,10 @@ static __device__ inline void amd_rocm_base__zzprivate_groups_sum_slices(uint16_
 /* Chunk `n`'s block of a row for this lane, D bits a code: its codes into `c`, the row's first block where it is past the
  * row's end. */
 template <uint32_t D>
-static __device__ inline void amd_rocm_base__zzprivate_dense_load(uint64_t* c, amd_rocm_base__global_byte* row, uint32_t n,
+static __device__ inline void amd_rocm_base__zzprivate_dense_load(uint64_t* c, amd_rocm_base__global_byte* row, uint32_t length,
                                                                      uint32_t chunks, bool real, uint32_t lane) {
-    const bool in = n + 1u < chunks || (n + 1u == chunks && real);      /* a chunk past the last reads the first too */
-    amd_rocm_base__global_word* p = (amd_rocm_base__global_word*)(row + (in ? (n * AMD_ROCM_BASE__ZZPRIVATE_WAVE + lane) * 4u * D : 0u));
+    const bool in = length + 1u < chunks || (length + 1u == chunks && real);      /* a chunk past the last reads the first too */
+    amd_rocm_base__global_word* p = (amd_rocm_base__global_word*)(row + (in ? (length * AMD_ROCM_BASE__ZZPRIVATE_WAVE + lane) * 4u * D : 0u));
 #pragma unroll
     for (uint32_t h = 0u; h < D / 2u; ++h) c[h] = p[h];
 }
@@ -1483,21 +1483,21 @@ static __device__ inline float amd_rocm_base__zzprivate_dense_part(amd_rocm_base
     return part;
 }
 template <uint32_t D>
-static __device__ inline void amd_rocm_base__zzprivate_dense_sum_rows(uint16_t* out, const uint8_t* codes, const uint8_t* luts,
-                                                                          const uint16_t* w, uint64_t at, const uint16_t* x,
-                                                                          const uint16_t* residual, uint64_t rows, uint64_t cols,
-                                                                          unsigned int* over) {
+static __device__ inline void amd_rocm_base__zzprivate_dense_sum_rows(uint16_t* out, const uint8_t* codes, const uint8_t* scales,
+                                                                          const uint16_t* w, uint64_t at, const uint16_t* values,
+                                                                          const uint16_t* residual, uint64_t rows, uint64_t columns,
+                                                                          unsigned int* overflowed) {
     const uint32_t FOLD = AMD_ROCM_BASE__ZZPRIVATE_FOLD, W = AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint32_t lanes = AMD_ROCM_BASE__ZZPRIVATE_DENSE_WAVES * W;
     extern __shared__ uint4 room[];
-    uint16_t* table8 = (uint16_t*)room;                                  /* nn's 8-bit levels, 512 bytes, then `x` */
+    uint16_t* table8 = (uint16_t*)room;                                  /* nn's 8-bit levels, 512 bytes, then `values` */
     uint4* xs = room + 32u;
-    for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 256u; e += lanes) table8[e] = nn__turboquant__zzabi_levels(8u)[e];
-    const uint32_t blocks = (uint32_t)(cols / 32u), chunks = (blocks + W - 1u) / W;
+    for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 256u; e += lanes) table8[e] = nn_base__turboquant__levels(8u)[e];
+    const uint32_t blocks = (uint32_t)(columns / 32u), chunks = (blocks + W - 1u) / W;
     for (uint32_t e = (uint32_t)nn__silicon__lane(); e < chunks * 4u * W; e += lanes) {
         const uint32_t j = (e / (4u * W)) * W + e % W, q = (e / W) % 4u;
         uint32_t v[4] = { 0u, 0u, 0u, 0u };
-        if (j < blocks) amd_rocm_base__zzprivate_x8(x + 32u * (uint64_t)j + 8u * q, v);
+        if (j < blocks) amd_rocm_base__zzprivate_x8(values + 32u * (uint64_t)j + 8u * q, v);
         xs[e] = make_uint4(v[0], v[1], v[2], v[3]);
     }
     __syncthreads();
@@ -1507,7 +1507,7 @@ static __device__ inline void amd_rocm_base__zzprivate_dense_sum_rows(uint16_t* 
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(nn__silicon__lane() / W));
     const bool real = lane < blocks - (chunks - 1u) * W;                 /* the lane's block in the last chunk is in the row */
     const float weight = nn__silicon__half_to_float(w[at]);
-    const uint64_t row_bytes = cols * D / 8u, step = (uint64_t)nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_DENSE_WAVES;
+    const uint64_t row_bytes = columns * D / 8u, step = (uint64_t)nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_DENSE_WAVES;
     for (uint64_t r0 = (uint64_t)nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_DENSE_WAVES + wave; r0 < rows; r0 += FOLD * step) {
         float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
 #pragma unroll 1
@@ -1515,7 +1515,7 @@ static __device__ inline void amd_rocm_base__zzprivate_dense_sum_rows(uint16_t* 
             const uint64_t r = r0 + a * step;
             float part = 0.0f;
             if (r < rows) {
-                const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)luts[r * 2ull] | ((uint32_t)luts[r * 2ull + 1ull] << 8)));
+                const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)));
                 part = amd_rocm_base__zzprivate_dense_part<D>((amd_rocm_base__global_byte*)(codes + r * row_bytes), scale * weight,
                                                                  chunks, real, xs, lane, low, high, table8);
             }
@@ -1526,55 +1526,55 @@ static __device__ inline void amd_rocm_base__zzprivate_dense_sum_rows(uint16_t* 
         float base = 0.0f;
         if (mine) base = nn__silicon__half_to_float(residual[r]);
         const float sum = amd_rocm_base__zzprivate_fold4(p3, p2, p1, p0, lane);
-        if (mine) out[r] = nn__kernels__zzabi_to_half(base + sum, over);
+        if (mine) out[r] = nn_base__half__from_float(base + sum, overflowed);
     }
 }
 #define AMD_ROCM_BASE__ZZPRIVATE_DENSE_BOUNDS __launch_bounds__(1024)   /* AMD_ROCM_BASE__ZZPRIVATE_DENSE_WAVES waves */
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_DENSE_BOUNDS void amd_rocm_base__zzprivate_dense_sum_4(uint16_t* out, const uint8_t* codes, const uint8_t* luts,
-                                                                                                       const uint16_t* w, uint64_t at, const uint16_t* x,
-                                                                                                       const uint16_t* residual, uint64_t rows, uint64_t cols,
-                                                                                                       unsigned int* over) {
-    amd_rocm_base__zzprivate_dense_sum_rows<4u>(out, codes, luts, w, at, x, residual, rows, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_DENSE_BOUNDS void amd_rocm_base__zzprivate_dense_sum_4(uint16_t* out, const uint8_t* codes, const uint8_t* scales,
+                                                                                                       const uint16_t* weight, uint64_t at, const uint16_t* values,
+                                                                                                       const uint16_t* residual, uint64_t rows, uint64_t columns,
+                                                                                                       unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_dense_sum_rows<4u>(out, codes, scales, weight, at, values, residual, rows, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_DENSE_BOUNDS void amd_rocm_base__zzprivate_dense_sum_8(uint16_t* out, const uint8_t* codes, const uint8_t* luts,
-                                                                                                       const uint16_t* w, uint64_t at, const uint16_t* x,
-                                                                                                       const uint16_t* residual, uint64_t rows, uint64_t cols,
-                                                                                                       unsigned int* over) {
-    amd_rocm_base__zzprivate_dense_sum_rows<8u>(out, codes, luts, w, at, x, residual, rows, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_DENSE_BOUNDS void amd_rocm_base__zzprivate_dense_sum_8(uint16_t* out, const uint8_t* codes, const uint8_t* scales,
+                                                                                                       const uint16_t* weight, uint64_t at, const uint16_t* values,
+                                                                                                       const uint16_t* residual, uint64_t rows, uint64_t columns,
+                                                                                                       unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_dense_sum_rows<8u>(out, codes, scales, weight, at, values, residual, rows, columns, overflowed);
 }
 
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_h1(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                                                uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_rows<1u>(out, g, x, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_h1(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                                                uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_rows<1u>(out, gate, values, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_h2(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                                                uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_rows<2u>(out, g, x, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_h2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                                                uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_rows<2u>(out, gate, values, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_h3(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                                                uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_rows<3u>(out, g, x, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_h3(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                                                uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_rows<3u>(out, gate, values, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_h4(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                                                uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_rows<4u>(out, g, x, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_h4(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                                                uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_rows<4u>(out, gate, values, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_u1(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                                                uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_units<1u>(out, g, x, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_u1(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                                                uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_units<1u>(out, gate, values, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_u2(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                                                uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_units<2u>(out, g, x, cols, over);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_u2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                                                uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_units<2u>(out, gate, values, columns, overflowed);
 }
 /* ...and over two inputs at once, `cols` apart, their answers `out_stride` apart (▶ `override_gemv_groups_n`) */
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_u1_x2(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                                                   uint64_t cols, unsigned int* over, uint64_t out_stride) {
-    amd_rocm_base__zzprivate_groups_units<1u, 2u>(out, g, x, cols, over, out_stride);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_u1_x2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                                                   uint64_t columns, unsigned int* overflowed, uint64_t out_stride) {
+    amd_rocm_base__zzprivate_groups_units<1u, 2u>(out, gate, values, columns, overflowed, out_stride);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_u2_x2(uint16_t* out, nn__turboquant__groups g, const uint16_t* x,
-                                                                                                   uint64_t cols, unsigned int* over, uint64_t out_stride) {
-    amd_rocm_base__zzprivate_groups_units<2u, 2u>(out, g, x, cols, over, out_stride);
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_u2_x2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                                                   uint64_t columns, unsigned int* overflowed, uint64_t out_stride) {
+    amd_rocm_base__zzprivate_groups_units<2u, 2u>(out, gate, values, columns, overflowed, out_stride);
 }
 
 /* ⭐ NARROW ROWS AT 8 BITS — a row of at most 32 blocks (1,024 columns), several rows a wave. The units kernel above gives
@@ -1617,92 +1617,92 @@ static __device__ inline float amd_rocm_base__zzpackage_narrow_sum8(const uint8_
     return v;
 }
 template <uint32_t L>
-static __device__ inline void amd_rocm_base__zzprivate_narrow_rows8(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                        const uint16_t* x, uint64_t rows, uint64_t cols,
-                                                                        unsigned int* over) {
+static __device__ inline void amd_rocm_base__zzprivate_narrow_rows8(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                        const uint16_t* values, uint64_t rows, uint64_t columns,
+                                                                        unsigned int* overflowed) {
     extern __shared__ uint4 room[];
     uint4* xs = room;
-    uint16_t* table8 = (uint16_t*)(room + cols / 8u);
+    uint16_t* table8 = (uint16_t*)(room + columns / 8u);
     for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 256u; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE)
-        table8[e] = nn__turboquant__zzabi_levels(8u)[e];
-    for (uint64_t e = nn__silicon__lane(); e < cols / 8u; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
+        table8[e] = nn_base__turboquant__levels(8u)[e];
+    for (uint64_t e = nn__silicon__lane(); e < columns / 8u; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
         uint32_t v[4];
-        amd_rocm_base__zzprivate_x8(x + 8u * e, v);
+        amd_rocm_base__zzprivate_x8(values + 8u * e, v);
         xs[e] = make_uint4(v[0], v[1], v[2], v[3]);
     }
     __syncthreads();
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(nn__silicon__lane() / AMD_ROCM_BASE__ZZPRIVATE_WAVE));
     const uint32_t per = AMD_ROCM_BASE__ZZPRIVATE_WAVE / L, seat = lane / L, b = lane % L;   /* a wave's rows, this lane's */
-    const uint64_t blocks = cols / 32u;
+    const uint64_t blocks = columns / 32u;
     const bool real = b < blocks;
     for (uint64_t r0 = (nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave) * per; r0 < rows;
          r0 += nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS * per) {
         const uint64_t r = r0 + seat, mr = r < rows ? r : rows - 1u;
-        const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)luts[mr * 2ull] | ((uint32_t)luts[mr * 2ull + 1ull] << 8)));
-        const float v = amd_rocm_base__zzpackage_narrow_sum8<L>(weights, xs, table8, mr, cols, b, real);
-        if (b == 0u && r < rows) out[r] = nn__kernels__zzabi_to_half(v * scale, over);
+        const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)scales[mr * 2ull] | ((uint32_t)scales[mr * 2ull + 1ull] << 8)));
+        const float v = amd_rocm_base__zzpackage_narrow_sum8<L>(weights, xs, table8, mr, columns, b, real);
+        if (b == 0u && r < rows) out[r] = nn_base__half__from_float(v * scale, overflowed);
     }
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_narrow_8_16(uint16_t* out, const uint8_t* weights,
-                                                                                                  const uint8_t* luts, const uint16_t* x,
-                                                                                                  uint64_t rows, uint64_t cols,
-                                                                                                  unsigned int* over) {
-    amd_rocm_base__zzprivate_narrow_rows8<16u>(out, weights, luts, x, rows, cols, over);
+                                                                                                  const uint8_t* scales, const uint16_t* values,
+                                                                                                  uint64_t rows, uint64_t columns,
+                                                                                                  unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_narrow_rows8<16u>(out, weights, scales, values, rows, columns, overflowed);
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_narrow_8_32(uint16_t* out, const uint8_t* weights,
-                                                                                                  const uint8_t* luts, const uint16_t* x,
-                                                                                                  uint64_t rows, uint64_t cols,
-                                                                                                  unsigned int* over) {
-    amd_rocm_base__zzprivate_narrow_rows8<32u>(out, weights, luts, x, rows, cols, over);
+                                                                                                  const uint8_t* scales, const uint16_t* values,
+                                                                                                  uint64_t rows, uint64_t columns,
+                                                                                                  unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_narrow_rows8<32u>(out, weights, scales, values, rows, columns, overflowed);
 }
-static bool amd_rocm_base__zzprivate_narrow(uint16_t* out, const uint8_t* weights, const uint8_t* luts, const uint16_t* x,
-                                               uint64_t d, uint64_t rows, uint64_t cols, unsigned int* over) {
-    const uint64_t blocks = cols / 32u;
+static bool amd_rocm_base__zzprivate_narrow(uint16_t* out, const uint8_t* weights, const uint8_t* scales, const uint16_t* values,
+                                               uint64_t d, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    const uint64_t blocks = columns / 32u;
     if (d != 8u || blocks == 0u || blocks > AMD_ROCM_BASE__ZZPRIVATE_NARROW_BLOCKS || ((uint64_t)(uintptr_t)weights) % 8u != 0u)
         return false;
     const bool sixteen = blocks <= 16u;
     const void* kernel = sixteen ? (const void*)amd_rocm_base__zzprivate_narrow_8_16 : (const void*)amd_rocm_base__zzprivate_narrow_8_32;
     const uint64_t per = AMD_ROCM_BASE__ZZPRIVATE_WAVE / (sixteen ? 16u : 32u);
-    const size_t room = (size_t)(cols / 8u) * 16u + 512u;
+    const size_t room = (size_t)(columns / 8u) * 16u + 512u;
     const uint32_t most = amd_rocm_base__zzpackage_resident(kernel, AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, room);
     const uint64_t want = (rows + per * AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / (per * AMD_ROCM_BASE__ZZPRIVATE_ROWS);
     const uint32_t grid = want == 0u ? 1u : want < most ? (uint32_t)want : most;
-    void* args[] = { &out, &weights, &luts, &x, &rows, &cols, &over };
+    void* args[] = { &out, &weights, &scales, &values, &rows, &columns, &overflowed };
     amd_rocm_base__zzprivate_launch_room(kernel, grid, args, room);
     return true;
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_sum(uint16_t* out, nn__turboquant__groups g,
-                                                                                                const uint16_t* x, const uint16_t* w,
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_sum(uint16_t* out, nn__matrix_groups gate,
+                                                                                                const uint16_t* values, const uint16_t* weight,
                                                                                                 const uint16_t* residual, uint64_t rows,
-                                                                                                uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_sum_rows(out, g, x, w, residual, rows, cols, over);
+                                                                                                uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_sum_rows(out, gate, values, weight, residual, rows, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_sum_s16(uint16_t* out, nn__turboquant__groups g,
-                                                                                                    const uint16_t* x, const uint16_t* w,
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_sum_s16(uint16_t* out, nn__matrix_groups gate,
+                                                                                                    const uint16_t* values, const uint16_t* weight,
                                                                                                     const uint16_t* residual, uint64_t rows,
-                                                                                                    uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_sum_slices<16u>(out, g, x, w, residual, rows, cols, over);
+                                                                                                    uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_sum_slices<16u>(out, gate, values, weight, residual, rows, columns, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_sum_s32(uint16_t* out, nn__turboquant__groups g,
-                                                                                                    const uint16_t* x, const uint16_t* w,
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_groups_sum_s32(uint16_t* out, nn__matrix_groups gate,
+                                                                                                    const uint16_t* values, const uint16_t* weight,
                                                                                                     const uint16_t* residual, uint64_t rows,
-                                                                                                    uint64_t cols, unsigned int* over) {
-    amd_rocm_base__zzprivate_groups_sum_slices<32u>(out, g, x, w, residual, rows, cols, over);
+                                                                                                    uint64_t columns, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_groups_sum_slices<32u>(out, gate, values, weight, residual, rows, columns, overflowed);
 }
 
 /* Whether every group is one the kernels here take: 4 or 8 bits, whole blocks, 8-byte aligned codes. */
-static inline bool amd_rocm_base__zzprivate_groups_codes_fit(const nn__turboquant__groups* g, uint64_t cols) {
-    if (g->count == 0u || g->count > NN__TURBOQUANT__GROUPS_MAX || cols == 0u || cols % 32u != 0u) return false;
-    for (uint64_t i = 0u; i < g->count; ++i)
-        if ((g->d[i] != 4u && g->d[i] != 8u) || g->codes[i] % 8u != 0u || g->rows[i] == 0u) return false;
+static inline bool amd_rocm_base__zzprivate_groups_codes_fit(const nn__matrix_groups* gate, uint64_t columns) {
+    if (gate->count == 0u || gate->count > NN__MATRIX_GROUPS__MAX || columns == 0u || columns % 32u != 0u) return false;
+    for (uint64_t i = 0u; i < gate->count; ++i)
+        if ((gate->d[i] != 4u && gate->d[i] != 8u) || gate->codes[i] % 8u != 0u || gate->rows[i] == 0u) return false;
     return true;
 }
 /* ...and, for `groups`, an `x` its lanes can hold. `groups_sum` reads `x` a block at a time instead, so a row of
  * any width fits it — the 27B's down projection is 17,408 columns. */
-static inline bool amd_rocm_base__zzprivate_groups_fit(const nn__turboquant__groups* g, uint64_t cols) {
-    return amd_rocm_base__zzprivate_groups_codes_fit(g, cols)
-        && cols <= 32u * AMD_ROCM_BASE__ZZPRIVATE_WAVE * AMD_ROCM_BASE__ZZPRIVATE_HELD;
+static inline bool amd_rocm_base__zzprivate_groups_fit(const nn__matrix_groups* gate, uint64_t columns) {
+    return amd_rocm_base__zzprivate_groups_codes_fit(gate, columns)
+        && columns <= 32u * AMD_ROCM_BASE__ZZPRIVATE_WAVE * AMD_ROCM_BASE__ZZPRIVATE_HELD;
 }
 
 /* A call whose rows are one or two blocks a lane, through the units kernel — when it has rows enough: for every wave the
@@ -1713,51 +1713,51 @@ static inline bool amd_rocm_base__zzprivate_groups_fit(const nn__turboquant__gro
  * lane four rows a wave was not enough: Ministral 3 14B D8's o_proj (5120 x 4096, 8 bits) 42.3 -> 43.1 us, 4-bit 6144 x
  * 4096 29.0 -> 31.0 and 8192 x 4096 33.3 -> 35.2, where the 122B's q, gate and k (16,896 rows) 158.9 -> 97.2 and GLM's
  * gate and up 196 -> 124 — every measured win there has 16,896 rows or more. False when it does not take the call. */
-static bool amd_rocm_base__zzprivate_units(uint16_t* out, nn__turboquant__groups g, const uint16_t* x, uint64_t cols, unsigned int* over,
+static bool amd_rocm_base__zzprivate_units(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns, unsigned int* overflowed,
                                               const void* per_row) {
     uint64_t total = 0u;
-    for (uint64_t i = 0u; i < g.count; ++i) total += g.rows[i];
-    const uint64_t held = (cols / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    for (uint64_t i = 0u; i < gate.count; ++i) total += gate.rows[i];
+    const uint64_t held = (columns / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint64_t per_wave = held == 2u ? 8u : 4u;
     if (total < per_wave * AMD_ROCM_BASE__ZZPRIVATE_ROWS
                    * amd_rocm_base__zzpackage_resident(per_row, AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE,
-                                                          amd_rocm_base__zzprivate_room_bytes(cols)))
+                                                          amd_rocm_base__zzprivate_room_bytes(columns)))
         return false;
-    /* rows of 64 blocks and a rest: the pooled kernel, `64 / rest` rows a unit, `x` its only room */
-    const uint64_t rest = amd_rocm_base__zzprivate_pooled_rest(g, cols);
+    /* rows of 64 blocks and a rest: the pooled kernel, `64 / rest` rows a unit, `values` its only room */
+    const uint64_t rest = amd_rocm_base__zzprivate_pooled_rest(gate, columns);
     const void* kernel = rest == 8u  ? (const void*)amd_rocm_base__zzprivate_groups_pooled_8
                        : rest == 16u ? (const void*)amd_rocm_base__zzprivate_groups_pooled_16
                        : rest == 32u ? (const void*)amd_rocm_base__zzprivate_groups_pooled_32
                        : held == 1u  ? (const void*)amd_rocm_base__zzprivate_groups_u1 : (const void*)amd_rocm_base__zzprivate_groups_u2;
     uint64_t units = 0u;
-    for (uint64_t i = 0u; i < g.count; ++i) {
-        const uint64_t per = rest != 0u ? AMD_ROCM_BASE__ZZPRIVATE_WAVE / rest : amd_rocm_base__zzprivate_unit_rows(g.d[i]);
-        units += (g.rows[i] + per - 1u) / per;
+    for (uint64_t i = 0u; i < gate.count; ++i) {
+        const uint64_t per = rest != 0u ? AMD_ROCM_BASE__ZZPRIVATE_WAVE / rest : amd_rocm_base__zzprivate_unit_rows(gate.d[i]);
+        units += (gate.rows[i] + per - 1u) / per;
     }
-    const size_t room = rest != 0u ? (size_t)cols * 2u : amd_rocm_base__zzprivate_room_bytes(cols);
+    const size_t room = rest != 0u ? (size_t)columns * 2u : amd_rocm_base__zzprivate_room_bytes(columns);
     const uint32_t blocks = amd_rocm_base__zzprivate_blocks(kernel, units, room);
-    void* args[] = { &out, &g, &x, &cols, &over };
+    void* args[] = { &out, &gate, &values, &columns, &overflowed };
     amd_rocm_base__zzprivate_launch_room(kernel, blocks, args, room);
     return true;
 }
 
-static void amd_rocm_base__override_gemv_groups(uint16_t* out, nn__turboquant__groups g, const uint16_t* x, uint64_t cols,
-                                                   unsigned int* over) {
-    if (!amd_rocm_base__zzprivate_groups_fit(&g, cols)) { nn__turboquant__zzabi_launch_gemv_groups(out, g, x, cols, over); return; }
-    const uint64_t held = (cols / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+static void nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+                                                   unsigned int* overflowed) {
+    if (!amd_rocm_base__zzprivate_groups_fit(&gate, columns)) { nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, gate, values, columns, overflowed); return; }
+    const uint64_t held = (columns / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const void* kernel = held == 1u ? (const void*)amd_rocm_base__zzprivate_groups_h1
                        : held == 2u ? (const void*)amd_rocm_base__zzprivate_groups_h2
                        : held == 3u ? (const void*)amd_rocm_base__zzprivate_groups_h3
                        :              (const void*)amd_rocm_base__zzprivate_groups_h4;
     bool eight = false;                                   /* an 8-bit group: the units kernel where its blocks are whole */
-    for (uint64_t i = 0u; i < g.count; ++i) eight = eight || g.d[i] == 8u;
-    if (held <= 2u && (!eight || amd_rocm_base__zzprivate_units_take8(cols))
-        && amd_rocm_base__zzprivate_units(out, g, x, cols, over, kernel)) return;
+    for (uint64_t i = 0u; i < gate.count; ++i) eight = eight || gate.d[i] == 8u;
+    if (held <= 2u && (!eight || amd_rocm_base__zzprivate_units_take8(columns))
+        && amd_rocm_base__zzprivate_units(out, gate, values, columns, overflowed, kernel)) return;
     uint64_t total = 0u;
-    for (uint64_t i = 0u; i < g.count; ++i) total += g.rows[i];
-    const size_t room = amd_rocm_base__zzprivate_room_bytes(cols);
+    for (uint64_t i = 0u; i < gate.count; ++i) total += gate.rows[i];
+    const size_t room = amd_rocm_base__zzprivate_room_bytes(columns);
     const uint32_t blocks = amd_rocm_base__zzprivate_blocks(kernel, total, room);
-    void* args[] = { &out, &g, &x, &cols, &over };
+    void* args[] = { &out, &gate, &values, &columns, &overflowed };
     amd_rocm_base__zzprivate_launch_room(kernel, blocks, args, room);
 }
 
@@ -1766,56 +1766,56 @@ static void amd_rocm_base__override_gemv_groups(uint16_t* out, nn__turboquant__g
  *   of a step at once. Where the units kernel takes the call, two inputs a launch, the codes read and
  *   decoded once for both; anything else, and an odd input left over, the one-input door an input at a time. Each answer
  *   is the one-input door's to the bit: the same blocks to the same lanes, the same order, the same butterfly. */
-static void amd_rocm_base__override_gemv_groups_n(uint16_t* out, nn__turboquant__groups g, const uint16_t* x, uint64_t cols,
-                                                     uint64_t n, uint64_t out_stride, unsigned int* over) {
+static void nn_amd_rocm_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+                                                     uint64_t length, uint64_t out_stride, unsigned int* overflowed) {
     uint64_t k = 0u;
-    const uint64_t held = (cols / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    if (n >= 2u && held <= 2u && amd_rocm_base__zzprivate_groups_fit(&g, cols) && ((uint64_t)(uintptr_t)x) % 16u == 0u
-        && cols % 8u == 0u) {
+    const uint64_t held = (columns / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    if (length >= 2u && held <= 2u && amd_rocm_base__zzprivate_groups_fit(&gate, columns) && ((uint64_t)(uintptr_t)values) % 16u == 0u
+        && columns % 8u == 0u) {
         const void* kernel = held == 1u ? (const void*)amd_rocm_base__zzprivate_groups_u1_x2 : (const void*)amd_rocm_base__zzprivate_groups_u2_x2;
         uint64_t units = 0u;
-        for (uint64_t i = 0u; i < g.count; ++i)
-            units += (g.rows[i] + amd_rocm_base__zzprivate_unit_rows(g.d[i]) - 1u) / amd_rocm_base__zzprivate_unit_rows(g.d[i]);
-        const size_t room = 2u * (size_t)amd_rocm_base__zzprivate_held(cols) * AMD_ROCM_BASE__ZZPRIVATE_WAVE * 64u + 512u;
+        for (uint64_t i = 0u; i < gate.count; ++i)
+            units += (gate.rows[i] + amd_rocm_base__zzprivate_unit_rows(gate.d[i]) - 1u) / amd_rocm_base__zzprivate_unit_rows(gate.d[i]);
+        const size_t room = 2u * (size_t)amd_rocm_base__zzprivate_held(columns) * AMD_ROCM_BASE__ZZPRIVATE_WAVE * 64u + 512u;
         const uint32_t blocks = amd_rocm_base__zzprivate_blocks(kernel, units, room);
-        for (; k + 2u <= n; k += 2u) {
+        for (; k + 2u <= length; k += 2u) {
             uint16_t* o = out;
-            nn__turboquant__groups gk = nn__turboquant__groups_input(&g, &o, k, out_stride);
-            const uint16_t* xk = x + k * cols;
-            void* args[] = { &o, &gk, &xk, &cols, &over, &out_stride };
+            nn__matrix_groups gk = nn__matrix_groups__input(&gate, &o, k, out_stride);
+            const uint16_t* xk = values + k * columns;
+            void* args[] = { &o, &gk, &xk, &columns, &overflowed, &out_stride };
             amd_rocm_base__zzprivate_launch_room(kernel, blocks, args, room);
         }
     }
-    for (; k < n; ++k) {
+    for (; k < length; ++k) {
         uint16_t* o = out;
-        const nn__turboquant__groups gk = nn__turboquant__groups_input(&g, &o, k, out_stride);
-        amd_rocm_base__override_gemv_groups(o, gk, x + k * cols, cols, over);
+        const nn__matrix_groups gk = nn__matrix_groups__input(&gate, &o, k, out_stride);
+        nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(o, gk, values + k * columns, columns, overflowed);
     }
 }
 
 /* ⛳ `x` NEEDS ONLY 4-BYTE ALIGNMENT here: the four-row kernel reads `x` a word at a time and the one-matrix kernel a half
  *   at a time; only the slices, which stage it 16 bytes at a time, ask for 16. `MEASURED` (test/src_gemv_27b_bench.cpp, one
  *   MI50): a 5120 x 17408 down whose `x` is 4 bytes off 16 runs in 85 us here against nn's generic body's 835. */
-static void amd_rocm_base__override_gemv_groups_sum(uint16_t* out, nn__turboquant__groups g, const uint16_t* x, const uint16_t* w,
-                                                       const uint16_t* residual, uint64_t rows, uint64_t cols, unsigned int* over) {
-    if (!amd_rocm_base__zzprivate_groups_codes_fit(&g, cols) || ((uint64_t)(uintptr_t)x) % 4u != 0u) {
-        nn__turboquant__zzabi_launch_gemv_groups_sum(out, g, x, w, residual, rows, cols, over);
+static void nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
+                                                       const uint16_t* residual, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    if (!amd_rocm_base__zzprivate_groups_codes_fit(&gate, columns) || ((uint64_t)(uintptr_t)values) % 4u != 0u) {
+        nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out, gate, values, weight, residual, rows, columns, overflowed);
         return;
     }
-    /* one matrix whose `x` shared memory holds: the one-matrix kernel, a block a CU's sixteen waves */
-    const uint64_t chunks = (cols / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    /* one matrix whose `values` shared memory holds: the one-matrix kernel, a block a CU's sixteen waves */
+    const uint64_t chunks = (columns / 32u + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const size_t dense_room = 512u + (size_t)chunks * 4u * AMD_ROCM_BASE__ZZPRIVATE_WAVE * 16u;
-    if (g.count == 1u && dense_room <= 65536u) {
-        const void* kernel = g.d[0] == 4u ? (const void*)amd_rocm_base__zzprivate_dense_sum_4
+    if (gate.count == 1u && dense_room <= 65536u) {
+        const void* kernel = gate.d[0] == 4u ? (const void*)amd_rocm_base__zzprivate_dense_sum_4
                                           : (const void*)amd_rocm_base__zzprivate_dense_sum_8;
         const uint32_t lanes = AMD_ROCM_BASE__ZZPRIVATE_DENSE_WAVES * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
         const uint64_t want = (rows + AMD_ROCM_BASE__ZZPRIVATE_DENSE_WAVES - 1u) / AMD_ROCM_BASE__ZZPRIVATE_DENSE_WAVES;
         const uint32_t most = amd_rocm_base__zzpackage_resident(kernel, lanes, dense_room);
         const uint32_t blocks = want == 0u ? 1u : want < most ? (uint32_t)want : most;
-        const uint8_t* codes = (const uint8_t*)(uintptr_t)g.codes[0];
-        const uint8_t* luts = (const uint8_t*)(uintptr_t)g.luts[0];
-        uint64_t at = g.out_at[0];
-        void* args[] = { &out, &codes, &luts, &w, &at, &x, &residual, &rows, &cols, &over };
+        const uint8_t* codes = (const uint8_t*)(uintptr_t)gate.codes[0];
+        const uint8_t* luts = (const uint8_t*)(uintptr_t)gate.luts[0];
+        uint64_t at = gate.out_at[0];
+        void* args[] = { &out, &codes, &luts, &weight, &at, &values, &residual, &rows, &columns, &overflowed };
         const hipError_t e = hipLaunchKernel(kernel, dim3(blocks), dim3(lanes), args, dense_room, 0);
         if (e != hipSuccess) {
             fprintf(stderr, AMD_ROCM_BASE__NAME ": the dense sum's kernel did not launch (%u blocks of %u): %s\n", blocks, lanes, hipGetErrorString(e));
@@ -1823,19 +1823,19 @@ static void amd_rocm_base__override_gemv_groups_sum(uint16_t* out, nn__turboquan
         }
         return;
     }
-    /* a row of 16 or 32 blocks, every group's `x` within 32 KB of shared memory and on 16 bytes (the slices stage it 16
+    /* a row of 16 or 32 blocks, every group's `values` within 32 KB of shared memory and on 16 bytes (the slices stage it 16
      * bytes at a time): the slices; else four rows a wave */
-    const uint64_t blocks_a_row = cols / 32u;
+    const uint64_t blocks_a_row = columns / 32u;
     const void* kernel = (const void*)amd_rocm_base__zzprivate_groups_sum;
     uint32_t rw = AMD_ROCM_BASE__ZZPRIVATE_SUM_ROWS;
     size_t room = AMD_ROCM_BASE__ZZPRIVATE_SUM_ROOM;
-    if ((blocks_a_row == 16u || blocks_a_row == 32u) && g.count * cols * 2u <= 32768u && ((uint64_t)(uintptr_t)x) % 16u == 0u) {
+    if ((blocks_a_row == 16u || blocks_a_row == 32u) && gate.count * columns * 2u <= 32768u && ((uint64_t)(uintptr_t)values) % 16u == 0u) {
         kernel = blocks_a_row == 16u ? (const void*)amd_rocm_base__zzprivate_groups_sum_s16 : (const void*)amd_rocm_base__zzprivate_groups_sum_s32;
         rw = (uint32_t)(AMD_ROCM_BASE__ZZPRIVATE_WAVE / blocks_a_row);
-        room = (size_t)g.count * cols * 2u + AMD_ROCM_BASE__ZZPRIVATE_SUM_ROOM;
+        room = (size_t)gate.count * columns * 2u + AMD_ROCM_BASE__ZZPRIVATE_SUM_ROOM;
     }
     const uint32_t blocks = amd_rocm_base__zzprivate_blocks(kernel, (rows + rw - 1u) / rw, room);
-    void* args[] = { &out, &g, &x, &w, &residual, &rows, &cols, &over };
+    void* args[] = { &out, &gate, &values, &weight, &residual, &rows, &columns, &overflowed };
     amd_rocm_base__zzprivate_launch_room(kernel, blocks, args, room);
 }
 
@@ -1850,11 +1850,11 @@ static void amd_rocm_base__override_gemv_groups_sum(uint16_t* out, nn__turboquan
  *   4-bit attention output went 72.2 -> 73.1 us. */
 #define AMD_ROCM_BASE__ZZPRIVATE_WIDE_ROOM 512u     /* the levels' 256 halves */
 template <bool LEVELS_STAGED>
-static __device__ inline void amd_rocm_base__zzprivate_wide_rows(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                    const uint16_t* x, uint64_t rows, uint64_t cols, uint64_t d,
-                                                                    unsigned int* over) {
+static __device__ inline void amd_rocm_base__zzprivate_wide_rows(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                    const uint16_t* values, uint64_t rows, uint64_t cols, uint64_t d,
+                                                                    unsigned int* overflowed) {
     const uint32_t RW = AMD_ROCM_BASE__ZZPRIVATE_SUM_ROWS;
-    const uint16_t* table8 = nn__turboquant__zzabi_levels(8u);
+    const uint16_t* table8 = nn_base__turboquant__levels(8u);
     if (LEVELS_STAGED) {
         extern __shared__ uint4 room[];
         uint16_t* staged = (uint16_t*)room;
@@ -1880,7 +1880,7 @@ static __device__ inline void amd_rocm_base__zzprivate_wide_rows(uint16_t* out, 
 #pragma unroll 1
         for (uint64_t j = lane; j < blocks; j += AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
             const uint64_t b = j + turn < blocks ? j + turn : j + turn - blocks;
-            const uint4* xw = (const uint4*)(x + b * 32u);
+            const uint4* xw = (const uint4*)(values + b * 32u);
             uint32_t xp[16];
 #pragma unroll
             for (uint32_t q = 0u; q < 4u; ++q) amd_rocm_base__zzprivate_x8_order(xw[q], &xp[4u * q]);
@@ -1893,22 +1893,22 @@ static __device__ inline void amd_rocm_base__zzprivate_wide_rows(uint16_t* out, 
         for (uint32_t a = 0u; a < RW; ++a) {
             float v = part[a];
             for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; off > 0u; off >>= 1) v += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(v, (int)off);
-            const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)luts[rr[a] * 2ull] | ((uint32_t)luts[rr[a] * 2ull + 1ull] << 8)));
-            if (lane == 0u && r0 + a < rows) out[r0 + a] = nn__kernels__zzabi_to_half(v * scale, over);
+            const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)scales[rr[a] * 2ull] | ((uint32_t)scales[rr[a] * 2ull + 1ull] << 8)));
+            if (lane == 0u && r0 + a < rows) out[r0 + a] = nn_base__half__from_float(v * scale, overflowed);
         }
     }
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_wide_4(uint16_t* out, const uint8_t* weights,
-                                                                                             const uint8_t* luts, const uint16_t* x,
-                                                                                             uint64_t rows, uint64_t cols, uint64_t d,
-                                                                                             unsigned int* over) {
-    amd_rocm_base__zzprivate_wide_rows<false>(out, weights, luts, x, rows, cols, d, over);
+                                                                                             const uint8_t* scales, const uint16_t* values,
+                                                                                             uint64_t rows, uint64_t columns, uint64_t d,
+                                                                                             unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_wide_rows<false>(out, weights, scales, values, rows, columns, d, overflowed);
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_wide_8(uint16_t* out, const uint8_t* weights,
-                                                                                             const uint8_t* luts, const uint16_t* x,
-                                                                                             uint64_t rows, uint64_t cols, uint64_t d,
-                                                                                             unsigned int* over) {
-    amd_rocm_base__zzprivate_wide_rows<true>(out, weights, luts, x, rows, cols, d, over);
+                                                                                             const uint8_t* scales, const uint16_t* values,
+                                                                                             uint64_t rows, uint64_t columns, uint64_t d,
+                                                                                             unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_wide_rows<true>(out, weights, scales, values, rows, columns, d, overflowed);
 }
 /* ⭐ …A ROW A WAVE, WHERE ROWS ARE FEW — the kernel above's four rows a wave give a matrix of few wide rows few waves:
  *   Flash-Next's gated residual's down map, 384 rows of 10,240, ran as 24 blocks on a card of 60 compute units —
@@ -1918,10 +1918,10 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
  *   makes them for that row, added in the same order, the same butterfly and scale (`REASONED` so; `MEASURED` byte for
  *   byte in the door bench's dumps). */
 template <bool LEVELS_STAGED>
-static __device__ inline void amd_rocm_base__zzprivate_wide_row(uint16_t* out, const uint8_t* weights, const uint8_t* luts,
-                                                                   const uint16_t* x, uint64_t rows, uint64_t cols, uint64_t d,
-                                                                   unsigned int* over) {
-    const uint16_t* table8 = nn__turboquant__zzabi_levels(8u);
+static __device__ inline void amd_rocm_base__zzprivate_wide_row(uint16_t* out, const uint8_t* weights, const uint8_t* scales,
+                                                                   const uint16_t* values, uint64_t rows, uint64_t columns, uint64_t d,
+                                                                   unsigned int* overflowed) {
+    const uint16_t* table8 = nn_base__turboquant__levels(8u);
     if (LEVELS_STAGED) {
         extern __shared__ uint4 room[];
         uint16_t* staged = (uint16_t*)room;
@@ -1934,7 +1934,7 @@ static __device__ inline void amd_rocm_base__zzprivate_wide_row(uint16_t* out, c
     amd_rocm_base__zzpackage_tables(low, high);
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
     const uint32_t wave = (uint32_t)(nn__silicon__lane() / AMD_ROCM_BASE__ZZPRIVATE_WAVE);
-    const uint64_t blocks = cols / 32u, row_bytes = cols * d / 8u;
+    const uint64_t blocks = columns / 32u, row_bytes = columns * d / 8u;
     for (uint64_t r = nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave; r < rows;
          r += nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS) {
         float part = 0.0f;
@@ -1942,7 +1942,7 @@ static __device__ inline void amd_rocm_base__zzprivate_wide_row(uint16_t* out, c
 #pragma unroll 1
         for (uint64_t j = lane; j < blocks; j += AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
             const uint64_t b = j + turn < blocks ? j + turn : j + turn - blocks;
-            const uint4* xw = (const uint4*)(x + b * 32u);
+            const uint4* xw = (const uint4*)(values + b * 32u);
             uint32_t xp[16];
 #pragma unroll
             for (uint32_t q = 0u; q < 4u; ++q) amd_rocm_base__zzprivate_x8_order(xw[q], &xp[4u * q]);
@@ -1975,31 +1975,31 @@ static __device__ inline void amd_rocm_base__zzprivate_wide_row(uint16_t* out, c
         }
         float v = part;
         for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; off > 0u; off >>= 1) v += AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(v, (int)off);
-        const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)luts[r * 2ull] | ((uint32_t)luts[r * 2ull + 1ull] << 8)));
-        if (lane == 0u) out[r] = nn__kernels__zzabi_to_half(v * scale, over);
+        const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)));
+        if (lane == 0u) out[r] = nn_base__half__from_float(v * scale, overflowed);
     }
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_wide_row_4(uint16_t* out, const uint8_t* weights,
-                                                                                                 const uint8_t* luts, const uint16_t* x,
-                                                                                                 uint64_t rows, uint64_t cols, uint64_t d,
-                                                                                                 unsigned int* over) {
-    amd_rocm_base__zzprivate_wide_row<false>(out, weights, luts, x, rows, cols, d, over);
+                                                                                                 const uint8_t* scales, const uint16_t* values,
+                                                                                                 uint64_t rows, uint64_t columns, uint64_t d,
+                                                                                                 unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_wide_row<false>(out, weights, scales, values, rows, columns, d, overflowed);
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_wide_row_8(uint16_t* out, const uint8_t* weights,
-                                                                                                 const uint8_t* luts, const uint16_t* x,
-                                                                                                 uint64_t rows, uint64_t cols, uint64_t d,
-                                                                                                 unsigned int* over) {
-    amd_rocm_base__zzprivate_wide_row<true>(out, weights, luts, x, rows, cols, d, over);
+                                                                                                 const uint8_t* scales, const uint16_t* values,
+                                                                                                 uint64_t rows, uint64_t columns, uint64_t d,
+                                                                                                 unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_wide_row<true>(out, weights, scales, values, rows, columns, d, overflowed);
 }
 
 /* Whether the wide kernel takes the call, and its launch if so: 4 or 8 bits, whole blocks, rows 8-byte aligned, `x`
  * 16-byte aligned, and the rows and scales it names present — four rows a wave, or a row a wave where four leave the card
  * short of blocks and a row each still fits it at once. */
-static bool amd_rocm_base__zzprivate_wide_gemv(uint16_t* out, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
-                                                  uint64_t l_room, const uint16_t* x, uint64_t d, uint64_t rows, uint64_t cols,
-                                                  unsigned int* over) {
-    if ((d != 4u && d != 8u) || cols == 0u || cols % 32u != 0u || ((uint64_t)(uintptr_t)weights) % 8u != 0u
-        || ((uint64_t)(uintptr_t)x) % 16u != 0u || rows > w_room / (cols * d / 8u) || rows > l_room / 2u)
+static bool amd_rocm_base__zzprivate_wide_gemv(uint16_t* out, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales,
+                                                  uint64_t scales_room, const uint16_t* values, uint64_t d, uint64_t rows, uint64_t columns,
+                                                  unsigned int* overflowed) {
+    if ((d != 4u && d != 8u) || columns == 0u || columns % 32u != 0u || ((uint64_t)(uintptr_t)weights) % 8u != 0u
+        || ((uint64_t)(uintptr_t)values) % 16u != 0u || rows > weights_room / (columns * d / 8u) || rows > scales_room / 2u)
         return false;
     const void* kernel = d == 8u ? (const void*)amd_rocm_base__zzprivate_wide_8 : (const void*)amd_rocm_base__zzprivate_wide_4;
     const size_t room = d == 8u ? AMD_ROCM_BASE__ZZPRIVATE_WIDE_ROOM : 0u;
@@ -2008,12 +2008,12 @@ static bool amd_rocm_base__zzprivate_wide_gemv(uint16_t* out, const uint8_t* wei
     const uint64_t ones = (rows + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_ROWS;   /* a row a wave's blocks */
     if ((fours + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_ROWS < most && ones <= most) {
         const void* one = d == 8u ? (const void*)amd_rocm_base__zzprivate_wide_row_8 : (const void*)amd_rocm_base__zzprivate_wide_row_4;
-        void* args[] = { &out, &weights, &luts, &x, &rows, &cols, &d, &over };
+        void* args[] = { &out, &weights, &scales, &values, &rows, &columns, &d, &overflowed };
         amd_rocm_base__zzprivate_launch_room(one, (uint32_t)(ones == 0u ? 1u : ones), args, room);
         return true;
     }
     const uint32_t blocks = amd_rocm_base__zzprivate_blocks(kernel, fours, room);
-    void* args[] = { &out, &weights, &luts, &x, &rows, &cols, &d, &over };
+    void* args[] = { &out, &weights, &scales, &values, &rows, &columns, &d, &overflowed };
     amd_rocm_base__zzprivate_launch_room(kernel, blocks, args, room);
     return true;
 }

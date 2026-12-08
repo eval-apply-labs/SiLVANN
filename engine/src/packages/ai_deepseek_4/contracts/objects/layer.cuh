@@ -147,7 +147,7 @@
 /* `(ai_deepseek_4__engram streams table)` — the n-gram memory's write into the streams, before the layer's attention site.
  * The program writes the position's looked-up rows (`in` halves: each n-gram size's heads' rows of the layer's table,
  * dequantised) into ROWS; the verb maps them to a key a stream and one value, and each stream takes the value gated by
- * how well it matches its key (▶ nn's `engram_gate_fp32`). W is the gate's two maps' product, a row a stream. */
+ * how well it matches its key (▶ nn's `nn__vector__engram_gate_fp32`). W is the gate's two maps' product, a row a stream. */
 #define AI_DEEPSEEK_4__ENG__ROWS      0u
 #define AI_DEEPSEEK_4__ENG__WKV       1u      /* pair */
 #define AI_DEEPSEEK_4__ENG__W         3u

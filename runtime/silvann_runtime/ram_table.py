@@ -8,7 +8,7 @@ architect's Windows VM — 7 tokens/s, 4 by 3,000 tokens, the disk 80% busy — 
 add"*). `RamTable` copies a span of the file into memory this process holds, at boot, in long reads as the experts' read
 ahead does (▶ `nn_load_bundle.warm`), its progress said; a row is then read from there — `read(size, offset)` as
 `system.Positional` answers it, `rows` many at once — and the engine's verb is handed its address (▶ nn's
-`nn__ngram__rows`, A TABLE IN RAM). The bytes are the file's, so the rows, and the tokens, are the same either way.
+`nn__matrix__engram_lookup`, A TABLE IN RAM). The bytes are the file's, so the rows, and the tokens, are the same either way.
 
 ⭐ OR THE SYSTEM'S FILE CACHE (`"cache"`): the file read through once at boot in the same long runs, nothing kept but the
 cache's pages, and every row read from the file after as `"disk"` reads it — from the cache, a read of microseconds,

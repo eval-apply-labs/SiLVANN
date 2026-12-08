@@ -33,8 +33,9 @@ over several lines answers once, and a blank line or a comment answers nothing:
                                                       form is refused until `,reboot` boots a new one (⚖ 2026-11-03: *"a
                                                       panicked response should simply output to the repl/log that it failed
                                                       and not reinstate the heap ... the reboot is an user's explicit
-                                                      choice"*) — a head that is no verb and no procedure stops it, as does
-                                                      a procedure called with too few or too many
+                                                      choice"*) — a procedure called with too few or too many stops it; a
+                                                      head that is no verb and no procedure is `#<error EVAV>`, the machine
+                                                      kept
 A line that starts with `,` is a command — `,help` `,quit` `,reboot` `,load FILE` `,verbs [TEXT]`, and `,tools FORM`,
 the form run by the model's tool in a session of its own (silvann_tools_repl's: its commands, its asks) — and answers a
 line too. ⛳ CTRL-C (SIGINT) KILLS THE FORM RUNNING, NOT THE MACHINE: each form runs as a process of its own
@@ -355,7 +356,7 @@ class Repl:
         if self.tools is None:
             try:
                 import silvann_tools_repl            # beside this file
-                self.tools = silvann_tools_repl.ToolsRepl(argparse.Namespace(mode="ask", tools_config="default"))
+                self.tools = silvann_tools_repl.ToolsRepl(argparse.Namespace(mode="ask", tools_config="default", user=None))
             except Exception as ex:                # noqa: BLE001 — whatever stops it is said, and the prompt goes on
                 return self.write("#<refused the tool's session: %s>" % one_line(ex), REFUSED)
         try:

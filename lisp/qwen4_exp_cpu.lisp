@@ -25,12 +25,12 @@
   ;; ⭐ THE EXPERTS OVER TWO SOCKETS (SOCKETS 2, ▶ qwen4_exp.py `sockets`): socket `s` is worker CPU + s and holds its
   ;; part of every expert in its own memory, its tables EXS's and its buffers C_HAND C_ACT C_OTHER C_ROUTED's. First
   ;; the hand copied across and its activations — every pick's I halves, its own half in their places, zeros elsewhere
-  (picture xu (let ((s (- (sys__worker) CPU)))
+  (picture xu (let ((s (- (sys__worker__id) CPU)))
                 (nn__buffer__copy hand (nth C_HAND s) HAND_BYTES)
                 (ai_qwen_3__experts_up (nth C_HAND s) picks (nth (nth EXS s) (nth HERE 0)) (nth C_ACT s))))
   ;; then, both sockets' activations made, the other's copied across and this socket's rows of the routed sum — its
   ;; answer, C_ROUTED's
-  (picture xd (let ((s (- (sys__worker) CPU)))
+  (picture xd (let ((s (- (sys__worker__id) CPU)))
                 (nn__buffer__copy (nth C_ACT (- 1 s)) (nth C_OTHER s) ACT_BYTES)
                 (ai_qwen_3__experts_down (nth C_HAND s) picks (nth (nth EXS s) (nth HERE 0)) (nth C_ACT s)
                                          (nth C_OTHER s) (nth C_ROUTED s))

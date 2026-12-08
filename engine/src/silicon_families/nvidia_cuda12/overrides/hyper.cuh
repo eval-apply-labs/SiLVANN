@@ -17,10 +17,10 @@
 #define NVIDIA_CUDA12__ZZPRIVATE_PRE_BOUNDS __launch_bounds__(NN__SILICON__LANES_MAX)
 template <uint32_t MULT>
 static __device__ inline void nvidia_cuda12__zzprivate_hyper_weights(float* mix, const float* lg, const float* pre, const uint16_t* base,
-                                                                     float s1, float s2, uint64_t iters, float eps) {
+                                                                     float s1, float s2, uint64_t iters, float epsilon) {
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % NVIDIA_CUDA12__ZZPACKAGE_WARP), l = lane % (MULT * MULT);
     const uint32_t i = l / MULT, j = l % MULT, k = 2u * MULT + l;
-    float c = lg[k] * s2 + nn__silicon__half_to_float(base[k]);   /* each row a softmax over its columns, plus eps */
+    float c = lg[k] * s2 + nn__silicon__half_to_float(base[k]);   /* each row a softmax over its columns, plus epsilon */
     float top = -NN__KERNELS__INFINITY, sum = 0.0f;
 #pragma unroll
     for (uint32_t jj = 0u; jj < MULT; ++jj) {
@@ -30,18 +30,18 @@ static __device__ inline void nvidia_cuda12__zzprivate_hyper_weights(float* mix,
     c = nn__silicon__expf(c - top);
 #pragma unroll
     for (uint32_t jj = 0u; jj < MULT; ++jj) sum += __shfl_sync(0xFFFFFFFFu, c, (int)(i * MULT + jj));
-    c = c / sum + eps;
+    c = c / sum + epsilon;
     for (uint64_t it = 0u; it < iters; ++it) {              /* the columns, then — past the first — rows and columns */
         if (it != 0u) {
             float row = 0.0f;
 #pragma unroll
             for (uint32_t jj = 0u; jj < MULT; ++jj) row += __shfl_sync(0xFFFFFFFFu, c, (int)(i * MULT + jj));
-            c /= row + eps;
+            c /= row + epsilon;
         }
         float col = 0.0f;
 #pragma unroll
         for (uint32_t ii = 0u; ii < MULT; ++ii) col += __shfl_sync(0xFFFFFFFFu, c, (int)(ii * MULT + j));
-        c /= col + eps;
+        c /= col + epsilon;
     }
     if (lane < MULT * MULT) mix[k] = c;
 #pragma unroll
@@ -53,16 +53,16 @@ static __device__ inline void nvidia_cuda12__zzprivate_hyper_weights(float* mix,
 }
 template <uint32_t MULT>
 static __device__ inline void nvidia_cuda12__zzprivate_hyper_pre_fp32(float* out, float* mix, const float* streams, const uint16_t* base,
-                                                                      const uint16_t* scale, uint64_t hidden, uint64_t iters, float eps) {
+                                                                      const uint16_t* scale, uint64_t hidden, uint64_t iters, float epsilon) {
     const float* lg = mix + (2u + MULT) * MULT;
     const float s0 = nn__silicon__half_to_float(scale[0]), s1 = nn__silicon__half_to_float(scale[1]);
     const float s2 = nn__silicon__half_to_float(scale[2]);
     float pre[MULT];
 #pragma unroll
     for (uint32_t i = 0u; i < MULT; ++i)
-        pre[i] = 1.0f / (1.0f + nn__silicon__expf(-(lg[i] * s0 + nn__silicon__half_to_float(base[i])))) + eps;
+        pre[i] = 1.0f / (1.0f + nn__silicon__expf(-(lg[i] * s0 + nn__silicon__half_to_float(base[i])))) + epsilon;
     const uint64_t first = (uint64_t)nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane();
-    if (first < NVIDIA_CUDA12__ZZPACKAGE_WARP) nvidia_cuda12__zzprivate_hyper_weights<MULT>(mix, lg, pre, base, s1, s2, iters, eps);
+    if (first < NVIDIA_CUDA12__ZZPACKAGE_WARP) nvidia_cuda12__zzprivate_hyper_weights<MULT>(mix, lg, pre, base, s1, s2, iters, epsilon);
     for (uint64_t e = first; e < hidden; e += (uint64_t)nn__silicon__blocks() * nn__silicon__lanes()) {
         float sum = 0.0f;
 #pragma unroll
@@ -71,11 +71,11 @@ static __device__ inline void nvidia_cuda12__zzprivate_hyper_pre_fp32(float* out
     }
 }
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_PRE_BOUNDS void nvidia_cuda12__zzprivate_hyper_pre_fp32_4(float* out, float* mix,
-    const float* streams, const uint16_t* base, const uint16_t* scale, uint64_t hidden, uint64_t iters, float eps) {
-    nvidia_cuda12__zzprivate_hyper_pre_fp32<4u>(out, mix, streams, base, scale, hidden, iters, eps);
+    const float* streams, const uint16_t* base, const uint16_t* scale, uint64_t hidden, uint64_t iters, float epsilon) {
+    nvidia_cuda12__zzprivate_hyper_pre_fp32<4u>(out, mix, streams, base, scale, hidden, iters, epsilon);
 }
 
-/* ⭐ A SITE'S MAP'S LOGITS — nn's `hyper_logits`, a block a logit and a lane a stride of the streams, the same sums in the
+/* ⭐ A SITE'S MAP'S LOGITS — nn's `nn__vector__attention_hyper_connection_logits`, a block a logit and a lane a stride of the streams, the same sums in the
  *   same order (a lane's squares and products element by element, then the block's fold), so the same bits. What is this
  *   family's own: a lane's elements read RUN at a time, all in flight together, where nn's body waits for each before
  *   the next. The streams are halves (GLM's) or floats (DeepSeek's, ▶ nn's THE STREAMS AS FLOATS): `T` is the type, read
@@ -84,9 +84,9 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_PRE_BOUNDS void nvidia_cuda12__zzpriv
 #define NVIDIA_CUDA12__ZZPRIVATE_HYPER_RUN   16u
 #define NVIDIA_CUDA12__ZZPRIVATE_HYPER_BOUNDS __launch_bounds__(NVIDIA_CUDA12__ZZPRIVATE_HYPER_LANES)
 template <typename T>
-static __device__ inline float nvidia_cuda12__zzprivate_hyper_value(T v) {
-    if constexpr (sizeof(T) == 2u) return nn__silicon__half_to_float(v);
-    else return v;
+static __device__ inline float nvidia_cuda12__zzprivate_hyper_value(T vector) {
+    if constexpr (sizeof(T) == 2u) return nn__silicon__half_to_float(vector);
+    else return vector;
 }
 template <typename T>
 static __device__ inline void nvidia_cuda12__zzprivate_hyper_logits_of(float* lg, const T* streams, const uint16_t* fn, uint64_t hidden,
@@ -129,11 +129,11 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_HYPER_BOUNDS void nvidia_cuda12__zzpr
     nvidia_cuda12__zzprivate_hyper_logits_of<float>(lg, streams, fn, hidden, mult, norm_eps);
 }
 /* nn's door's blocks and lanes, so a lane's stride and the fold are nn's; any count of streams. */
-static void nvidia_cuda12__override_hyper_logits(float* lg, const uint16_t* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult,
+static void nn_nvidia_cuda12__vector__attention_hyper_connection_logits(float* lg, const uint16_t* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult,
                                                  float norm_eps) {
     const uint64_t rows = NN__HYPER__MIX(mult);
     if (rows == 0u || hidden == 0u) {
-        nn__hyper__zzabi_launch_logits(lg, streams, fn, hidden, mult, norm_eps);
+        nn_base__vector__attention_hyper_connection_logits(lg, streams, fn, hidden, mult, norm_eps);
         return;
     }
     const uint32_t blocks = rows < NN__KERNELS__BLOCKS_MAX ? (uint32_t)rows : NN__KERNELS__BLOCKS_MAX;
@@ -144,11 +144,11 @@ static void nvidia_cuda12__override_hyper_logits(float* lg, const uint16_t* stre
 }
 
 /* The same over streams of floats. */
-static void nvidia_cuda12__override_hyper_logits_fp32(float* lg, const float* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult,
+static void nn_nvidia_cuda12__vector__attention_hyper_connection_logits_fp32(float* lg, const float* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult,
                                                       float norm_eps) {
     const uint64_t rows = NN__HYPER__MIX(mult);
     if (rows == 0u || hidden == 0u) {
-        nn__hyper__zzabi_launch_logits_fp32(lg, streams, fn, hidden, mult, norm_eps);
+        nn_base__vector__attention_hyper_connection_logits_fp32(lg, streams, fn, hidden, mult, norm_eps);
         return;
     }
     const uint32_t blocks = rows < NN__KERNELS__BLOCKS_MAX ? (uint32_t)rows : NN__KERNELS__BLOCKS_MAX;
@@ -162,57 +162,57 @@ static void nvidia_cuda12__override_hyper_logits_fp32(float* lg, const float* st
  *   as nn rounds it, its overflow in the same fault word. */
 template <uint32_t MULT>
 static __device__ inline void nvidia_cuda12__zzprivate_hyper_pre(uint16_t* out, float* mix, const uint16_t* streams, const uint16_t* base,
-                                                                 const uint16_t* scale, uint64_t hidden, uint64_t iters, float eps,
-                                                                 unsigned int* over) {
+                                                                 const uint16_t* scale, uint64_t hidden, uint64_t iters, float epsilon,
+                                                                 unsigned int* overflowed) {
     const float* lg = mix + (2u + MULT) * MULT;
     const float s0 = nn__silicon__half_to_float(scale[0]), s1 = nn__silicon__half_to_float(scale[1]);
     const float s2 = nn__silicon__half_to_float(scale[2]);
     float pre[MULT];
 #pragma unroll
     for (uint32_t i = 0u; i < MULT; ++i)
-        pre[i] = 1.0f / (1.0f + nn__silicon__expf(-(lg[i] * s0 + nn__silicon__half_to_float(base[i])))) + eps;
+        pre[i] = 1.0f / (1.0f + nn__silicon__expf(-(lg[i] * s0 + nn__silicon__half_to_float(base[i])))) + epsilon;
     const uint64_t first = (uint64_t)nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane();
-    if (first < NVIDIA_CUDA12__ZZPACKAGE_WARP) nvidia_cuda12__zzprivate_hyper_weights<MULT>(mix, lg, pre, base, s1, s2, iters, eps);
+    if (first < NVIDIA_CUDA12__ZZPACKAGE_WARP) nvidia_cuda12__zzprivate_hyper_weights<MULT>(mix, lg, pre, base, s1, s2, iters, epsilon);
     for (uint64_t e = first; e < hidden; e += (uint64_t)nn__silicon__blocks() * nn__silicon__lanes()) {
         float sum = 0.0f;
 #pragma unroll
         for (uint32_t i = 0u; i < MULT; ++i) sum += pre[i] * nn__silicon__half_to_float(streams[i * hidden + e]);
-        out[e] = nn__kernels__zzabi_to_half(sum, over);
+        out[e] = nn_base__half__from_float(sum, overflowed);
     }
 }
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_PRE_BOUNDS void nvidia_cuda12__zzprivate_hyper_pre_4(uint16_t* out, float* mix,
-    const uint16_t* streams, const uint16_t* base, const uint16_t* scale, uint64_t hidden, uint64_t iters, float eps, unsigned int* over) {
-    nvidia_cuda12__zzprivate_hyper_pre<4u>(out, mix, streams, base, scale, hidden, iters, eps, over);
+    const uint16_t* streams, const uint16_t* base, const uint16_t* scale, uint64_t hidden, uint64_t iters, float epsilon, unsigned int* overflowed) {
+    nvidia_cuda12__zzprivate_hyper_pre<4u>(out, mix, streams, base, scale, hidden, iters, epsilon, overflowed);
 }
 
 /* Four streams — sixteen entries of `comb`, within a warp; anything else is nn's. */
-static void nvidia_cuda12__override_hyper_pre(uint16_t* out, float* mix, const uint16_t* streams, const uint16_t* base,
-                                              const uint16_t* scale, uint64_t hidden, uint64_t mult, uint64_t iters, float eps,
-                                              unsigned int* over) {
+static void nn_nvidia_cuda12__vector__attention_hyper_connection_pre(uint16_t* out, float* mix, const uint16_t* streams, const uint16_t* base,
+                                              const uint16_t* scale, uint64_t hidden, uint64_t mult, uint64_t iters, float epsilon,
+                                              unsigned int* overflowed) {
     if (mult != 4u || hidden == 0u) {
-        nn__hyper__zzabi_launch_pre(out, mix, streams, base, scale, hidden, mult, iters, eps, over);
+        nn_base__vector__attention_hyper_connection_pre(out, mix, streams, base, scale, hidden, mult, iters, epsilon, overflowed);
         return;
     }
     const uint64_t want = (hidden + NN__SILICON__LANES_MAX - 1u) / NN__SILICON__LANES_MAX;
     const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &out, &mix, &streams, &base, &scale, &hidden, &iters, &eps, &over };
-    const size_t sizes[] = { sizeof out, sizeof mix, sizeof streams, sizeof base, sizeof scale, sizeof hidden, sizeof iters, sizeof eps,
-                             sizeof over };
+    void* args[] = { &out, &mix, &streams, &base, &scale, &hidden, &iters, &epsilon, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof mix, sizeof streams, sizeof base, sizeof scale, sizeof hidden, sizeof iters, sizeof epsilon,
+                             sizeof overflowed };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_hyper_pre_4, "nvidia_cuda12__zzprivate_hyper_pre", blocks,
                         NN__SILICON__LANES_MAX, args, sizes, 9u);
 }
 
 /* Four streams — sixteen entries of `comb`, within a warp; anything else is nn's. */
-static void nvidia_cuda12__override_hyper_pre_fp32(float* out, float* mix, const float* streams, const uint16_t* base,
-                                                   const uint16_t* scale, uint64_t hidden, uint64_t mult, uint64_t iters, float eps) {
+static void nn_nvidia_cuda12__vector__attention_hyper_connection_pre_fp32(float* out, float* mix, const float* streams, const uint16_t* base,
+                                                   const uint16_t* scale, uint64_t hidden, uint64_t mult, uint64_t iters, float epsilon) {
     if (mult != 4u || hidden == 0u) {
-        nn__hyper__zzabi_launch_pre_fp32(out, mix, streams, base, scale, hidden, mult, iters, eps);
+        nn_base__vector__attention_hyper_connection_pre_fp32(out, mix, streams, base, scale, hidden, mult, iters, epsilon);
         return;
     }
     const uint64_t want = (hidden + NN__SILICON__LANES_MAX - 1u) / NN__SILICON__LANES_MAX;
     const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &out, &mix, &streams, &base, &scale, &hidden, &iters, &eps };
-    const size_t sizes[] = { sizeof out, sizeof mix, sizeof streams, sizeof base, sizeof scale, sizeof hidden, sizeof iters, sizeof eps };
+    void* args[] = { &out, &mix, &streams, &base, &scale, &hidden, &iters, &epsilon };
+    const size_t sizes[] = { sizeof out, sizeof mix, sizeof streams, sizeof base, sizeof scale, sizeof hidden, sizeof iters, sizeof epsilon };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_hyper_pre_fp32_4, "nvidia_cuda12__zzprivate_hyper_pre_fp32", blocks,
                         NN__SILICON__LANES_MAX, args, sizes, 8u);
 }

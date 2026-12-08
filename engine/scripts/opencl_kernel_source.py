@@ -48,32 +48,37 @@ FAKE = {
 SPELLINGS = ('#define constexpr const\n#define static_assert _Static_assert\n'
              '#define alignas(n) __attribute__((aligned(n)))\n#define alignof(t) __alignof__(t)\n'
              '#define __device__\n#define SYS__NOINLINE __attribute__((noinline))\n')
+# the primitives this family answers on the card, every one: its answers are `nn_khronos_opencl2_base__silicon__<p>`, named to
+#   nn's doors by `NN__SILICON__<P>__ANSWER` before nn's `gpu/silicon.cuh` is read (▶ there)
+PRIMITIVES = ('expf', 'sqrtf', 'logf', 'cosf', 'sinf', 'lane', 'lanes', 'block', 'blocks', 'lanes_sum', 'lanes_max',
+              'lanes_sums', 'half_to_float', 'dot2', 'gemm_tile')
 # ⛳ nn's arithmetic dial is read here the way a family reads it: its defaults file first, then one
 #   definition per function with the choice inside it. `SILVANN_NN_ARITHMETIC_FAST` overrides it, as it
 #   does for the other families' compilers.
 ARITHMETIC = ('#include "%s"\n' % os.path.join(PK, 'nn', 'contracts', 'defaults.cuh') +
-              'static inline float nn__silicon__expf(float x) {\n'
+              'static inline float nn_khronos_opencl2_base__silicon__expf(float x) {\n'
               '#if NN__ARITHMETIC__FAST\n    return native_exp(x);\n#else\n    return exp(x);\n#endif\n}\n'
-              'static inline float nn__silicon__sqrtf(float x) { return sqrt(x); }\n'
-              'static inline float nn__silicon__logf(float x) {\n'
+              'static inline float nn_khronos_opencl2_base__silicon__sqrtf(float x) { return sqrt(x); }\n'
+              'static inline float nn_khronos_opencl2_base__silicon__logf(float x) {\n'
               '#if NN__ARITHMETIC__FAST\n    return native_log(x);\n#else\n    return log(x);\n#endif\n}\n'
-              'static inline float nn__silicon__cosf(float x) { return cos(x); }\n'
-              'static inline float nn__silicon__sinf(float x) { return sin(x); }\n'
-              'static inline uint nn__silicon__lane(void)  { return (uint)get_local_id(0); }\n'
-              'static inline uint nn__silicon__lanes(void) { return (uint)get_local_size(0); }\n'
-              'static inline uint nn__silicon__block(void)  { return (uint)get_group_id(0); }\n'
-              'static inline uint nn__silicon__blocks(void) { return (uint)get_num_groups(0); }\n'
-              'static inline float nn__silicon__lanes_sum(float part) { return work_group_reduce_add(part); }\n'
-              'static inline float nn__silicon__lanes_max(float part) { return work_group_reduce_max(part); }\n'
-              'static inline void nn__silicon__lanes_sums(float* parts, uint n) {\n'
+              'static inline float nn_khronos_opencl2_base__silicon__cosf(float x) { return cos(x); }\n'
+              'static inline float nn_khronos_opencl2_base__silicon__sinf(float x) { return sin(x); }\n'
+              'static inline uint nn_khronos_opencl2_base__silicon__lane(void)  { return (uint)get_local_id(0); }\n'
+              'static inline uint nn_khronos_opencl2_base__silicon__lanes(void) { return (uint)get_local_size(0); }\n'
+              'static inline uint nn_khronos_opencl2_base__silicon__block(void)  { return (uint)get_group_id(0); }\n'
+              'static inline uint nn_khronos_opencl2_base__silicon__blocks(void) { return (uint)get_num_groups(0); }\n'
+              'static inline float nn_khronos_opencl2_base__silicon__lanes_sum(float part) { return work_group_reduce_add(part); }\n'
+              'static inline float nn_khronos_opencl2_base__silicon__lanes_max(float part) { return work_group_reduce_max(part); }\n'
+              'static inline void nn_khronos_opencl2_base__silicon__lanes_sums(float* parts, uint n) {\n'
               '    for (uint k = 0u; k < n; ++k) parts[k] = work_group_reduce_add(parts[k]);\n}\n'
-              'static inline float nn__silicon__half_to_float(ushort h) { return vload_half(0, (const half*)&h); }\n'
-              'static inline float nn__silicon__dot2(uint a, uint b, float c) {\n'
-              '    return (c + nn__silicon__half_to_float((ushort)(a & 0xffffu)) * nn__silicon__half_to_float((ushort)(b & 0xffffu)))\n'
-              '         + nn__silicon__half_to_float((ushort)(a >> 16)) * nn__silicon__half_to_float((ushort)(b >> 16));\n}\n'
+              'static inline float nn_khronos_opencl2_base__silicon__half_to_float(ushort h) { return vload_half(0, (const half*)&h); }\n'
+              'static inline float nn_khronos_opencl2_base__silicon__dot2(uint a, uint b, float c) {\n'
+              '    return (c + nn_khronos_opencl2_base__silicon__half_to_float((ushort)(a & 0xffffu)) * nn_khronos_opencl2_base__silicon__half_to_float((ushort)(b & 0xffffu)))\n'
+              '         + nn_khronos_opencl2_base__silicon__half_to_float((ushort)(a >> 16)) * nn_khronos_opencl2_base__silicon__half_to_float((ushort)(b >> 16));\n}\n'
               # ⛳ the tile names nn's own type, so the contract that defines it comes first
               '#include "%s"\n' % os.path.join(PK, 'nn', 'contracts', 'abi', 'gpu.cuh') +
-              'static inline nn__gemm__tile nn__silicon__gemm_tile(void) { nn__gemm__tile t = {1u, 4u}; return t; }\n')
+              'static inline nn__gemm_tile nn_khronos_opencl2_base__silicon__gemm_tile(void) { nn__gemm_tile t = {1u, 4u}; return t; }\n' +
+              ''.join('#define NN__SILICON__%s__ANSWER nn_khronos_opencl2_base__silicon__%s\n' % (p.upper(), p) for p in PRIMITIVES))
 
 
 # ⭐ DOUBLE WHERE THE DEVICE HAS IT, AS TEXT FOR THE DEVICE'S OWN COMPILER — put before the flattened source, not run
@@ -82,6 +87,11 @@ ARITHMETIC = ('#include "%s"\n' % os.path.join(PK, 'nn', 'contracts', 'defaults.
 #   (`MEASURED` Qualcomm's Adreno 660, OpenCL 2.0: "unsupported OpenCL extension 'cl_khr_fp64'", "use of type 'double'
 #   requires cl_khr_fp64", measurements/2026-11-11_nn184_adreno_razer_edge.md), and there the helpers take a long, which
 #   nothing on the card calls.
+# ⭐ AND THE DOORS' NAMES, AS TEXT AFTER THE FLATTENED BODIES: the preprocessor has resolved every door in them to this
+#   family's answer, and the kernels written below and the family's override kernels, which are not run through it, call
+#   the doors by name — so the device's compiler is told the same.
+DOOR_NAMES = ''.join('#define nn__silicon__%s nn_khronos_opencl2_base__silicon__%s\n' % (p, p) for p in PRIMITIVES)
+
 DEVICE_PRELUDE = ('#ifdef cl_khr_fp64\n#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n#else\n#define double long\n#endif\n')
 
 
@@ -189,7 +199,7 @@ def c_string(text):
 def main():
     if len(sys.argv) != 2: sys.exit(__doc__)
     with_doors = [p for p in packages() if os.path.isfile(os.path.join(PK, p, 'gpu', 'doors.cuh'))]
-    source = DEVICE_PRELUDE + flatten(with_doors)
+    source = DEVICE_PRELUDE + flatten(with_doors) + DOOR_NAMES
     # ⭐ AND THE FAMILY'S OWN OVERRIDE KERNELS, after nn's bodies so they may use them (▶ `khronos_opencl2_base/overrides/`).
     # ⛔ AS TEXT, NOT PREPROCESSED HERE: their guard is `cl_khr_subgroups`, which only the device's own compiler defines —
     #   run through this host's preprocessor they would be dropped for every device, the MI50 included.

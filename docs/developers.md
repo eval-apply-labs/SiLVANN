@@ -2,12 +2,12 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/developers_dark.svg">
-  <img src="images/developers_light.svg" alt="A door and its fallback: nn declares the door turboquant_gemv_int8 in
+  <img src="images/developers_light.svg" alt="A door and its fallback: nn declares the door nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16 in
   its door list, and a silicon family's library puts its override into nn's table. The override's fit test takes the bit
   depths, widths and alignment its kernel covers (4 bits, whole blocks of 32 columns, rows 8-byte aligned, an x the
   lanes can hold): where the call fits, the family's own kernel runs; where it does not, nn's generic door takes the
   call silently, correct and sometimes far slower; on the OpenCL 2.0 families a kernel the card's compiler did not build
-  is answered by nn's host body. The symptom: a profile showing nn__*__zzabi_launch_* for a door the family overrides
+  is answered by nn's host body. The symptom: a profile showing nn_base__* for a door the family overrides
   means a fit test failed. Below, every silicon family the build makes and what answers the door in it: its own code
   where the call fits (x86_avx2, arm_neon, arm_gb10, amd_rocm6_wave64, amd_rocm10, nvidia_cuda12), or nn's generic door
   (nvidia_opencl1, intel_opencl1_igpu, khronos_opencl2, intel_opencl2).">
@@ -33,18 +33,18 @@ the model package's verbs, or nn's, over tables of its weights that the runtime 
 program on the host, and each verb launches its arithmetic on the silicon that holds the data — a card, or the CPU's
 cores. The machine is a set of **workers**, one a device: the card is worker 0, a CPU socket a worker of the
 `x86_avx2` family, and a program hands work to another worker with `sys__scheduler__add` and reads it with
-`sys__wait_for_result`: the work waits on that worker's queue, which several workers can hand work to at once, and its
+`sys__answer__wait`: the work waits on that worker's queue, which several workers can hand work to at once, and its
 value goes into the answer `sys__scheduler__add` handed back, which the program keeps and reads — never the worker
 (▶ `sys`'s README). A computation can also move itself:
-`(sys__scheduler__continue_on cu)` sends it — its bindings and the rest of its program — to block `cu`, where it goes on
-from its next form; onto its own block it goes to the back of the queue. And a machine preempts: a
-computation that has run 50 ms since it began, or since it went on, gives its block up to what waits there, at the end
+`(sys__scheduler__continue_on cu)` sends it — its bindings and the rest of its program — to worker `cu`, where it goes on
+from its next form; onto its own worker it goes to the back of the queue. And a machine preempts: a
+computation that has run 50 ms since it began, or since it went on, gives its worker up to what waits there, at the end
 of a verb — the runtime boots every machine with `sys__scheduler__slice_us:50000` in `boot_commands` (`Machine.boot`'s
 `slice_us`; `sys__scheduler__slice_cycles:<n>` counts the processor's clock instead, and a machine booted with neither
 preempts nothing). Preemptive but not protected — a verb runs to its end — and a model's steps on one worker share that
 worker's buffers between verbs, so a step that does runs inside `(sys__scheduler__compute_inline 'form)`, which no
 slice gives up and a kill still ends. A verb never waits on another computation: it returns, and the program does the
-waiting — `sys__result` in a `while`, or a step continued on the answer.
+waiting — `sys__answer__ready` in a `while`, or a step continued on the answer.
 Every request carries the process it is of, inherited by what it asks: `(sys__scheduler__pid)` says which, and
 `(sys__scheduler__kill pid)` takes its queued work off every worker's queue, their answers an error (`SCKL`), and ends
 its steps still running at their next move, or slice; what it did is not undone. `(sys__scheduler__stop pid)` is the milder level: the process
@@ -132,7 +132,7 @@ The family's runtime class (`qwen3_5.py` …) makes what the program reads — t
 the tables (a node array of a matrix's planes and the shape's integers; the cells each verb reads are named in its
 package's `contracts/objects/`) — and binds the names the file is written against: `_bindings`. Three forms are the
 machine's rather than the language's: `(worker N …)` defines its forms as worker N, `(picture name form)` freezes a form
-for `sys__scheduler__add` to hand another block, `(view name)` snapshots the bindings a computed block sees — and a
+for `sys__scheduler__add` to hand another worker, `(view name)` snapshots the bindings a computed worker sees — and a
 top-level `if` choosing between `defun`s is defined as it stands (▶ `Machine.load_source`).
 
 **Memory is counted**: a value is taken apart when its last holder lets go of it. A program can put that off with
@@ -142,9 +142,11 @@ what waits keeps its room until then. The mode stays on until the program turns 
 mode it replaced: `(let ((was (sys__garbage_collection__manual #t))) … (sys__garbage_collection__manual was))`.
 
 **A verb refuses; the evaluator panics.** A verb that cannot do what it was asked leaves an error value, and the
-program goes on. The evaluator itself stops in four places — a head that is not a verb or a call it cannot make
-(`EVAV`), a form it has no room to make (`EVNR`), a descent it has no room to remember (`EVAD`) — and each abandons
-the evaluation where it stands, so the machine stops with it: every door refuses (`e.panic()` names the word) until a
+program goes on — and so does a form whose head is not a verb (`((if c 'f 'g) x)`, a name nobody bound): an error
+carrying `EVAV`, where the form stood. A procedure chosen as a value is called with `funcall`: `(funcall (if c 'f 'g)
+x)`. The evaluator itself stops in three places — a call it cannot make, a procedure given the wrong number of
+arguments (`EVAV`), a form it has no room to make (`EVNR`), a descent it has no room to remember (`EVAD`) — and each
+abandons the evaluation where it stands, so the machine stops with it: every door refuses (`e.panic()` names the word) until a
 shutdown and a boot. The runtime's `Machine` shuts down at once and raises `Panic`, the word first; the server answers
 the turn with it, writes `⛔ stopped: EVAV — …` as its last line and ends, and nothing boots it again — starting it
 again is yours (the UI's start).
@@ -153,7 +155,7 @@ again is yours (the UI's start).
 by the card from a table in RAM, the layers, the head. **An answer** is `(generate TOKEN POS N …)` on the card, the next
 token each step's input, greedy or drawn by the sampler, until an end token; the session asks for eight a call.
 **The sampler** is `head_sample`: the repetition penalty, the temperature, the top k, the top-p cut and a draw seeded
-by the conversation's position, all on the card (`nn__vector__penalize`, `nn__vector__top_k`, `nn__vector__draw`).
+by the conversation's position, all on the card (`nn__vector__penalize`, `nn__vector__top_k`, `nn__result__draw`).
 
 `models/<name>/programs.lisp` holds what a boot defined, with the key of what it was defined from — the pack, the
 settings, the runtime's code and the folder's `lisp/` — for the boots that follow to read rather than define again.
@@ -172,12 +174,12 @@ gate-and-up, the activation, the rotation, the weighted down, the sums in pick o
 reads its table into an `nn__routed` and keeps what is its own: the router, the hand's layout, the activation (Qwen's
 SwiGLU, GLM's clamped one), a mask.
 
-**A dense MLP is nn's word** — `nn__mlp__apply` for a position, `nn__mlp__rows` for a prompt chunk
+**A dense MLP is nn's word** — `nn__vector__mlp` for a position, `nn__matrix__mlp` for a prompt chunk
 (`engine/src/packages/nn/cpu/opcodes/mlp__abi.cuh`, its table's cells in `contracts/objects/mlp.cuh`): the RMS norm, the
 gate and up in one grouped launch, the SwiGLU, the rotation, the down with the residual added in the same launch. It is
 the MLP site of Qwen's dense models and of Ministral.
 
-**So is a plain grouped-query attention over a prompt chunk** — `nn__attention__rows` (`cpu/opcodes/attention__abi.cuh`,
+**So is a plain grouped-query attention over a prompt chunk** — `nn__matrix__attention_layer` (`cpu/opcodes/attention__abi.cuh`,
 its table's cells in `contracts/objects/attention.cuh`): the RMS norm, the queries and keys in one grouped launch and the
 values straight into their cache rows, RoPE from tables of angles a position a row, the causal attention as many rows at
 a time as the scores' buffer holds, the out projection with the residual added. It is the many-row form of the
@@ -186,7 +188,7 @@ queries and keys or gates its answer has its own package's verb (Qwen's).
 
 **The experts' sums do not depend on which expert was ready first.** A verb computes the experts that are in memory while
 the rest arrive, but each pick's output is kept apart and the picks are added in their own order — a token's downs in
-one launch, a prompt chunk's in a slot each, added by `expert_rows_reduce` — so the same prompt gives the same answer
+one launch, a prompt chunk's in a slot each, added by `nn__expert__rows_reduce` — so the same prompt gives the same answer
 bit for bit, whatever the system had paged in — except with a card's tier of experts, whose share of a token's picks
 follows its promotions' timing: the card's sum and the CPUs' then split differently run to run, and round
 differently. Over a prompt, an expert fewer positions pick than `nn__expert_major__vram_promotion_threshold_picks`
@@ -261,9 +263,13 @@ and `arm_gb10`) and `x86_avx2` do for the hottest ones — `amd_rocm10` the prom
 tiles on the matrix cores (`v_mfma`), `nvidia_cuda12`
 the GEMMs, the gemvs and the attention's scores on the tensor cores (`mma.sync`), and `x86_avx2` its matrix products
 with AVX-512 where the processor has it, and its int8 products with VNNI where it has that too, chosen when the
-library loads (`SILVANN_CPU_AVX512=0` keeps AVX2, `SILVANN_CPU_VNNI=0` AVX-512's int8). An override takes a call
+library loads (`SILVANN_CPU_AVX512=0` keeps AVX2, `SILVANN_CPU_VNNI=0` AVX-512's int8); and `x86_base`, a processor
+without AVX2, its experts' products — in integers through SSSE3, which it runs by default as `x86_avx2` does without AVX-512
+(`experts_int8`), and in floats
+through AVX without FMA where the processor has AVX and F16C, the Xeon E5 v2's (`SILVANN_CPU_AVX=0` keeps nn's there).
+An override takes a call
 only when its fit test passes — the widths, bit depths, alignment its kernels cover — and otherwise falls back to nn's
-generic body silently: correct, sometimes far slower. When a profile shows `nn__*__zzabi_launch_*` for a door the
+generic body silently: correct, sometimes far slower. When a profile shows `nn_base__*` for a door the
 family overrides, find which fit failed. Where nn
 gives a door a one-row and a many-row form that agree to the bit — the mix of an attention and its causal form, a
 residual and its form over a prompt's rows, a norm and its rows — a family that answers one with its own arithmetic

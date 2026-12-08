@@ -19,7 +19,7 @@
  *
  * ── HOW MUCH ROOM THIS PACKAGE ASKS FOR ──────────────────────────────────────────────────────────────
  * The bytes a model's activations are carved from. They are not the heap's: a heap chunk is claimed PER
- * BLOCK, so housing a grid-wide thing there is paid once per block, while a span is paid once — which is
+ * WORKER, so housing a grid-wide thing there is paid once per worker, while a span is paid once — which is
  * the difference between fifteen megabytes and nine hundred and sixty on a real model.
  *
  * ⭐⭐ THERE IS NO SIZE CONSTANT HERE, AND THAT IS THE CONTRACT RATHER THAN AN OMISSION. nn's host init
@@ -39,6 +39,7 @@ SYS__PACKAGE__DECLARE_HATCH_ROWS(nn)
 
 /* Stand this package up. Takes the init list, so it can ask what has not run yet, and answers nothing —
  * whether it did its work or put itself back at the tail to wait for the language. */
-static __device__ SYS__NOINLINE void nn__package__zzpackage_apply_init(sys__heap_node* base, uint64_t form);
+static __device__ SYS__NOINLINE void nn_abi__package__init(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__package__init);
 
 #endif /* SILVANN__PACKAGES_NN_CPU_PACKAGE__HEADER_CUH */

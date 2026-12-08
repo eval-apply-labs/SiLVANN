@@ -30,12 +30,12 @@
 #if AMD_ROCM_BASE__ZZPACKAGE_MATRIX
 typedef _Float16 amd_rocm_base__matrix_half4 __attribute__((ext_vector_type(4)));
 typedef float amd_rocm_base__matrix_float4 __attribute__((ext_vector_type(4)));
-static __device__ inline amd_rocm_base__matrix_float4 amd_rocm_base__zzpackage_matrix(amd_rocm_base__matrix_half4 a, amd_rocm_base__matrix_half4 b,
+static __device__ inline amd_rocm_base__matrix_float4 amd_rocm_base__zzpackage_matrix(amd_rocm_base__matrix_half4 first, amd_rocm_base__matrix_half4 second,
                                                                                        amd_rocm_base__matrix_float4 c) {
 #if AMD_ROCM_BASE__ZZPACKAGE_MATRIX == 1
-    return __builtin_amdgcn_mfma_f32_16x16x16f16(a, b, c, 0, 0, 0);
+    return __builtin_amdgcn_mfma_f32_16x16x16f16(first, second, c, 0, 0, 0);
 #else
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w64_gfx12(a, b, c);
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w64_gfx12(first, second, c);
 #endif
 }
 /* ⭐ THE RESULT'S ROWS A LANE HOLDS — its four floats are rows `4 · matrix_rows(l / 16) ..` at column `l % 16`. A's and B's
@@ -66,7 +66,7 @@ static __device__ inline uint32_t amd_rocm_base__zzpackage_levels4(const uint32_
 
 /* The eight positive 4-bit levels' low and high bytes, as levels8 reads them. */
 static __device__ inline void amd_rocm_base__zzpackage_tables(uint32_t* low, uint32_t* high) {
-    const uint16_t* table = nn__turboquant__zzabi_levels(4u) + 8u;
+    const uint16_t* table = nn_base__turboquant__levels(4u) + 8u;
 #pragma unroll
     for (uint32_t w = 0u; w < 2u; ++w) {
         low[w] = 0u; high[w] = 0u;
@@ -78,8 +78,8 @@ static __device__ inline void amd_rocm_base__zzpackage_tables(uint32_t* low, uin
     }
 }
 
-static __device__ inline float amd_rocm_base__zzpackage_dot2(uint32_t a, uint32_t b, float c) {
-    return nn__silicon__dot2(a, b, c);                         /* the family's — ▶ ../nn.cuh */
+static __device__ inline float amd_rocm_base__zzpackage_dot2(uint32_t first, uint32_t second, float c) {
+    return nn__silicon__dot2(first, second, c);                         /* the family's — ▶ ../nn.cuh */
 }
 
 /* The device's compute units, kept per thread as `amd_rocm_base__zzpackage_resident`'s blocks are. */
@@ -140,11 +140,11 @@ static inline void amd_rocm_base__zzpackage_launch_rows(const void* kernel, cons
  *   apart. Integers on the float's bits cannot be folded. `MEASURED` on gfx906 over all 2^32 floats: 0 halves and 0
  *   fault words differ from nn's, 503,308,288 inputs taking this path (the same sweep with its answer's low bit flipped
  *   finds all 503,308,288, so it can see a difference). */
-static __device__ inline uint16_t amd_rocm_base__zzpackage_to_half(float f, unsigned int* over) {
+static __device__ inline uint16_t amd_rocm_base__zzpackage_to_half(float f, unsigned int* overflowed) {
     const uint32_t u = __builtin_bit_cast(uint32_t, f), a = u & 0x7FFFFFFFu;
     if (a - 0x38800000u < 0x477FF000u - 0x38800000u)    /* 2^-14 <= |f| < 65520 */
         return (uint16_t)(((u >> 16) & 0x8000u) | (((a + 0x0FFFu + ((a >> 13) & 1u)) >> 13) - (112u << 10)));
-    return nn__kernels__zzabi_to_half(f, over);
+    return nn_base__half__from_float(f, overflowed);
 }
 
 /* ⭐ THE VALUE OF THE LANE `m` AWAY — `lane ^ m` — for `m` a power of two under 64, known when the caller is unrolled. A
@@ -152,15 +152,15 @@ static __device__ inline uint16_t amd_rocm_base__zzpackage_to_half(float f, unsi
  *   lanes the move is a DPP modifier on a VALU instruction instead: 1 and 2 a quad's permutation, 4 a half-row's mirror then
  *   a quad's reversal, 8 a row's rotation by 8. Across rows, 16 is `ds_swizzle` (no address to compute) and 32 the
  *   shuffle. Only data moves, so a sum taken through it is the same bits as through `__shfl_xor`. */
-static __device__ inline float amd_rocm_base__zzpackage_xor(float v, uint32_t m) {
-    const int b = __builtin_bit_cast(int, v);
+static __device__ inline float amd_rocm_base__zzpackage_xor(float vector, uint32_t m) {
+    const int b = __builtin_bit_cast(int, vector);
     int r;
     if (m == 1u)       r = __builtin_amdgcn_mov_dpp(b, 0xB1, 0xF, 0xF, false);        /* quad_perm [1,0,3,2] */
     else if (m == 2u)  r = __builtin_amdgcn_mov_dpp(b, 0x4E, 0xF, 0xF, false);        /* quad_perm [2,3,0,1] */
     else if (m == 4u)  r = __builtin_amdgcn_mov_dpp(__builtin_amdgcn_mov_dpp(b, 0x141, 0xF, 0xF, false), 0x1B, 0xF, 0xF, false);
     else if (m == 8u)  r = __builtin_amdgcn_mov_dpp(b, 0x128, 0xF, 0xF, false);       /* row_ror:8 */
     else if (m == 16u) r = __builtin_amdgcn_ds_swizzle(b, 0x401F);                    /* xor 16 inside 32 lanes */
-    else               return AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(v, (int)m);
+    else               return AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(vector, (int)m);
     return __builtin_bit_cast(float, r);
 }
 
@@ -188,10 +188,10 @@ static __device__ inline const uint16_t* amd_rocm_base__zzpackage_afresh(const u
  *   added in either order are the same float — and the fold's last step adds the two. No wait for the block. Each square
  *   is rounded on its own, as each lane's is before the fold, hence the pragma: a fused multiply-add of a square onto a
  *   partial would be a different sum. */
-static __device__ inline float amd_rocm_base__zzpackage_squares128(const uint16_t* x) {
+static __device__ inline float amd_rocm_base__zzpackage_squares128(const uint16_t* values) {
 #pragma clang fp contract(off)
     const uint32_t lane = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
-    const float a = nn__silicon__half_to_float(x[lane]), b = nn__silicon__half_to_float(x[lane + AMD_ROCM_BASE__ZZPRIVATE_WAVE]);
+    const float a = nn__silicon__half_to_float(values[lane]), b = nn__silicon__half_to_float(values[lane + AMD_ROCM_BASE__ZZPRIVATE_WAVE]);
     float lo = a * a, hi = b * b;
     for (uint32_t m = 1u; m < AMD_ROCM_BASE__ZZPRIVATE_WAVE; m <<= 1) {
         lo = lo + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(lo, (int)m);

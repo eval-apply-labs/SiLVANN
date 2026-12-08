@@ -25,20 +25,20 @@
  *   the select costs ~17 instructions a group where nn's rule written as a branch costs ~34 (the ISA). More blocks would need a combine across
  *   them, a mechanism this file has none of, for what is left: `REASONED`, under 15 us a token. */
 #define AMD_ROCM_BASE__ZZPRIVATE_ARGMAX_DEPTH 16u     /* reads of sixteen bytes a lane has in flight */
-static __device__ inline void amd_rocm_base__zzprivate_argmax_take(float v, uint32_t i, uint32_t none, float* best_v, uint32_t* best_i) {
-    if (*best_i == none ? v == v : v > *best_v) { *best_v = v; *best_i = i; }
+static __device__ inline void amd_rocm_base__zzprivate_argmax_take(float vector, uint32_t i, uint32_t none, float* best_v, uint32_t* best_i) {
+    if (*best_i == none ? vector == vector : vector > *best_v) { *best_v = vector; *best_i = i; }
 }
 /* The eight halves of a read, as floats, `e` the half's place in it. */
-static __device__ inline float amd_rocm_base__zzprivate_half8_at(uint4 q, uint32_t e) {
-    const uint32_t w = e < 2u ? q.x : e < 4u ? q.y : e < 6u ? q.z : q.w;
+static __device__ inline float amd_rocm_base__zzprivate_half8_at(uint4 query, uint32_t e) {
+    const uint32_t w = e < 2u ? query.x : e < 4u ? query.y : e < 6u ? query.z : query.w;
     return nn__silicon__half_to_float((uint16_t)(w >> (16u * (e % 2u))));
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_argmax(uint64_t* out, uint64_t stamp, const uint16_t* x,
-                                                                                             uint64_t n) {
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_argmax(uint64_t* out, uint64_t stamp, const uint16_t* values,
+                                                                                             uint64_t length) {
     const uint32_t DEPTH = AMD_ROCM_BASE__ZZPRIVATE_ARGMAX_DEPTH;
     const uint32_t t = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
-    const uint32_t none = (uint32_t)n, groups = (uint32_t)(n / 8u);      /* n is under 2^24 here */
-    const uint4* xg = (const uint4*)(const void*)x;
+    const uint32_t none = (uint32_t)length, groups = (uint32_t)(length / 8u);      /* length is under 2^24 here */
+    const uint4* xg = (const uint4*)(const void*)values;
     uint32_t best_g = groups;                                            /* the lane's first group holding its largest */
     float best_v = -NN__KERNELS__INFINITY;
     for (uint32_t g0 = t; g0 < groups; g0 += DEPTH * lanes) {
@@ -69,18 +69,18 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
             if (amd_rocm_base__zzprivate_half8_at(q, e) == best_v) best_i = 8u * best_g + e;
     }
     for (uint32_t i = 8u * groups + t; i < none; i += lanes)             /* the last few, past the whole groups */
-        amd_rocm_base__zzprivate_argmax_take(nn__silicon__half_to_float(x[i]), i, none, &best_v, &best_i);
+        amd_rocm_base__zzprivate_argmax_take(nn__silicon__half_to_float(values[i]), i, none, &best_v, &best_i);
     const float top = nn__silicon__lanes_max(best_v);
     const float first = nn__silicon__lanes_max(best_i != none && best_v == top ? -(float)best_i : -NN__KERNELS__INFINITY);
     if (t == 0u) *out = stamp | (uint64_t)(uint32_t)(first == -NN__KERNELS__INFINITY ? 0ull : (uint64_t)(-first));
 }
-static void amd_rocm_base__override_argmax(uint64_t* out, uint64_t stamp, const uint16_t* x, uint64_t n) {
-    if (n == 0u || n > NN__KERNELS__INDEX_EXACT || ((uint64_t)(uintptr_t)x) % 16u != 0u) {
-        nn__argmax__zzabi_launch(out, stamp, x, n);
+static void nn_amd_rocm_base__result__argmax_fp16(uint64_t* out, uint64_t stamp, const uint16_t* values, uint64_t length) {
+    if (length == 0u || length > NN__KERNELS__INDEX_EXACT || ((uint64_t)(uintptr_t)values) % 16u != 0u) {
+        nn_base__result__argmax_fp16(out, stamp, values, length);
         return;
     }
-    void* args[] = { &out, &stamp, &x, &n };
-    const size_t sizes[] = { sizeof out, sizeof stamp, sizeof x, sizeof n };
+    void* args[] = { &out, &stamp, &values, &length };
+    const size_t sizes[] = { sizeof out, sizeof stamp, sizeof values, sizeof length };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_argmax, "amd_rocm_base__zzprivate_argmax", 1u,
                         AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 4u);
 }

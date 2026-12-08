@@ -28,4 +28,4 @@
 
 ;; a token's position: its embedding, the angles (at its rotary position, LAG behind its place in the cache), the layers
 (defun (position tok pos)
-  (begin (embed tok) (nn__rope__angles cs (- pos LAG) THETA ROTARY) (layers pos)))
+  (begin (embed tok) (nn__vector__rope_angles cs (- pos LAG) THETA ROTARY) (layers pos)))

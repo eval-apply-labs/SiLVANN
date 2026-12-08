@@ -6,13 +6,13 @@
 
 /* ══ sys's CALLS, AS DATA ═══════════════════════════════════════════════════════════════════════════════
  * One row per call in `contracts/abi/cpu.cuh`, for a host language to bind (▶ that file for the shapes).
- * Three calls answer in a shape of their own — a block number narrower than the shape's, and tallies in
+ * Three calls answer in a shape of their own — a worker number narrower than the shape's, and tallies in
  * named out-parameters — so each has a small adapter of the shape's signature here, and the C interface
  * a C caller uses is left as it is. */
 #ifndef SYS__SILICON__HARNESS   /* the calls exist only in a real build, not in a harness */
 
-static unsigned long long sys__abi_surface__zzprivate_base_address(unsigned long long block) {
-    return block > 0xFFFFFFFFull ? 0ull : sys_abi_base_address((unsigned int)block);
+static unsigned long long sys__abi_surface__zzprivate_base_address(unsigned long long worker) {
+    return worker > 0xFFFFFFFFull ? 0ull : sys_abi_base_address((unsigned int)worker);
 }
 
 /* The allocator's tallies: claims, refusals, and deallocations — which is ABSENT, not zero, when its counter
@@ -45,8 +45,8 @@ static const sys__abi_entry sys__abi_surface__zzprivate_entries[] = {
       { "offset", 0 }, { 0 }, 0,
       "A heap offset as an address. 0 when it names nothing, or nothing is up." },
     { "base_address", SYS__ABI_SHAPE_NUMBER_TO_NUMBER, (sys__abi_call)sys__abi_surface__zzprivate_base_address,
-      { "block", 0 }, { 0 }, 0,
-      "Where a block's computing base is. 0 for a block the machine does not have." },
+      { "worker", 0 }, { 0 }, 0,
+      "Where a worker's computing base is. 0 for a worker the machine does not have." },
     /* ⛔ `deallocations` is None when its counter is compiled out, rather than 0. A switched-off tally and a
      *   tally of nothing are the same number and completely different facts. */
     { "counters", SYS__ABI_SHAPE_WORDS, (sys__abi_call)sys__abi_surface__zzprivate_counters,

@@ -6,6 +6,8 @@
  * block over a planes table, launching nn's doors directly (▶ `contracts/objects/block.cuh`); and what a step does
  * around the blocks, over the transformer's own table (▶ `contracts/objects/step.cuh`); and the VAE's convolution and its
  * middle's attention (▶ `contracts/objects/vae.cuh`). */
+/* The function the dispatch runs for one of these rows: the adapter the row names. */
+#define ai_qwen_image__LANGUAGE_CONTRACT__ADAPTER(ADAPTER)  ADAPTER
 #define ai_qwen_image__LANGUAGE_CONTRACT__VERBS(X, PKG)                                                      \
     X(PKG, 0, "ai_qwen_image__block",   ai_qwen_image__block__zzabi_adapter,   AI_QWEN_IMAGE__BLOCK)         \
     X(PKG, 1, "ai_qwen_image__time",    ai_qwen_image__time__zzabi_adapter,    AI_QWEN_IMAGE__TIME)          \

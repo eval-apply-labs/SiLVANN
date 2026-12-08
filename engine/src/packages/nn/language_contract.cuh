@@ -11,5 +11,6 @@
 #include "contracts/macros/language_contract__kinds.cuh"
 #include "contracts/macros/language_contract__verbs.cuh"
 #include "contracts/macros/language_contract__objects.cuh"
+#include "contracts/macros/language_contract__constants.cuh"
 
 #endif /* SILVANN__PACKAGES_NN_LANGUAGE_CONTRACT_CUH */

@@ -110,13 +110,11 @@ static __device__ inline uint32_t nn__turboquant__zzpackage_mask(uint64_t d);
  * whole of a row's geometry. */
 static __device__ inline uint64_t nn__turboquant__row_bytes(uint64_t d, uint64_t cols);
 
-/* `(nn__turboquant__decode weights lut out rows cols d)` — the TWO planes of a packed matrix, its codes and its
- * scales, to a dense fp16 `[rows*cols]`, answering OUT. ⭐ Two planes because with one width for the tensor
- * every other per-row field is arithmetic. ▶ the impl, which carries what that was worth.
- * ⛳ IT IS THE WHOLE MATRIX AND NOT ONE ROW. A per-row verb would be the better primitive the day a caller
- * wants one row; nothing wants one yet. */
+/* A TurboQuant matrix is TWO planes, its codes and one fp16 scale a row — ⭐ two because with one width for the tensor
+ * every other per-row field is arithmetic — held by an `nn__matrix` (`matrix__header.cuh`), decoded by
+ * `nn__matrix__convert_tq4_tqfp16` (each width its own) and encoded by `nn__matrix__convert_tqfp16_tq4`. */
 
-/* `(nn__turboquant__gemv weights lut x out rows cols d)` — `out[r] = Σ W[r][c]·x[c]`
+/* `(nn__turboquant__gemv weights lut x out rows cols d)` — MARKED FOR RETIREMENT (→ nn__vector__matrix_multiply_vector): `out[r] = Σ W[r][c]·x[c]`
  * with the matrix never expanded. ⭐ THIS IS WHAT THE COMPRESSION IS FOR: `decode` costs `rows × cols`
  * floats of scratch to prove the layout, and a 2048×4096 expert is 32 MiB dense against ~4 MiB packed.
  * ⇒ ★ A CODEC THAT MUST EXPAND BEFORE IT CAN MULTIPLY HAS SPENT THE SAVING IT EXISTS TO MAKE.

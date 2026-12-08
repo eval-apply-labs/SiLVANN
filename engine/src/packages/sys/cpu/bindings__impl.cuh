@@ -16,7 +16,7 @@
 #include "../contracts/objects/computing_base.cuh" /* where a computation keeps the environment it runs in */
 #include "bindings__header.cuh"     /* the verbs it fills in, and the fault words they raise */
 #include "dictionary.cuh"           /* where every name past the width is kept */
-#include "silicon/silicon__header.cuh"   /* SYS__SILICON__BLOCK_LOCAL, for the reach */
+#include "silicon/silicon__header.cuh"   /* SYS__SILICON__WORKER_LOCAL, for the reach */
 #include "../contracts/objects/bindings.cuh" /* its constants, fault words and layouts */
 
 /* The node holding the two tables and the error. A reference names it, so this is the reference read as
@@ -32,7 +32,7 @@ static __device__ inline sys__heap_node* sys__bindings__zzprivate_fields(uint64_
 }
 
 static __device__ inline sys__bindings_reach* sys__bindings__zzprivate_reach(void) {
-    SYS__SILICON__BLOCK_LOCAL sys__bindings_reach remembered;
+    SYS__SILICON__WORKER_LOCAL sys__bindings_reach remembered;
     return &remembered;
 }
 
@@ -306,7 +306,7 @@ static __device__ inline uint64_t sys__bindings__create(uint64_t symbols, uint64
      * consume chunks? if not lets do eager"* — and eager it was, one small object a name. ⚖ *"the scope
      * stack should in reality be one node wide per name … it is only filled when a let/set is actually done"* ·
      * *"a bulk copy of that node array of empty lists"*. The empty table IS that paste: the array is made filled.
-     * `MEASURED` before: handing a computation to another block made one stack a slot of the view's width and tore
+     * `MEASURED` before: handing a computation to another worker made one stack a slot of the view's width and tore
      * them down — ~0.15 us a slot, 12.7 us at 16 wide and 90 at 508, whatever the names bound. */
     /* Quietly: it is a value this object will answer with, not a failure anybody is reporting. Making it
      * loudly would put an unbound word in the log every time an environment is created, which is a
@@ -617,11 +617,25 @@ static __device__ inline sys__heap_node sys__bindings__zzpackage_construct(sys__
 
 /* ⭐ THE ENVIRONMENT A BINDING FORM NAMES — `env`, or when it is 0 the environment of the computation running the form,
  * which its computing base keeps. ⚖ *"ok with your fix"*: a program composed on the host named the HOST's environment
- * in every `let`, so a block handed the picture bound into the host's names — a race with block 0 — and read its own,
+ * in every `let`, so a worker handed the picture bound into the host's names — a race with worker 0 — and read its own,
  * where nothing was bound. 0 lets a picture bind wherever it runs. */
 static __device__ inline uint64_t sys__bindings__zzpackage_named(const sys__heap_node* base, uint64_t env) {
     if (env != 0ull) return env;
     return base == 0 ? 0ull : base->args[SYS__COMPUTING_BASE__BINDINGS];
+}
+
+static __device__ inline bool sys__bindings__quoted_name(const sys__heap_node* base, const uint8_t* bytes, uint64_t length,
+                                                         sys__heap_node* out) {
+    uint64_t string = 0ull;
+    const uint64_t symbol = sys__symbol__intern(bytes, length, &string);
+    if (symbol == SYS__SYMBOL__NONE || string == 0ull) return false;
+    const uint64_t env = sys__bindings__zzpackage_named(base, 0ull);
+    const uint64_t width = sys__bindings__is(env) ? sys__bindings__symbols(env) : 0ull;
+    *out = sys__heap_node__nothing();
+    out->num_args = 0u; out->op_code = 0ull;
+    if (symbol < width) { out->dtype = SYS__KIND__QUOTED_NAME;        out->args[0] = symbol; }
+    else                { out->dtype = SYS__KIND__QUOTED_STRING_NAME; out->args[0] = string; }   /* the table's: no hold */
+    return true;
 }
 
 static __device__ inline bool sys__bindings__zzpackage_alone(uint64_t bindings) {
@@ -633,7 +647,7 @@ static __device__ inline void sys__bindings__zzpackage_set_alone(uint64_t bindin
     if (sys__bindings__is(bindings)) sys__heap__object_full_address(bindings)->args[SYS__BINDINGS__ALONE] = alone ? 1ull : 0ull;
 }
 
-static __device__ SYS__NOINLINE void sys__bindings__zzpackage_apply_let(sys__heap_node* base, uint64_t form) {
+static __device__ SYS__NOINLINE void sys_abi__let(sys__heap_node* base, uint64_t form) {
     /* The verb, the environment, a name and a value for each binding, and the body: an odd length, and at
      * least one pair. */
     const uint64_t n = sys__sublist__length(form);
@@ -658,7 +672,7 @@ static __device__ SYS__NOINLINE void sys__bindings__zzpackage_apply_let(sys__hea
     if (drop == 0ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE); return; }
     sys__heap_node verb;
     verb.dtype = SYS__KIND__STANDARD; verb.num_args = 0u; verb.args[0] = 0ull;
-    verb.op_code = SYS__OPCODES__REMOVE_BINDINGS;
+    verb.op_code = SYS__BINDINGS__REMOVE;
     sys__heap_node where;
     where.dtype = SYS__KIND__VALUE_INT; where.num_args = 0u; where.args[0] = env;
     bool ok = sys__sublist__append(drop, &verb) && sys__sublist__append(drop, &where);
@@ -694,5 +708,6 @@ static __device__ SYS__NOINLINE void sys__bindings__zzpackage_apply_let(sys__hea
     (void)sys__heap_object__release(drop);          /* the form holds it now */
     (void)sys__sublist__discard(form, 3ull, n - 3ull);
 }
+SYS__ENGINE__FORM__ENTRY(sys_abi__let)
 
 #endif /* SILVANN__PACKAGES_SYS_CPU_BINDINGS__IMPL_CUH */

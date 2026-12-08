@@ -23,11 +23,13 @@ columns [`results.md`](results.md)'s are in, its card linking that kind of machi
 | Qwen 3.5 2B (dense, text only) | `D4`, for a phone ([`android.md`](android.md)) | 1.7 GB — 4 bits | [eval-apply/silvann_tq_D4_qwen3.5_2b](https://huggingface.co/eval-apply/silvann_tq_D4_qwen3.5_2b) |
 | Qwen 3.5 4B (dense) | `D4`, for the CPU alone and small cards | 3.5 GB — 4 bits | [eval-apply/silvann_tq_D4_qwen3.5_4b](https://huggingface.co/eval-apply/silvann_tq_D4_qwen3.5_4b) |
 | Qwen 3.5 4B | `D8` | 5.3 GB — 8 bits | [eval-apply/silvann_tq_D8_qwen3.5_4b](https://huggingface.co/eval-apply/silvann_tq_D8_qwen3.5_4b) |
+| MiniCPM5-15B-A2.5B (OpenBMB; mixture of experts, 2.5B active) | `D8E4`, for small cards and little RAM | 8.3 GB — experts 4 bits, the rest 8 | [eval-apply/silvann_tq_D8E4_minicpm5_15b_a2.5b](https://huggingface.co/eval-apply/silvann_tq_D8E4_minicpm5_15b_a2.5b) |
 | Ministral 3 14B (dense, Mistral AI) | `D4`, for 8 GB cards | 7.4 GB — 4 bits | [eval-apply/silvann_tq_D4_ministral_3_14b](https://huggingface.co/eval-apply/silvann_tq_D4_ministral_3_14b) |
 | Ministral 3 14B | `D8`, for 16 GB cards | 13.5 GB — 8 bits | [eval-apply/silvann_tq_D8_ministral_3_14b](https://huggingface.co/eval-apply/silvann_tq_D8_ministral_3_14b) |
 | Inkling 2 Mini (Thinking Machines; mixture of experts, 5.4B active of 26.4B) | `D8E4` | 14 GB — experts 4 bits, the rest 8 | [eval-apply/silvann_tq_D8E4_inkling2_mini](https://huggingface.co/eval-apply/silvann_tq_D8E4_inkling2_mini) |
 | Qwen 3.8 27B (dense) | `D4` | 15 GB — 4 bits | [eval-apply/silvann_tq_D4_qwen3.8_27b](https://huggingface.co/eval-apply/silvann_tq_D4_qwen3.8_27b) |
 | Qwen 3.6 35B-A3B (mixture of experts, 3B active) | `D8E4` | 19 GB — experts 4 bits, the rest 8 | [eval-apply/silvann_tq_D8E4_qwen3.6_35b_a3b](https://huggingface.co/eval-apply/silvann_tq_D8E4_qwen3.6_35b_a3b) |
+| Qwen 4 35B-A3B (mixture of experts, 3B active; an n-gram memory) | `D8E4` | 38 GB — experts 4 bits, the rest 8; 19 GB of it the n-gram memory's table | [eval-apply/silvann_tq_D8E4_qwen4_35b_a3b](https://huggingface.co/eval-apply/silvann_tq_D8E4_qwen4_35b_a3b) |
 | Qwen 3.5 122B-A10B (mixture of experts, 10B active) | `D8E4`, for 8 GB cards | 67 GB — experts 4 bits, the rest 8 | [eval-apply/silvann_tq_D8E4_qwen3.5_122b_a10b](https://huggingface.co/eval-apply/silvann_tq_D8E4_qwen3.5_122b_a10b) |
 | Qwen 3.8 Flash-Next (512 experts, 10 active; an n-gram memory) | `D8E4` | 111 GB — experts 4 bits, the rest 8; 48 GB of it the n-gram memory's table, read from the disk | [eval-apply/silvann_tq_D8E4_qwen3.8_flash_next](https://huggingface.co/eval-apply/silvann_tq_D8E4_qwen3.8_flash_next) |
 | GLM 5.3 Flash | `D8E4` | 166 GB — experts 4 bits, the rest 8 | [eval-apply/silvann_tq_D8E4_glm_5.3_flash](https://huggingface.co/eval-apply/silvann_tq_D8E4_glm_5.3_flash) |
@@ -46,8 +48,8 @@ is in [`results.md`](results.md#how-good-each-pack-is-perplexity). `silvann list
 lists the packs on offer and any other that is here — every pack is on [Hugging Face](https://huggingface.co/eval-apply) —
 and `download-model NAME` fetches one into `models/`.
 
-Each model keeps its own licence, which is in its folder once downloaded: Qwen's and Mistral's Apache-2.0, GLM's and
-DeepSeek's MIT — but Qwen 3.8 Flash-Next's, the Qwen Community License 1.0.
+Each model keeps its own licence, which is in its folder once downloaded: Qwen's, Mistral's and OpenBMB's Apache-2.0, GLM's
+and DeepSeek's MIT — but Qwen 3.8 Flash-Next's, the Qwen Community License 1.0.
 ⚠ Qwen 3.8 Flash-Next's licence asks for a separate licence from Qwen before a Model-as-a-Service or AI work-assistant
 business uses it commercially (its own internal use excepted), and for its name to be shown in a product past
 100,000,000 monthly users or US$20,000,000 monthly revenue: read its `LICENSE` before serving it to others.
@@ -118,6 +120,27 @@ short prompt about 620. On an 8 GB card at 4,096 positions it holds 7.7 GB of th
 GB/s against 448, by NVIDIA's figures), and Ministral answers 1.5 times as fast there; natively on Windows (v0.12.0, CUDA
 13.4, the chat's meter) it answered at 58 tokens a second on a PC with the same card, processor and RAM. In the chat
 ([`results.md`](results.md#in-the-chat)) `D4` answers at 44.8 tokens a second and `D8` at 27.7 on the RTX 5060 Ti.
+
+## MiniCPM5-15B-A2.5B
+
+<!-- rates:model MiniCPM5-15B-A2.5B -->
+| GPU | RAM | CPU | Disk | Setup | Prefill | Decode | Max context | Version |
+|---|---|---|---|---|---|---|---|---|
+| [none](results.md#no-graphics-card) | 62 GB | Xeon W-2123 (4 cores) | — | `D8E4` · the CPU alone, the experts in RAM, from a 20k checkpoint | 4.4 positions/s | 3.01 tokens/s after 20k | — | v2.0.0 |
+| [4 GB · RTX 5060 Ti, 3.9 GB free](results.md#a-4-gb-card) | 8 GB | Xeon W-2123 (4 cores) | SATA SSD | `D8E4` · the experts from the disk, no tier (`auto`), from a 20k checkpoint | 29.8 positions/s | 9.54 tokens/s after 20k | 100,352 | v2.0.0 |
+| [4 GB · RTX 5060 Ti, OpenCL 1.2, 3.9 GB free](results.md#an-older-card-or-an-integrated-gpu) | 8 GB | Xeon W-2123 (4 cores) | SATA SSD | `D8E4` · the experts from the disk, no tier (`auto`), from a 20k checkpoint | 16.2 positions/s | 6.72 tokens/s after 20k | 100,352 | v2.0.0 |
+| [16 GB · RTX 5060 Ti](results.md#a-16-gb-card) | 62 GB | Xeon W-2123 (4 cores) | — | `D8E4` · every expert on the card (`experts_from` `card`) | 431.9 positions/s | 72.05 tokens/s after 20k | 442,368 | v2.0.0 |
+| [16 GB · RTX 5060 Ti](results.md#a-16-gb-card) | 62 GB | Xeon W-2123 (4 cores) | — | `D8E4` · the experts in RAM, no tier (`auto` at the model's whole length) | 45.1 positions/s | 22.86 tokens/s after 20k | 524,288 | v2.0.0 |
+<!-- /rates -->
+
+MiniCPM5 is for a small card and little RAM: 8.3 GB at `D8E4`, its routed experts 7 GB. Each token picks sixteen of them
+beside a shared expert with no gate. On a card that holds them they all go there (`experts_from` `card`) — on a 16 GB card
+beside a context of 442,368 positions, three times the tokens a second of the experts in RAM and ten times the prompt's
+rate; `auto` at the model's whole length keeps them in RAM instead. On a smaller card the experts are in RAM or read from
+the disk, and the card holds the rest of the model and the context: with a 4 GB card and 8 GB of RAM the boot reads them
+from the disk, keeping the ones used in memory. No tier of them goes on the card beside the CPU's. The rows above are
+measured after a 20,000-position prompt; the CPU's and the 4 GB card's from the state of one read on the 16 GB card, written
+back into the setup, which then reads 2,000 positions more.
 
 ## Qwen 3.8 27B
 
@@ -232,6 +255,24 @@ layer's experts are read ahead (`experts_ahead`, v0.22.0): with a 3 GB cache 16.
 Over two 16 GB MI50s (`"num_cards": 2`, a 12.5 GB tier on each) it reads a 100,000-token prompt 1.30 times as fast as
 one of them alone with its 10 GB tier, and answers after it 1.18 times as fast; after a 2,000-token prompt the one card
 is the faster, by about 10% (`measurements/2026-10-29_qwen36_35b_two_16gb_mi50_node03.md`).
+
+## Qwen 4 35B-A3B
+
+<!-- rates:model Qwen 4 35B-A3B -->
+| GPU | RAM | CPU | Disk | Setup | Prefill | Decode | Max context | Version |
+|---|---|---|---|---|---|---|---|---|
+| [8 GB · MI50 16 GB, 8 GiB held](results.md#an-8-gb-card) | 8 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 3.6 GB/s | `D8E4` · the experts and the n-gram table from the disk, a tier lent the cache's unreached rows, the prompt streamed onto the card (`auto`) | 241.9 positions/s | 15.39 tokens/s after 2k | 94,208 | v2.0.0 |
+| [16 GB · MI50](results.md#a-16-gb-card) | 56 GB | 2× Xeon E5-2680 v4 (28 cores) | — | `D8E4` · the experts and the n-gram table in RAM, a tier lent the cache's unreached rows, the prompt streamed onto the card (`auto`) | 365.4 positions/s | 31.24 tokens/s after 2k | 313,344 | v2.0.0 |
+<!-- /rates -->
+
+Qwen's mixture of experts of Qwen 3.6 35B-A3B's shape — 35 B parameters, 3 B a token; 40 layers, 10 of them attending the
+whole context and 30 linear (DeltaNet); 256 experts of which a position takes 8, beside a shared one — with Qwen 3.8
+Flash-Next's additions: four residual streams mixed by hyper-connections, a per-layer embedding, and an n-gram memory, a
+table of 160,003,584 rows read a few rows a position. The table is kept as Qwen's FP8 release stores it, E4M3 bytes and
+one scale (19 GB), and its rows are decoded on the CPU as they are read — from RAM or from the disk. It runs on
+Flash-Next's runtime, its context up to 1,048,576 positions. The text model only: the vision encoder and the multi-token
+prediction head are not included. Checked against Hugging Face's own model: the token after a test prompt and the six
+after it are the original's.
 
 ## Qwen 3.5 122B-A10B
 
@@ -383,6 +424,7 @@ of the RAM, so 30 GB is its least. In the chat on the RTX 5060 Ti from the disk:
 | [16 GB · MI50 32 GB, 16 GiB held](results.md#a-16-gb-card) | 30 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | `D8E4` · the experts from the disk, `experts_int8` | 7.4-7.6 positions/s | 2.4-2.6 tokens/s after 1k | — | v0.21.2 |
 | [16 GB · MI50 32 GB, 16 GiB held](results.md#a-16-gb-card) | 14 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | `D8E4` · the experts from the disk, `experts_int8` | 7.1-7.7 positions/s | 1.4-1.8 tokens/s after 1k | — | v0.21.2 |
 | [32 GB · MI50](results.md#a-24-or-32-gb-card) | 251 GB | 2× Xeon E5-2680 v4 (28 cores) | NVMe array, 6.6 GB/s | `D8E4` · the experts from the disk, every byte of RAM the cache, `experts_int8` | 14.3-14.5 positions/s | 4.7-5.0 tokens/s after 1k | — | v0.21.2 |
+| [2 × 32 GB · MI50](results.md#two-cards-or-more) | 384 GB | 2× Xeon Gold 6252 (48 cores) | NVMe (the n-gram tables) | `D8E4` · every expert in RAM (253 GB), a 23 GB tier on each card, the n-gram tables from the disk (`auto`) | 29.5 positions/s | 13.1 tokens/s after 1k | 4,096 as run | v2.0.0 |
 <!-- /rates -->
 
 DeepSeek's model reads text and pictures: its vision tower (32 blocks and the aligner, 464 MB in the pack's

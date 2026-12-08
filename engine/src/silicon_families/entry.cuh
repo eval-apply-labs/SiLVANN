@@ -32,22 +32,22 @@
  * family is a compile error here, not a null found at run time. */
 #define SILICON_FAMILIES__ZZPRIVATE_DOOR_FILL(PKG, RET, NAME, FN, PARAMS)  FN,
 #define SILICON_FAMILIES__ZZPRIVATE_DOOR_TABLE(ID, NAME, ...)                                          \
-    static NAME##__doors NAME##__zzprivate_doors = {                                                \
-        (uint32_t)sizeof(NAME##__doors), NAME##__CONTRACT__DOORS(SILICON_FAMILIES__ZZPRIVATE_DOOR_FILL, NAME) };
+    static NAME##__dispatcher NAME##__zzprivate_dispatcher = {                                                \
+        (uint32_t)sizeof(NAME##__dispatcher), NAME##__CONTRACT__DOORS(SILICON_FAMILIES__ZZPRIVATE_DOOR_FILL, NAME) };
 PACKAGE_LIST(SILICON_FAMILIES__ZZPRIVATE_DOOR_TABLE)
 #undef SILICON_FAMILIES__ZZPRIVATE_DOOR_TABLE
 #undef SILICON_FAMILIES__ZZPRIVATE_DOOR_FILL
 
-#define SILICON_FAMILIES__ZZPRIVATE_DOOR_SLOT(ID, NAME, ...)  (const void*)&NAME##__zzprivate_doors,
-static const void* const silicon_families__zzprivate_package_doors[] = {
+#define SILICON_FAMILIES__ZZPRIVATE_DOOR_SLOT(ID, NAME, ...)  (const void*)&NAME##__zzprivate_dispatcher,
+static const void* const silicon_families__zzprivate_package_dispatchers[] = {
     PACKAGE_LIST(SILICON_FAMILIES__ZZPRIVATE_DOOR_SLOT)
 };
 #undef SILICON_FAMILIES__ZZPRIVATE_DOOR_SLOT
 
-/* ⭐ AND EACH TABLE AS THE FAMILY'S OWN DOORS READ IT (▶ `sys__silicon__own_doors`): the same tables, from inside —
+/* ⭐ AND EACH TABLE AS THE FAMILY'S OWN DOORS READ IT (▶ `sys__silicon__own_dispatcher`): the same tables, from inside —
  * by the time a door runs, the program has asked for the family and its overrides are in them. */
-static inline const void* sys__silicon__own_doors(uint64_t package) {
-    return package < (uint64_t)package_count ? silicon_families__zzprivate_package_doors[package] : 0;
+static inline const void* sys__silicon__own_dispatcher(uint64_t package) {
+    return package < (uint64_t)package_count ? silicon_families__zzprivate_package_dispatchers[package] : 0;
 }
 
 #define SILICON_FAMILIES__ZZPRIVATE_TEXT2(T)  #T
@@ -58,7 +58,7 @@ static const sys__silicon_family silicon_families__zzprivate_this = {
     SYS__SILICON_FAMILY__ZZPRIVATE_NAME(SYS__SILICON_FAMILY__IS, family_id),
     (uint32_t)package_count,
     SILICON_FAMILIES__ZZPRIVATE_TEXT(SYS__SILICON_FAMILY__IS),
-    silicon_families__zzprivate_package_doors,
+    silicon_families__zzprivate_package_dispatchers,
 };
 #undef SILICON_FAMILIES__ZZPRIVATE_TEXT
 #undef SILICON_FAMILIES__ZZPRIVATE_TEXT2
@@ -67,14 +67,14 @@ static const sys__silicon_family silicon_families__zzprivate_this = {
  * speak is refused rather than answered with its own, because a program reading a table of another shape
  * would call through whichever pointer happened to sit where it expected one. */
 extern "C" {
-SYS__OS__EXPORT
+SYS_OS__EXPORT
 const sys__silicon_family* silvann_silicon_family_get(uint32_t abi_version) {
 #ifdef SYS__SILICON_FAMILY__OVERRIDE_DOORS
     /* ⛳ A FAMILY WITH `overrides/` PUTS ITS FASTER DOORS INTO THE TABLES HERE, once, before anyone reads them:
      *   the tables are filled from each package's list first, so a door the family does not override is the
      *   package's own. */
     static bool overridden = false;
-    if (!overridden) { SYS__SILICON_FAMILY__OVERRIDE_DOORS(silicon_families__zzprivate_package_doors); overridden = true; }
+    if (!overridden) { SYS__SILICON_FAMILY__OVERRIDE_DOORS(silicon_families__zzprivate_package_dispatchers); overridden = true; }
 #endif
     return (abi_version == SYS__SILICON_FAMILY__ABI_VERSION) ? &silicon_families__zzprivate_this : 0;
 }

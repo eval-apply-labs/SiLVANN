@@ -47,7 +47,7 @@ static X86_AVX2__ZZPRIVATE_I8_TARGET inline float X86_AVX2__ZZPRIVATE_I8(dot_i8_
     return sum;
 }
 static X86_AVX2__ZZPRIVATE_I8_TARGET inline __m512i X86_AVX2__ZZPRIVATE_I8(table_i8)(void) {
-    return _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*)nn__turboquant__zzabi_levels_i8(4u)));
+    return _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*)nn_base__turboquant__levels_int8(4u)));
 }
 static X86_AVX2__ZZPRIVATE_I8_TARGET void X86_AVX2__ZZPRIVATE_I8(int8_4)(void* a) {
     const x86_avx2__gemv_call* c = (const x86_avx2__gemv_call*)a;
@@ -68,7 +68,7 @@ static X86_AVX2__ZZPRIVATE_I8_TARGET void X86_AVX2__ZZPRIVATE_I8(groups_i8)(void
         const uint64_t r = t - base;
         const uint8_t* row = (const uint8_t*)(uintptr_t)c->g.codes[i] + r * (c->cols / 2u);
         const float dot = X86_AVX2__ZZPRIVATE_I8(dot_i8_4)(row, c->xq, c->xs, c->cols, t8);
-        c->out[c->g.out_at[i] + r] = nn__kernels__zzabi_to_half(
+        c->out[c->g.out_at[i] + r] = nn_base__half__from_float(
             dot * x86_avx2__zzpackage_row_scale((const uint8_t*)(uintptr_t)c->g.luts[i], r) / 127.0f, c->over);
     }
 }
@@ -84,7 +84,7 @@ static X86_AVX2__ZZPRIVATE_I8_TARGET void X86_AVX2__ZZPRIVATE_I8(groups_sum_i8)(
             const float dot = X86_AVX2__ZZPRIVATE_I8(dot_i8_4)(row, c->xq + i * c->cols, c->xs + i * (c->cols / 32u), c->cols, t8);
             sum += dot * x86_avx2__zzpackage_row_scale((const uint8_t*)(uintptr_t)c->g.luts[i], r) / 127.0f * _cvtsh_ss(c->w[c->g.out_at[i]]);
         }
-        c->out[r] = nn__kernels__zzabi_to_half(_cvtsh_ss(c->residual[r]) + sum, c->over);
+        c->out[r] = nn_base__half__from_float(_cvtsh_ss(c->residual[r]) + sum, c->over);
     }
 }
 
@@ -112,7 +112,7 @@ static X86_AVX2__ZZPRIVATE_I8_TARGET inline void X86_AVX2__ZZPRIVATE_I8(pairs_i8
 /* One or two pairs — an expert one or two of a chunk's rows picked: the row's levels made in a register and used at once,
  * not kept in `w8`, with `pairs_i8`'s lanes, its integer sums a block, its float step a block and its reduction, so its
  * bytes; the row two ahead fetched into L2. `MEASURED` (measurements/2026-10-30_nn145_int8_bodies_dl380.md): GLM's gate+up
- * at a row an expert through `expert_groups_int8` on one core of a Gold 6132, 6.1 -> 8.9 GB/s, GLM's logits the same bit
+ * at a row an expert through `nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16` on one core of a Gold 6132, 6.1 -> 8.9 GB/s, GLM's logits the same bit
  * for bit. */
 static X86_AVX2__ZZPRIVATE_I8_TARGET inline void X86_AVX2__ZZPRIVATE_I8(row_few_i8)(const uint8_t* row, float scale, const int8_t* xq,
                                                                                  const float* xs, uint64_t x0, const uint32_t* rows,
@@ -146,7 +146,7 @@ static X86_AVX2__ZZPRIVATE_I8_TARGET inline void X86_AVX2__ZZPRIVATE_I8(row_few_
     for (uint64_t q = 0; q < count; ++q) {
         const float val = _mm512_reduce_add_ps(f[q]) * scale / 127.0f;
         const uint64_t at = (uint64_t)rows[2u * q + 1u] * out_rows + r;
-        if (out) out[at] = nn__kernels__zzabi_to_half(val, over);
+        if (out) out[at] = nn_base__half__from_float(val, over);
         else acc[at] += val * _cvtsh_ss(w[rows[2u * q]]);
     }
 }
@@ -181,7 +181,7 @@ static X86_AVX2__ZZPRIVATE_I8_TARGET inline void X86_AVX2__ZZPRIVATE_I8(row_pair
         for (uint64_t q = 0; q < n; ++q) {
             const float val = v[q] * scale / 127.0f;
             const uint64_t at = (uint64_t)rows[2u * (j + q) + 1u] * out_rows + r;
-            if (out) out[at] = nn__kernels__zzabi_to_half(val, over);
+            if (out) out[at] = nn_base__half__from_float(val, over);
             else acc[at] += val * _cvtsh_ss(w[rows[2u * (j + q)]]);
         }
     }

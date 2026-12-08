@@ -16,19 +16,19 @@
  *   `MEASURED` there over all 2^32 floats, 0 halves and 0 fault words apart from nn's; `REASONED` the same here, since only
  *   integer arithmetic on the float's bits decides it. ⛔ NOT `__float2half_rn`, though it rounds the same way: a multiply
  *   before a conversion may then be folded into one rounding where nn's has two, and integers cannot be folded. */
-static __device__ __forceinline__ uint16_t nvidia_cuda12__zzpackage_to_half(float f, unsigned int* over) {
+static __device__ __forceinline__ uint16_t nvidia_cuda12__zzpackage_to_half(float f, unsigned int* overflowed) {
     const uint32_t u = __float_as_uint(f), a = u & 0x7FFFFFFFu;
     if (a - 0x38800000u < 0x477FF000u - 0x38800000u)    /* 2^-14 <= |f| < 65520 */
         return (uint16_t)(((u >> 16) & 0x8000u) | (((a + 0x0FFFu + ((a >> 13) & 1u)) >> 13) - (112u << 10)));
-    return nn__kernels__zzabi_to_half(f, over);
+    return nn_base__half__from_float(f, overflowed);
 }
 
 /* The sum of `v` over the warp's 32 lanes, handed to every lane: partners one lane apart, then two, … then sixteen — the
  * pairs of the block's fold over those 32 lanes, so the same float the fold makes of them. */
-static __device__ __forceinline__ float nvidia_cuda12__zzpackage_warp_sum(float v) {
+static __device__ __forceinline__ float nvidia_cuda12__zzpackage_warp_sum(float vector) {
 #pragma unroll
-    for (uint32_t m = 1u; m < NVIDIA_CUDA12__ZZPACKAGE_WARP; m <<= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, (int)m);
-    return v;
+    for (uint32_t m = 1u; m < NVIDIA_CUDA12__ZZPACKAGE_WARP; m <<= 1) vector += __shfl_xor_sync(0xFFFFFFFFu, vector, (int)m);
+    return vector;
 }
 
 /* ⭐ THE TENSOR CORES' PRODUCT: `c += A · B`, A sixteen rows by sixteen columns of halves, B sixteen columns by eight of
@@ -96,7 +96,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzpackage_mma(float* c, ui
 #endif
 }
 
-/* ⭐ THE 4-BIT LEVELS IN REGISTERS (NN-168) — nn's sixteen levels (`nn__turboquant__zzabi_levels(4)`) as two tables of
+/* ⭐ THE 4-BIT LEVELS IN REGISTERS (NN-168) — nn's sixteen levels (`nn_base__turboquant__levels(4)`) as two tables of
  *   bytes, four registers each: `tl` their low bytes, `th` their high bytes, level `4w + b` at byte `b` of word `w`. A word's
  *   eight 4-bit codes become four A registers by byte permutes alone — no table in shared memory, no load to wait for.
  *   `__byte_perm` reads a selector nibble's low three bits, so a code `k` picks byte `k & 7` from levels 0-7 and from
@@ -107,7 +107,7 @@ static __device__ __forceinline__ void nvidia_cuda12__zzpackage_mma(float* c, ui
  *   in shared memory, the 27B's MLP gate and up at 4 bits moved 1.15 TB/s; with the codes used raw (no lookup, wrong
  *   answers) 2.15; the table copied once a bank (no conflict) 0.96-1.20; looked up in registers 1.41. */
 static __device__ __forceinline__ void nvidia_cuda12__zzpackage_levels4(uint32_t tl[4], uint32_t th[4]) {
-    const uint16_t* lev4 = nn__turboquant__zzabi_levels(4u);
+    const uint16_t* lev4 = nn_base__turboquant__levels(4u);
 #pragma unroll
     for (uint32_t w = 0u; w < 4u; ++w) {
         tl[w] = th[w] = 0u;
@@ -118,15 +118,15 @@ static __device__ __forceinline__ void nvidia_cuda12__zzpackage_levels4(uint32_t
         }
     }
 }
-static __device__ __forceinline__ void nvidia_cuda12__zzpackage_levels4_pairs(uint32_t q, const uint32_t tl[4], const uint32_t th[4],
+static __device__ __forceinline__ void nvidia_cuda12__zzpackage_levels4_pairs(uint32_t query, const uint32_t tl[4], const uint32_t th[4],
                                                                               uint32_t h[4]) {
-    const uint32_t upper = 0x32103210u | ((q & 0x88888888u) >> 1);  /* a code's byte from the upper eight where its top bit is set */
+    const uint32_t upper = 0x32103210u | ((query & 0x88888888u) >> 1);  /* a code's byte from the upper eight where its top bit is set */
     uint32_t lo[2], hi[2];
 #pragma unroll
     for (uint32_t i = 0u; i < 2u; ++i) {
         const uint32_t sh = 16u * i;
-        lo[i] = __byte_perm(__byte_perm(tl[0], tl[1], q >> sh), __byte_perm(tl[2], tl[3], q >> sh), upper >> sh);
-        hi[i] = __byte_perm(__byte_perm(th[0], th[1], q >> sh), __byte_perm(th[2], th[3], q >> sh), upper >> sh);
+        lo[i] = __byte_perm(__byte_perm(tl[0], tl[1], query >> sh), __byte_perm(tl[2], tl[3], query >> sh), upper >> sh);
+        hi[i] = __byte_perm(__byte_perm(th[0], th[1], query >> sh), __byte_perm(th[2], th[3], query >> sh), upper >> sh);
     }
     h[0] = __byte_perm(lo[0], hi[0], 0x5140u); h[1] = __byte_perm(lo[0], hi[0], 0x7362u);
     h[2] = __byte_perm(lo[1], hi[1], 0x5140u); h[3] = __byte_perm(lo[1], hi[1], 0x7362u);

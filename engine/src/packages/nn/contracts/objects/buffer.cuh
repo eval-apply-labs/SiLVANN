@@ -119,6 +119,10 @@ NN__BUFFER_RAM_CLASS_LIST(NN__BUFFER__ZZPRIVATE_RAM_DENSE_ROW)
  * and refuses nothing. A verb is handed only its own worker's buffers (`nn__primitives__room`); the one crossing is
  * `nn__buffer__copy`, which reads its source whatever worker holds it. */
 #define NN__BUFFER__OWNER   4u   /* args[4]: the owning worker plus one, or 0                           */
+/* ⭐ WHAT ITS ELEMENTS ARE AND HOW MANY — ▶ `primitives.cuh`'s SHAPE. 0 for a buffer taken by bytes: its room
+ * is its class's. A vector's (`nn__vector__getnew`) is its datatypes and the bytes its length takes, and that
+ * is its room: a verb reads no further than the vector the program asked for. Every take writes it. */
+#define NN__BUFFER__SHAPE   5u   /* args[5]: its datatypes and the bytes in use, or 0                  */
 #define NN__BUFFER__NODES  2u   /* the head, and one node to hold those words */
 
 #define NN__BUFFER__FAULT_NO_POOL   0x4E424E50ull   /* "NBNP" — asked for a buffer before the carve */

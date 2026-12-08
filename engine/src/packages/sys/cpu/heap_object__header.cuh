@@ -89,8 +89,8 @@
  *   It copies ONE KIND. SUBLIST names `sys__list__zzpackage_clone_object`, so a reader auditing clone
  *   safety must NOT conclude the path is dead and skip it. Every other row takes the refusing default —
  *   and making a kind clonable is one row edit, not new machinery.
- *   It does not protect against contention INSIDE one block. The lock is a block-level tool: it
- *   excludes runner threads from one another, and a block is one runner thread.
+ *   It does not protect against contention INSIDE one worker. The lock is a worker-level tool: it
+ *   excludes evaluator threads from one another, and a worker is one thread.
  *
  * ── A VERB CAN HAVE A DEFAULT, AND A ROW TAKES IT BY NAMING IT ───────────────────────────────────────
  * ⚖ ARCHITECT: *"the default should be expressed in the caller like we do with java interfaces, so null
@@ -353,9 +353,9 @@ static __device__ SYS__NOINLINE void sys__heap_object__release__default(sys__hea
 static __device__ inline uint64_t sys__heap_object__clone__default(sys__heap_node* head,
                                                                   sys__heap_node* computing_base);
 
-/* Make a copy, carved from the block doing the copying rather than the one that owned the original — the
- * argument for which block is beside the definition. Answers an offset, because a value has to survive
- * being copied into a cell some other block will read. */
+/* Make a copy, carved from the worker doing the copying rather than the one that owned the original — the
+ * argument for which worker is beside the definition. Answers an offset, because a value has to survive
+ * being copied into a cell some other worker will read. */
 static __device__ inline uint64_t sys__heap_object__clone(uint64_t offset, sys__heap_node* computing_base);
 
 /* Take the object for the length of a write, and hand it back. The lock is one word in the head, at the
@@ -364,7 +364,7 @@ static __device__ inline uint64_t sys__heap_object__clone(uint64_t offset, sys__
  * spinning on memory the heap allocation pool has already handed out. */
 static __device__ inline bool sys__heap_object__lock(uint64_t offset);
 static __device__ inline void sys__heap_object__lock_release(uint64_t offset);
-/* The same lock for an object several blocks share, waited for longer (▶ its definition). */
+/* The same lock for an object several workers share, waited for longer (▶ its definition). */
 static __device__ inline bool sys__heap_object__zzpackage_lock_shared(uint64_t offset);
 
 #endif /* SILVANN__PACKAGES_SYS_CPU_HEAP_OBJECT__HEADER_CUH */

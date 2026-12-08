@@ -343,7 +343,7 @@ static __device__ inline bool sys__settings__count(const uint8_t* name, uint64_t
  * OWNERSHIP: a host reads what it needs and the engine is told only the figures it acts on.
  * ⛳ BOTH READERS RUN ON THE CPU. "The host" in this file is the one that runs before there is an engine,
  * over plain bytes; the other runs inside the engine, over its dictionary, when a package's init asks.
- * ⛳ THE SECOND CASE IS NOT A LOOPHOLE — it is the sentence at the foot of this block,
+ * ⛳ THE SECOND CASE IS NOT A LOOPHOLE — it is the sentence at the foot of this worker,
  * and `nn`'s span is its first tenant: the host SIZES an allocation before there is an engine and the
  * opcode init CARVES the same allocation after there is one, off one set of keys nobody writes twice.
  * ⛳⛳ AND THEY SIT IN ONE FILE ON PURPOSE. A duplication nobody can see both halves of is a duplication

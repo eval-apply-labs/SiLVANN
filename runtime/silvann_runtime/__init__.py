@@ -18,15 +18,29 @@ import os
 
 from .model_folder import ModelFolder, Refused, architecture_of, retired_options
 from .machine import Machine, EngineError, Panic
+# ⚖ 2026-12-05 *"the families get rebuilt from the macro composability … the model families get commented out for now in
+#   v2"*: a model family is registered as its program is on v2's verbs and its packages are in the engine's build
+#   (▶ src/packages/manifest__header.cuh); opening one that is not refuses (HELD). Ministral's program is nn's alone.
+#   Qwen 3.5's and 3.6's, ai_qwen_3 back in the build; MiniCPM5's and Qwen-Image's encoder (qwen3_vl_text) on the same
+#   runtime.
+#   GLM 5.3's, ai_z__glm_5_3 back in the build. DeepSeek 4.1's, ai_deepseek_4 back in the build (ai_qwen_image with it: a
+#   package's id indexes tables the package count sizes, so the rows before it are built too). Qwen 4
+#   exp's (Flash-Next's, Qwen 4's), ai_qwen_4 back in the build.
 from .qwen3_5 import Qwen35
 from .glm5 import Glm5
 from .mistral3 import Ministral3
 from .deepseek4 import DeepSeek4
 from .qwen4_exp import Qwen4Exp
 from .inkling2 import Inkling2
-
-ARCHITECTURES = {"qwen3_5_text": Qwen35, "qwen3_5_moe_text": Qwen35, "qwen3_vl_text": Qwen35, "glm5_next_text": Glm5, "ministral3": Ministral3,
-                 "deepseek_v41_text": DeepSeek4, "qwen4_exp_text": Qwen4Exp, "inkling2_loop_text": Inkling2}
+#
+# ARCHITECTURES = {"qwen3_5_text": Qwen35, "qwen3_5_moe_text": Qwen35, "qwen3_vl_text": Qwen35, "glm5_next_text": Glm5, "ministral3": Ministral3,
+#                  "deepseek_v41_text": DeepSeek4, "qwen4_exp_text": Qwen4Exp, "inkling2_loop_text": Inkling2,
+#                  "minicpm5_moe": Qwen35}
+ARCHITECTURES = {"ministral3": Ministral3, "qwen3_5_text": Qwen35, "qwen3_5_moe_text": Qwen35, "glm5_next_text": Glm5,
+                 "deepseek_v41_text": DeepSeek4, "qwen4_exp_text": Qwen4Exp, "qwen4_moe_text": Qwen4Exp,
+                 "inkling2_loop_text": Inkling2, "qwen3_vl_text": Qwen35, "minicpm5_moe": Qwen35}
+HELD = ("qwen3_5_text", "qwen3_5_moe_text", "qwen3_vl_text", "glm5_next_text", "ministral3", "deepseek_v41_text",
+        "qwen4_exp_text", "qwen4_moe_text", "inkling2_loop_text", "minicpm5_moe")
 
 
 def _yes_no(value, name):
@@ -214,6 +228,9 @@ def open_model(path, lora=None, max_context=4096, silicon=None, progress=None, *
     load goes, a layer at a time."""
     folder = ModelFolder(path, lora=lora)
     arch = ARCHITECTURES.get(folder.architecture)
+    if arch is None and folder.architecture in HELD:
+        raise Refused("v2 holds the %r family out of the build: nn's composites generate the model families"
+                      % folder.architecture)
     if arch is None:
         raise Refused("no runtime for a %r model" % folder.architecture)
     retired_options(options, inspect.signature(arch.__init__).parameters)

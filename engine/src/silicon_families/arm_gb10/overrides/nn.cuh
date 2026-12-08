@@ -63,21 +63,21 @@ static void arm_gb10__int8_rows(const arm_base__int8_matrix* m, uint64_t r0, uin
     }
     if (r < r1) arm_base__int8_rows(m, r, r1);
 }
-static void arm_gb10__override_expert_rows_sum_int8(float* acc, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
+static void nn_arm_gb10__expert__rows_sum_int8(float* acc, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
                                                     uint64_t l_room, const uint16_t* x, const uint32_t* rows, const uint16_t* w,
                                                     uint64_t count, uint64_t d, uint64_t out_rows, uint64_t cols) {
     arm_base__int8_rows_sum(acc, weights, w_room, luts, l_room, x, rows, w, count, d, out_rows, cols, arm_gb10__int8_rows);
 }
-static void arm_gb10__override_expert_groups_int8(uint16_t* out, nn__expert__groups g, const uint16_t* x, const uint32_t* rows,
+static void nn_arm_gb10__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16(uint16_t* out, nn__expert_groups g, const uint16_t* x, const uint32_t* rows,
                                                   uint64_t cols, unsigned int* over) {
     arm_base__int8_groups(out, g, x, rows, cols, over, arm_gb10__int8_rows);
 }
 
 /* arm_base's doors, then the GB10's own over them. */
-static inline void arm_gb10__override_doors(nn__doors* doors) {
-    arm_base__override_doors(doors);
-    doors->expert_groups_int8   = arm_gb10__override_expert_groups_int8;
-    doors->expert_rows_sum_int8 = arm_gb10__override_expert_rows_sum_int8;
+static inline void arm_gb10__override_doors(nn__dispatcher* nn) {
+    arm_base__override_doors(nn);
+    nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16   = nn_arm_gb10__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16;
+    nn->nn__expert__rows_sum_int8 = nn_arm_gb10__expert__rows_sum_int8;
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_ARM_GB10_OVERRIDES_NN_CUH */

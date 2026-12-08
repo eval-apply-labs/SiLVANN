@@ -9,22 +9,22 @@
  * of the slot it was given, silently, and the overrun would land in the neighbouring head's state where
  * every number is plausible. ⇒ ★★ A BOUND IS A STATEMENT ABOUT A WIDTH, SO A BOUND REUSED AT A
  * DIFFERENT WIDTH IS NOT A WEAKER CHECK — IT IS THE WRONG ONE. */
-static __device__ inline bool nn__deltanet__zzpackage_fits32(uint64_t n, uint64_t room) {
-    if (n != 0ull && n > 0xFFFFFFFFFFFFFFFFull / 4ull) return false;
-    return n * 4ull <= room;
+static __device__ inline bool nn__deltanet__zzpackage_fits32(uint64_t length, uint64_t room) {
+    if (length != 0ull && length > 0xFFFFFFFFFFFFFFFFull / 4ull) return false;
+    return length * 4ull <= room;
 }
 
 /* Both verbs want the same three numbers out of two cells, and getting the wrap test subtly different
  * in two places is how a bound stops being one. */
 static __device__ inline bool nn__deltanet__zzpackage_shape(sys__heap_node kc, sys__heap_node vc,
-                                                            uint64_t* k_dim, uint64_t* v_dim,
+                                                            uint64_t* key_dimension, uint64_t* value_dimension,
                                                             uint64_t* cells) {
     if (kc.dtype != SYS__KIND__VALUE_INT || vc.dtype != SYS__KIND__VALUE_INT) return false;
-    *k_dim = kc.args[0];
-    *v_dim = vc.args[0];
-    if (*k_dim == 0ull || *v_dim == 0ull) return false;
-    if (*k_dim > 0xFFFFFFFFFFFFFFFFull / *v_dim) return false;
-    *cells = *k_dim * *v_dim;
+    *key_dimension = kc.args[0];
+    *value_dimension = vc.args[0];
+    if (*key_dimension == 0ull || *value_dimension == 0ull) return false;
+    if (*key_dimension > 0xFFFFFFFFFFFFFFFFull / *value_dimension) return false;
+    *cells = *key_dimension * *value_dimension;
     return true;
 }
 

@@ -959,6 +959,17 @@ def _takes_cpu(p, options):
         return False
 
 
+def _takes_tier(p, options):
+    """Whether the model takes a card's tier of its experts beside these options — MiniCPM5 does not: sixteen picks a
+    position, where a tier's visit takes a grouped launch's twelve. Asked of the largest tier, which the model plans
+    without booting (as `_tier_from_disk` asks)."""
+    try:
+        p.model(MIN_CONTEXT, dict(options, card_experts_gb=TIER_MAX_GB))
+        return True
+    except Refused:
+        return False
+
+
 def _streams(p, options):
     """Whether the model takes `stream` beside these options before its tier is sized — GLM's does; Qwen's refuses one
     without a named `card_experts_gb` (▶ qwen3_5.py's `_plan`), and keeps its prompt as it was."""
@@ -1042,6 +1053,10 @@ def _setup(p, ctx, options, takes, grow=False):
     #   whose experts are the card's by default — is tried with them on the CPU, its cards a tier of them
     if "experts_on" in takes and "experts_on" not in options and int(options.get("tensor_parallel") or 1) > 1 \
             and not _takes_card(p, options):
+        options = dict(options, experts_on="cpu")
+    # ...as is one that refuses them on the card on one — MiniCPM5, sixteen picks beside a shared expert with no gate,
+    #   which the card's words do not take — where it takes them on the CPU
+    if "experts_on" in takes and "experts_on" not in options and not _takes_card(p, options) and _takes_cpu(p, options):
         options = dict(options, experts_on="cpu")
     first = p.model(MIN_CONTEXT if grow else ctx, options)
     moe = bool(getattr(first, "MOE", False)) or "experts_on" not in takes and "card_experts_gb" in takes
@@ -1135,9 +1150,15 @@ def _setup(p, ctx, options, takes, grow=False):
     from_disk = (source == "disk" and "card_experts_gb" in takes and "card_experts_gb" not in options
                  and _tier_from_disk(p, cpu))
     where = "RAM" if source == "ram" else "the disk"
-    if (source != "ram" and not from_disk) or "card_experts_gb" not in takes or "card_experts_gb" in options:
+    # a model that takes no tier on the card (▶ `_takes_tier`): the experts the CPU's alone
+    tierless = "card_experts_gb" in takes and "card_experts_gb" not in options and not from_disk and not _takes_tier(p, cpu)
+    if tierless:
+        cpu["card_experts_gb"] = 0
+    if (source != "ram" and not from_disk) or "card_experts_gb" not in takes or "card_experts_gb" in options or tierless:
         why = "the experts on the CPU, from the %s (%s)" % ("RAM" if source == "ram" else "disk", gb)
-        if "card_experts_gb" in options:
+        if tierless:
+            why += ", no tier on the card: the model takes none"
+        elif "card_experts_gb" in options:
             why += (", %s GB of the card a tier of them, as the config says" % options["card_experts_gb"]
                     if float(options["card_experts_gb"]) else ", no tier on the card, as the config says")
         # GLM's prompt from the disk: more rows a step read each expert for more of them (its chunk reaches past 256) —

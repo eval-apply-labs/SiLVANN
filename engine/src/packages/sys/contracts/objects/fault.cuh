@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* ── WHAT A FAULT IS, ONCE IT HAS LANDED ─────────────────────────────────────────────────────────────
- *   raised   how many were. ⛔ IT IS NOT ATOMIC, AND THE PROPERTY THAT MATTERS SURVIVES THAT: two blocks
+ *   raised   how many were. ⛔ IT IS NOT ATOMIC, AND THE PROPERTY THAT MATTERS SURVIVES THAT: two workers
  *            raising at once can both read the same number and both write one past it, so the count can
  *            UNDERSTATE a storm — but neither of them can write a zero, so "nothing went wrong" is exact
  *            and only the magnitude is approximate. ⛳ THE PRICE OF EXACTNESS IS SMALL, AND IT IS SAID

@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include "kernels.cuh"      /* what the overrides share */
 
-/* ⭐ KDA's STEPS OVER A PROMPT'S ROWS AT A HEAD OF 128 — nn's `kda_steps_decayed`, a block a head and a lane a column of its
+/* ⭐ KDA's STEPS OVER A PROMPT'S ROWS AT A HEAD OF 128 — nn's `nn__matrix__attention_kimi_delta_step_decayed`, a block a head and a lane a column of its
  *   state, the same operations in the same order as nn's card body, so the two agree to the bit. What is this family's
  *   own, as in deltanet's steps (▶ deltanet.cuh):
  *   · the column stays in the lane's registers for every row of the call, read once and written once, where nn's body
@@ -18,15 +18,15 @@
 #define NVIDIA_CUDA12__ZZPRIVATE_KDA_D 128u
 #define NVIDIA_CUDA12__ZZPRIVATE_KDA_BOUNDS __launch_bounds__(128)
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_KDA_BOUNDS void nvidia_cuda12__zzprivate_kda_steps_decayed128(
-    float* S, const uint16_t* conved, const float* eg, const uint16_t* b, const uint16_t* gate, const uint16_t* w, uint16_t* out,
-    uint64_t heads, float eps, uint64_t rows, unsigned int* over) {
+    float* state, const uint16_t* convolved, const float* eg, const uint16_t* b, const uint16_t* gate, const uint16_t* weight, uint16_t* out,
+    uint64_t heads, float epsilon, uint64_t rows, unsigned int* overflowed) {
     const uint32_t D = NVIDIA_CUDA12__ZZPRIVATE_KDA_D;
     const uint64_t j = nn__silicon__lane(), width = heads * D;
-    const uint16_t* qs = conved;
-    const uint16_t* ks = conved + rows * width;
-    const uint16_t* vs = conved + 2ull * rows * width;
+    const uint16_t* qs = convolved;
+    const uint16_t* ks = convolved + rows * width;
+    const uint16_t* vs = convolved + 2ull * rows * width;
     for (uint64_t h = nn__silicon__block(); h < heads; h += nn__silicon__blocks()) {
-        float* Sh = S + h * D * D;
+        float* Sh = state + h * D * D;
         float col[NVIDIA_CUDA12__ZZPRIVATE_KDA_D];
 #pragma unroll
         for (uint32_t i = 0u; i < D; ++i) col[i] = Sh[i * D + j];
@@ -56,40 +56,40 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_KDA_BOUNDS void nvidia_cuda12__zzpriv
                 col[i] = s;
                 o += s * nn__silicon__half_to_float(q[i]);
             }
-            const float oj = nn__silicon__half_to_float(nn__kernels__zzabi_to_half(o * inv_q, over));   /* rounded, as nn's readout is */
+            const float oj = nn__silicon__half_to_float(nn_base__half__from_float(o * inv_q, overflowed));   /* rounded, as nn's readout is */
             float oo = 0.0f;
             oo += oj * oj;
-            const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(oo) / (float)D + eps);
+            const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(oo) / (float)D + epsilon);
             const float gz = nn__silicon__half_to_float(gate[r + j]);
-            out[r + j] = nn__kernels__zzabi_to_half(oj * scale * nn__silicon__half_to_float(w[j]) / (1.0f + nn__silicon__expf(-gz)), over);
+            out[r + j] = nn_base__half__from_float(oj * scale * nn__silicon__half_to_float(weight[j]) / (1.0f + nn__silicon__expf(-gz)), overflowed);
         }
 #pragma unroll
         for (uint32_t i = 0u; i < D; ++i) Sh[i * D + j] = col[i];
     }
 }
 /* A head of 128, and `out` and the state apart from what the steps read; anything else is nn's. */
-static void nvidia_cuda12__override_kda_steps_decayed(float* S, const uint16_t* conved, const float* eg, const uint16_t* b,
-                                                      const uint16_t* gate, const uint16_t* w, uint16_t* out, uint64_t heads,
-                                                      uint64_t head_dim, float eps, uint64_t rows, unsigned int* over) {
-    const uint64_t width = heads * head_dim;
-    const uint64_t c0 = (uint64_t)(uintptr_t)conved, c1 = c0 + 3u * rows * width * 2u;
+static void nn_nvidia_cuda12__matrix__attention_kimi_delta_step_decayed(float* state, const uint16_t* convolved, const float* eg, const uint16_t* b,
+                                                      const uint16_t* gate, const uint16_t* weight, uint16_t* out, uint64_t heads,
+                                                      uint64_t head_dimension, float epsilon, uint64_t rows, unsigned int* overflowed) {
+    const uint64_t width = heads * head_dimension;
+    const uint64_t c0 = (uint64_t)(uintptr_t)convolved, c1 = c0 + 3u * rows * width * 2u;
     const uint64_t e0 = (uint64_t)(uintptr_t)eg, e1 = e0 + rows * width * 4u;
     const uint64_t o0 = (uint64_t)(uintptr_t)out, o1 = o0 + rows * width * 2u;
-    const uint64_t s0 = (uint64_t)(uintptr_t)S, s1 = s0 + heads * head_dim * head_dim * 4u;
+    const uint64_t s0 = (uint64_t)(uintptr_t)state, s1 = s0 + heads * head_dimension * head_dimension * 4u;
     const bool apart = (o1 <= c0 || c1 <= o0) && (s1 <= c0 || c1 <= s0) && (o1 <= e0 || e1 <= o0) && (s1 <= e0 || e1 <= s0);
-    if (head_dim != NVIDIA_CUDA12__ZZPRIVATE_KDA_D || heads == 0u || !apart) {
-        nn__kda__zzabi_launch_steps_decayed(S, conved, eg, b, gate, w, out, heads, head_dim, eps, rows, over);
+    if (head_dimension != NVIDIA_CUDA12__ZZPRIVATE_KDA_D || heads == 0u || !apart) {
+        nn_base__matrix__attention_kimi_delta_step_decayed(state, convolved, eg, b, gate, weight, out, heads, head_dimension, epsilon, rows, overflowed);
         return;
     }
     const uint32_t blocks = heads < NN__KERNELS__BLOCKS_MAX ? (uint32_t)heads : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &S, &conved, &eg, &b, &gate, &w, &out, &heads, &eps, &rows, &over };
-    const size_t sizes[] = { sizeof S, sizeof conved, sizeof eg, sizeof b, sizeof gate, sizeof w, sizeof out, sizeof heads,
-                             sizeof eps, sizeof rows, sizeof over };
+    void* args[] = { &state, &convolved, &eg, &b, &gate, &weight, &out, &heads, &epsilon, &rows, &overflowed };
+    const size_t sizes[] = { sizeof state, sizeof convolved, sizeof eg, sizeof b, sizeof gate, sizeof weight, sizeof out, sizeof heads,
+                             sizeof epsilon, sizeof rows, sizeof overflowed };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_kda_steps_decayed128, "nvidia_cuda12__zzprivate_kda_steps_decayed128", blocks,
                         NVIDIA_CUDA12__ZZPRIVATE_KDA_D, args, sizes, 11u);
 }
 
-/* ⭐ ONE KDA STEP AT A HEAD OF 128 — nn's `kda_step`, a decoded position's: the steps above at one row, each state row's
+/* ⭐ ONE KDA STEP AT A HEAD OF 128 — nn's `nn__vector__attention_kimi_delta_step`, a decoded position's: the steps above at one row, each state row's
  *   decay made by nn's expressions (▶ nn's `nn__kda__zzprivate_step_head`: `lower · σ(e^{A_log} · (f_i + dt_i))`, then its
  *   exponential) — so a position decoded here and the prompt's rows agree to the bit. What is this family's own:
  *   · each row's decay made once a warp, not once a lane: a lane makes rows `j % 32 + 32·m`, four of them, and each row's
@@ -97,15 +97,15 @@ static void nvidia_cuda12__override_kda_steps_decayed(float* S, const uint16_t* 
  *   · the column held in the lane's registers between the decay's pass and the update's, each state element stored as
  *     made: one row, so final */
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_KDA_BOUNDS void nvidia_cuda12__zzprivate_kda_step128(
-    float* S, const uint16_t* conved, const uint16_t* f, const uint16_t* b, const uint16_t* dt, const uint16_t* a_log,
-    const uint16_t* gate, const uint16_t* w, uint16_t* out, uint64_t heads, float lower, float eps, unsigned int* over) {
+    float* state, const uint16_t* convolved, const uint16_t* f, const uint16_t* b, const uint16_t* dt, const uint16_t* a_log,
+    const uint16_t* gate, const uint16_t* weight, uint16_t* out, uint64_t heads, float lower, float epsilon, unsigned int* overflowed) {
     const uint32_t D = NVIDIA_CUDA12__ZZPRIVATE_KDA_D, WARP = NVIDIA_CUDA12__ZZPACKAGE_WARP, ROWS = D / WARP;
     const uint64_t j = nn__silicon__lane();
     for (uint64_t h = nn__silicon__block(); h < heads; h += nn__silicon__blocks()) {
-        float* Sh = S + h * D * D;
-        const uint16_t* q = conved + h * D;
-        const uint16_t* k = conved + heads * D + h * D;
-        const uint16_t* v = conved + 2ull * heads * D + h * D;
+        float* Sh = state + h * D * D;
+        const uint16_t* q = convolved + h * D;
+        const uint16_t* k = convolved + heads * D + h * D;
+        const uint16_t* v = convolved + 2ull * heads * D + h * D;
         const uint16_t* fh = f + h * D;
         const uint16_t* dh = dt + h * D;
         const float a = nn__silicon__expf(nn__silicon__half_to_float(a_log[h]));
@@ -141,32 +141,32 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_KDA_BOUNDS void nvidia_cuda12__zzpriv
             Sh[i * D + j] = s;
             o += s * nn__silicon__half_to_float(q[i]);
         }
-        const float oj = nn__silicon__half_to_float(nn__kernels__zzabi_to_half(o * inv_q, over));   /* rounded, as nn's readout is */
+        const float oj = nn__silicon__half_to_float(nn_base__half__from_float(o * inv_q, overflowed));   /* rounded, as nn's readout is */
         float oo = 0.0f;
         oo += oj * oj;
-        const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(oo) / (float)D + eps);
+        const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(oo) / (float)D + epsilon);
         const float gz = nn__silicon__half_to_float(gate[h * D + j]);
-        out[h * D + j] = nn__kernels__zzabi_to_half(oj * scale * nn__silicon__half_to_float(w[j]) / (1.0f + nn__silicon__expf(-gz)), over);
+        out[h * D + j] = nn_base__half__from_float(oj * scale * nn__silicon__half_to_float(weight[j]) / (1.0f + nn__silicon__expf(-gz)), overflowed);
     }
 }
 /* A head of 128, and `out` and the state apart from what the step reads; anything else is nn's. */
-static void nvidia_cuda12__override_kda_step(float* S, const uint16_t* conved, const uint16_t* f, const uint16_t* b, const uint16_t* dt,
-                                             const uint16_t* a_log, const uint16_t* gate, const uint16_t* w, uint16_t* out,
-                                             uint64_t heads, uint64_t head_dim, float lower, float eps, unsigned int* over) {
-    const uint64_t width = heads * head_dim;
-    const uint64_t c0 = (uint64_t)(uintptr_t)conved, c1 = c0 + 3u * width * 2u;
+static void nn_nvidia_cuda12__vector__attention_kimi_delta_step(float* state, const uint16_t* convolved, const uint16_t* f, const uint16_t* b, const uint16_t* dt,
+                                             const uint16_t* a_log, const uint16_t* gate, const uint16_t* weight, uint16_t* out,
+                                             uint64_t heads, uint64_t head_dimension, float lower, float epsilon, unsigned int* overflowed) {
+    const uint64_t width = heads * head_dimension;
+    const uint64_t c0 = (uint64_t)(uintptr_t)convolved, c1 = c0 + 3u * width * 2u;
     const uint64_t f0 = (uint64_t)(uintptr_t)f, f1 = f0 + width * 2u;
     const uint64_t o0 = (uint64_t)(uintptr_t)out, o1 = o0 + width * 2u;
-    const uint64_t s0 = (uint64_t)(uintptr_t)S, s1 = s0 + heads * head_dim * head_dim * 4u;
+    const uint64_t s0 = (uint64_t)(uintptr_t)state, s1 = s0 + heads * head_dimension * head_dimension * 4u;
     const bool apart = (o1 <= c0 || c1 <= o0) && (s1 <= c0 || c1 <= s0) && (o1 <= f0 || f1 <= o0) && (s1 <= f0 || f1 <= s0);
-    if (head_dim != NVIDIA_CUDA12__ZZPRIVATE_KDA_D || heads == 0u || !apart) {
-        nn__kda__zzabi_launch_step(S, conved, f, b, dt, a_log, gate, w, out, heads, head_dim, lower, eps, over);
+    if (head_dimension != NVIDIA_CUDA12__ZZPRIVATE_KDA_D || heads == 0u || !apart) {
+        nn_base__vector__attention_kimi_delta_step(state, convolved, f, b, dt, a_log, gate, weight, out, heads, head_dimension, lower, epsilon, overflowed);
         return;
     }
     const uint32_t blocks = heads < NN__KERNELS__BLOCKS_MAX ? (uint32_t)heads : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &S, &conved, &f, &b, &dt, &a_log, &gate, &w, &out, &heads, &lower, &eps, &over };
-    const size_t sizes[] = { sizeof S, sizeof conved, sizeof f, sizeof b, sizeof dt, sizeof a_log, sizeof gate, sizeof w, sizeof out,
-                             sizeof heads, sizeof lower, sizeof eps, sizeof over };
+    void* args[] = { &state, &convolved, &f, &b, &dt, &a_log, &gate, &weight, &out, &heads, &lower, &epsilon, &overflowed };
+    const size_t sizes[] = { sizeof state, sizeof convolved, sizeof f, sizeof b, sizeof dt, sizeof a_log, sizeof gate, sizeof weight, sizeof out,
+                             sizeof heads, sizeof lower, sizeof epsilon, sizeof overflowed };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_kda_step128, "nvidia_cuda12__zzprivate_kda_step128", blocks,
                         NVIDIA_CUDA12__ZZPRIVATE_KDA_D, args, sizes, 13u);
 }

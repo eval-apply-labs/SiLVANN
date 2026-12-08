@@ -7,6 +7,7 @@
  * language: the compute stands alone, and `scripts/src_compute_stands_alone.sh` holds it to that.
  * ▶ `../manifest__gpu.cuh`. */
 #include "contracts/abi/gpu.cuh"
+#include "gpu/silicon.cuh"           /* the primitives: the family's answers, nn's where it has none */
 #include "cpu/primitives__header.cuh"
 #include "cpu/hadamard__header.cuh"
 #include "cpu/deltanet__header.cuh"

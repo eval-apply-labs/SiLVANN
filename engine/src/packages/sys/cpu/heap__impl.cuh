@@ -16,7 +16,7 @@
 #include "list__header.cuh"
 #include "node_array__header.cuh"
 #include "silicon/silicon__header.cuh"
-#include "system_register__header.cuh"   /* where the blocks' bases are is a row, not a static here */
+#include "system_register__header.cuh"   /* where the workers' bases are is a row, not a static here */
 #include "stack__header.cuh"
 #include "procedure.cuh"                 /* the contract row names its size */
 #include "string.cuh"                    /* and so does this one */
@@ -43,23 +43,23 @@
  * settled at publish and has no compile-time ceiling.
  *
  * ── CHUNK ZERO ──────────────────────────────────────────────────────────────────────────────────────
- * Chunk zero is block zero's and never enters the free stack — `publish` skips it and `recycle` refuses
+ * Chunk zero is worker zero's and never enters the free stack — `publish` skips it and `recycle` refuses
  * it — so no claim can take it and no release can hand it back: it is permanent by construction.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 
-/* ── THE THREE THINGS THAT ARE THE SAME FOR EVERY BLOCK ──────────────────────────────────────────────
+/* ── THE THREE THINGS THAT ARE THE SAME FOR EVERY WORKER ──────────────────────────────────────────────
  * The heap base address, the heap allocation pool's free list and the diagnostic counters are the same
- * three addresses for every block. There is one heap base address, and every offset in every
+ * three addresses for every worker. There is one heap base address, and every offset in every
  * structure is measured from it; there is one free list, and one heap allocation pool for it to describe.
  * Handing them to each function made them look like something a caller might choose, and cost a parameter
  * at every level of a call chain to say the same thing at each one.
- * ⛳ WHERE THE BLOCKS' COMPUTING BASES ARE IS NOT ONE OF THEM, and the include list at the top of this
+ * ⛳ WHERE THE WORKERS' COMPUTING BASES ARE IS NOT ONE OF THEM, and the include list at the top of this
  * file says so: that array is A ROW IN THE SYSTEM REGISTER, read out of the register on the way to an
  * allocation rather than held in a static here, and the register is stood up by a later boot kernel than
  * the one that publishes the heap. A static would be read before anything had written it.
  * ⛳ WHAT DOES NOT VARY IS WHERE THEY ARE, NOT WHAT IS IN THEM. The free list is taken from and added to
  * all launches, and the counters are written on every hold and every release when they are on. It is the
- * three POINTERS that are settled, and they are settled once, before any block runs.
+ * three POINTERS that are settled, and they are settled once, before any worker runs.
  * ⛳ ONE OF THE THREE IS WHAT `published()` TESTS — the heap base address — because it is what everything
  * else reaches THROUGH, and the only one of them the rest of the package cannot do without. The bases are
  * deliberately not in that test, and the accessor below says why: the register is built OUT OF the heap,
@@ -72,8 +72,8 @@
  * — a scalar load the compiler hoists either way — is not one I have any right to make, because nobody
  * has put the parameter form against the static form.
  *
- * WHO SETS THEM: the boot path, once, before any block runs, through `sys__heap__publish`. NOT a block —
- * every block writing the same value to the same word is benign only by accident, and a
+ * WHO SETS THEM: the boot path, once, before any worker runs, through `sys__heap__publish`. NOT a worker —
+ * every worker writing the same value to the same word is benign only by accident, and a
  * thing that is correct by accident is a thing nobody wrote down.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 /* ⭐ WHAT IS FREE, THE CHUNK FREED LAST ON TOP (⚖ 2026-11-02). A claim takes the chunk most recently
@@ -83,14 +83,14 @@
  * need a chunk. `publish` makes it with a slot for every chunk, from the count it was handed at boot, and
  * chunk zero is never in it, so a push from this file cannot find it full.
  *
- * ⛳ CHUNK ZERO NEVER GOES IN: `publish` skips it and `recycle` refuses it. It is block zero's — the block
+ * ⛳ CHUNK ZERO NEVER GOES IN: `publish` skips it and `recycle` refuses it. It is worker zero's — the worker
  * the boot path starts on, and the one the system register rides with. */
 static __device__ sys__c_fixed_stack* sys__heap__zzprivate_free;
 
 static __device__ sys__heap_node* sys__heap__zzprivate_heap_base_address;
 /* How big the heap allocation pool is, in chunks and in nodes. ⭐ 
  *     NEITHER IS A BUILD CONSTANT, because neither is knowable when this file is compiled: the boot path
- * decides it and tells `publish`, which refuses anything under twice the block count in claimable
+ * decides it and tells `publish`, which refuses anything under twice the worker count in claimable
  * chunks. What is stored here is what it was told — the floor is a refusal and never a size. The nodes
  * are derived from the chunks once, here, so the two bounds checks that use them do not have to multiply.
  * */
@@ -105,7 +105,7 @@ static __device__ sys__heap_counters* sys__heap__zzprivate_counters;
  * is counted here, "how many objects ended" can only be answered by walking the heap and inferring it
  * from what is absent.
  *
- * ⛔ ONE COUNT IS A COMPARE-AND-SWAP ON A SINGLE WORD FOR THE WHOLE MACHINE, and every block aims at the
+ * ⛔ ONE COUNT IS A COMPARE-AND-SWAP ON A SINGLE WORD FOR THE WHOLE MACHINE, and every worker aims at the
  * same address — so the cost is contention rather than arithmetic, and a CAS pays for contention twice:
  * it serialises like an atomic add would, and it RETRIES when it loses. `REASONED` and not `MEASURED`:
  * the premise is that the loop is contended at all, and nothing has counted how often this CAS loses.
@@ -157,7 +157,7 @@ static __device__ inline uint64_t sys__heap__zzpackage_total_nodes(void) {
 /* Whether the heap base address has been published. Everything that reaches for it asks this first. */
 static __device__ inline bool sys__heap__zzpackage_published(void) {
     /* ⛳ THE BASE ADDRESS ALONE, because it is the only thing publishing sets that the rest of the
-     * package cannot do without. Where the blocks' bases live is the system register's answer, and the
+     * package cannot do without. Where the workers' bases live is the system register's answer, and the
      * register stands up AFTER this — so asking about it here would make the heap unpublished during
      * the window in which the register is being built out of it. */
     return sys__heap__zzprivate_heap_base_address != 0;
@@ -172,7 +172,7 @@ static __device__ inline uint32_t sys__heap__zzengine_generation(void) {
  * sys__heap__object_full_address(heap_offset) to improve legibility."*
  *
  * An offset is what a REFERENCE carries, because a value has to survive being copied into a cell that
- * some other block will read, and an address does not. A pointer is what CODE wants, and these two are
+ * some other worker will read, and an address does not. A pointer is what CODE wants, and these two are
  * where the tree crosses between them.
  *
  * ⛔ THEY ARE NOT THE ONLY PLACES THE HEAP BASE ADDRESS IS NAMED, AND SAYING SO WOULD BE THE COMFORTABLE
@@ -194,28 +194,28 @@ static __device__ inline sys__heap_node* sys__heap__object_full_address(uint64_t
     return sys__heap__zzprivate_heap_base_address + heap_offset;
 }
 
-/* ── WHAT THIS BLOCK IS WORKING WITH, REACHED WITHOUT BEING HANDED IT ────────────────────────────────
- * The allocator finds the asking block's computing base rather than taking one, and the reason is where
+/* ── WHAT THIS WORKER IS WORKING WITH, REACHED WITHOUT BEING HANDED IT ────────────────────────────────
+ * The allocator finds the asking worker's computing base rather than taking one, and the reason is where
  * the allocator SITS and not what the language can say. A published verb is handed a base — the opcode
- * shape puts it first, and `clone` spends it carving a copy from the asking block's own chunk. But `make`
+ * shape puts it first, and `clone` spends it carving a copy from the asking worker's own chunk. But `make`
  * is reached from many call sites and not one of them is a verb: a stack or a stack chunk growing, a
  * list, a list chunk or a sublist being made, bindings being placed, an error being built, a dictionary
  * or its tree being made, an object being placed. Threading a parameter down every intermediate call,
  * to serve the paths that happen to begin at an opcode, buys nothing on the rest.
- * ⇒ ★ THE VALUE IS A PROPERTY OF THE BLOCK, AND A BLOCK IS THE ONE THING EVERY ONE OF THOSE PATHS HAS
- * IN COMMON. Asking the seam which block is asking is cheaper than carrying the answer down to it.
+ * ⇒ ★ THE VALUE IS A PROPERTY OF THE WORKER, AND A WORKER IS THE ONE THING EVERY ONE OF THOSE PATHS HAS
+ * IN COMMON. Asking the seam which worker is asking is cheaper than carrying the answer down to it.
  *
- * ⭐ AND THE ANSWER IS FIXED FOR AS LONG AS THE BLOCK RUNS. What moves is the chunk the base names, and
- * that is a word inside it; the pointer itself is loop-invariant. On the host a block is one runner
- * thread, `sys__silicon__block_id` is that thread's own id, and the allocator keeps the base it found in
- * `SYS__SILICON__BLOCK_LOCAL` storage — `static __thread` — so each runner sees only its own and nothing
- * has to be an argument. `ASSUMED`, not measured: that a per-runner `__thread` slot is the cheapest home
+ * ⭐ AND THE ANSWER IS FIXED FOR AS LONG AS THE WORKER RUNS. What moves is the chunk the base names, and
+ * that is a word inside it; the pointer itself is loop-invariant. On the host a worker is one thread
+ * thread, `sys__silicon__worker_id` is that thread's own id, and the allocator keeps the base it found in
+ * `SYS__SILICON__WORKER_LOCAL` storage — `static __thread` — so each worker sees only its own and nothing
+ * has to be an argument. `ASSUMED`, not measured: that a per-worker `__thread` slot is the cheapest home
  * for it on the host; a host rate A/B against passing it would settle it.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
-static __device__ inline sys__heap_node* sys__heap__zzpackage_computing_base(uint32_t block_id) {
+static __device__ inline sys__heap_node* sys__heap__zzpackage_computing_base(uint32_t worker_id) {
     /* ⭐⭐ THE REGISTER IS ASKED WHERE THE BASES ARE, AND THE ANSWER IS AN OFFSET TO ADD TO. Row zero
-     * holds the offset of one allocation holding them end to end, so block N's slot is that offset
-     * plus N — which is what makes this an addition rather than a lookup per block.
+     * holds the offset of one allocation holding them end to end, so worker N's slot is that offset
+     * plus N — which is what makes this an addition rather than a lookup per worker.
      * ⛳ THE SLOT IS READ DIRECTLY RATHER THAN THROUGH THE ARRAY'S OWN GET, and the reason is what a get
      * does: it hands out a HOLD, so a caller owes a release. That is right for a row a program reads
      * and wrong on the path to every allocation, where it would put a retain and a release either side
@@ -224,13 +224,13 @@ static __device__ inline sys__heap_node* sys__heap__zzpackage_computing_base(uin
      * the per-allocation path, and a program worth timing is what would price it. */
     const sys__heap_node where = sys__system_register__get(SYS__SYSTEM_REGISTER__COMPUTING_BASE_ARRAY);
     if (where.dtype != SYS__KIND__VALUE_INT || where.args[0] == 0ull) return (sys__heap_node*)0;
-    const uint64_t at = sys__heap__object_full_address(where.args[0] + (uint64_t)block_id)->args[0];
+    const uint64_t at = sys__heap__object_full_address(where.args[0] + (uint64_t)worker_id)->args[0];
     return (at == 0ull) ? (sys__heap_node*)0 : sys__heap__object_full_address(at);
 }
 
 /* Stand the allocator up, from the boot path and nowhere else. Takes the four things the boot path owns —
  * the memory, how many chunks it holds, the counters, and how many nodes past those chunks are reserved
- * for storage the boot owns and no block does — and leaves every chunk counted zero with all but chunk
+ * for storage the boot owns and no worker does — and leaves every chunk counted zero with all but chunk
  * zero on the free stack.
  * ⛳ EVERY PATH THAT RETURNS FALSE LEAVES NOTHING PUBLISHED, which is the property the rest of the
  * package rests on: `published()` is the one question its verbs ask, and a half-stood heap would answer
@@ -241,13 +241,13 @@ static __device__ inline bool sys__heap__publish(sys__heap_node* heap_base_addre
                                                  uint64_t reserved_nodes) {
     if (heap_base_address == 0 || chunks == 0u)
         return false;
-    /* ⛔ A HEAP ALLOCATION POOL TOO SMALL FOR THE LAUNCH IS A LAUNCH THAT DOES NOT START. Every block needs
+    /* ⛔ A HEAP ALLOCATION POOL TOO SMALL FOR THE LAUNCH IS A LAUNCH THAT DOES NOT START. Every worker needs
      * two chunks before it can do anything — one provider for what lasts and one for what churns — and the
-     * so a heap allocation pool under twice the grid width cannot serve every block, and WHICH block it
+     * so a heap allocation pool under twice the grid width cannot serve every worker, and WHICH worker it
      * fails is decided by arrival order rather than by anything a reader could predict. One branch here
      * turns that into a refusal at boot.
-     * ⛳ AND EVERY CLAIMANT IS A BLOCK OR LIVES INSIDE ONE, so this is the whole of the sum. The system
-     * register rides with block zero and carves from its providers, which the count already includes.
+     * ⛳ AND EVERY CLAIMANT IS A WORKER OR LIVES INSIDE ONE, so this is the whole of the sum. The system
+     * register rides with worker zero and carves from its providers, which the count already includes.
      *
      * ⭐ AND THE GRID WIDTH IS ASKED OF THE SILICON RATHER THAN OF THE CALLER, WHICH IS THE WHOLE VALUE OF
      * THE CHECK. The count above is what whoever allocated the heap allocation pool BELIEVES; the width
@@ -259,11 +259,11 @@ static __device__ inline bool sys__heap__publish(sys__heap_node* heap_base_addre
      * a heap allocation pool that is one short of serving its own launch. The subtraction is the
      * difference between a check that is nearly right and one that is right. */
     const uint64_t claimable = (uint64_t)chunks - 1ull;      /* `chunks` is non-zero: refused above */
-    if ((uint64_t)sys__silicon__block_count() * 2ull > claimable) {
+    if ((uint64_t)sys__silicon__launch_width() * 2ull > claimable) {
         sys__fault__raise(0ull, SYS__HEAP__FAULT_TOO_SMALL);
         return false;
     }
-    /* ⛔ AND WHATEVER BASE THIS BLOCK WAS REMEMBERING STOPS MEANING ANYTHING HERE. A remembered base
+    /* ⛔ AND WHATEVER BASE THIS WORKER WAS REMEMBERING STOPS MEANING ANYTHING HERE. A remembered base
      * points into the pool it was found in; a new pool makes it a plausible address into somebody else's
      * memory rather than an obviously wrong one. Emptying it where the pool is decided is what keeps any
      * caller from having to know that. `MEASURED`: six host checks about faults failed without this,
@@ -274,7 +274,7 @@ static __device__ inline bool sys__heap__publish(sys__heap_node* heap_base_addre
     sys__heap__zzprivate_chunks            = chunks;
     /* ⭐⭐ TWO BOUNDARIES, NOT ONE, AND CONFLATING THEM IS WHAT THIS PARAMETER PREVENTS. What may be
      * HANDED OUT is the chunks; what may be ADDRESSED is everything the base covers. They differ by the
-     * room that outlives every chunk and belongs to no block — the boot's own storage, which must carry a
+     * room that outlives every chunk and belongs to no worker — the boot's own storage, which must carry a
      * real offset and must never reach the free stack.
      * ⇒ ★ AN OFFSET IS A PROPERTY OF THE ALLOCATION; BEING HANDED OUT IS A PROPERTY OF THE POOL.
      * ⛳ AND THE RESERVATION IS COUNTED HERE AND NOWHERE ELSE: the pass below fills the stack from the
@@ -305,12 +305,12 @@ static __device__ inline bool sys__heap__publish(sys__heap_node* heap_base_addre
      * reset — `pop` in a loop is the only way one empties. So this is what a republish costs.
      *
      * ⛔⛔ AND WHAT MAKES DISCARDING THE INDICES SAFE IS A PRECONDITION ON THE CALLER, WHICH IS WORTH
-     * STATING BECAUSE NOTHING HERE CAN CHECK IT. Publishing is a BOOT act: no block is running, so no
+     * STATING BECAUSE NOTHING HERE CAN CHECK IT. Publishing is a BOOT act: no worker is running, so no
      * heap chunk is held, so every chunk in the pool is free whatever the stack happens to say. That is
      * why the values taken out here can be thrown away and the loop below can simply offer all of them —
      * it is not restoring a state, it is asserting the only state a boot can be in.
      * ⇒ ⛔ CALLED MID-RUN IT WOULD DO THE OPPOSITE OF WHAT IT LOOKS LIKE: every chunk would go back on the
-     * stack including the ones blocks are carving from, and two claimants would be handed the same one.
+     * stack including the ones workers are carving from, and two claimants would be handed the same one.
      * The precondition is the whole of the protection; there is no guard, and a guard would need to know
      * what is running, which this file cannot ask. */
     if (sys__heap__zzprivate_free != 0) {
@@ -336,11 +336,11 @@ static __device__ inline bool sys__heap__publish(sys__heap_node* heap_base_addre
      * and not a search, so what is in the pool is exactly what was put there — and the one moment that
      * already walks every chunk is this one, so it is where they go on. It walks down, so chunk 1 ends on
      * top and a fresh pool is claimed from its start: 1, 2, 3 …
-     * ⛔ CHUNK ZERO IS SKIPPED HERE, AND IT IS BLOCK ZERO'S — the block the boot path starts on, and the
+     * ⛔ CHUNK ZERO IS SKIPPED HERE, AND IT IS WORKER ZERO'S — the worker the boot path starts on, and the
      * one the system register rides with. It is still zeroed, being memory like the rest, and it simply
      * never becomes claimable, so nothing can be handed it twice.
      * ⛳ AND THE PUSH CANNOT FAIL HERE, WHICH IS WHY ITS ANSWER IS DROPPED: the stack has a slot for every
-     * chunk, and this pass offers `chunks - 1` of them. No block is running, so its lock is free. */
+     * chunk, and this pass offers `chunks - 1` of them. No worker is running, so its lock is free. */
     for (uint32_t i = chunks; i-- > 0u; ) {
         SYS__HEAP_OBJECT__COUNT(&heap_base_address[(uint64_t)i * (uint64_t)SYS__HEAP__CHUNK_NODES]) = 0u;
         if (i != 0u) (void)sys__c_fixed_stack__push(sys__heap__zzprivate_free, i);
@@ -405,7 +405,7 @@ static __device__ inline uint32_t sys__heap__chunk_of(const sys__heap_node* at) 
 }
 
 /* ⭐ ALMOST NOTHING POINTS AT A CHUNK, AND THE TWO EXCEPTIONS BOTH POINT AT A LIVE ONE. The computing base
- * names the chunk its block is carving from, and a stack chunk names the one before it — both of those are
+ * names the chunk its worker is carving from, and a stack chunk names the one before it — both of those are
  * chunks in USE. What nothing points at is a chunk that has been moved away from: it is never carved into
  * again, so nothing needs to find it. Whoever is inside one arrives by masking their own address, and
  * nobody outside has any reason to.
@@ -436,14 +436,14 @@ static __device__ inline uint64_t sys__heap_chunk__zzprivate_room(const sys__hea
 }
 
 /* ── WHAT A CHUNK IS ─────────────────────────────────────────────────────────────────────────────────
- * A chunk fresh from the heap allocation pool is memory. Giving it the header a block carves from makes it
+ * A chunk fresh from the heap allocation pool is memory. Giving it the header a worker carves from makes it
  * a supplier, and it is turned back into memory before it goes home. The role is written in the first
  * node's tag, so a caller can ask rather than assume — and the chunks it would otherwise land on by
  * mistake are the ones holding somebody else's live data.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
-/* Whether a block is carving from this chunk. ⛳ TWO TAGS ANSWER YES AND THAT IS NOT A LOOSENING: they
+/* Whether a worker is carving from this chunk. ⛳ TWO TAGS ANSWER YES AND THAT IS NOT A LOOSENING: they
  * are the same state, and what they differ about is WHERE THE HEAD IS. `CHUNK_PROVIDER` means the node
- * in the pool is the one to read; `HEAP_CHUNK_ACTIVE` means a block has taken that head into its own
+ * in the pool is the one to read; `HEAP_CHUNK_ACTIVE` means a worker has taken that head into its own
  * storage and the copy here is behind. Neither says anything about whether the chunk is a provider, so
  * neither belongs in the answer to this question. ⇒ ⛔ WHOEVER NEEDS THE OTHER QUESTION — is the head
  * here worth reading — must ask it separately, and `zzprivate_place` below is the one that does. */
@@ -458,10 +458,10 @@ static __device__ inline bool sys__heap_chunk__zzprivate_is_active(const sys__he
     return sys__heap_object__is_type_from_head(&chunk[SYS__CHUNK__HEAD], SYS__KIND__HEAP_CHUNK_ACTIVE);
 }
 
-/* Write the reference a chunk carries — the base of the block carving here, which the caller names by
+/* Write the reference a chunk carries — the base of the worker carving here, which the caller names by
  * slot. It is given as a node offset into the heap rather than as an address, because that is what the
  * counting is kept against and what stays meaningful wherever the pool is mapped. A null is written as
- * a null tag rather than as a zero offset, so "nobody is carving here" and "the block at the start of
+ * a null tag rather than as a zero offset, so "nobody is carving here" and "the worker at the start of
  * the heap is carving here" cannot be confused.
  *
  * A claimed chunk is not zeroed, so a recycled one arrives holding whatever its last tenant left. The
@@ -519,11 +519,11 @@ static __device__ inline void sys__heap_chunk__zzprivate_init(sys__heap_node* ch
  * left here. It is hygiene: a chunk sitting in the bin still tagged as a supplier, with a watermark from
  * its last tenant, is a confusing thing to meet in a dump, and the two stores cost nothing.
  * ⛳ AND THEY CANNOT RACE A CLAIMER, whatever runs beside this: both come before the push below, and
- * until that push no runner can find the chunk. Were they ever moved after it, the fix would be to
+ * until that push no worker can find the chunk. Were they ever moved after it, the fix would be to
  * remove them, not to lock them, because the claimer is the one initialising. */
 static __device__ inline void sys__heap_chunk__zzprivate_recycle(sys__heap_node* chunk) {
     /* ⛔ CHUNK ZERO, OR AN ADDRESS OUTSIDE THE POOL, IS REFUSED, and before anything is written: neither
-     * is ever offered, so one arriving here is a defect upstream, and pushing it would hand block zero's
+     * is ever offered, so one arriving here is a defect upstream, and pushing it would hand worker zero's
      * chunk, or memory past the pool, to the next claim. */
     const uint32_t idx = sys__heap__chunk_of(chunk);
     if (idx == 0u || idx >= sys__heap__zzprivate_chunks) {
@@ -534,7 +534,7 @@ static __device__ inline void sys__heap_chunk__zzprivate_recycle(sys__heap_node*
     sys__heap_chunk__zzprivate_set_watermark(chunk, 0ull);
     /* ⭐ AND THIS IS THE MOMENT IT BECOMES AVAILABLE AGAIN. The free stack is a list, so going home is
      * an act and not something the count says. Putting it here rather than at the two call sites is
-     * the whole reason this function exists: one caller is the block moving off a chunk it filled, the
+     * the whole reason this function exists: one caller is the worker moving off a chunk it filled, the
      * other is the last thing inside one dying, and neither should have to know about a free list. */
     (void)sys__c_fixed_stack__push(sys__heap__zzprivate_free, idx);
 }
@@ -567,7 +567,7 @@ static __device__ inline uint64_t sys__heap_chunk__zzprivate_place(sys__heap_nod
     /* ⛔ AND IT REFUSES A CACHED HEAD RATHER THAN READING ONE. Every line below works off the watermark in
      * the pool, which for a cached chunk is where the carving STARTED and not where it has got to — so
      * this would hand out room that is already in use, and would do it without a fault. The one caller
-     * is `start_block`, placing by hand into a chunk it has just initialised; the refusal is here
+     * is `start_worker`, placing by hand into a chunk it has just initialised; the refusal is here
      * for the next one. */
     if (nodes == 0ull || !sys__heap_chunk__zzprivate_is_provider(chunk)) return 0ull;
     if (sys__heap_chunk__zzprivate_is_active(chunk)) return 0ull;
@@ -590,7 +590,7 @@ static __device__ inline unsigned int* sys__heap_chunk__zzprivate_count_word(con
  *
  * ⭐⭐ IT ASKS A LIST RATHER THAN SEARCHING THE HEAP ALLOCATION POOL. A search costs O(n) in the busy
  * chunks, which is worst exactly when the pool is nearly full; a pop is the same few instructions at any
- * occupancy. And the list is a stack: what comes off it is the chunk handed back last, so a block that
+ * occupancy. And the list is a stack: what comes off it is the chunk handed back last, so a worker that
  * fills a chunk while the one before it empties carves next into memory it has just been using.
  *
  * ⭐ THE COMPARE-AND-SWAP ON THE COUNT IS A CHECK RATHER THAN THE MECHANISM.
@@ -607,7 +607,7 @@ static __device__ inline unsigned int* sys__heap_chunk__zzprivate_count_word(con
  *
  * The name marks it as reachable from THIS FILE and no further — `zzprivate_` is the tightest of the
  * three tiers the gate knows, tighter than the `zzpackage_` the rest of the package is reached by, and
- * the only two callers are the carve and `sys__heap__start_own_block`, both below. Chunks are claimed on
+ * the only two callers are the carve and `sys__heap__start_own_worker`, both below. Chunks are claimed on
  * the allocator's own paths, never by the containers built on them and never by the code that uses those
  * containers, and the device tier is written in the C subset, which has no access control — so the marker
  * in the name is what a reader has at a call site, and the gate is what makes it more than a request.
@@ -678,8 +678,8 @@ static __device__ inline bool sys__heap__zzpackage_give_up(unsigned int* slot, u
      * wrapping the count to four billion. The undo is what makes the refusal honest: the subtract has
      * already landed by the time we can see it should not have, so it is put back.
      * ⚠ BETWEEN THE TWO THE WORD READS 0xFFFFFFFF, AND THAT WINDOW OPENS ONLY ON A PATH THAT IS ALREADY
-     * WRONG. Nothing correct reaches it. One block cannot observe it at all; when more than one runs, a
-     * second block reading a bogus count during another's double-release is a second symptom of the
+     * WRONG. Nothing correct reaches it. One worker cannot observe it at all; when more than one runs, a
+     * second worker reading a bogus count during another's double-release is a second symptom of the
      * first bug rather than a new one. */
     const unsigned int was = sys__silicon__add_u32(slot, 0xFFFFFFFFu);
     if (was == 0u) { (void)sys__silicon__add_u32(slot, 1u); return false; }
@@ -736,16 +736,16 @@ static __device__ inline sys__heap_node* sys__heap_node__zzpackage_head(uint64_t
 }
 
 static __device__ inline sys__heap_carving* sys__heap_carving_at(uint32_t from) {
-    SYS__SILICON__BLOCK_LOCAL sys__heap_carving remembered[SYS__COMPUTING_BASE__PROVIDERS];
+    SYS__SILICON__WORKER_LOCAL sys__heap_carving remembered[SYS__COMPUTING_BASE__PROVIDERS];
     return &remembered[from < SYS__COMPUTING_BASE__PROVIDERS ? from : 0u];
 }
 
-/* ⭐⭐ HOW MANY THINGS HOLD THIS CHUNK, WHICH IS NOT THE SAME AS WHAT THE WORD IN IT SAYS. While a block
- * is carving here the holds it has taken are gathered in that block's own storage and the word carries
+/* ⭐⭐ HOW MANY THINGS HOLD THIS CHUNK, WHICH IS NOT THE SAME AS WHAT THE WORD IN IT SAYS. While a worker
+ * is carving here the holds it has taken are gathered in that worker's own storage and the word carries
  * only the releases — so the word alone answers a question nobody asked, and answers it below zero. The
  * two halves are added here, which is the same sum the boundary performs and the reason this is the verb
  * to ask rather than the field to read.
- * ⛳ AND ONLY THE CARVING BLOCK CAN BE ASKED, which is not a limitation to work around: a block that is
+ * ⛳ AND ONLY THE CARVING WORKER CAN BE ASKED, which is not a limitation to work around: a worker that is
  * not carving here sees a chunk whose word is already whole, and one that is carving elsewhere has no
  * business with this chunk's occupancy. The gathered half is reachable exactly where it is meaningful. */
 static __device__ inline uint32_t sys__heap_chunk__zzprivate_occupants(const sys__heap_node* chunk) {
@@ -800,14 +800,14 @@ static __device__ inline uint32_t sys__heap_chunk__zzprivate_occupants(const sys
 
 /* An occupant arrives. ⛳ NOBODY OUTSIDE THIS PACKAGE CALLS THIS, AND THAT IS THE POINT OF THE PAIR: a
  * kind is written in terms of creating and releasing an OBJECT, and where that object sits is the
- * allocator's business. The one call is in `start_block`, which places the computing base by hand into a
+ * allocator's business. The one call is in `start_worker`, which places the computing base by hand into a
  * chunk nothing has carved from yet. ⛳ THE CARVE DOES NOT COME THROUGH HERE: it gathers its holds in
- * the carving block's storage as it makes them, and the run is written down once when the block moves
+ * the carving worker's storage as it makes them, and the run is written down once when the worker moves
  * off. */
 /* Let go of one, on a count that is allowed to go below zero. ⛔ THE ORDINARY `give_up` REFUSES AT ZERO
  * AND IS RIGHT TO, because for anything else zero means nobody is holding it and a further release is a
  * mistake worth raising. A chunk being carved from is the exception the tag names: its increments are
- * gathered in the carving block's storage, so the number here carries only the DECREMENTS and passes
+ * gathered in the carving worker's storage, so the number here carries only the DECREMENTS and passes
  * through zero on the way down in the ordinary case. Refusing there would raise on correct traffic and
  * lose the release.
  * ⛳ IT ANSWERS NOTHING, which is the other half. There is no "was that the last one" to be had from a
@@ -859,9 +859,9 @@ static __device__ inline void sys__heap_chunk__zzpackage_add(sys__heap_node* chu
 static __device__ inline bool sys__heap_chunk__zzpackage_release(sys__heap_node* chunk) {
     if (chunk == 0) return false;
     /* ⛔⛔ A CHUNK SOMEBODY IS CARVING FROM IS LET GO OF AND NEVER GIVEN BACK, and the reason is that the
-     * number here cannot answer the question. Its increments are being gathered by the block that is
+     * number here cannot answer the question. Its increments are being gathered by the worker that is
      * carving; what is written here is the decrements alone, so it reaches zero long before the chunk is
-     * empty and would hand a live arena to the free stack. The reconciliation happens when that block
+     * empty and would hand a live arena to the free stack. The reconciliation happens when that worker
      * moves off, and only from that moment is zero an answer. */
     if (sys__heap_chunk__zzprivate_is_active(chunk)) {
         sys__heap_chunk__zzprivate_let_go_provisional(chunk);
@@ -931,7 +931,7 @@ static __device__ inline uint64_t sys__heap__object_nodes(sys__kind kind) {
 }
 
 /* ── MAKING ONE PER KIND ──────────────────────────────────────────────────────────────────────────
- * Carve a granule out of what this block is carving from, tag it, and hand back its head. Every kind of
+ * Carve a granule out of what this worker is carving from, tag it, and hand back its head. Every kind of
  * object begins here, and what makes them different begins after.
  *
  * It is general because the carving is: which chunk is current, what to do when it has no room left, and
@@ -939,11 +939,11 @@ static __device__ inline uint64_t sys__heap__object_nodes(sys__kind kind) {
  * whatever it writes into the nodes after the head.
  *
  * ⛔ AND IT RAISES ITS OWN FAULTS RATHER THAN RETURNING A NULL FOR SOMEBODY ELSE TO INTERPRET. Nothing has
- * published a heap base address · this block never started · the kind has no row · the kind's row declares
+ * published a heap base address · this worker never started · the kind has no row · the kind's row declares
  * no provider · the heap allocation pool is empty · a fresh chunk could not hold one granule. They are not
  * the same thing and each has its own word; a caller sees one null and cannot tell them apart, so whoever
  * raised on its behalf had to guess — and guessed "the heap is full" for a caller that had simply never
- * started a block. The word belongs where the cause is known.
+ * started a worker. The word belongs where the cause is known.
  *
  * ⛳ AND RAISING AT THE CALLER INSTEAD BUYS NOTHING, WHICH IS WORTH SAYING BECAUSE IT SOUNDS AS IF IT
  * WOULD. The argument for it is that a caller has "the failing instruction's context" and a container does
@@ -954,30 +954,30 @@ static __device__ inline uint64_t sys__heap__object_nodes(sys__kind kind) {
  * lets go, the object ends. And the heap chunk it came out of gains an occupant, which is a different
  * count with a different question — see above.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
-/* ── THE BLOCK'S OWN BASE, REMEMBERED ────────────────────────────────────────────────────────────────
+/* ── THE WORKER'S OWN BASE, REMEMBERED ────────────────────────────────────────────────────────────────
  *
- * Finding it is a chain: ask the system register where the bases are, read the row, add this block's
+ * Finding it is a chain: ask the system register where the bases are, read the row, add this worker's
  * number, read the slot, and follow it. Five links, and a carve re-walks all of them.
  *
- * ⭐ IT IS THE ONE THING ON THIS PATH THAT CANNOT GO STALE. A block's base is established when the block
+ * ⭐ IT IS THE ONE THING ON THIS PATH THAT CANNOT GO STALE. A worker's base is established when the worker
  * starts and never changes for as long as it runs, so a remembered one can only be ABSENT — never wrong.
  * That is what makes it worth remembering and the provider chunk a harder question.
  * ⛳ `ASSUMED` on the host that remembering it pays: it was measured on the device evaluator (▶ the note
  * at the top); a host rate A/B with and without the cache would settle it.
  *
- * ⛔⛔ AND IT MUST BE EMPTIED AT THE START OF EVERY LAUNCH, WHICH IS THE WHOLE RISK IN IT. Block-local
- * storage is per runner thread and outlives a launch, so what is here when a launch starts is whatever
- * the last one on that runner left — and a pointer left by a previous launch is not rubbish that fails a
+ * ⛔⛔ AND IT MUST BE EMPTIED AT THE START OF EVERY LAUNCH, WHICH IS THE WHOLE RISK IN IT. Worker-local
+ * storage is per evaluator thread and outlives a launch, so what is here when a launch starts is whatever
+ * the last one on that worker left — and a pointer left by a previous launch is not rubbish that fails a
  * test, it is a plausible address that passes one. `REASONED` on the host; the failure was observed on the
  * device (▶ the note at the top). ⇒ EVERY launch that carves arms it, and
  * `scripts/src_base_cache_gate.py` is what makes that a property of the tree rather than a habit. */
 static __device__ inline sys__heap_node** sys__heap__zzprivate_base_cache(void) {
-    SYS__SILICON__BLOCK_LOCAL sys__heap_node* remembered;
+    SYS__SILICON__WORKER_LOCAL sys__heap_node* remembered;
     return &remembered;
 }
 
 /* Put the number back and let the head speak for itself again. Answers whether there was anything to
- * put back, which the caller uses to tell "the block was carving here" from "it was not carving at all".
+ * put back, which the caller uses to tell "the worker was carving here" from "it was not carving at all".
  * ⛳ IT IS SAFE TO CALL ON A CHUNK THAT IS NOT CACHED, because that is the state it leaves behind and a
  * boundary can be crossed twice. */
 static __device__ inline bool sys__heap__zzprivate_stop_carving(uint32_t from) {
@@ -987,7 +987,7 @@ static __device__ inline bool sys__heap__zzprivate_stop_carving(uint32_t from) {
     carving->chunk = (sys__heap_node*)0;
     sys__heap_chunk__zzprivate_set_watermark(chunk, carving->watermark);
     /* ⭐⭐ AND THE TWO HALVES OF THE COUNT MEET HERE, WHICH IS THE ONLY PLACE THEY CAN. What is in the
-     * head is every release that arrived while this block was carving; what is in `appends` is every
+     * head is every release that arrived while this worker was carving; what is in `appends` is every
      * hold it took and did not write down. Adding one to the other is the whole reconciliation, and it
      * needs no cases because the arithmetic wraps: a head sitting at -3 is `0xFFFFFFFD` and three
      * appends land it on 0.
@@ -1001,7 +1001,7 @@ static __device__ inline bool sys__heap__zzprivate_stop_carving(uint32_t from) {
     return true;
 }
 
-/* Take a chunk's head into block-local storage, and mark the one in the pool so nobody reads it. */
+/* Take a chunk's head into worker-local storage, and mark the one in the pool so nobody reads it. */
 static __device__ inline void sys__heap__zzprivate_start_carving(uint32_t from, sys__heap_node* chunk) {
     sys__heap_carving* carving = sys__heap_carving_at(from);
     carving->chunk     = chunk;
@@ -1011,7 +1011,7 @@ static __device__ inline void sys__heap__zzprivate_start_carving(uint32_t from, 
 }
 
 /* ⛔⛔ THIS FORGETS AND DOES NOT WRITE BACK, AND THE DIFFERENCE IS THE WHOLE OF WHY THERE ARE TWO VERBS.
- * It is called on the way IN to every launch, where block-local storage holds whatever the last launch
+ * It is called on the way IN to every launch, where worker-local storage holds whatever the last launch
  * left — so a chunk pointer read here is not rubbish that fails a test, it is a plausible address that
  * passes one, and writing a watermark through it would be a write into somebody else's memory. Coming
  * in, there is nothing to put back and nothing may be read; going out, everything must be.
@@ -1026,10 +1026,10 @@ static __device__ inline void sys__heap__forget_base(void) {
 }
 
 /* ⛔⛔ OWED BY EVERY LAUNCH THAT CARVES, ON ITS WAY OUT, AND A LAUNCH THAT SKIPS IT CORRUPTS THE NEXT ONE.
- * The watermark a block is carving at lives in block-local storage while it works and the head in the
+ * The watermark a worker is carving at lives in worker-local storage while it works and the head in the
  * pool is stale for that whole time. If the launch ends without this, the next one arms itself from that
  * stale head and starts handing out room that is already in use — no fault, no refusal, two objects on
- * the same nodes. ⛳ It is idempotent and safe on a block that never carved, so the honest way to owe it
+ * the same nodes. ⛳ It is idempotent and safe on a worker that never carved, so the honest way to owe it
  * is to call it unconditionally rather than to work out whether it is needed. */
 static __device__ inline void sys__heap__stop_carving(void) {
     for (uint32_t from = 0u; from < SYS__COMPUTING_BASE__PROVIDERS; ++from)
@@ -1045,9 +1045,9 @@ static __device__ SYS__NOINLINE sys__heap_node* sys__heap__zzpackage_make_sized(
     sys__heap_node** remembered = sys__heap__zzprivate_base_cache();
     sys__heap_node* computing_base = *remembered;
     if (computing_base == 0) {
-        computing_base = sys__heap__zzpackage_computing_base(sys__silicon__block_id());
-        /* ⭐⭐ ASKED WHERE THE ANSWER IS FOUND AND NOT WHERE IT IS USED. What a block is working with is
-         * established once, when the block starts, and nothing can replace it while a launch runs — so
+        computing_base = sys__heap__zzpackage_computing_base(sys__silicon__worker_id());
+        /* ⭐⭐ ASKED WHERE THE ANSWER IS FOUND AND NOT WHERE IT IS USED. What a worker is working with is
+         * established once, when the worker starts, and nothing can replace it while a launch runs — so
          * this question has the same answer every time, and asking it once spares every allocation a
          * read from memory. `ASSUMED` to pay on the host; the figure is a device one (▶ the note at the
          * top).
@@ -1094,14 +1094,14 @@ static __device__ SYS__NOINLINE sys__heap_node* sys__heap__zzpackage_make_sized(
         sys__fault__raise(0ull, SYS__HEAP__FAULT_GEOMETRY);
         return (sys__heap_node*)0;
     }
-    /* ⭐⭐ AND THIS IS THE WHOLE OF AN ALLOCATION WHEN THERE IS ROOM: a look at a number in block-local
+    /* ⭐⭐ AND THIS IS THE WHOLE OF AN ALLOCATION WHEN THERE IS ROOM: a look at a number in worker-local
      * storage, a subtraction, and the same number moved on. Nothing here reaches the pool: which chunk,
      * its tag and its watermark were all read once, when the carving started.
      * ⛳ THE ROOM IS ASKED OF THE CACHED NUMBER rather than of the chunk, which is the same arithmetic the
      * chunk would have done and is why nothing is checked twice. */
     sys__heap_carving* carving = sys__heap_carving_at(from);
     if (carving->chunk == 0) {
-        /* Nothing is cached, which is a cold block or the first allocation after a boundary. The walk is
+        /* Nothing is cached, which is a cold worker or the first allocation after a boundary. The walk is
          * paid once and every allocation after it pays none. */
         const uint64_t held = sys__computing_base__zzpackage_get_heap_provider(computing_base, from);
         if (held != 0ull) {
@@ -1119,7 +1119,7 @@ static __device__ SYS__NOINLINE sys__heap_node* sys__heap__zzpackage_make_sized(
     if (at == 0ull) {
         /* Nothing is being carved yet, or what was has no room left. Either way the answer is another
          * chunk, and taking one is a compare-and-swap over the heap allocation pool that depends on
-         * nothing — which is what keeps the first allocation of a block's life from waiting on something
+         * nothing — which is what keeps the first allocation of a worker's life from waiting on something
          * that does not exist. */
         const uint32_t idx = sys__heap__zzprivate_claim_chunk();
         if (idx == SYS__HEAP__NO_CHUNK) {
@@ -1127,19 +1127,19 @@ static __device__ SYS__NOINLINE sys__heap_node* sys__heap__zzpackage_make_sized(
             return (sys__heap_node*)0;
         }
         /* ⛔ THE HEAD OF THE ONE BEING LEFT GOES BACK FIRST. Everything below reads and writes the chunk
-         * this block is moving to; the one behind it is about to be handed to a release that will read
-         * its count, and a count sitting next to a watermark this block never wrote is the state the tag
+         * this worker is moving to; the one behind it is about to be handed to a release that will read
+         * its count, and a count sitting next to a watermark this worker never wrote is the state the tag
          * exists to prevent. */
         (void)sys__heap__zzprivate_stop_carving(from);
         sys__heap_node* behind = provider;
         provider = sys__heap__zzprivate_chunk_base(idx);
-        /* The block that just asked is written into the fresh heap chunk, so an object can be traced back
+        /* The worker that just asked is written into the fresh heap chunk, so an object can be traced back
          * to whoever is carving where it sits without being handed anything. */
         sys__heap_chunk__zzprivate_init(provider, sys__heap__offset(computing_base), true);
         sys__computing_base__zzpackage_set_heap_provider(computing_base, from, sys__heap__offset(provider));
 
-        /* ⛔ AND THE ONE THE BLOCK IS LEAVING HAS TO BE LET GO OF, HERE, OR IT IS A LEAK NOTHING REPORTS.
-         * The hold being given up is the block's own — the 1 the heap allocation pool's compare-and-swap
+        /* ⛔ AND THE ONE THE WORKER IS LEAVING HAS TO BE LET GO OF, HERE, OR IT IS A LEAK NOTHING REPORTS.
+         * The hold being given up is the worker's own — the 1 the heap allocation pool's compare-and-swap
          * took when this chunk was claimed — and it means "I am carving from this". That stops being true
          * at this line. It can be the last hold already, if everything placed there died while it was
          * still current; then the heap chunk goes home now, by the same path as any other emptying.
@@ -1147,14 +1147,14 @@ static __device__ SYS__NOINLINE sys__heap_node* sys__heap__zzpackage_make_sized(
          * ⛔ AND THE REQUESTOR GOES WITH IT, AT THIS LINE AND NOT AT THE END OF THE COMPUTATION. ⚖
          * ARCHITECT: *"you then need to remove it when you get a new chunk, not when you exit from compute
          * otherwise you lock the release of that heap chunk."* The slot says WHO IS CARVING HERE, and that
-         * stops being true on the line above — so a heap chunk left behind must not go on naming a block
+         * stops being true on the line above — so a heap chunk left behind must not go on naming a worker
          * that has moved on, and one sitting in the bin must name nobody at all.
          * ⇒ ⭐ AND IT IS WHAT WOULD MAKE THE REFERENCE COUNTABLE IF ANYONE EVER WANTED IT TO BE. Held to
          * the end of a computation, a recycled heap chunk would still owe a release into a computing base
          * — whose method raises, because a release reaching one is a mistake by definition — so every
          * recycle would fault. Given back HERE, the count comes down while the base is plainly alive and
          * nothing is ever owed at recycle. The clear is what makes the choice free. */
-        /* ⚠ AND `behind` IS NULL ON A BLOCK'S FIRST ALLOCATION, when there is no previous heap chunk to
+        /* ⚠ AND `behind` IS NULL ON A WORKER'S FIRST ALLOCATION, when there is no previous heap chunk to
          * leave. `release` answers false for a null and always has; `set_ref` writes through what it is
          * given and does not, so the guard belongs here rather than in it — a setter that quietly
          * accepts nothing is a setter that hides a caller's mistake. */
@@ -1179,11 +1179,11 @@ static __device__ SYS__NOINLINE sys__heap_node* sys__heap__zzpackage_make_sized(
     head[0].num_args = 1u;        /* the reference the caller is about to store */
     head[0].args[SYS__HEAP_OBJECT__LOCK] = 0ull;   /* the chunk was not zeroed; every head field is written */
     SYS__HEAP_OBJECT__NODES(&head[0]) = nodes;     /* how far it reaches, which nothing else can work out */
-    /* ⭐ THE HOLD IS COUNTED IN BLOCK-LOCAL STORAGE AND NOT IN THE CHUNK, which is the second thing this
+    /* ⭐ THE HOLD IS COUNTED IN WORKER-LOCAL STORAGE AND NOT IN THE CHUNK, which is the second thing this
      * cache removes from an allocation and the more expensive of the two: writing it down was a
      * compare-and-swap loop over a word in the pool, every single time. Here it is an increment of a
-     * number nobody else is touching, and the run of them is written down once when the block moves off.
-     * ⛳ THE ONE THAT IS NOT GATHERED IS `start_block`'s, which places the computing base by hand into a
+     * number nobody else is touching, and the run of them is written down once when the worker moves off.
+     * ⛳ THE ONE THAT IS NOT GATHERED IS `start_worker`'s, which places the computing base by hand into a
      * chunk it has just made and is carving from nothing. */
     carving->appends += 1u;
     return head;
@@ -1205,8 +1205,8 @@ static __device__ inline sys__heap_node* sys__heap__make(sys__kind kind) {
     return sys__heap__zzpackage_make_sized(kind, sys__heap__object_nodes(kind));
 }
 
-/* ── STARTING A BLOCK OFF ────────────────────────────────────────────────────────────────────────────
- * Turn a fresh heap chunk into the one a block keeps, and put the thing it works with inside it.
+/* ── STARTING A WORKER OFF ────────────────────────────────────────────────────────────────────────────
+ * Turn a fresh heap chunk into the one a worker keeps, and put the thing it works with inside it.
  *
  * This is the one allocation that cannot go through the ordinary path, and the reason is a circle: what
  * carves small things out of a chunk is remembered in the computing base, and the computing base is a
@@ -1219,18 +1219,18 @@ static __device__ inline sys__heap_node* sys__heap__make(sys__kind kind) {
  * findable ends up in the one place that is always there.
  *
  * ⚠ AND THAT IS TRUE OF WHERE A BASE LIVES TODAY, NOT OF WHAT A BASE IS. ⚖ RULED: a base belongs in the
- * system register's own allocation, indexed by block id. There it provides for nothing, so releasing one
+ * system register's own allocation, indexed by worker id. There it provides for nothing, so releasing one
  * would give up its own granule and its holds and nothing else — and the refusal above becomes
  * unnecessary rather than load-bearing. Read the paragraph as a fact about this arrangement, which
  * expires when the base moves.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
-static __device__ inline sys__heap_node* sys__heap__start_block(sys__heap_node* chunk) {
-    /* ⛳ AND WHATEVER WAS REMEMBERED GOES, BECAUSE THIS IS THE ONE PLACE A BLOCK'S BASE IS ESTABLISHED.
-     * It runs once per block at boot and there is usually nothing to forget; saying so here is
+static __device__ inline sys__heap_node* sys__heap__start_worker(sys__heap_node* chunk) {
+    /* ⛳ AND WHATEVER WAS REMEMBERED GOES, BECAUSE THIS IS THE ONE PLACE A WORKER'S BASE IS ESTABLISHED.
+     * It runs once per worker at boot and there is usually nothing to forget; saying so here is
      * what makes the remembered base's promise — that it can only be absent, never wrong — true of every
      * site rather than of the ones that happened to be thought of. */
     sys__heap__forget_base();
-    /* The heap base address is a published static rather than a parameter, so a block running before the
+    /* The heap base address is a published static rather than a parameter, so a worker running before the
      * boot path has published one is a thing that can happen and has to be refused here. That is the price
      * of not passing it: a parameter cannot be missing, and a static can. One line, and it is the only
      * place the absence is checkable. */
@@ -1242,22 +1242,22 @@ static __device__ inline sys__heap_node* sys__heap__start_block(sys__heap_node* 
 
     sys__heap_node* head = chunk + at;
     head[0].dtype    = SYS__KIND__COMPUTING_BASE;
-    head[0].num_args = 1u;                        /* held by the block, for as long as the block runs */
+    head[0].num_args = 1u;                        /* held by the worker, for as long as the worker runs */
     head[0].args[SYS__HEAP_OBJECT__LOCK] = 0ull;   /* the chunk was not zeroed; every head field is written */
     SYS__HEAP_OBJECT__NODES(&head[0]) = nodes;     /* placed by hand, and it still says how far it reaches */
     /* The state word is poison like the rest until something writes it, and `init` fills only what its
-     * caller holds — so a base being carved has to say this block holds it before it can be filled. Both
+     * caller holds — so a base being carved has to say this worker holds it before it can be filled. Both
      * statements are the computing base's business, so they are ONE call rather than two — which is what
      * keeps the raw state store private.
      *
      * ⛳ LATER: ⚖ ARCHITECT — the bases become the SYSTEM REGISTER's to hand out, at which point
-     * `start_block` stops placing them at all and an engine-side init becomes the only caller from
+     * `start_worker` stops placing them at all and an engine-side init becomes the only caller from
      * outside that file. This line goes with it.
-     * ⚠ AND THE REGISTER HAS NO ALLOCATION OF ITS OWN TO PUT THEM IN: it rides with block zero and carves
-     * from that block's providers. So the bases do not move to a new place, they move to a DIFFERENT
-     * BLOCK'S — out of the chunk each block carves from and into block zero's. That is what the heap's
+     * ⚠ AND THE REGISTER HAS NO ALLOCATION OF ITS OWN TO PUT THEM IN: it rides with worker zero and carves
+     * from that worker's providers. So the bases do not move to a new place, they move to a DIFFERENT
+     * WORKER'S — out of the chunk each worker carves from and into worker zero's. That is what the heap's
      * floor argument is written against, and it says so there. */
-    (void)sys__computing_base__zzpackage_start(head + 1, sys__silicon__block_id());
+    (void)sys__computing_base__zzpackage_start(head + 1, sys__silicon__worker_id());
     /* ⛳ AND THE REQUESTOR IS WRITTEN HERE RATHER THAN AT `init` ABOVE, FOR THE ONE REASON THIS PATH
      * EXISTS: the base a heap chunk would name does not exist until it has been placed IN that heap
      * chunk. Every other claim can name its requestor while initialising; this one is the circle the
@@ -1265,30 +1265,30 @@ static __device__ inline sys__heap_node* sys__heap__start_block(sys__heap_node* 
     sys__heap_chunk__zzprivate_set_ref(chunk, SYS__CHUNK__REQUESTOR, sys__heap__offset(head + 1), true);
     sys__computing_base__zzpackage_set_heap_provider(head + 1, SYS__COMPUTING_BASE__OBJECTS, sys__heap__offset(chunk));
 
-    /* ONE hold, for the base living here — and NOT a second one for the block carving from it, which is
+    /* ONE hold, for the base living here — and NOT a second one for the worker carving from it, which is
      * the hold `claim_chunk` takes when the heap allocation pool hands a heap chunk out.
      *
      * ⛔ THAT IS RIGHT FOR EITHER CHUNK THIS CAN BE GIVEN, BUT FOR DIFFERENT REASONS, AND IT LOOKS LIKE AN
      * OMISSION EITHER WAY. One that came from the heap allocation pool arrived with the carving hold
      * already on it — the 1 the claim's compare-and-swap took — and `make` gives that one up when the
-     * block moves off; taking another here would count it twice. Chunk zero never came from the heap
+     * worker moves off; taking another here would count it twice. Chunk zero never came from the heap
      * allocation pool, because nothing ever put it there — the pass that fills the free list skips it — so
      * it has no carving hold and needs none: its offset is zero, and zero is what the provider slot means
      * by "nothing is being carved from", so the slot cannot name it and `make` always takes a fresh heap
      * chunk instead. A carving hold there would be one nothing ever gives up, on a chunk nothing ever
      * carves from.
      *
-     * ⚠ WHICH OF THE TWO THIS IS, IS THE CALLER'S CHOICE, AND THE BOOT MAKES IT BY BLOCK. Chunk zero can
-     * be given to one block and no more, so the block that starts first is handed it and every other one
+     * ⚠ WHICH OF THE TWO THIS IS, IS THE CALLER'S CHOICE, AND THE BOOT MAKES IT BY WORKER. Chunk zero can
+     * be given to one worker and no more, so the worker that starts first is handed it and every other one
      * comes through the entry below with a chunk of its own. The slot written just above is therefore
-     * inert for the first block and live for all the rest.
+     * inert for the first worker and live for all the rest.
      *
      * ⭐ AND THE CHUNK IS SAFE EITHER WAY. The computing base's row in the teardown hands nothing back and
      * frees nothing — it raises — so the hold taken here is never given up, this count can never reach
      * zero, and the heap allocation pool can never be handed the chunk back. */
     sys__heap_chunk__zzpackage_add(chunk);
 
-    /* And this is where the block says what it is working with, into the slot the register names. It
+    /* And this is where the worker says what it is working with, into the slot the register names. It
      * is written straight into the node rather than through the array's set, for the same reason the
      * read above does not go through its get: a set would release whatever was there and retain what
      * arrives, and what is here is a plain number the boot placed. */
@@ -1298,24 +1298,24 @@ static __device__ inline sys__heap_node* sys__heap__start_block(sys__heap_node* 
             sys__fault__raise(0ull, SYS__HEAP__FAULT_NOT_PUBLISHED);
             return (sys__heap_node*)0;
         }
-        sys__heap__object_full_address(where.args[0] + (uint64_t)sys__silicon__block_id())->args[0] =
+        sys__heap__object_full_address(where.args[0] + (uint64_t)sys__silicon__worker_id())->args[0] =
             sys__heap__offset(head + 1);
     }
     return head + 1;
 }
 
-/* ── AND A BLOCK STARTING ITSELF ─────────────────────────────────────────────────────────────────────
- * The same thing for a block nobody can hand a chunk to: it takes one from the free stack first and then
+/* ── AND A WORKER STARTING ITSELF ─────────────────────────────────────────────────────────────────────
+ * The same thing for a worker nobody can hand a chunk to: it takes one from the free stack first and then
  * starts off in it.
  *
  * ⭐⭐ THE TAKING IS WHY THIS EXISTS RATHER THAN THE STARTING. Chunk zero is the only room that can be
  * given away from outside, because it is the only chunk the free stack never holds — anything else offered
- * from outside could be handed to an allocation in the same breath. So a second block cannot be given
+ * from outside could be handed to an allocation in the same breath. So a second worker cannot be given
  * room; it has to take some, and taking is the allocator's own business. Putting the two steps together
- * here is what lets a caller ask for a block to start without asking for a chunk to exist.
+ * here is what lets a caller ask for a worker to start without asking for a chunk to exist.
  *
  * ⭐ AND THE HOLD ARRIVES WITH THE CHUNK, WHICH IS WHY NOTHING IS TAKEN HERE. The claim's compare-and-swap
- * puts the count at one, and that is the carving hold — the one `make` gives up when this block fills the
+ * puts the count at one, and that is the carving hold — the one `make` gives up when this worker fills the
  * chunk and moves on. The paragraph above says why a second one here would be counting it twice.
  *
  * ⛔ A CHUNK TAKEN AND THEN NOT USED IS NOT PUT BACK, AND IT IS NOT MEANT TO BE. Starting off can only
@@ -1324,10 +1324,10 @@ static __device__ inline sys__heap_node* sys__heap__start_block(sys__heap_node* 
  * whole pool goes back at once. Winding one chunk out by hand would be a path nothing exercises, for a
  * case where nothing else survives either.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
-static __device__ inline sys__heap_node* sys__heap__start_own_block(void) {
+static __device__ inline sys__heap_node* sys__heap__start_own_worker(void) {
     const uint32_t idx = sys__heap__zzprivate_claim_chunk();
     if (idx == SYS__HEAP__NO_CHUNK) return (sys__heap_node*)0;
-    return sys__heap__start_block(sys__heap__zzprivate_chunk_base(idx));
+    return sys__heap__start_worker(sys__heap__zzprivate_chunk_base(idx));
 }
 
 /* The heap chunk an allocation sits in, as a pointer rather than an index.
@@ -1372,12 +1372,12 @@ unsigned long long sys_abi_full_address(unsigned long long offset) {
     return (unsigned long long)(uintptr_t)sys__heap__object_full_address((uint64_t)offset);
 }
 
-unsigned long long sys_abi_base_address(unsigned int block) {
+unsigned long long sys_abi_base_address(unsigned int worker) {
     if (!sys__heap__zzpackage_published()) return 0ull;
     const sys__heap_node where = sys__system_register__get(SYS__SYSTEM_REGISTER__COMPUTING_BASE_ARRAY);
     if (where.dtype != SYS__KIND__VALUE_INT || where.args[0] == 0ull || !sys__node_array__is(where.args[0])) return 0ull;
-    if (block >= sys__computing_base__host()) return 0ull;   /* a block's: the host's slot after them is no block's */
-    return (unsigned long long)(uintptr_t)sys__heap__zzpackage_computing_base((uint32_t)block);
+    if (worker >= sys__computing_base__host()) return 0ull;   /* a worker's: the host's slot after them is no worker's */
+    return (unsigned long long)(uintptr_t)sys__heap__zzpackage_computing_base((uint32_t)worker);
 }
 
 /* ⛔⛔ WHETHER THE DEALLOCATION TALLY IS LIVE AT ALL, AND IT HAS TO BE ASKED SEPARATELY. It is behind a

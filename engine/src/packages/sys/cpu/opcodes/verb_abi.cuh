@@ -19,9 +19,9 @@
  * This file is the one bridge between the two shapes, written ONCE as a macro instead of once per verb.
  *
  * ⭐⭐ AND THE `sys` HALF NEEDS NOTHING ELSE, WHICH IS THE FINDING THAT MADE THIS CHEAP. `MEASURED`
- * over every published `sys` verb body: **NOT ONE OF THEM CALLS `eng__eval`.** There are no special
+ * over every published `sys` verb body: **NOT ONE OF THEM CALLS `engine__eval`.** There are no special
  * forms in the ABI's sense. `if` does not evaluate an arm — it retags the chosen `QUOTED_LIST` as an
- * ordinary `OBJECT_REFERENCE` and answers it; `eng__eval__zzprivate_first_form` then descends into it
+ * ordinary `OBJECT_REFERENCE` and answers it; `engine__eval__zzprivate_first_form` then descends into it
  * because it names a LIST — the test is on the POINTEE's kind, not on a rewrite.
  * ⇒ ★★ **CONTROL FLOW LIVES IN THE EVALUATOR'S SCAN, NOT IN THE VERBS**, so "special form" here means
  *   only "a verb that answers a reference to a list", and that needs no special ABI at all.
@@ -138,7 +138,7 @@ static __device__ inline sys__heap_node sys__engine__abi__error(uint64_t code) {
          * other field describes belongs to the evaluator, so the call gets a per-call view rather     \
          * than the bridge writing into state its caller also reads. Four words on the stack.          \
          * ⛔ AND IT IS WHERE `base` ENTERS THE RULED SHAPE AT ALL: the verb signature does not carry   \
-         * it, so without this line `sys__clone` and `sys__create` have no arena to carve from. */     \
+         * it, so without this line `sys__list__clone` and `sys__object__create` have no arena to carve from. */     \
         sys__engine__ctx zzprivate_ctx = *sys__engine__ctx_current();                                                  \
         zzprivate_ctx.base = base;                                                                     \
         const sys__heap_node answer = VERB_FN(argv, argc, &zzprivate_ctx);                             \
@@ -152,5 +152,15 @@ static __device__ inline sys__heap_node sys__engine__abi__error(uint64_t code) {
         if (sys__heap_node__carries_reference(answer.dtype))                                         \
             (void)sys__heap_object__release(answer.args[0]);                                         \
     }
+
+/* ══ THE BRIDGE NAMED BY ITS ENTRY ══════════════════════════════════════════════════════════════════
+ * ⚖ 2026-12-07 *"have the bridge generate the adapter"*: a package that names its verbs' C entries by role writes only
+ * the entry — `nn_abi__vector__add`, `(argv, argc, ctx)` answering a value — and the adapter the evaluator dispatches is
+ * made beside it as `ENTRY##_adapter`, a name no row and no reader writes. A form-writing entry, `(base, form)`, has the
+ * adapter's shape already: its adapter hands the form on. The package's rows name the entry, and its
+ * `<package>__LANGUAGE_CONTRACT__ADAPTER` says which function the dispatch runs for a row (▶ `heap_object__impl.cuh`);
+ * `SYS__ENGINE__ABI__ENTRY_DECLARE` declares an adapter by its entry and `SYS__ENGINE__FORM__ENTRY` makes a form-writing
+ * entry's (▶ `contracts/objects/heap_node.cuh`). */
+#define SYS__ENGINE__ABI__ENTRY(ENTRY)          SYS__ENGINE__ABI__BRIDGE(ENTRY##_adapter, ENTRY)
 
 #endif /* SILVANN__PACKAGES_SYS_CPU_OPCODES_VERB_ABI_CUH */

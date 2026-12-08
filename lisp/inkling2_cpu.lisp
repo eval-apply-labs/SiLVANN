@@ -20,9 +20,7 @@
   ;; the embedding the CPU's (EMBED_ON_CPU, ▶ inkling2.lisp `embed`): a token's row — EMB_TOK's first — decoded from
   ;; c_embedding into c_emb, its answer: the card, waiting on it, copies the row across and un-rotates it
   (picture embedding_picture (let ((tok (nth EMB_TOK 0)))
-                               (nn__turboquant__decode (nn__vector__range c_embedding (* tok EMBEDDING_HALVES) EMBEDDING_HALVES)
-                                                       (nn__vector__range c_embedding (+ EMBEDDING_SCALES tok) 1)
-                                                       c_emb 1 HIDDEN EMBEDDING_BITS)
+                               (nn__vector__convert (nn__vector__matrix_row c_embedding tok) c_emb)
                                c_emb)))
 
 ;; what a CPU block sees: the picture, the tables, the card's hand and picks — the bindings as they stand

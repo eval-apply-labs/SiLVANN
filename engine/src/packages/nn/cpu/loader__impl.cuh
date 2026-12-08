@@ -6,14 +6,14 @@
 #include <stdlib.h>
 #include <string.h>                             /* the slice's copies: memcpy, memset */
 #include "expert__header.cuh"                           /* the index this reads into, and what it publishes */
-#include "../../sys/cpu/silicon/silicon__header.cuh"   /* the family's file_read */
+#include "../../sys/cpu/silicon/silicon__header.cuh"   /* the family's sys__file__read */
 #include "../../sys/cpu/silicon/pad.cuh"                /* a card's landing pad, what a promotion is moved through */
 #include "../contracts/objects/routed.cuh"               /* a streamed prompt's batch, at the most */
 
 /* ══ ⭐⭐ THE LOADER — AN EXPERT'S DISK READ, OFF THE EVALUATOR'S THREAD ════════════════════════════════════
  * ⚖ *"go ahead with the loader pool and prefetch"*. A few host threads do nothing but read: each takes a queued
  * READ — an expert's four slices, from its file into a slot reserved for it — and does it with the worker
- * family's `file_read`. Everything the INDEX knows stays on the evaluator's thread: the slot is taken (or an
+ * family's `sys__file__read`. Everything the INDEX knows stays on the evaluator's thread: the slot is taken (or an
  * old expert evicted for it) when the read is queued, and the expert is admitted when the read is settled.
  * ⛳ SO A LOADER THREAD TOUCHES BYTES AND NEVER THE INDEX, and a read in flight is in no LRU chain — nothing
  *   can choose it as a victim while its bytes are arriving.
@@ -46,7 +46,7 @@ typedef struct nn__loader__read {
     uint64_t queued_ns;            /* a GATHER: when it was queued, for the time it takes to land */
     unsigned device;               /* a GATHER's: its card, whose pad it is moved through */
     bool     in_place;             /* a GATHER: every piece in RAM registered with the card, copied from where it lies */
-    sys__pad__ticket ticket;       /* a GATHER: its last copy queued — on the card once the card's queue reaches it */
+    sys__pinned_ram_pad__ticket ticket;       /* a GATHER: its last copy queued — on the card once the card's queue reaches it */
     /* a READ's slices, each a thread's (NN-97): every slice with bytes, those a thread has taken, those landed, and
      *   whether any failed — the read DONE or FAILED when the last lands. Set when its first slice is taken. */
     uint32_t slices_all, slices_taken, slices_landed;
@@ -59,10 +59,10 @@ typedef struct nn__loader__read {
 
 static nn__loader__read nn__loader__zzprivate_reads[NN__EXPERT__FLIGHT_RECORDS];
 static void nn__expert_tier__zzprivate_forget(void);
-static sys__os__lock    nn__loader__zzprivate_lock = SYS__OS__LOCK_INIT;
-static sys__os__condition nn__loader__zzprivate_work = SYS__OS__CONDITION_INIT;   /* a read was queued */
-static sys__os__condition nn__loader__zzprivate_done = SYS__OS__CONDITION_INIT;   /* a read finished   */
-static sys__os__thread  nn__loader__zzprivate_threads[NN__EXPERT__LOADERS_MAX];
+static sys_os__lock    nn__loader__zzprivate_lock = SYS_OS__LOCK_INIT;
+static sys_os__condition nn__loader__zzprivate_work = SYS_OS__CONDITION_INIT;   /* a read was queued */
+static sys_os__condition nn__loader__zzprivate_done = SYS_OS__CONDITION_INIT;   /* a read finished   */
+static sys_os__thread  nn__loader__zzprivate_threads[NN__EXPERT__LOADERS_MAX];
 static unsigned         nn__loader__zzprivate_started = 0u;
 static bool             nn__loader__zzprivate_stopping = false;
 static uint64_t         nn__loader__zzprivate_count[NN__EXPERT__COUNTS];
@@ -83,19 +83,19 @@ static unsigned nn__loader__zzprivate_n_spans = 0u;
 /* `bytes` from `at` registered with `family` (the calling thread's card bound): true when it was, or already is. */
 static bool nn__loader__register(sys__silicon_family__id family, uint64_t at, uint64_t bytes) {
     if (bytes == 0ull) return true;
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     for (unsigned i = 0u; i < nn__loader__zzprivate_n_spans; ++i) {
         const nn__loader__span* s = &nn__loader__zzprivate_spans[i];
-        if (s->family == family && s->lo <= at && at + bytes <= s->hi) { sys__os__lock_give(&nn__loader__zzprivate_lock); return true; }
+        if (s->family == family && s->lo <= at && at + bytes <= s->hi) { sys_os__lock__give(&nn__loader__zzprivate_lock); return true; }
     }
     bool ok = nn__loader__zzprivate_n_spans < NN__EXPERT__SPANS_MAX;
     void* card_at = 0;
-    ok = ok && sys__gpu__memory_register_host(family, (void*)(uintptr_t)at, (size_t)bytes, &card_at);
+    ok = ok && sys__host_ram__register(family, (void*)(uintptr_t)at, (size_t)bytes, &card_at);
     if (ok) {
         const nn__loader__span s = { at, at + bytes, family };
         nn__loader__zzprivate_spans[nn__loader__zzprivate_n_spans++] = s;
     }
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return ok;
 }
 
@@ -104,7 +104,7 @@ static bool nn__loader__register(sys__silicon_family__id family, uint64_t at, ui
 static bool nn__loader__zzprivate_in_place(sys__silicon_family__id family, const nn__expert__gather* runs) {
     uint64_t pieces = 0ull;
     bool ok = runs->runs != 0u;
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     for (unsigned i = 0u; i < runs->runs && ok; ++i) {
         const nn__expert__run* u = &runs->run[i];
         pieces += u->count;
@@ -117,7 +117,7 @@ static bool nn__loader__zzprivate_in_place(sys__silicon_family__id family, const
         }
         ok = inside && pieces <= NN__EXPERT__IN_PLACE_PIECES;
     }
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return ok;
 }
 
@@ -134,15 +134,15 @@ static inline uint32_t nn__loader__zzprivate_halves(const nn__loader__read* r) {
  * last one's ticket in `t`: the card's own queue waits for it where the expert is admitted (▶ `…_card_waits`), so neither
  * this thread nor the card's waits for the copy on the host. The copies run on the card's own channel, beside the kernels
  * on its compute queue. */
-static bool nn__loader__zzprivate_gather(const nn__loader__read* r, unsigned half, sys__pad__ticket* t) {
-    sys__pad* p = sys__pad__of(r->family, r->device);
+static bool nn__loader__zzprivate_gather(const nn__loader__read* r, unsigned half, sys__pinned_ram_pad__ticket* t) {
+    sys__pad* p = sys__pinned_ram_pad__of(r->family, r->device);
     if (p == 0) return false;
     if (r->in_place) {
         for (unsigned i = 0u; i < r->runs.runs; ++i) {
             const nn__expert__run* u = &r->runs.run[i];
             for (uint64_t c = 0ull; c < u->count; ++c) {
                 if (u->into + c * u->into_stride + u->bytes > r->bytes) return false;
-                if (!sys__pad__send_from(p, (const void*)(uintptr_t)(u->from + c * u->from_stride),
+                if (!sys__pinned_ram_pad__send_from(p, (const void*)(uintptr_t)(u->from + c * u->from_stride),
                                          (void*)(uintptr_t)(r->room + u->into + c * u->into_stride), u->bytes, t))
                     return false;
             }
@@ -152,8 +152,8 @@ static bool nn__loader__zzprivate_gather(const nn__loader__read* r, unsigned hal
     const uint64_t split = (r->bytes / 2ull) & ~4095ull;
     const uint64_t lo = nn__loader__zzprivate_halves(r) == 1u || half == 0u ? 0ull : split;
     const uint64_t hi = nn__loader__zzprivate_halves(r) == 1u || half == 1u ? r->bytes : split;
-    sys__pad__hold h;
-    uint8_t* at = sys__pad__claim(p, SYS__PAD__UP, hi - lo, &h);
+    sys__pinned_ram_pad__hold h;
+    uint8_t* at = sys__pinned_ram_pad__claim(p, SYS__PAD__UP, hi - lo, &h);
     if (at == 0) return false;
     /* the runs are this process's own memory — a CPU worker's slots — so they are read through the host family's door */
     static __thread sys__silicon_family__id host = SYS__SILICON_FAMILY__NONE;
@@ -166,24 +166,24 @@ static bool nn__loader__zzprivate_gather(const nn__loader__read* r, unsigned hal
             ok = into + u->bytes <= r->bytes;
             const uint64_t a = into > lo ? into : lo, b = into + u->bytes < hi ? into + u->bytes : hi;
             if (ok && a < b)
-                ok = sys__gpu__memory_read(host, at + (a - lo), (const void*)(uintptr_t)(u->from + c * u->from_stride + (a - into)),
+                ok = sys__memory__read(host, at + (a - lo), (const void*)(uintptr_t)(u->from + c * u->from_stride + (a - into)),
                                            (size_t)(b - a));
         }
     }
-    if (!ok) { sys__pad__release(p, &h); return false; }
-    return sys__pad__send(p, &h, (void*)(uintptr_t)(r->room + lo), t);
+    if (!ok) { sys__pinned_ram_pad__release(p, &h); return false; }
+    return sys__pinned_ram_pad__send(p, &h, (void*)(uintptr_t)(r->room + lo), t);
 }
 
 /* A gather about to be admitted: the card's own queue waits until its copies have landed — what the card computes after
- * reads the expert, and the host does not wait (`sys__pad__card_waits`). On the card's own thread. */
+ * reads the expert, and the host does not wait (`sys__pinned_ram_pad__card_waits`). On the card's own thread. */
 static inline bool nn__loader__zzprivate_card_waits(const nn__loader__read* r) {
     if (r->job != NN__LOADER__JOB_GATHER || r->ticket.number == 0ull) return true;
-    return sys__pad__card_waits(sys__pad__of(r->family, r->device), r->ticket);
+    return sys__pinned_ram_pad__card_waits(sys__pinned_ram_pad__of(r->family, r->device), r->ticket);
 }
 
 static void* nn__loader__zzprivate_run(void* unused) {
     (void)unused;
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     for (;;) {
         /* the oldest first — so a layer's promotions land in the order its verb will compute them: a job queued, or one
          *   another thread is moving whose slices are not all taken (NN-97: an expert's slices read side by side, where the
@@ -199,7 +199,7 @@ static void* nn__loader__zzprivate_run(void* unused) {
         }
         if (job == 0) {
             if (nn__loader__zzprivate_stopping) break;
-            sys__os__condition_wait(&nn__loader__zzprivate_work, &nn__loader__zzprivate_lock);
+            sys_os__condition__wait(&nn__loader__zzprivate_work, &nn__loader__zzprivate_lock);
             continue;
         }
         const bool gather = job->job == NN__LOADER__JOB_GATHER;
@@ -219,19 +219,19 @@ static void* nn__loader__zzprivate_run(void* unused) {
         if (open != 0u) {
             slice = (unsigned)__builtin_ctz(open);
             job->slices_taken |= 1u << slice;
-            if ((job->slices_all & ~job->slices_taken) != 0u) sys__os__condition_wake_all(&nn__loader__zzprivate_work);
+            if ((job->slices_all & ~job->slices_taken) != 0u) sys_os__condition__wake_all(&nn__loader__zzprivate_work);
         }
         const nn__loader__read r = *job;
-        sys__os__lock_give(&nn__loader__zzprivate_lock);
+        sys_os__lock__give(&nn__loader__zzprivate_lock);
         bool ok = true;
-        sys__pad__ticket queued = { SYS__PAD__UP, 0ull };
+        sys__pinned_ram_pad__ticket queued = { SYS__PAD__UP, 0ull };
         if (gather) ok = slice < NN__EXPERT__SLICES && nn__loader__zzprivate_gather(&r, slice, &queued);
         else if (slice < NN__EXPERT__SLICES) {
             const uint64_t step = r.backing.stride[slice] != 0ull ? r.backing.stride[slice] : r.backing.bytes[slice];
-            ok = sys__gpu__file_read(r.family, r.backing.file, r.backing.from[slice] + r.expert * step, r.backing.bytes[slice],
+            ok = sys__file__read(r.family, r.backing.file, r.backing.from[slice] + r.expert * step, r.backing.bytes[slice],
                                      (void*)(uintptr_t)(r.room + r.backing.into[slice]));
         }
-        sys__os__lock_take(&nn__loader__zzprivate_lock);
+        sys_os__lock__take(&nn__loader__zzprivate_lock);
         if (slice < NN__EXPERT__SLICES) job->slices_landed |= 1u << slice;
         if (!ok) job->slices_failed = true;
         if (gather && queued.number > job->ticket.number) job->ticket = queued;   /* the channel's order: the last covers all */
@@ -244,10 +244,10 @@ static void* nn__loader__zzprivate_run(void* unused) {
                                                                                  - nn__loader__zzprivate_reading_since;
             }
             if (gather && !job->slices_failed && job->in_place) ++nn__loader__zzprivate_count[NN__EXPERT__COUNT_IN_PLACE];
-            sys__os__condition_wake_all(&nn__loader__zzprivate_done);
+            sys_os__condition__wake_all(&nn__loader__zzprivate_done);
         }
     }
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return 0;
 }
 
@@ -260,7 +260,7 @@ static bool nn__loader__zzprivate_start(void) {
     if (want > NN__EXPERT__LOADERS_MAX) want = NN__EXPERT__LOADERS_MAX;
     nn__loader__zzprivate_stopping = false;
     for (unsigned t = 0u; t < want; ++t) {
-        if (!sys__os__thread_start(&nn__loader__zzprivate_threads[t], nn__loader__zzprivate_run, 0)) break;
+        if (!sys_os__thread__start(&nn__loader__zzprivate_threads[t], nn__loader__zzprivate_run, 0)) break;
         ++nn__loader__zzprivate_started;
     }
     return nn__loader__zzprivate_started != 0u;
@@ -268,13 +268,13 @@ static bool nn__loader__zzprivate_start(void) {
 
 /* The package's teardown: every thread told to stop once the queue is empty, and joined. */
 static void nn__loader__zzpackage_stop(void) {
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     const unsigned n = nn__loader__zzprivate_started;
     nn__loader__zzprivate_stopping = true;
-    sys__os__condition_wake_all(&nn__loader__zzprivate_work);
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
-    for (unsigned t = 0u; t < n; ++t) sys__os__thread_join(nn__loader__zzprivate_threads[t]);
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__condition__wake_all(&nn__loader__zzprivate_work);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
+    for (unsigned t = 0u; t < n; ++t) sys_os__thread__join(nn__loader__zzprivate_threads[t]);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     nn__loader__zzprivate_started = 0u;
     /* ⛔⛔ AND NOTHING OF THIS MACHINE'S IS LEFT FOR THE NEXT. A read or a promotion that landed and was never settled
      *   stays in the table, and a machine booted after this one in the same process — the text model booted again after a
@@ -286,10 +286,10 @@ static void nn__loader__zzpackage_stop(void) {
     for (unsigned i = 0u; i < NN__EXPERT__FLIGHT_RECORDS; ++i) nn__loader__zzprivate_reads[i].state = NN__LOADER__FREE;
     /* the registered RAM given back to its families, before the memory under it goes with the machine */
     for (unsigned i = 0u; i < nn__loader__zzprivate_n_spans; ++i)
-        sys__gpu__memory_unregister_host(nn__loader__zzprivate_spans[i].family, (void*)(uintptr_t)nn__loader__zzprivate_spans[i].lo);
+        sys__host_ram__unregister(nn__loader__zzprivate_spans[i].family, (void*)(uintptr_t)nn__loader__zzprivate_spans[i].lo);
     nn__loader__zzprivate_n_spans = 0u;
     nn__expert_tier__zzprivate_forget();
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
 }
 
 /* This worker's read of `expert` in flight, or none. Called with the lock held. ⛳ A READ IS ITS WORKER'S: two workers of
@@ -420,24 +420,24 @@ static __device__ inline int nn__expert__request(sys__silicon_family__id family,
         return nn__expert__touch(layer, type, expert) ? NN__EXPERT__RESIDENT : NN__EXPERT__REFUSED;
     }
     const uint64_t owner = nn__expert__zzpackage_owner();
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     nn__loader__read* r = nn__loader__zzprivate_find(owner, layer, type, expert);
     if (r != 0) {
         if (!predicted && r->predicted) { r->predicted = false; ++nn__loader__zzprivate_count[NN__EXPERT__COUNT_PREDICTED_USED]; }
-        sys__os__lock_give(&nn__loader__zzprivate_lock);
+        sys_os__lock__give(&nn__loader__zzprivate_lock);
         return NN__EXPERT__ARRIVING;
     }
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     if (backing == 0 || backing->file == 0ull) return NN__EXPERT__REFUSED;
 
     uint64_t slot = 0ull, room = 0ull;
     if (!nn__loader__zzprivate_room(layer, type, pinned, npinned, &slot, &room)) return NN__EXPERT__REFUSED;
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     nn__loader__read* free_read = 0;
     for (unsigned i = 0u; i < NN__EXPERT__FLIGHT_RECORDS && free_read == 0; ++i)
         if (nn__loader__zzprivate_reads[i].state == NN__LOADER__FREE) free_read = &nn__loader__zzprivate_reads[i];
     if (free_read == 0 || nn__loader__zzprivate_left(owner) == 0u || !nn__loader__zzprivate_start()) {
-        sys__os__lock_give(&nn__loader__zzprivate_lock);
+        sys_os__lock__give(&nn__loader__zzprivate_lock);
         (void)nn__expert__type_give(type, slot);
         return NN__EXPERT__REFUSED;
     }
@@ -452,8 +452,8 @@ static __device__ inline int nn__expert__request(sys__silicon_family__id family,
     free_read->job = NN__LOADER__JOB_READ;
     free_read->made = free_read->seq = ++nn__loader__zzprivate_seq;
     ++nn__loader__zzprivate_count[predicted ? NN__EXPERT__COUNT_PREDICTED : NN__EXPERT__COUNT_MISSES];
-    sys__os__condition_wake_one(&nn__loader__zzprivate_work);
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__condition__wake_one(&nn__loader__zzprivate_work);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return NN__EXPERT__ARRIVING;
 }
 
@@ -473,9 +473,9 @@ static __device__ inline unsigned nn__expert__read_ahead(sys__silicon_family__id
             (void)__atomic_add_fetch(&nn__loader__zzprivate_count[NN__EXPERT__COUNT_AHEAD_ON_CARD], 1ull, __ATOMIC_RELAXED);
             if (!nn__expert_tier__zzprivate_ahead_on_card()) continue;
         }
-        sys__os__lock_take(&nn__loader__zzprivate_lock);
+        sys_os__lock__take(&nn__loader__zzprivate_lock);
         const bool coming = nn__loader__zzprivate_find(owner, layer, type, ids[i]) != 0;
-        sys__os__lock_give(&nn__loader__zzprivate_lock);
+        sys_os__lock__give(&nn__loader__zzprivate_lock);
         if (coming) continue;
         if (nn__expert__request(family, layer, type, ids[i], backing, true, ids, n, 0) != NN__EXPERT__ARRIVING) break;
         ++queued;
@@ -488,7 +488,7 @@ static __device__ inline unsigned nn__expert__read_ahead(sys__silicon_family__id
 /* Now, in ns, for the gathers' time to land. */
 static inline uint64_t nn__loader__zzprivate_now_ns(void) {
     struct timespec a;
-    sys__os__clock(&a);
+    sys_os__clock__read(&a);
     return (uint64_t)a.tv_sec * 1000000000ull + (uint64_t)a.tv_nsec;
 }
 
@@ -517,14 +517,14 @@ static inline void nn__loader__zzprivate_let_go(nn__loader__read* r) {
     if (r->state != NN__LOADER__WAITING || r->job != NN__LOADER__JOB_GATHER) return;
     r->state = NN__LOADER__QUEUED;
     r->seq = ++nn__loader__zzprivate_seq;
-    sys__os__condition_wake_all(&nn__loader__zzprivate_work);
+    sys_os__condition__wake_all(&nn__loader__zzprivate_work);
 }
 
 static inline void nn__loader__zzprivate_wait(void) {
     struct timespec a, b;
-    sys__os__clock(&a);
-    sys__os__condition_wait(&nn__loader__zzprivate_done, &nn__loader__zzprivate_lock);
-    sys__os__clock(&b);
+    sys_os__clock__read(&a);
+    sys_os__condition__wait(&nn__loader__zzprivate_done, &nn__loader__zzprivate_lock);
+    sys_os__clock__read(&b);
     nn__loader__zzprivate_count[NN__EXPERT__COUNT_WAIT_NS] += (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ull + (uint64_t)(b.tv_nsec - a.tv_nsec);
     ++nn__loader__zzprivate_count[NN__EXPERT__COUNT_WAITS];
 }
@@ -594,7 +594,7 @@ static __device__ inline void nn__expert_tier__drain(sys__silicon_family__id fam
     uint64_t age[NN__EXPERT__TIER_K_MAX * 4u], read[NN__EXPERT__TIER_K_MAX * 4u];
     unsigned n_age = 0u, n_read = 0u;
     const unsigned most = NN__EXPERT__TIER_K_MAX * 4u;
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     for (unsigned i = 0u; i < NN__EXPERT_TIER__NOTES; ++i) {
         nn__expert_tier__note_mail* n = &nn__expert_tier__zzprivate_mail[i];
         if (n->op == 0u || n->worker != worker || n->layer != layer || n->type != type) continue;
@@ -605,7 +605,7 @@ static __device__ inline void nn__expert_tier__drain(sys__silicon_family__id fam
         --nn__expert_tier__zzprivate_mail_used;
     }
     const unsigned left = nn__loader__zzprivate_left(nn__expert__zzpackage_owner()), keep = 2u * NN__EXPERT__TIER_K_MAX;
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     for (unsigned i = 0u; i < n_age; ++i) (void)nn__expert__age(layer, type, age[i]);
     const unsigned want = left > keep ? (n_read < left - keep ? n_read : left - keep) : 0u;
     if (n_read > want)
@@ -618,7 +618,7 @@ static __device__ inline void nn__expert_tier__drain(sys__silicon_family__id fam
 static __device__ inline bool nn__expert__settle(uint64_t layer, uint64_t type) {
     bool ok = true;
     const uint64_t owner = nn__expert__zzpackage_owner();
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     /* ⛳ IN THE ORDER THIS WORKER MADE THEM, NOT THE TABLE'S: an admission makes its expert the band's most recent, and
      *   which entry a read took depends on the other workers' reads around it */
     for (;;) {
@@ -644,7 +644,7 @@ static __device__ inline bool nn__expert__settle(uint64_t layer, uint64_t type) 
             nn__expert_tier__zzprivate_admitted(owner, layer, type, expert, true);
         }
     }
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return ok;
 }
 
@@ -656,28 +656,28 @@ static __device__ inline int nn__expert__promote(sys__silicon_family__id family,
     if (me.args[NN__EXPERT__SLOT_AT] != 0ull) return NN__EXPERT__RESIDENT;
     const uint64_t owner = nn__expert__zzpackage_owner(), bytes = nn__expert__type_bytes(type);
     const bool in_place = nn__loader__zzprivate_in_place(family, gather);
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     nn__loader__read* free_read = 0;
     for (unsigned i = 0u; i < NN__EXPERT__FLIGHT_RECORDS; ++i) {
         nn__loader__read* r = &nn__loader__zzprivate_reads[i];
         if (r->state != NN__LOADER__FREE && r->owner == owner && r->layer == layer && r->type == type && r->expert == expert) {
-            sys__os__lock_give(&nn__loader__zzprivate_lock);
+            sys_os__lock__give(&nn__loader__zzprivate_lock);
             return NN__EXPERT__ARRIVING;
         }
         if (r->state == NN__LOADER__FREE && free_read == 0) free_read = r;
     }
     if (nn__loader__zzprivate_left(owner) == 0u) free_read = 0;
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     if (free_read == 0 || bytes == 0ull) return NN__EXPERT__REFUSED;      /* no room in flight: the CPU keeps it this time */
     uint64_t slot = 0ull, room = 0ull;
     if (!nn__loader__zzprivate_room(layer, type, pinned, npinned, &slot, &room)) return NN__EXPERT__REFUSED;
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     /* ⛳ AN ENTRY ANOTHER WORKER TOOK MEANWHILE IS NOT A REFUSAL: a group's cards promote at once, and refusing the second
      *   would make which promotion each card starts a matter of timing — their tiers part from boot to boot */
     for (unsigned i = 0u; free_read->state != NN__LOADER__FREE && i < NN__EXPERT__FLIGHT_RECORDS; ++i)
         free_read = &nn__loader__zzprivate_reads[i];
     if (free_read->state != NN__LOADER__FREE || nn__loader__zzprivate_left(owner) == 0u || !nn__loader__zzprivate_start()) {
-        sys__os__lock_give(&nn__loader__zzprivate_lock);
+        sys_os__lock__give(&nn__loader__zzprivate_lock);
         (void)nn__expert__type_give(type, slot);
         return NN__EXPERT__REFUSED;
     }
@@ -691,41 +691,41 @@ static __device__ inline int nn__expert__promote(sys__silicon_family__id family,
     free_read->slot = slot; free_read->room = room;
     free_read->gather = true; free_read->bytes = bytes; free_read->runs = *gather;
     free_read->job = NN__LOADER__JOB_GATHER;
-    free_read->device = sys__silicon__bound_device(family); free_read->in_place = in_place;
+    free_read->device = sys__device__bound(family); free_read->in_place = in_place;
     free_read->made = free_read->seq = ++nn__loader__zzprivate_seq;
     free_read->queued_ns = nn__loader__zzprivate_now_ns();
     ++nn__loader__zzprivate_count[NN__EXPERT__COUNT_PROMOTED];
-    if (!hold) sys__os__condition_wake_one(&nn__loader__zzprivate_work);
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    if (!hold) sys_os__condition__wake_one(&nn__loader__zzprivate_work);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return NN__EXPERT__ARRIVING;
 }
 
 static __device__ inline bool nn__expert__ahead(uint64_t layer, uint64_t type, uint64_t expert) {
     const uint64_t owner = nn__expert__zzpackage_owner();
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     nn__loader__read* r = nn__loader__zzprivate_find(owner, layer, type, expert);
     const bool queued = r != 0 && r->state == NN__LOADER__QUEUED;
     if (queued) r->seq = ++nn__loader__zzprivate_front;
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return queued;
 }
 
 static __device__ inline unsigned nn__expert__flight_mine(void) {
     const uint64_t owner = nn__expert__zzpackage_owner();
     unsigned n = 0u;
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     for (unsigned i = 0u; i < NN__EXPERT__FLIGHT_RECORDS; ++i) {
         const nn__loader__read* r = &nn__loader__zzprivate_reads[i];
         n += r->state != NN__LOADER__FREE && r->owner == owner;
     }
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return n;
 }
 
 static __device__ inline unsigned nn__expert__flight_free(void) {
     const uint64_t owner = nn__expert__zzpackage_owner();
     unsigned n = 0u, mine = 0u;
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     /* this worker's room is its own FLIGHT_MAX less what it holds (▶ `…_left`), within what the table has free */
     for (unsigned i = 0u; i < NN__EXPERT__FLIGHT_RECORDS; ++i) {
         const nn__loader__read* r = &nn__loader__zzprivate_reads[i];
@@ -733,7 +733,7 @@ static __device__ inline unsigned nn__expert__flight_free(void) {
         n += free_now;
         mine += !free_now && r->owner == owner;
     }
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     const unsigned left = mine < NN__EXPERT__FLIGHT_MAX ? NN__EXPERT__FLIGHT_MAX - mine : 0u;
     return n < left ? n : left;
 }
@@ -741,7 +741,7 @@ static __device__ inline unsigned nn__expert__flight_free(void) {
 static __device__ inline bool nn__expert__settle_one(uint64_t layer, uint64_t type, uint64_t expert) {
     bool ok = true;
     const uint64_t owner = nn__expert__zzpackage_owner();
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     for (;;) {
         nn__loader__read* r = nn__loader__zzprivate_find(owner, layer, type, expert);
         if (r == 0) break;
@@ -759,15 +759,15 @@ static __device__ inline bool nn__expert__settle_one(uint64_t layer, uint64_t ty
         }
         break;
     }
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return ok;
 }
 
 static __device__ inline uint64_t nn__expert__count(unsigned which) {
     if (which >= NN__EXPERT__COUNTS) return 0ull;
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     const uint64_t n = nn__loader__zzprivate_count[which];
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return n;
 }
 
@@ -1038,9 +1038,9 @@ static bool nn__expert_tier__zzpackage_hand_down(sys__silicon_family__id family,
     bool there = false;
     sys__heap_node me;
     if (nn__expert__slot(layer, type, expert, &me)) {
-        sys__os__lock_take(&nn__loader__zzprivate_lock);
+        sys_os__lock__take(&nn__loader__zzprivate_lock);
         const bool coming = nn__loader__zzprivate_find(owner, layer, type, expert) != 0;
-        sys__os__lock_give(&nn__loader__zzprivate_lock);
+        sys_os__lock__give(&nn__loader__zzprivate_lock);
         uint64_t slot = 0ull, room = 0ull;
         if (me.args[NN__EXPERT__SLOT_AT] != 0ull || coming) {
             there = true;                                            /* in RAM still, or on its way from the disk */
@@ -1050,20 +1050,20 @@ static bool nn__expert_tier__zzpackage_hand_down(sys__silicon_family__id family,
             nn__expert__gather g;
             g.runs = 0u;
             bool ok = nn__loader__zzpackage_host_of(room) == room && nn__expert_tier__part_runs(t, 0u, room, true, &g)
-                   && sys__gpu__memory_read(family, stage, (const void*)(uintptr_t)card_at, (size_t)extent);
+                   && sys__memory__read(family, stage, (const void*)(uintptr_t)card_at, (size_t)extent);
             for (unsigned i = 0u; ok && i < g.runs; ++i) {
                 const nn__expert__run* u = &g.run[i];
                 for (uint64_t c = 0ull; ok && c < u->count; ++c) {
                     const uint64_t from = u->into + c * u->into_stride;
                     ok = from + u->bytes <= extent
-                      && sys__gpu__memory_read(host, (void*)(uintptr_t)(u->from + c * u->from_stride), stage + from, (size_t)u->bytes);
+                      && sys__memory__read(host, (void*)(uintptr_t)(u->from + c * u->from_stride), stage + from, (size_t)u->bytes);
                 }
             }
-            sys__os__lock_take(&nn__loader__zzprivate_lock);
+            sys_os__lock__take(&nn__loader__zzprivate_lock);
             there = ok && nn__expert__admit(layer, expert, room, type);
             if (!there) (void)nn__expert__type_give(type, slot);
             else        ++nn__loader__zzprivate_count[NN__EXPERT__COUNT_HANDED_DOWN];
-            sys__os__lock_give(&nn__loader__zzprivate_lock);
+            sys_os__lock__give(&nn__loader__zzprivate_lock);
         }
     }
     sys__silicon__host_act_as(acting);
@@ -1084,7 +1084,7 @@ static __device__ inline int nn__expert_tier__promote_from(sys__silicon_family__
     if (w < NN__LOADER__ZZPRIVATE_OWNERS) nn__loader__zzprivate_gone[w][2] = 0u;
     const int got = nn__expert__promote(family, layer, type, x, &g, pinned, npinned);
     if (t->exclusive != 2u || got != NN__EXPERT__ARRIVING) return got;
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     for (unsigned i = 0u; i < NN__EXPERT__FLIGHT_RECORDS; ++i) {
         nn__expert_tier__waiting* a = &nn__expert_tier__zzprivate_waiting[i];
         if (a->used) continue;
@@ -1098,7 +1098,7 @@ static __device__ inline int nn__expert_tier__promote_from(sys__silicon_family__
         for (uint64_t p = 0u; p < t->parts; ++p)
             nn__expert_tier__zzprivate_post(t->part_worker + p, NN__EXPERT_TIER__NOTE_READ, nn__loader__zzprivate_gone[w][0],
                                             t->part_type, nn__loader__zzprivate_gone[w][1]);
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
     return got;
 }
 
@@ -1113,15 +1113,15 @@ static void nn__loader__zzprivate_release_gathers(uint64_t by) {
         r->seq = ++nn__loader__zzprivate_seq;
         any = true;
     }
-    if (any) sys__os__condition_wake_all(&nn__loader__zzprivate_work);
+    if (any) sys_os__condition__wake_all(&nn__loader__zzprivate_work);
 }
 
 /* ⭐ THE CPUS ARE DONE: the promotions this worker held go now, while the card computes what comes next. */
 static __device__ inline void nn__expert_tier__written(void) {
     const uint64_t owner = nn__expert__zzpackage_owner();
-    sys__os__lock_take(&nn__loader__zzprivate_lock);
+    sys_os__lock__take(&nn__loader__zzprivate_lock);
     nn__loader__zzprivate_release_gathers(owner);
-    sys__os__lock_give(&nn__loader__zzprivate_lock);
+    sys_os__lock__give(&nn__loader__zzprivate_lock);
 }
 
 static __device__ inline bool nn__expert_tier__visit(sys__silicon_family__id family, const nn__expert_tier* t, const uint64_t* ids,
@@ -1146,13 +1146,13 @@ static __device__ inline bool nn__expert_tier__visit(sys__silicon_family__id fam
     }
     {
         const uint64_t owner = nn__expert__zzpackage_owner();
-        sys__os__lock_take(&nn__loader__zzprivate_lock);
+        sys_os__lock__take(&nn__loader__zzprivate_lock);
         nn__loader__zzprivate_count[NN__EXPERT__COUNT_PICKS] += k;
         nn__loader__zzprivate_count[NN__EXPERT__COUNT_HITS] += hits;
         for (unsigned j = 0u; j < k; ++j)
             if (!held[j] && nn__loader__zzprivate_find(owner, layer, type, ids[j]) != 0)
                 ++nn__loader__zzprivate_count[NN__EXPERT__COUNT_PICKED_ARRIVING];
-        sys__os__lock_give(&nn__loader__zzprivate_lock);
+        sys_os__lock__give(&nn__loader__zzprivate_lock);
     }
     /* ⚖ 2026-10-06 — HOW MANY TO COPY IS A FUNCTION OF HOW LONG THE CPUS TAKE: above the line of hits one, at or below it
      *   the tier's `landing` — few picks on the card leave the CPUs a long share, and two copies hide behind it.
@@ -1261,12 +1261,12 @@ static void nn__expert_tier__zzprivate_forget(void) {
 
 /* The layer's slice chosen again: its `shared` most picked (the lowest numbered at a tie), the counts halved. An expert
  * leaving it is kept by the card with the fewest picks computed so far, the lowest numbered at a tie. */
-static void nn__expert_tier__zzprivate_choose(nn__expert_tier__slice* v, uint64_t layer, uint64_t shared, uint32_t ranks,
+static void nn__expert_tier__zzprivate_choose(nn__expert_tier__slice* vector, uint64_t layer, uint64_t shared, uint32_t ranks,
                                               const uint64_t* computed) {
-    const uint64_t E = v->experts;
-    uint32_t* c = v->count + layer * E;
-    uint8_t* in = v->in + layer * E;
-    uint8_t* keeper = v->keeper + layer * E;
+    const uint64_t E = vector->experts;
+    uint32_t* c = vector->count + layer * E;
+    uint8_t* in = vector->in + layer * E;
+    uint8_t* keeper = vector->keeper + layer * E;
     uint32_t least = 0u;
     for (uint32_t r = 1u; r < ranks; ++r) if (computed[r] < computed[least]) least = r;
     uint8_t* was = (uint8_t*)malloc(E);
@@ -1294,12 +1294,12 @@ static inline bool nn__expert_tier__zzprivate_posted(const uint64_t* gen, uint32
         if (r == me) continue;
         if (__atomic_load_n(&gen[r], __ATOMIC_ACQUIRE) < call) {
             struct timespec t0, t;
-            sys__os__clock(&t0);
+            sys_os__clock__read(&t0);
             for (uint32_t spin = 1u; __atomic_load_n(&gen[r], __ATOMIC_ACQUIRE) < call; ++spin) {
                 if (spin < 256u) continue;
-                sys__os__yield();
+                sys_os__thread__yield();
                 if ((spin & 1023u) != 0u) continue;
-                sys__os__clock(&t);
+                sys_os__clock__read(&t);
                 if ((uint64_t)(t.tv_sec - t0.tv_sec) > (uint64_t)NN__EXPERT_TIER__PATIENCE) return false;
             }
         }
@@ -1310,15 +1310,15 @@ static inline bool nn__expert_tier__zzprivate_posted(const uint64_t* gen, uint32
 /* Card `me` of `ranks` posts its `k` picks and which it holds, and waits for every other card's post of the same call;
  * false when one never comes, or routed the position otherwise — the cards would sum different experts. `ids` and
  * `held` come back every card's, card by card. */
-static inline bool nn__expert_tier__zzprivate_share(uint32_t me, uint32_t ranks, unsigned k, const uint64_t* ids,
+static inline bool nn__expert_tier__zzprivate_share(uint32_t me, uint32_t ranks, unsigned key, const uint64_t* ids,
                                                    const bool* held, uint8_t all_held[][NN__EXPERT__TIER_K_MAX]) {
     nn__expert_tier__board* b = &nn__expert_tier__zzprivate_board;
     const uint64_t call = ++b->calls[me], at = call & 1u;
-    for (unsigned j = 0u; j < k; ++j) { b->ids[at][me][j] = ids[j]; b->held[at][me][j] = held[j] ? 1u : 0u; }
+    for (unsigned j = 0u; j < key; ++j) { b->ids[at][me][j] = ids[j]; b->held[at][me][j] = held[j] ? 1u : 0u; }
     __atomic_store_n(&b->gen[me], call, __ATOMIC_RELEASE);
     if (!nn__expert_tier__zzprivate_posted(b->gen, me, ranks, call)) return false;
     for (uint32_t r = 0u; r < ranks; ++r)
-        for (unsigned j = 0u; j < k; ++j) {
+        for (unsigned j = 0u; j < key; ++j) {
             if (b->ids[at][r][j] != ids[j]) return false;
             all_held[r][j] = b->held[at][r][j];
         }
@@ -1411,7 +1411,7 @@ static __device__ inline bool nn__expert_tier__visit_group(sys__silicon_family__
     }
     {
         const uint64_t owner = nn__expert__zzpackage_owner();
-        sys__os__lock_take(&nn__loader__zzprivate_lock);
+        sys_os__lock__take(&nn__loader__zzprivate_lock);
         nn__loader__zzprivate_count[NN__EXPERT__COUNT_PICKS] += k;
         nn__loader__zzprivate_count[NN__EXPERT__COUNT_HITS] += hits;
         nn__loader__zzprivate_count[NN__EXPERT__COUNT_CARD_HITS + me] += hits;
@@ -1425,7 +1425,7 @@ static __device__ inline bool nn__expert_tier__visit_group(sys__silicon_family__
         for (unsigned j = 0u; j < k; ++j)
             if (!held[j] && nn__loader__zzprivate_find(owner, layer, type, ids[j]) != 0)
                 ++nn__loader__zzprivate_count[NN__EXPERT__COUNT_PICKED_ARRIVING];
-        sys__os__lock_give(&nn__loader__zzprivate_lock);
+        sys_os__lock__give(&nn__loader__zzprivate_lock);
     }
     /* this card's promotions: the picks no card holds that fell to it, by the qualifier, and the slice's it does not hold
      *   — the best first (▶ `nn__expert_tier__visit`) */

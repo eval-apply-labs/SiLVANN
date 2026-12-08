@@ -79,7 +79,7 @@ def f_one_tu(files):
 
 
 # ⛔⛔ THE INSIDE OF A LAUNCH MAY CONTAIN `>`, AND EXCLUDING IT SILENTLY LOSES SITES. The first form of
-# this pattern was `<<<([^,<>]+?),\s*([^,<>]+?)>>>`, which cannot match `<<<got->blocks, 1>>>` — so it
+# this pattern was `<<<([^,<>]+?),\s*([^,<>]+?)>>>`, which cannot match `<<<got->workers, 1>>>` — so it
 # found ONE launch in `boot.cuh` where there are four, and would have reported a count that was short by
 # three while looking exactly as confident. ⇒ ★ A PATTERN THAT EXCLUDES A CHARACTER EXCLUDES EVERY USE OF
 # IT, and the uses you did not think of are the ones it costs you.
@@ -92,12 +92,12 @@ def r_launch_width(files):
     BUYS TRUST IT HAS NOT EARNED.
 
     ⭐⭐ REWRITTEN 2026-09-23, AND THE CLAIM IS UNCHANGED WHILE THE SUBJECT MOVED. The launches became
-    `ENG__LAUNCH_ONE` / `ENG__LAUNCH_MANY` (▶ `engine/launch.cuh`) so the host build can mean something
+    `ENGINE__LAUNCH_ONE` / `ENGINE__LAUNCH_MANY` (▶ `engine/launch.cuh`) so the host build can mean something
     else by them, and the old form — count every `<<<>>>` and check each one's thread width — then found
     TWO sites and reported the tree had lost 21 launches.
 
     ⇒ ★ AND THE PROPERTY IS NOW STRONGER THAN IT WAS, WHICH IS WHY THIS IS NOT A WEAKENING. "One thread
-    per block" used to be 23 independent facts that happened to agree; it is now true BY CONSTRUCTION in
+    per worker" used to be 23 independent facts that happened to agree; it is now true BY CONSTRUCTION in
     the seam's macro definitions, and this rule's first job is to check that no site bypasses them. A raw
     `<<<` outside `launch.cuh` is now a failure in itself — which the old rule could not say, because
     every site was raw."""
@@ -117,23 +117,23 @@ def r_launch_width(files):
             continue
         for m in LAUNCH.finditer(body):
             stray.append(f"{k}: <<<{m.group(1)}>>>")
-        # ⛳ RESIDENT is a launch site like the others — a launch whose runners outlive the call, but
-        #   one thread per block all the same.
-        uses += len(re.findall(r'\bENG__LAUNCH_(?:ONE|MANY|RESIDENT)\s*\(', body))
+        # ⛳ RESIDENT is a launch site like the others — a launch whose workers outlive the call, but
+        #   one thread per worker all the same.
+        uses += len(re.findall(r'\bENGINE__LAUNCH_(?:ONE|MANY|RESIDENT)\s*\(', body))
     if stray:
         return False, (f"{len(stray)} launch(es) bypass the seam in `{SEAM}`: " + '; '.join(stray[:3]))
 
     # ⭐ THE SEAM'S DEFINITIONS ARE WHERE THE WIDTH NOW LIVES, so they are what is checked. Since the device
-    #   evaluator retired (2026-09-25) every launch is a host runner, one per block, which is thread zero of
-    #   that block BY CONSTRUCTION — so what is checked is that the seam still defines all three launches
+    #   evaluator retired (2026-09-25) every launch is a host worker, one per worker, which is thread zero of
+    #   that worker BY CONSTRUCTION — so what is checked is that the seam still defines all three launches
     #   and that no card launch (`<<<`) has come back into it. ⛳ Since 2026-11-04 no door runs its work in the
-    #   caller's thread as runner zero (the resident machine: a door builds as the host, ▶ `ENG__ABI__AS_THE_HOST`).
+    #   caller's thread as worker zero (the resident machine: a door builds as the host, ▶ `ENGINE__MACHINE__AS_THE_HOST`).
     seam = strip_comments(files.get(SEAM, ''))
-    defined = set(re.findall(r'#\s*define\s+(ENG__LAUNCH_(?:ONE|MANY|RESIDENT))\b', seam))
-    if defined != {'ENG__LAUNCH_ONE', 'ENG__LAUNCH_MANY', 'ENG__LAUNCH_RESIDENT'}:
+    defined = set(re.findall(r'#\s*define\s+(ENGINE__LAUNCH_(?:ONE|MANY|RESIDENT))\b', seam))
+    if defined != {'ENGINE__LAUNCH_ONE', 'ENGINE__LAUNCH_MANY', 'ENGINE__LAUNCH_RESIDENT'}:
         return False, f"`{SEAM}` does not define all three launches ({sorted(defined)}) — the seam is gone, not satisfied"
     if LAUNCH.search(seam):
-        return False, f"`{SEAM}` launches on a card again; the evaluator's launches are host runners"
+        return False, f"`{SEAM}` launches on a card again; the evaluator's launches are host workers"
     widths = ['1'] * len(defined)
 
     # ⭐ AND THE COUNT COMES OUT OF THE PROSE, not out of this file.
@@ -144,7 +144,7 @@ def r_launch_width(files):
     if int(m.group(1)) != uses:
         return False, f"the prose claims {m.group(1)} launch sites and the tree has {uses}"
     return True, (f"{uses} sites, all through the seam; its {len(widths)} definitions are "
-                  f"one-thread-per-block; the prose says {uses}")
+                  f"one-thread-per-worker; the prose says {uses}")
 
 def f_launch_width(files):
     """⛳ THE FALSIFIER MOVED WITH THE RULE, and the old one was DEAD: it mutated a `<<<1, 1>>>` in
@@ -351,7 +351,7 @@ RULES = [
      "the whole visibility scheme rests on it: `static` only gives internal linkage over the program if the program is one TU",
      r_one_tu, f_one_tu),
     ('launch_width', 'docs/design/evaluator.md', 'launch sites',
-     "every kernel is written for the one thread it runs on, so a launch that started more than one per block would run its work several times over",
+     "every kernel is written for the one thread it runs on, so a launch that started more than one per worker would run its work several times over",
      r_launch_width, f_launch_width),
     ('fault_pc', 'packages/sys/contracts/objects/stack.cuh', 'left at zero',
      "the pc slot is not a program counter here; the operation word carries the identity, and a real pc in it would be read as one",

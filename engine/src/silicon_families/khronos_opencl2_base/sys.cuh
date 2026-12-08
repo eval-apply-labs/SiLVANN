@@ -78,15 +78,15 @@ typedef struct khronos_opencl2_base__state {
     cl_device_id     device[KHRONOS_OPENCL2_BASE__DEVICES_MAX];
     cl_context       context[KHRONOS_OPENCL2_BASE__DEVICES_MAX];     /* one each: ▶ the note above */
     cl_command_queue queue[KHRONOS_OPENCL2_BASE__DEVICES_MAX];       /* one in-order queue each */
-    sys__os__lock    lock;                                      /* the live list, and a kernel's arguments */
+    sys_os__lock    lock;                                      /* the live list, and a kernel's arguments */
     khronos_opencl2_base__allocation* live;                          /* every allocation not yet freed */
     size_t           live_count, live_room;
     uint64_t         changed[KHRONOS_OPENCL2_BASE__DEVICES_MAX];     /* a card's live list changed, counted (▶ nn.cuh's launch) */
     uint64_t         launched[KHRONOS_OPENCL2_BASE__DEVICES_MAX];    /* ...as it stood at the card's last launch */
 } khronos_opencl2_base__state;
 
-static khronos_opencl2_base__state khronos_opencl2_base__zzprivate_state = { 0u, {0}, {0}, {0}, SYS__OS__LOCK_INIT, 0, 0u, 0u, {0}, {0} };
-static sys__os__once          khronos_opencl2_base__zzprivate_once  = SYS__OS__ONCE_INIT;
+static khronos_opencl2_base__state khronos_opencl2_base__zzprivate_state = { 0u, {0}, {0}, {0}, SYS_OS__LOCK_INIT, 0, 0u, 0u, {0}, {0} };
+static sys_os__once          khronos_opencl2_base__zzprivate_once  = SYS_OS__ONCE_INIT;
 static __thread uint32_t      khronos_opencl2_base__zzprivate_bound = 0u;
 
 /* Whether a device can do what this family asks of it: both kinds of shared virtual memory. */
@@ -126,7 +126,7 @@ static void khronos_opencl2_base__zzprivate_stand_up(void) {
 }
 
 static inline khronos_opencl2_base__state* khronos_opencl2_base__zzpackage_up(void) {
-    sys__os__once_run(&khronos_opencl2_base__zzprivate_once, khronos_opencl2_base__zzprivate_stand_up);
+    sys_os__once__run(&khronos_opencl2_base__zzprivate_once, khronos_opencl2_base__zzprivate_stand_up);
     return khronos_opencl2_base__zzprivate_state.count > 0u ? &khronos_opencl2_base__zzprivate_state : 0;
 }
 
@@ -139,7 +139,7 @@ static inline cl_command_queue khronos_opencl2_base__zzpackage_queue(void) {
 /* ── THE LIVE LIST ───────────────────────────────────────────────────────────────────────────────────── */
 static inline bool khronos_opencl2_base__zzprivate_keep(khronos_opencl2_base__state* s, void* at, size_t bytes, uint32_t card) {
     bool kept = true;
-    sys__os__lock_take(&s->lock);
+    sys_os__lock__take(&s->lock);
     if (s->live_count == s->live_room) {
         size_t room = s->live_room ? 2u * s->live_room : 64u;
         khronos_opencl2_base__allocation* grown =
@@ -151,7 +151,7 @@ static inline bool khronos_opencl2_base__zzprivate_keep(khronos_opencl2_base__st
         ++s->live_count;
         ++s->changed[card];
     }
-    sys__os__lock_give(&s->lock);
+    sys_os__lock__give(&s->lock);
     return kept;
 }
 
@@ -159,23 +159,23 @@ static inline bool khronos_opencl2_base__zzprivate_keep(khronos_opencl2_base__st
  * allocate — a host buffer, say. */
 static inline bool khronos_opencl2_base__zzpackage_owner(khronos_opencl2_base__state* s, const void* at, uint32_t* card) {
     bool found = false;
-    sys__os__lock_take(&s->lock);
+    sys_os__lock__take(&s->lock);
     for (size_t i = 0u; i < s->live_count && !found; ++i)
         if ((const char*)at >= (const char*)s->live[i].at && (const char*)at < (const char*)s->live[i].at + s->live[i].bytes) {
             *card = s->live[i].card; found = true;
         }
-    sys__os__lock_give(&s->lock);
+    sys_os__lock__give(&s->lock);
     return found;
 }
 
 static inline bool khronos_opencl2_base__zzprivate_forget(khronos_opencl2_base__state* s, void* at, uint32_t* card) {
     bool found = false;
-    sys__os__lock_take(&s->lock);
+    sys_os__lock__take(&s->lock);
     for (size_t i = 0u; i < s->live_count; ++i)
         if (s->live[i].at == at) {
             *card = s->live[i].card; s->live[i] = s->live[--s->live_count]; ++s->changed[*card]; found = true; break;
         }
-    sys__os__lock_give(&s->lock);
+    sys_os__lock__give(&s->lock);
     return found;
 }
 
@@ -205,24 +205,24 @@ static inline void khronos_opencl2_base__zzprivate_release(void* at) {
 
 /* The queue a copy or a fill with these two ends goes to: the card that owns either end, the card side
  * first; the bound card's when neither is this family's. */
-static inline cl_command_queue khronos_opencl2_base__zzprivate_queue_for(const void* a, const void* b) {
+static inline cl_command_queue khronos_opencl2_base__zzprivate_queue_for(const void* first, const void* second) {
     khronos_opencl2_base__state* s = khronos_opencl2_base__zzpackage_up();
     if (s == 0) return 0;
     uint32_t card = 0u;
-    if (khronos_opencl2_base__zzpackage_owner(s, a, &card) || khronos_opencl2_base__zzpackage_owner(s, b, &card))
+    if (khronos_opencl2_base__zzpackage_owner(s, first, &card) || khronos_opencl2_base__zzpackage_owner(s, second, &card))
         return s->queue[card];
     return khronos_opencl2_base__zzpackage_queue();
 }
 
 /* ── THE DOORS ───────────────────────────────────────────────────────────────────────────────────────── */
-static inline bool khronos_opencl2_base__memory_allocate(void** at, size_t bytes) {
+static inline bool sys_khronos_opencl2_base__memory__allocate(void** at, size_t bytes) {
     *at = khronos_opencl2_base__zzprivate_allocate(bytes, 0);
     return *at != 0;
 }
 
-static inline void khronos_opencl2_base__memory_free(void* at) { khronos_opencl2_base__zzprivate_release(at); }
+static inline void sys_khronos_opencl2_base__memory__free(void* at) { khronos_opencl2_base__zzprivate_release(at); }
 
-static inline bool khronos_opencl2_base__memory_zerofill(void* at, size_t bytes) {
+static inline bool sys_khronos_opencl2_base__memory__zero(void* at, size_t bytes) {
     if (bytes == 0u) return true;
     cl_command_queue q = khronos_opencl2_base__zzprivate_queue_for(at, 0);
     const cl_uchar zero = 0u;
@@ -233,13 +233,13 @@ static inline bool khronos_opencl2_base__memory_zerofill(void* at, size_t bytes)
  *   before it on that card, as `hipMemcpy` does.
  * ⛳ A COPY OF NOTHING IS DONE, as `hipMemcpy`'s is: OpenCL refuses one (`CL_INVALID_VALUE`), and a caller's empty list —
  *   a chunk with no picks for the card's tier — then failed the whole program. */
-static inline bool khronos_opencl2_base__memory_read(void* to, const void* from, size_t bytes) {
+static inline bool sys_khronos_opencl2_base__memory__read(void* to, const void* from, size_t bytes) {
     if (bytes == 0u) return true;
     cl_command_queue q = khronos_opencl2_base__zzprivate_queue_for(from, to);
     return q && clEnqueueSVMMemcpy(q, CL_TRUE, to, from, bytes, 0u, 0, 0) == CL_SUCCESS;
 }
 
-static inline bool khronos_opencl2_base__memory_write(void* to, const void* from, size_t bytes) {
+static inline bool sys_khronos_opencl2_base__memory__write(void* to, const void* from, size_t bytes) {
     if (bytes == 0u) return true;
     cl_command_queue q = khronos_opencl2_base__zzprivate_queue_for(to, from);
     return q && clEnqueueSVMMemcpy(q, CL_TRUE, to, from, bytes, 0u, 0, 0) == CL_SUCCESS;
@@ -247,7 +247,7 @@ static inline bool khronos_opencl2_base__memory_write(void* to, const void* from
 
 /* ⭐ A LAUNCH THE RUNTIME REFUSED IS REMEMBERED UNTIL ITS DEVICE IS WAITED FOR (⚖ 2026-11-19, the code review's row 4).
  *   The wait after a refused launch reports nothing, and the door's output keeps the bytes it had: a program would go on
- *   over a buffer no kernel wrote. So the launch raises its device's flag, and the next `compute_completed` on that device
+ *   over a buffer no kernel wrote. So the launch raises its device's flag, and the next `sys__device__completed` on that device
  *   answers false once, having waited: the engine raises that as a fault (`SYS__VERB_ABI__FAULT_WORK`), the program's
  *   turn ends in an error, and the machine stays up. A device's flag and not a thread's: the thread that collects a
  *   program's answer waits for each worker's device, and is not always the thread that launched there. */
@@ -260,7 +260,7 @@ static inline bool khronos_opencl2_base__zzprivate_launches_stood(uint32_t card)
     khronos_opencl2_base__zzprivate_launch_refused[card] = 0u;
     return false;
 }
-static inline bool khronos_opencl2_base__compute_completed(void) {
+static inline bool sys_khronos_opencl2_base__device__completed(void) {
     cl_command_queue q = khronos_opencl2_base__zzpackage_queue();
     const bool waited = q && clFinish(q) == CL_SUCCESS;
     return khronos_opencl2_base__zzprivate_launches_stood(khronos_opencl2_base__zzprivate_bound) && waited;
@@ -268,7 +268,7 @@ static inline bool khronos_opencl2_base__compute_completed(void) {
 
 /* The side channel: a second queue on the same card, so a copy through it does not wait behind the work
  * in the card's own queue. */
-static inline bool khronos_opencl2_base__side_open(void** channel) {
+static inline bool sys_khronos_opencl2_base__side_channel__open(void** channel) {
     khronos_opencl2_base__state* s = khronos_opencl2_base__zzpackage_up();
     if (s == 0 || khronos_opencl2_base__zzprivate_bound >= s->count) return false;
     cl_int err = CL_SUCCESS;
@@ -279,38 +279,38 @@ static inline bool khronos_opencl2_base__side_open(void** channel) {
     return true;
 }
 
-static inline void khronos_opencl2_base__side_close(void* channel) {
+static inline void sys_khronos_opencl2_base__side_channel__close(void* channel) {
     if (channel) (void)clReleaseCommandQueue((cl_command_queue)channel);
 }
 
-static inline bool khronos_opencl2_base__side_memory_read(void* to, const void* from, size_t bytes, void* channel) {
+static inline bool sys_khronos_opencl2_base__side_channel__read(void* to, const void* from, size_t bytes, void* channel) {
     if (bytes == 0u) return true;
     return clEnqueueSVMMemcpy((cl_command_queue)channel, CL_TRUE, to, from, bytes, 0u, 0, 0) == CL_SUCCESS;
 }
 
-static inline bool khronos_opencl2_base__side_memory_write(void* to, const void* from, size_t bytes, void* channel) {
+static inline bool sys_khronos_opencl2_base__side_channel__write(void* to, const void* from, size_t bytes, void* channel) {
     if (bytes == 0u) return true;
     return clEnqueueSVMMemcpy((cl_command_queue)channel, CL_TRUE, to, from, bytes, 0u, 0, 0) == CL_SUCCESS;
 }
 
 /* Mapped host RAM: one fine-grained allocation, whose address is the same for the host and the card. */
-static inline bool khronos_opencl2_base__memory_allocate_host_ram_mapped(void** at, void** card_at, size_t bytes) {
+static inline bool sys_khronos_opencl2_base__host_ram__allocate_mapped(void** at, void** card_at, size_t bytes) {
     *at = khronos_opencl2_base__zzprivate_allocate(bytes, CL_MEM_SVM_FINE_GRAIN_BUFFER);
     *card_at = *at;
     return *at != 0;
 }
 
-static inline void khronos_opencl2_base__memory_free_host_ram(void* at) { khronos_opencl2_base__zzprivate_release(at); }
+static inline void sys_khronos_opencl2_base__host_ram__free(void* at) { khronos_opencl2_base__zzprivate_release(at); }
 
 /* ⛔ OpenCL 2.0 cannot hand a kernel a pointer into RAM it did not allocate — that is fine-grained SYSTEM
  *   SVM, which the MI50's runtime does not offer — so this family answers no, and a caller copies. */
-static inline bool khronos_opencl2_base__memory_register_host(void* at, size_t bytes, void** card_at) {
+static inline bool sys_khronos_opencl2_base__host_ram__register(void* at, size_t bytes, void** card_at) {
     (void)at; (void)bytes; *card_at = 0;
     return false;
 }
-static inline void khronos_opencl2_base__memory_unregister_host(void* at) { (void)at; }
+static inline void sys_khronos_opencl2_base__host_ram__unregister(void* at) { (void)at; }
 
-static inline uint32_t khronos_opencl2_base__device_count(void) {
+static inline uint32_t sys_khronos_opencl2_base__device__count(void) {
     khronos_opencl2_base__state* s = khronos_opencl2_base__zzpackage_up();
     return s ? (uint32_t)s->count : 0u;
 }
@@ -321,51 +321,51 @@ static inline uint32_t khronos_opencl2_base__device_count(void) {
 static bool khronos_opencl2_base__zzpackage_card_builds(khronos_opencl2_base__state* s, uint32_t card);   /* nn.cuh */
 static uint8_t khronos_opencl2_base__zzprivate_checked[KHRONOS_OPENCL2_BASE__DEVICES_MAX];
 static uint8_t khronos_opencl2_base__zzprivate_refused[KHRONOS_OPENCL2_BASE__DEVICES_MAX];
-static inline uint32_t khronos_opencl2_base__bind_device(uint32_t index) {
+static inline uint32_t sys_khronos_opencl2_base__device__bind(uint32_t index) {
     khronos_opencl2_base__state* s = khronos_opencl2_base__zzpackage_up();
     if (s == 0 || index >= s->count) return 0u;
     if (!__atomic_load_n(&khronos_opencl2_base__zzprivate_checked[index], __ATOMIC_ACQUIRE)) {
-        sys__os__lock_take(&s->lock);
+        sys_os__lock__take(&s->lock);
         if (!khronos_opencl2_base__zzprivate_checked[index]) {
             khronos_opencl2_base__zzprivate_refused[index] = !khronos_opencl2_base__zzpackage_card_builds(s, index);
             if (khronos_opencl2_base__zzprivate_refused[index])
                 fprintf(stderr, KHRONOS_OPENCL2_BASE__NAME ": card %u refused — its compiler builds none of nn's doors\n", index);
             __atomic_store_n(&khronos_opencl2_base__zzprivate_checked[index], 1u, __ATOMIC_RELEASE);
         }
-        sys__os__lock_give(&s->lock);
+        sys_os__lock__give(&s->lock);
     }
     if (khronos_opencl2_base__zzprivate_refused[index]) return 0u;
     khronos_opencl2_base__zzprivate_bound = index;
     return 1u;
 }
 
-static inline uint32_t khronos_opencl2_base__bound_device(void) {
+static inline uint32_t sys_khronos_opencl2_base__device__bound(void) {
     khronos_opencl2_base__state* s = khronos_opencl2_base__zzpackage_up();
     return (s && khronos_opencl2_base__zzprivate_bound < s->count) ? khronos_opencl2_base__zzprivate_bound : 0xFFFFFFFFu;
 }
 
 /* ── A FILE, INTO THIS FAMILY'S MEMORY — ⚖ *"sys door"*. ▶ `sys/cpu/silicon/file.cuh`. A card: through a bounce buffer and this family's own copy. */
-static inline bool khronos_opencl2_base__file_open(const char* path, uint64_t* handle) { return sys__file__zzabi_open(path, handle); }
-static inline void khronos_opencl2_base__file_close(uint64_t handle) { sys__file__zzabi_close(handle); }
-static inline bool khronos_opencl2_base__file_read(uint64_t handle, uint64_t offset, uint64_t bytes, void* to) {
-    return sys__file__zzabi_read_through(handle, offset, bytes, to, khronos_opencl2_base__memory_write);
+static inline bool sys_khronos_opencl2_base__file__open(const char* path, uint64_t* handle) { return sys_base__file__open(path, handle); }
+static inline void sys_khronos_opencl2_base__file__close(uint64_t handle) { sys_base__file__close(handle); }
+static inline bool sys_khronos_opencl2_base__file__read(uint64_t handle, uint64_t offset, uint64_t bytes, void* to) {
+    return sys_base__file__read_through(handle, offset, bytes, to, sys_khronos_opencl2_base__memory__write);
 }
 
 /* ── DIRECT ACCESS AND MARKS — not answered by this family: no device reads another's memory here, and a caller that
  * needs either refuses. */
-static inline bool khronos_opencl2_base__peer_access(uint32_t other) { (void)other; return false; }
-static inline bool khronos_opencl2_base__mark_open(void** mark) { (void)mark; return false; }
-static inline void khronos_opencl2_base__mark_close(void* mark) { (void)mark; }
-static inline bool khronos_opencl2_base__mark_record(void* mark) { (void)mark; return false; }
-static inline bool khronos_opencl2_base__mark_wait(void* mark) { (void)mark; return false; }
+static inline bool sys_khronos_opencl2_base__device__peer_access(uint32_t other) { (void)other; return false; }
+static inline bool sys_khronos_opencl2_base__mark__open(void** mark) { (void)mark; return false; }
+static inline void sys_khronos_opencl2_base__mark__close(void* mark) { (void)mark; }
+static inline bool sys_khronos_opencl2_base__mark__record(void* mark) { (void)mark; return false; }
+static inline bool sys_khronos_opencl2_base__mark__wait(void* mark) { (void)mark; return false; }
 /* No marks, so a queued copy is the side channel's own, done when the call returns. */
-static inline bool khronos_opencl2_base__side_memory_write_queued(void* to, const void* from, size_t bytes, void* channel) {
-    return khronos_opencl2_base__side_memory_write(to, from, bytes, channel);
+static inline bool sys_khronos_opencl2_base__side_channel__write_queued(void* to, const void* from, size_t bytes, void* channel) {
+    return sys_khronos_opencl2_base__side_channel__write(to, from, bytes, channel);
 }
-static inline bool khronos_opencl2_base__side_memory_read_queued(void* to, const void* from, size_t bytes, void* channel) {
-    return khronos_opencl2_base__side_memory_read(to, from, bytes, channel);
+static inline bool sys_khronos_opencl2_base__side_channel__read_queued(void* to, const void* from, size_t bytes, void* channel) {
+    return sys_khronos_opencl2_base__side_channel__read(to, from, bytes, channel);
 }
-static inline bool khronos_opencl2_base__side_mark_record(void* mark, void* channel) { (void)mark; (void)channel; return false; }
-static inline bool khronos_opencl2_base__mark_reached(void* mark) { (void)mark; return false; }
+static inline bool sys_khronos_opencl2_base__side_channel__mark_record(void* mark, void* channel) { (void)mark; (void)channel; return false; }
+static inline bool sys_khronos_opencl2_base__mark__reached(void* mark) { (void)mark; return false; }
 
 #endif /* SILVANN__SILICON_FAMILIES_KHRONOS_OPENCL2_BASE_SYS_CUH */

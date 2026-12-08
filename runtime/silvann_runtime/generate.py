@@ -36,11 +36,11 @@ class Generates:
             self.m.must("(begin (set! LAG %d) 0)" % lag, "the rotary's lag")
             self._lag = lag
         if sampler is None:
-            call = "(generate %d %d %d (< 1 0) 0 0 0 1.0 1.0 1 1.0 0)" % (token, pos, n)
+            call = "(generate %d %d %d (< 1 0) 0 0 1.0 1.0 1 1.0 0)" % (token, pos, n)
         else:
             reads = sampler.repetition_penalty != 1.0
-            call = "(generate %d %d %d (< 0 1) %d %d %d %r %r %d %r %d)" % (
-                token, pos, n, 1 if reads else 0, min(pos, sampling.SEEN) if reads else 0, pos % sampling.SEEN,
+            call = "(generate %d %d %d (< 0 1) %d %d %r %r %d %r %d)" % (
+                token, pos, n, 1 if reads else 0, pos % sampling.SEEN,
                 float(sampler.repetition_penalty), 1.0 / sampler.temperature, sampler.top_k, min(1.0, float(sampler.top_p)),
                 sampler.seed)
         made = self._run(call, "the answer from %d" % pos)
