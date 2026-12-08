@@ -969,8 +969,7 @@ static __device__ inline uint64_t sys__heap__object_nodes(sys__kind kind) {
  * storage is per evaluator thread and outlives a launch, so what is here when a launch starts is whatever
  * the last one on that worker left — and a pointer left by a previous launch is not rubbish that fails a
  * test, it is a plausible address that passes one. `REASONED` on the host; the failure was observed on the
- * device (▶ the note at the top). ⇒ EVERY launch that carves arms it, and
- * `scripts/src_base_cache_gate.py` is what makes that a property of the tree rather than a habit. */
+ * device (▶ the note at the top). ⇒ EVERY launch that carves arms it. */
 static __device__ inline sys__heap_node** sys__heap__zzprivate_base_cache(void) {
     SYS__SILICON__WORKER_LOCAL sys__heap_node* remembered;
     return &remembered;

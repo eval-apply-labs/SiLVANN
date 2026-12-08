@@ -230,7 +230,7 @@ class Qwen4Exp(Generates):
         # a position's routed experts on the CPU in integers — nn's int8 gemvs, the activation quantised in blocks of 32
         #   (ai_qwen_3's AI_QWEN_3__EXP__INT8) — as a prompt's rows there always are; else exact. Unnamed, in integers where
         #   the CPU multiplies with AVX or AVX2, the experts on one socket (▶ `experts_file.int8`)
-        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, sockets == 1)
+        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, sockets == 1, float(card_experts_gb or 0) > 0)
         self.HAND_ROW = ((2 * (self.H + 16 + self.INTER) + 7) & ~7) + 8 * self.TOPK
         self.EOS2 = np.array([self.ng.eos, self.ng.eos], dtype="<i4").tobytes()      # `prev2` before position 0
         # ⭐ SEATS (NN-147, ▶ seats.md): the conversations held on the card at once, each its own state, its

@@ -239,7 +239,7 @@ class Glm5(Generates):
         # the routed experts' products in integers on the CPU (nn's int8 gemvs) where it multiplies with AVX or AVX2, exact
         #   where it has AVX-512 and on Arm — every model's default (▶ `experts_file.int8`): `MEASURED` node03's AVX2, the
         #   35B's decode 8-12% faster in integers (measurements/2026-11-27_experts_int8_avx2_node03.md)
-        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine)
+        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, tier=float(card_experts_gb or 0) > 0)
         # ⭐ THE CARD'S TIER OF ROUTED EXPERTS (NN-48): `card_experts_gb` of whole experts on the card, which computes the
         #   picks it holds while the CPU computes the rest. An expert the CPU computed earns a slot by nn's qualifier — three
         #   calls, the older of its last two newer than the card's least recent resident's — and is stitched from the

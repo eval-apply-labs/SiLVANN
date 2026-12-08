@@ -47,9 +47,11 @@
             (nn__vector__pointwise_multiply hu signs_row into)
             (type x))))
     (if ROTATED
-        (defun (embed_into tok into)                   ; the decoded row is R·e, the residual's own basis
-          (begin (nn__vector__convert (nn__vector__matrix_row EMBEDDING tok) into)
-                 (type x)))
+        (defun (embed_into tok into)                   ; rotated: the row decoded is R·e, the residual's own basis — decoded
+          (let ((u (nn__vector__getnew HIDDEN nn__vector__datatype__tqfp16)))   ; into tqfp16, which only decodes (into
+            (nn__vector__convert (nn__vector__matrix_row EMBEDDING tok) u)    ; fp16 the conversion turns it back), and
+            (nn__buffer__copy u into HIDDEN_BYTES)                            ; its halves copied as they are
+            (type x)))
         (defun (embed_into tok into)                   ; un-rotated: Rᵀu = S ⊙ H·u, u the row decoded and still turned (tqfp16)
           (let ((u (nn__vector__getnew HIDDEN nn__vector__datatype__tqfp16)) (hu (nn__vector__getnew HIDDEN nn__vector__datatype__fp16)))
             (nn__vector__convert (nn__vector__matrix_row EMBEDDING tok) u)

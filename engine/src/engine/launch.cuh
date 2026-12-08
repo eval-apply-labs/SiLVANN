@@ -95,7 +95,7 @@ static void engine__launch__zzprivate_refuse(unsigned int worker) {
  * thread that binds a card — beside the scratch nn and the x86 family kept a thread, since given back.
  * ⛳ WHAT A FRESH THREAD HAD, A PARKED THREAD IS GIVEN AT EACH LAUNCH (`engine__launch__zzprivate_begin`): its worker, its
  *   worker's device bound, acting as no other worker. Worker-local storage outlives a launch either way, which is what
- *   the base cache's rule is for (▶ `sys__heap__zzprivate_base_cache`, `scripts/src_base_cache_gate.py`).
+ *   the base cache's rule is for (▶ `sys__heap__zzprivate_base_cache`).
  * ⛳ ONE LAUNCH AT A TIME GOES THROUGH THE THREADS. A launch that finds them busy — started from inside one, or
  *   from another host thread — starts threads of its own for its workers and joins them (`engine__launch__zzprivate_fresh`),
  *   so neither waits on the other. A launch is synchronous either way: it returns when every worker has. */

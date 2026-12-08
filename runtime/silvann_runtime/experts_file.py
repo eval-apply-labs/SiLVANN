@@ -211,10 +211,18 @@ def choose(experts_from, need, video=0):
     return experts_from
 
 
-def int8(experts_int8, machine, applies=True):
+def int8(experts_int8, machine, applies=True, tier=False):
     """`experts_int8` as a config says it, or where it leaves it out (`None`) the CPU's own: the products in integers where
     the experts are the CPU's (`applies`) and its family multiplies with AVX or AVX2 — x86_base, and x86_avx2 on a processor
-    without AVX-512 (`machine.x86_avx512`) — and exact where x86_avx2 runs its AVX-512 bodies, and on Arm. ⚖ 2026-12-03
+    without AVX-512 (`machine.x86_avx512`) — and exact where x86_avx2 runs its AVX-512 bodies, and on Arm. ⛳ AND EXACT
+    BESIDE A CARD'S TIER (`tier`), unless a config names it (NN-265): the card computes its tier's experts, and a prompt's
+    streamed onto it, exactly — no card family answers the integer doors — so a position's experts on the CPU in integers
+    and the same expert in a prompt's rows on the card would be two arithmetics, and the prompt read as rows parts from it
+    read a position at a time (Qwen 4's check 0.266 against the model's own 0.263; Inkling 2's steps after the prompt
+    1.513 against 1.166 — measurements/2026-12-08_inkling_int8_card_node03.md). x86_base keeps its integers beside a tier
+    too (⚖ 12-08 *"it might be necessary for older setups like the ddr3 ones with ivy bridge"*): its floats are AVX without
+    FMA where F16C is, nn's generic bodies where it is not (Sandy Bridge), its integers SSSE3's — the faster, and the
+    two forms part there until a card multiplies its tier's experts in integers too. ⚖ 2026-12-03
     *"it feels like i should make the int8 auto select as true with avx and avx2 but maybe as false with avx512/vnni"*,
     2026-12-04 *"go with the int8 split"*. `MEASURED` a token's eight experts drawn from 8,000 MB on one Gold 6252 socket
     (measurements/2026-12-03_nn223_gemm_peak_dl380.md ③): AVX2's integers 1.7× its exact, AVX-512's (VNNI) 1.17 – 1.29×;
@@ -222,7 +230,7 @@ def int8(experts_int8, machine, applies=True):
     SSSE3's, nn's own bytes (NN-252)."""
     if experts_int8 is None:
         cpu = getattr(machine, "cpu", None)
-        return bool(applies) and (cpu == "x86_base" or cpu == "x86_avx2" and not x86_avx512())
+        return bool(applies) and (cpu == "x86_base" or cpu == "x86_avx2" and not x86_avx512() and not tier)
     return bool(experts_int8)
 
 

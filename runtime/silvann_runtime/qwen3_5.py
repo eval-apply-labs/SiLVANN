@@ -313,7 +313,7 @@ class Qwen35(Generates):
         # a position's experts on the CPU multiplied in integers (nn's int8 gemvs, as GLM's) rather than exactly — the
         # prompt's rows there are in integers either way. Unnamed, in integers where the CPU multiplies with AVX or AVX2, and
         # not where an integrated GPU takes the CPU worker's part (▶ `experts_file.int8`, below). ▶ AI_QWEN_3__EXP__INT8
-        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, self.CPU_EXPERTS)
+        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, self.CPU_EXPERTS, self.CARD_GB > 0)
         if self.EXPERTS_INT8 and not self.CPU_EXPERTS:
             raise Refused("experts_int8 is the CPU's arithmetic: experts_from 'ram' or 'disk', not 'card'")
         if self.CARD_GB and not self.CPU_EXPERTS:

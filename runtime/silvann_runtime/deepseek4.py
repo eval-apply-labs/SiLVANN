@@ -129,7 +129,7 @@ class DeepSeek4(Generates):
         #   (▶ `experts_file.int8`, glm5.py's): on the whole model a prompt a position at a time exact against in integers
         #   KL 4.2e-10 (MEASURED the Precision, measurements/2026-11-28_deepseek_sides_precision.md) — eight layers alone
         #   part them, 0.319 (measurements/2026-11-28_deepseek_rows_exact_node03.md), the truncation's
-        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine)
+        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, tier=float(card_experts_gb or 0) > 0)
         self.run_layers = list(range(self.LAYERS)) if layers is None else list(layers)
         self.ENG = None
         if any(l in self.ENGRAM for l in self.run_layers):

@@ -245,8 +245,7 @@ static __device__ inline bool         sys__heap__zzpackage_give_up(unsigned int*
  * anything outside the allocator has an interest in it. Worker-local storage is per evaluator thread and
  * outlives a launch, so what is remembered at the start of one is the PREVIOUS launch's base — a
  * plausible address that passes every test the carve makes, not rubbish that fails one. `REASONED` on
- * the host from that premise; the failure was observed on the device evaluator (▶ the note at the top).
- * ⛳ `scripts/src_base_cache_gate.py` is what keeps that from being a habit. */
+ * the host from that premise; the failure was observed on the device evaluator (▶ the note at the top). */
 static __device__ inline void         sys__heap__forget_base(void);
 
 static __device__ inline void         sys__heap_chunk__zzpackage_add(sys__heap_node* chunk);

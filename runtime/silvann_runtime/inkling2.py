@@ -149,7 +149,7 @@ class Inkling2(Generates):
         self.EXPERTS_ON = experts_on
         # a position's experts on the CPU in integers (`experts_int8`); unnamed, where the CPU multiplies with AVX or AVX2 (▶
         #   `experts_file.int8`)
-        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, experts_on == "cpu")
+        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, experts_on == "cpu", float(card_experts_gb or 0) > 0)
         # ⭐ OVER SEVERAL CARDS (`tensor_parallel`, ⚖ 2026-11-27 *"add tensor parallelism to inkling then"* — its experts
         #   split across the cards): each card its share of every layer's heads — its query heads' rows of the attention's
         #   products, the key and value heads they read with their cache and their short convolutions, those heads'
@@ -915,14 +915,17 @@ class Inkling2(Generates):
             out += [(data_into, view[d:d + nd]), (lut_into, view[s:s + ns])]
         return out
 
-    def _experts_table(self, name, l, signs, zero, scratch, type_id, backing=0, held=None):
+    def _experts_table(self, name, l, signs, zero, scratch, type_id, backing=0, held=None, cpu=False):
         """A layer's experts table, ai_thinkingmachines__inkling_2's cells (▶ its contracts/objects/experts.cuh): three
         buffers, the integers, the activation's two caps, the backing — and `held`, a group's card's range of the experts
-        (first, count)."""
+        (first, count). The integers are the CPU's table's alone (`cpu`): `experts_int8` is the CPU's arithmetic, and a
+        card's table — its experts, its tier, a streamed slice — names the exact products, the doors its family answers
+        (no family answers the int8 rows' doors: on a card they are nn's generic bodies, 35× the prompt's time on an MI50,
+        `MEASURED` measurements/2026-12-08_inkling_int8_card_node03.md)."""
         e = self.EPLAN
         self.m.table(name, [signs, zero, scratch, l, type_id, e.at_up_lut, e.at_down_data, e.at_down_lut,
                             self.H, self.INTER, self.EXPERTS, self.TOPK, int(self.b.record(l, GU).d),
-                            1 if self.EXPERTS_INT8 else 0, self.GATE_CAP, self.UP_CAP, backing] + list(held or ()))
+                            1 if cpu and self.EXPERTS_INT8 else 0, self.GATE_CAP, self.UP_CAP, backing] + list(held or ()))
 
     def _card_experts(self, progress, card=0):
         """Every layer's experts on the card — a group's card its range of them, the experts numbered from its share's
@@ -980,7 +983,8 @@ class Inkling2(Generates):
             self.CPU_AT[name] = (m.vector(n // 2, "tqfp16", name, given.get(name)) if name == "c_emb"
                                  else m.buffer(n, name, given.get(name)))
         for l in layers:
-            self._experts_table("exc%d" % l, l, "cpu_signs", "cpu_zeros", "cpu_scratch", 0, backing.get((self.CPU, l), 0))
+            self._experts_table("exc%d" % l, l, "cpu_signs", "cpu_zeros", "cpu_scratch", 0, backing.get((self.CPU, l), 0),
+                                cpu=True)
         m.array("EXPERTS_CPU", ["exc%d" % l for l in layers])
         if self.CARD_TIER and self.EXPERTS_FROM != "disk":   # from the disk the tier reads the cache's slots (NN-164)
             for l in layers:
