@@ -1734,6 +1734,12 @@ class Qwen35(Generates):
         at, size = self.SLICE[name]
         return "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
 
+    def _slice_vector(self, name):
+        """A part of the slice the program reads whole, as a vector of its halves over the slot: `part_rows` and
+        `embed_slice` take views of it, and nn's typed verbs refuse a buffer nobody typed (NPDT). Every part the program
+        names — the residual rows, the mixed rows, the hands, the routed rows — holds halves."""
+        return "(nn__vector__view %s 0 %d nn__vector__datatype__fp16)" % (self._slice_plane(name), self.SLICE[name][1] // 2)
+
     def _tier(self, card):
         """Card `card`'s tier, a card slot laid out as the CPU's so a promotion copies one whole — with, in a group, the
         share of its slots a layer every card keeps: none until it is known (`_from_speeds`)."""
@@ -1889,7 +1895,7 @@ class Qwen35(Generates):
                                                            self.EMB_BITS)
         if self.T_SLICE is not None:
             values.update(HAND_HALVES=self.HAND_ROW // 2,
-                          **{name.upper() + "_S": self._slice_plane(name) for name in ("xs", "h1s", "rrows", "hands")})
+                          **{name.upper() + "_S": self._slice_vector(name) for name in ("xs", "h1s", "rrows", "hands")})
         if self.MTP is not None:
             fc = lambda at, size: "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_FC, at, size)
             values.update(FC_CODES=fc(self.FCPLAN.at_up_data, self.FCPLAN.up_data),
