@@ -1567,6 +1567,12 @@ class Glm5(Generates):
         at, size = self.SLICE[name]
         return "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
 
+    def _slice_vector(self, name):
+        """A part of the slice the program reads whole, as a vector of its halves over the slot: `part_rows` and
+        `embed_slice` take views of it, and nn's typed verbs refuse a buffer nobody typed (NPDT). Every part the program
+        names — the rows' streams, the hands, the carries, the routed rows — holds halves."""
+        return "(nn__vector__view %s 0 %d nn__vector__datatype__fp16)" % (self._slice_plane(name), self.SLICE[name][1] // 2)
+
     def _from_speeds(self):
         """`card_shared` "auto" in a group and `card_landing` "auto": a CPU pick against a card expert and an expert's
         copy, timed here (▶ `expert_tier.speeds` — the first MoE layer's first experts in RAM on the first socket, the head's
@@ -1759,11 +1765,11 @@ class Glm5(Generates):
                            EMBED_ON_CPU=bool(self.EMBED_CPU), AHEAD=self.AHEAD or 0, SEATS=self.CARD_SEATS, SEAT=0,
                            NOTE_STREAM=expert_tier.NOTE_STREAM))
         if self.T_SLICE is not None:
-            m.bind_values(dict({name.upper() + "_S": self._slice_plane(name) for name in ("srows", "hands", "carries", "rrows")},
+            m.bind_values(dict({name.upper() + "_S": self._slice_vector(name) for name in ("srows", "hands", "carries", "rrows")},
                                SROW_HALVES=self.MULT * H, HAND_HALVES=self.HAND // 2, CARRY_HALVES=(256 + 2 * H) // 2))
             for k in range(1, self.P):          # every other card's slice, by its own names, made on its own worker
                 m.act_as(k)
-                m.bind_values({self.sfx(name.upper() + "_S", k): self._slice_plane(name) for name in ("srows", "hands", "carries", "rrows")})
+                m.bind_values({self.sfx(name.upper() + "_S", k): self._slice_vector(name) for name in ("srows", "hands", "carries", "rrows")})
             m.act_as(CARD)
         if self.P > 1:
             m.node_array("TP_POS", 1)           # the position the group's other cards run (▶ `_group_procedures`)

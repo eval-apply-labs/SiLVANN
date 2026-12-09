@@ -47,13 +47,13 @@ KNOWN = {
                                            "openbmb/MiniCPM5-15B-A2.5B"),
 }
 # ⭐ THE PACKS A USER IS OFFERED — `silvann list` and the UI's "Download models" show these, and any other that is
-#   already here. ⚖ 2026-11-24 the architect: *"we should also remove some of the packs from the "suggested" link, and
-#   add a web link "to see all available packs go to https://huggingface.co/eval-apply", so we can remove all the d4
-#   packs except 27b and 2b, and remove the 122b and the 35b from the quick choice menu"*. A pack KNOWN names and this
-#   does not is still fetched by its name, updated where it is here, and sent its release's program.
-LISTED = ("silvann_tq_D4_qwen3.5_2b", "silvann_tq_D8_qwen3.5_4b", "silvann_tq_D8E4_minicpm5_15b_a2.5b",
-          "silvann_tq_D8_ministral_3_14b", "silvann_tq_D8E4_inkling2_mini", "silvann_tq_D8E4_qwen4_35b_a3b",
-          "silvann_tq_D4_qwen3.8_27b", "silvann_tq_D8E4_qwen3.8_flash_next", "silvann_tq_D8E4_glm_5.3_flash",
+#   already here: the README's lineup and the picture model. ⚖ 2026-11-24 the architect: *"we should also remove some of
+#   the packs from the "suggested" link, and add a web link "to see all available packs go to
+#   https://huggingface.co/eval-apply""* · ⚖ 2026-12-09, asked which beside the lineup to keep: *"Qwen-Image 2.1, we will
+#   write a cleaner showcase program with qwen4 for the lisp in v2.1"*. A pack KNOWN names and this does not is still
+#   fetched by its name, updated where it is here, and sent its release's program.
+LISTED = ("silvann_tq_D4_qwen3.5_2b", "silvann_tq_D8E4_minicpm5_15b_a2.5b", "silvann_tq_D8E4_qwen4_35b_a3b",
+          "silvann_tq_D8E4_inkling2_mini", "silvann_tq_D8E4_qwen3.8_flash_next", "silvann_tq_D8E4_glm_5.3_flash",
           "silvann_tq_D8E4_deepseek_v4.1_flash_1017", "silvann_tq_D8_qwen_image_2.1")
 PACKS_PAGE = "https://huggingface.co/eval-apply"
 
