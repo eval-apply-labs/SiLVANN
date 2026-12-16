@@ -9,6 +9,8 @@ when getting a response, then the program can decide to compute again in the sam
     silvann_base_repl                          a prompt in a terminal; from a pipe, a line for each form it is sent
     silvann_base_repl FILE … [-i]              each file's forms in order, its last answer written; -i, a prompt after
     silvann_base_repl -e FORM [-e FORM …]      each form's answer, a line each
+    silvann_base_repl --model FOLDER [--set KEY=VALUE …] …
+                                               the engine stood up by the init script over the folder, then the same
     venv/bin/python silvann_base_repl.py …     the same, from the release's folder
 
 The machine is the processors' own family, one worker (`--silicon` names another — a card's), booted with no device
@@ -22,6 +24,19 @@ refused at this prompt (⚖ 2026-11-15, NN-193). The forms are the composer's Li
 written in: a file a model carries loads here as it loads at a model's boot, its verbs answering where the machine has
 what they need.
 
+⭐ A MODEL'S ENGINE AT THE PROMPT (NN-263, ⚖ 2026-12-08 *"you get your python init script to load the weights and whatever
+and then you can speak to the stateful api via the repl you did spin up"*): `--model FOLDER` stands the engine up through
+the runtime's entry (▶ silvann_runtime/entry.py) — the init script plans from the folder, boots the machine on the card (or
+`--silicon`), loads the weights, binds the names its program is written against and defines the program — and the
+forms then run in that environment: `HIDDEN` is the model's width, `(begin (position 1 0) (head))` the token after token
+1 at position 0. `--set KEY=VALUE` is one of the family's settings (`max_context` 4096 unless set), its value read as
+JSON where it reads as JSON, else as text. `,model FOLDER [KEY=VALUE …]` does the same at the prompt, the machine standing
+before shut down first; `,reboot` stands the last one up again. A model whose program hands its CPU worker work (an
+embedding or experts on the CPU) runs a form on its first worker alone here. ⛳ A conversation from nothing is
+`(reset)` where the program carries a state across positions — Qwen 3.5's zeroes its DeltaNet states (⚖ 2026-12-09
+*"reset should be a word, and python can call it into the lisp vm"*) —, and a position read before it reads what the
+pools held; Ministral's cache needs nothing, a position reading only the rows it has written.
+
 ── WHAT A PROGRAM DRIVING IT READS ──────────────────────────────────────────────────────────────────────────────────────
 A line for every form it is sent, in order, once the form is whole — several forms on a line answer a line each, a form
 over several lines answers once, and a blank line or a comment answers nothing:
@@ -29,13 +44,14 @@ over several lines answers once, and a blank line or a comment answers nothing:
     #<nn__buffer @753>                                an object the reader cannot write: its kind, and where it is
     #<error BNDU>                                     an error — a value like any other: the machine and its names stay
     #<refused …>                                      text that is not a program, or a machine that is stopped: nothing ran
-    #<panic EVAV>                                     the evaluator stopped on this form: the machine is shut down, and every
+    #<panic EVNR>                                     the evaluator stopped on this form: the machine is shut down, and every
                                                       form is refused until `,reboot` boots a new one (⚖ 2026-11-03: *"a
                                                       panicked response should simply output to the repl/log that it failed
                                                       and not reinstate the heap ... the reboot is an user's explicit
-                                                      choice"*) — a procedure called with too few or too many stops it; a
-                                                      head that is no verb and no procedure is `#<error EVAV>`, the machine
-                                                      kept
+                                                      choice"*) — a procedure calling itself without end fills the heap and
+                                                      stops it; a head that is no verb and no procedure is `#<error EVAV>`,
+                                                      and a procedure called with too few or too many `#<error OPCA>`, the
+                                                      machine kept
 A line that starts with `,` is a command — `,help` `,quit` `,reboot` `,load FILE` `,verbs [TEXT]`, and `,tools FORM`,
 the form run by the model's tool in a session of its own (silvann_tools_repl's: its commands, its asks) — and answers a
 line too. ⛳ CTRL-C (SIGINT) KILLS THE FORM RUNNING, NOT THE MACHINE: each form runs as a process of its own
@@ -46,6 +62,7 @@ A batch — the files and the `-e` forms — stops at the first answer that is n
   exit: 0 · 1 the last answer an error · 2 refused · 3 the machine stopped (a panic, or a boot refused) · 130 left by Ctrl-C
 """
 import argparse
+import json
 import os
 import struct
 import sys
@@ -57,7 +74,8 @@ _HERE = os.path.join(ROOT, "runtime") if os.path.isdir(os.path.join(ROOT, "runti
     os.path.join(os.path.dirname(ROOT), "python")
 sys.path.insert(0, os.environ.get("SILVANN_RUNTIME", _HERE))
 from silvann_runtime.composer import REFUSED_AT_A_PROMPT, ComposerError, Text, read_all, to_text   # noqa: E402
-from silvann_runtime.machine import Machine, Panic                             # noqa: E402
+from silvann_runtime.entry import Engine                                       # noqa: E402
+from silvann_runtime.machine import Panic                                      # noqa: E402
 from silvann_runtime.prompt import texts                                       # noqa: E402
 
 VALUE, ERROR, REFUSED, PANIC = 0, 1, 2, 3            # an answer's status, and the exit code a batch ends with
@@ -104,10 +122,25 @@ nn__ram_buffer_table__qty:1
 
 HELP = ("forms are the composer's Lisp: (+ 1 2) · (define n 5) · (define (sq x) (* x x)) · "
         "(let ((i 0)) (while (< i 3) (set! i (+ i 1))) i) — commands: ,quit ,reboot ,load FILE ,verbs [TEXT] "
-        ",tools FORM ,help")
+        ",model FOLDER [KEY=VALUE …] ,tools FORM ,help")
 
 def one_line(text):
     return " ".join(str(text).split())
+
+
+def settings(pairs):
+    """`KEY=VALUE` pairs as a model's settings: a value read as JSON where it reads as JSON (4096, true, [0, 1]), else
+    as text (ram)."""
+    out = {}
+    for pair in pairs:
+        key, eq, value = pair.partition("=")
+        if not eq or not key.strip():
+            raise ValueError("a setting is KEY=VALUE, not %r" % pair)
+        try:
+            out[key.strip()] = json.loads(value)
+        except ValueError:
+            out[key.strip()] = value
+    return out
 
 
 class Printer:
@@ -213,6 +246,9 @@ class Printer:
 class Repl:
     def __init__(self, a):
         self.a = a
+        self.engine = None               # the engine standing (▶ silvann_runtime/entry.py)
+        self.model = a.model             # the folder the init script stood it up from, or None for the language alone
+        self.settings = settings(a.set)  # ...and the settings it was given
         self.m = None
         self.stopped = None              # the word the machine stopped with, while it is down
         self.status = VALUE              # the last answer's
@@ -226,20 +262,25 @@ class Repl:
 
     # ── the machine ───────────────────────────────────────────────────────────────────────────────────────────────────
     def boot(self):
-        """A new machine: True, or False with the reason written to stderr."""
+        """A new engine — the language alone, or stood up by the init script over a model folder (`--model`, `,model`): True,
+        or False with the reason written to stderr."""
         try:
-            m = Machine(silicon=self.a.silicon)
-            m.boot(self.params, alloc_mb=self.a.memory_mb)
+            if self.model is None:
+                engine = Engine(silicon=self.a.silicon or "cpu").boot(self.params, heap_mb=self.a.memory_mb)
+            else:
+                engine = Engine(silicon=self.a.silicon)
+                engine.load(self.model, **self.settings)
         except Exception as ex:
             sys.stderr.write("[silvann] the machine did not boot: %s\n" % one_line(ex))
             return False
+        m = engine.machine
         m.comp.refused = REFUSED_AT_A_PROMPT       # a person's text binds with define and let (NN-193)
-        self.m, self.stopped, self.printer = m, None, Printer(m)
+        self.engine, self.m, self.stopped, self.printer = engine, m, None, Printer(m)
         return True
 
     def shutdown(self):
-        if self.m is not None and self.m.booted:
-            self.m.shutdown()
+        if self.engine is not None:
+            self.engine.shutdown()
 
     # ── a form ────────────────────────────────────────────────────────────────────────────────────────────────────────
     def run(self, node):
@@ -333,6 +374,23 @@ class Repl:
             else:
                 self.m = None
                 self.write("#<refused the machine did not boot>", PANIC)
+        elif word == "model":
+            folder, _, pairs = rest.partition(" ")
+            try:
+                asked = settings(pairs.split())
+            except ValueError as ex:
+                self.write("#<refused %s>" % one_line(ex), REFUSED)
+                return True
+            if not folder:
+                self.write("#<refused ,model FOLDER [KEY=VALUE …]: the model folder to stand the engine up from>", REFUSED)
+                return True
+            self.shutdown()
+            self.model, self.settings = os.path.expanduser(folder), asked
+            if self.boot():
+                self.write("#t", VALUE)
+            else:
+                self.m = None
+                self.write("#<refused the machine did not boot>", PANIC)
         elif word == "load":
             try:
                 with open(os.path.expanduser(rest), encoding="utf-8") as f:
@@ -372,8 +430,12 @@ class Repl:
         """Forms read as they come — a prompt in a terminal, a line at a time from a pipe — until the input ends or
         `,quit`."""
         if sys.stdin.isatty():
-            sys.stderr.write("%s[silvann] the Eval-Apply Generalized Interpreter on %s — %d verbs · ,help · ,quit%s\n"
-                             % (DIM, self.m.silicon if self.m else "no machine", len(self.m.V) if self.m else 0, RESET))
+            model = (" — %s, stood up as %s by the init script" % (os.path.basename(self.model.rstrip(os.sep)),
+                                                                     type(self.engine.model).__name__)
+                     if self.m and self.engine.model is not None else "")
+            sys.stderr.write("%s[silvann] the Eval-Apply Generalized Interpreter on %s%s — %d verbs · ,help · ,quit%s\n"
+                             % (DIM, self.m.silicon if self.m else "no machine", model, len(self.m.V) if self.m else 0,
+                                RESET))
         for kind, text in texts("lisp"):
             if kind == "command":
                 if not self.command(text):
@@ -392,15 +454,29 @@ def main():
                     help="a form to run, its answer written (again for more)")
     ap.add_argument("-i", "--interactive", action="store_true",
                     help="after the files and the -e forms, read forms as they come — a prompt, or a pipe")
-    ap.add_argument("--silicon", default="cpu",
-                    help="the silicon family the machine stands up on (default: the processors' own, never a card)")
+    ap.add_argument("--silicon", default=None,
+                    help="the silicon family the machine stands up on (default: the processors' own, never a card; with "
+                         "--model, the machine's own choice — a card's where a family drives one)")
+    ap.add_argument("--model", default=None, metavar="FOLDER",
+                    help="a model folder: the init script stands the engine up over it, and the forms run in its environment")
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="a setting of the model's family, its value JSON or text (again for more)")
     pools = ap.add_mutually_exclusive_group()
     pools.add_argument("--nn", action="store_true",
                        help="nn's buffer pools, small (default: none — the language alone, nn's buffers refused)")
     pools.add_argument("--params", default=None, metavar="FILE", help="the device parameters it boots with")
-    ap.add_argument("--memory-mb", dest="memory_mb", type=int, default=256, help="the heap, in MiB (default 256)")
+    ap.add_argument("--memory-mb", dest="memory_mb", type=int, default=256,
+                    help="the heap, in MiB (default 256; with --model, the init script's)")
     a = ap.parse_args()
     a.interactive_notes = sys.stdin.isatty() and sys.stderr.isatty()
+    if a.model is not None and (a.nn or a.params is not None):
+        ap.error("--model's plan asks for its own pools: not with --nn or --params")
+    if a.set and a.model is None:
+        ap.error("--set is a setting of --model's family")
+    try:
+        settings(a.set)
+    except ValueError as ex:
+        ap.error(str(ex))
 
     try:
         repl = Repl(a)

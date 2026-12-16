@@ -1,8 +1,8 @@
 #ifndef SILVANN__SILICON_FAMILIES_AMD_ROCM_BASE_OVERRIDES_HYPER_CUH
 #define SILVANN__SILICON_FAMILIES_AMD_ROCM_BASE_OVERRIDES_HYPER_CUH
 /* ══ hyper's DOOR, RUN FASTER — amd_rocm_base ══════════════════════════════════════════════════════════════════════
- * nn's hyper-connection doors (`nn/cpu/opcodes/hyper__abi.cuh`), where this family covers them: a site's map's logits and
- * its `pre`, over streams of floats and of halves, `pre` at four streams. */
+ * nn's hyper-connection doors (`nn/cpu/opcodes/hyper__abi.cuh`), where this family covers them: a site's map's logits, its
+ * `pre` and its `post`, over streams of floats and of halves, `pre` at four streams, `post` at one to four and over rows. */
 
 /* What this file needs, named where a reader — and an editor — can follow it. */
 #include <stdint.h>
@@ -218,6 +218,146 @@ static void nn_amd_rocm_base__vector__attention_hyper_connection_pre_fp32(float*
     const size_t sizes[] = { sizeof out, sizeof mix, sizeof streams, sizeof base, sizeof scale, sizeof hidden, sizeof iters, sizeof epsilon };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_hyper_pre_fp32_4, "amd_rocm_base__zzprivate_hyper_pre_fp32", blocks,
                         NN__SILICON__LANES_MAX, args, sizes, 8u);
+}
+
+/* ⭐ A SITE'S `post` — nn's `nn__matrix__attention_hyper_connection_post_fp32` and `nn__matrix__attention_hyper_connection_post`,
+ *   and their one-row doors as one row of them: stream j of row t becomes `post_j · y + Σ_i comb_ij · stream_i`, each
+ *   element nn's expression in nn's order (▶ nn's `nn_base__matrix__attention_hyper_connection_post_fp32_body`), so the
+ *   same bits. What is this family's own: a row's elements are one block's lanes, so its post weights and its comb are
+ *   at one address in every lane — the scalar unit's loads, once a block — where nn's body has every lane divide its
+ *   element by the width to find its row and read them itself; and the count of streams is the kernel's own, one to
+ *   four. `MEASURED` with the door bench (BENCH_QWEN4_DECODE_ONLY, node03, an MI50): nn's body over Qwen 4's row of four
+ *   streams of 2,048 7.4 us a call queued back to back, where an elementwise door of that width is 2.2 – 3.0. Over halves
+ *   (GLM's) the sums rounded to a half as nn rounds them, an overflow in the door's fault word. */
+template <typename T, uint32_t MULT>
+static __device__ inline void amd_rocm_base__zzprivate_hyper_post_of(T* out, const T* streams, const uint16_t* y, const float* post,
+                                                                        uint64_t post_row, const float* comb, uint64_t comb_row,
+                                                                        uint64_t hidden, uint64_t rows, uint64_t per_row,
+                                                                        unsigned int* overflowed) {
+    const uint64_t lanes = nn__silicon__lanes(), stride = per_row * lanes;
+    for (uint64_t b = nn__silicon__block(); b < rows * per_row; b += nn__silicon__blocks()) {
+        const uint64_t t = b / per_row;
+        const float* pt = post + t * post_row;
+        const float* ct = comb + t * comb_row;
+        float p[MULT], c[MULT * MULT];
+#pragma unroll
+        for (uint32_t j = 0u; j < MULT; ++j) p[j] = pt[j];
+#pragma unroll
+        for (uint32_t k = 0u; k < MULT * MULT; ++k) c[k] = ct[k];
+        const T* st = streams + t * MULT * hidden;
+        T* ot = out + t * MULT * hidden;
+        for (uint64_t e = (b - t * per_row) * lanes + nn__silicon__lane(); e < hidden; e += stride) {
+            float s[MULT];
+#pragma unroll
+            for (uint32_t i = 0u; i < MULT; ++i) s[i] = amd_rocm_base__zzprivate_hyper_value<T>(st[i * hidden + e]);
+            const float ye = nn__silicon__half_to_float(y[t * hidden + e]);
+#pragma unroll
+            for (uint32_t j = 0u; j < MULT; ++j) {
+                float sum = p[j] * ye;
+#pragma unroll
+                for (uint32_t i = 0u; i < MULT; ++i) sum += c[i * MULT + j] * s[i];
+                if constexpr (sizeof(T) == 2u) ot[j * hidden + e] = nn_base__half__from_float(sum, overflowed);
+                else ot[j * hidden + e] = sum;
+            }
+        }
+    }
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_hyper_post_fp32_1(
+    float* out, const float* streams, const uint16_t* y, const float* post, uint64_t post_row, const float* comb, uint64_t comb_row, uint64_t hidden,
+    uint64_t rows, uint64_t per_row, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_hyper_post_of<float, 1u>(out, streams, y, post, post_row, comb, comb_row, hidden, rows, per_row, overflowed);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_hyper_post_fp32_2(
+    float* out, const float* streams, const uint16_t* y, const float* post, uint64_t post_row, const float* comb, uint64_t comb_row, uint64_t hidden,
+    uint64_t rows, uint64_t per_row, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_hyper_post_of<float, 2u>(out, streams, y, post, post_row, comb, comb_row, hidden, rows, per_row, overflowed);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_hyper_post_fp32_3(
+    float* out, const float* streams, const uint16_t* y, const float* post, uint64_t post_row, const float* comb, uint64_t comb_row, uint64_t hidden,
+    uint64_t rows, uint64_t per_row, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_hyper_post_of<float, 3u>(out, streams, y, post, post_row, comb, comb_row, hidden, rows, per_row, overflowed);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_hyper_post_fp32_4(
+    float* out, const float* streams, const uint16_t* y, const float* post, uint64_t post_row, const float* comb, uint64_t comb_row, uint64_t hidden,
+    uint64_t rows, uint64_t per_row, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_hyper_post_of<float, 4u>(out, streams, y, post, post_row, comb, comb_row, hidden, rows, per_row, overflowed);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_hyper_post_1(
+    uint16_t* out, const uint16_t* streams, const uint16_t* y, const float* post, uint64_t post_row, const float* comb, uint64_t comb_row, uint64_t hidden,
+    uint64_t rows, uint64_t per_row, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_hyper_post_of<uint16_t, 1u>(out, streams, y, post, post_row, comb, comb_row, hidden, rows, per_row, overflowed);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_hyper_post_2(
+    uint16_t* out, const uint16_t* streams, const uint16_t* y, const float* post, uint64_t post_row, const float* comb, uint64_t comb_row, uint64_t hidden,
+    uint64_t rows, uint64_t per_row, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_hyper_post_of<uint16_t, 2u>(out, streams, y, post, post_row, comb, comb_row, hidden, rows, per_row, overflowed);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_hyper_post_3(
+    uint16_t* out, const uint16_t* streams, const uint16_t* y, const float* post, uint64_t post_row, const float* comb, uint64_t comb_row, uint64_t hidden,
+    uint64_t rows, uint64_t per_row, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_hyper_post_of<uint16_t, 3u>(out, streams, y, post, post_row, comb, comb_row, hidden, rows, per_row, overflowed);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_hyper_post_4(
+    uint16_t* out, const uint16_t* streams, const uint16_t* y, const float* post, uint64_t post_row, const float* comb, uint64_t comb_row, uint64_t hidden,
+    uint64_t rows, uint64_t per_row, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_hyper_post_of<uint16_t, 4u>(out, streams, y, post, post_row, comb, comb_row, hidden, rows, per_row, overflowed);
+}
+
+/* The launch: a row's blocks enough for one element a lane, up to nn's most blocks; false where the streams are not one to
+ *   four or there is nothing to do, for the caller's generic door. `halves` picks the kernels over halves. */
+static inline bool amd_rocm_base__zzprivate_hyper_post_launch(bool halves, void* out, const void* streams, const uint16_t* y,
+                                                              const float* post, uint64_t post_row, const float* comb,
+                                                              uint64_t comb_row, uint64_t hidden, uint64_t mult, uint64_t rows,
+                                                              unsigned int* overflowed) {
+    if (mult == 0u || mult > NN__HYPER__MULT_MAX || hidden == 0u || rows == 0u) return false;
+    static const void* const fp32[4] = { (const void*)amd_rocm_base__zzprivate_hyper_post_fp32_1,
+                                         (const void*)amd_rocm_base__zzprivate_hyper_post_fp32_2,
+                                         (const void*)amd_rocm_base__zzprivate_hyper_post_fp32_3,
+                                         (const void*)amd_rocm_base__zzprivate_hyper_post_fp32_4 };
+    static const void* const half[4] = { (const void*)amd_rocm_base__zzprivate_hyper_post_1, (const void*)amd_rocm_base__zzprivate_hyper_post_2,
+                                         (const void*)amd_rocm_base__zzprivate_hyper_post_3, (const void*)amd_rocm_base__zzprivate_hyper_post_4 };
+    static const char* const names[2][4] = {
+        { "amd_rocm_base__zzprivate_hyper_post_fp32_1", "amd_rocm_base__zzprivate_hyper_post_fp32_2",
+          "amd_rocm_base__zzprivate_hyper_post_fp32_3", "amd_rocm_base__zzprivate_hyper_post_fp32_4" },
+        { "amd_rocm_base__zzprivate_hyper_post_1", "amd_rocm_base__zzprivate_hyper_post_2", "amd_rocm_base__zzprivate_hyper_post_3",
+          "amd_rocm_base__zzprivate_hyper_post_4" } };
+    uint64_t per_row = (hidden + NN__SILICON__LANES_MAX - 1u) / NN__SILICON__LANES_MAX;
+    const uint64_t want = rows * per_row;
+    const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+    void* args[] = { &out, &streams, &y, &post, &post_row, &comb, &comb_row, &hidden, &rows, &per_row, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof streams, sizeof y, sizeof post, sizeof post_row, sizeof comb, sizeof comb_row, sizeof hidden,
+                             sizeof rows, sizeof per_row, sizeof overflowed };
+    nn__silicon__launch(halves ? half[mult - 1u] : fp32[mult - 1u], names[halves ? 1 : 0][mult - 1u], blocks, NN__SILICON__LANES_MAX, args,
+                        sizes, 11u);
+    return true;
+}
+
+/* Over rows of streams of floats — Qwen 4's, Flash-Next's and DeepSeek's — each row its post weights and its comb. */
+static void nn_amd_rocm_base__matrix__attention_hyper_connection_post_fp32(float* out, const float* streams, const uint16_t* y, const float* post,
+                                                                       uint64_t post_row, const float* comb, uint64_t comb_row, uint64_t hidden,
+                                                                       uint64_t mult, uint64_t rows) {
+    if (!amd_rocm_base__zzprivate_hyper_post_launch(false, out, streams, y, post, post_row, comb, comb_row, hidden, mult, rows, 0))
+        nn_base__matrix__attention_hyper_connection_post_fp32(out, streams, y, post, post_row, comb, comb_row, hidden, mult, rows);
+}
+/* One row: its mix's post weights and comb, as nn's one-row door reads them. */
+static void nn_amd_rocm_base__vector__attention_hyper_connection_post_fp32(float* out, const float* streams, const uint16_t* y, const float* mix,
+                                                                       uint64_t hidden, uint64_t mult) {
+    if (!amd_rocm_base__zzprivate_hyper_post_launch(false, out, streams, y, mix + mult, 0u, mix + 2u * mult, 0u, hidden, mult, 1u, 0))
+        nn_base__vector__attention_hyper_connection_post_fp32(out, streams, y, mix, hidden, mult);
+}
+/* Over rows of streams of halves — GLM's — each row its own mix, `mix_stride` floats apart. */
+static void nn_amd_rocm_base__matrix__attention_hyper_connection_post(uint16_t* out, const uint16_t* streams, const uint16_t* y, const float* mix,
+                                                                  uint64_t hidden, uint64_t mult, uint64_t rows, uint64_t mix_stride,
+                                                                  unsigned int* overflowed) {
+    if (!amd_rocm_base__zzprivate_hyper_post_launch(true, out, streams, y, mix + mult, mix_stride, mix + 2u * mult, mix_stride, hidden, mult,
+                                                    rows, overflowed))
+        nn_base__matrix__attention_hyper_connection_post(out, streams, y, mix, hidden, mult, rows, mix_stride, overflowed);
+}
+/* One row over halves. */
+static void nn_amd_rocm_base__vector__attention_hyper_connection_post(uint16_t* out, const uint16_t* streams, const uint16_t* y, const float* mix,
+                                                                  uint64_t hidden, uint64_t mult, unsigned int* overflowed) {
+    if (!amd_rocm_base__zzprivate_hyper_post_launch(true, out, streams, y, mix + mult, 0u, mix + 2u * mult, 0u, hidden, mult, 1u, overflowed))
+        nn_base__vector__attention_hyper_connection_post(out, streams, y, mix, hidden, mult, overflowed);
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_AMD_ROCM_BASE_OVERRIDES_HYPER_CUH */

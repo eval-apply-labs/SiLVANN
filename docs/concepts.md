@@ -8,7 +8,7 @@
   card, worker 0, through a silicon family: the token's embedding read from a table in RAM, the rotary angles, the
   DeltaNet or attention mixer, the router, the layer's close, the final norm and the logits, and the sampler's
   repetition penalty, temperature, top k and draw. On a CPU socket, worker 1, through x86_avx2: the routed experts,
-  sys__scheduler__add handing it a frozen program, the picture xq, whose answer the card waits on with
+  sys__scheduler__add handing it a frozen program, the closure form xq, whose answer the card waits on with
   sys__answer__wait and copies across. Only the token comes back to the host, each the next one's input, until an
   end token.">
 </picture>
@@ -46,9 +46,9 @@ Three things follow that a fixed inference graph does not have:
 
 1. **A program can rewrite itself as it runs.** `while` is not a loop in C: each turn it rewrites its own form —
    the action, then the test again — so a loop of any length holds what one turn holds.
-2. **A program can hand a program to another worker.** `sys__scheduler__add` gives a frozen program (a picture) to
-   another worker — a CPU socket, when a card runs the rest of the model — and `sys__answer__wait` reads its answer.
-   That is how GLM 5.3 Flash's experts run on the CPU while its other layers run on the card.
+2. **A program can hand a program to another worker.** `sys__scheduler__add` gives a frozen program (a closure
+   form) to another worker — a CPU socket, when a card runs the rest of the model — and `sys__answer__wait` reads its
+   answer. That is how GLM 5.3 Flash's experts run on the CPU while its other layers run on the card.
 3. **The model's output can be a program the same machine runs.** The day a model emits a plan as data, the engine
    that runs the model also runs the plan — code and code generator on one machine. ▶ `directions.md`.
 

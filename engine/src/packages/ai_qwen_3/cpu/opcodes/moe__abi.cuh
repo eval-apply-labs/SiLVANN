@@ -412,8 +412,9 @@ static bool ai_qwen_3__moe__zzprivate_tier(const sys__heap_node* argv, unsigned 
 }
 
 /* The routed experts as nn runs them (▶ nn's `nn__routed`), out of an experts table: its shape, its planes' places in a
- * slot, its scratch and its backing; `int8` the products' arithmetic. False when the backing cell is not one. */
-static bool ai_qwen_3__moe__zzprivate_routed(uint64_t table, const uint64_t* at, const uint64_t* room, const uint64_t* v, bool int8,
+ * slot, its scratch and its backing; `arithmetic` the products' — the table's cell's numbers (▶ AI_QWEN_3__EXP__INT8). False
+ * when the backing cell is not one. */
+static bool ai_qwen_3__moe__zzprivate_routed(uint64_t table, const uint64_t* at, const uint64_t* room, const uint64_t* v, uint64_t arithmetic,
                                              nn__routed* r) {
     const nn__routed none = {};
     *r = none;
@@ -421,7 +422,8 @@ static bool ai_qwen_3__moe__zzprivate_routed(uint64_t table, const uint64_t* at,
     r->layer = v[AI_QWEN_3__EXP__LAYER]; r->type = v[AI_QWEN_3__EXP__EXPERT_TYPE];
     r->hidden = H; r->inter = I; r->experts = v[AI_QWEN_3__EXP__EXPERTS]; r->top_k = K; r->bits = v[AI_QWEN_3__EXP__EXPERT_D];
     r->up_lut = v[AI_QWEN_3__EXP__UP_LUT]; r->down = v[AI_QWEN_3__EXP__DOWN]; r->down_lut = v[AI_QWEN_3__EXP__DOWN_LUT];
-    r->first = 0u; r->count = r->experts; r->int8 = int8; r->limit = 0.0f;               /* every expert; SwiGLU as it is */
+    r->first = 0u; r->count = r->experts; r->limit = 0.0f;                                /* every expert; SwiGLU as it is */
+    r->int8 = arithmetic == 1u; r->int8_vector = arithmetic == 3u || arithmetic == 4u; r->apart = arithmetic == 4u;
     r->signs = at[AI_QWEN_3__EXP__SIGNS]; r->zero = at[AI_QWEN_3__EXP__ZERO];
     r->scratch = at[AI_QWEN_3__EXP__SCRATCH]; r->scratch_room = room[AI_QWEN_3__EXP__SCRATCH];
     r->hand_bytes = AI_QWEN_3__HAND__ROW(H, I, K); r->picks_at = AI_QWEN_3__HAND__PICKS(H, I); r->batch = AI_QWEN_3__EXP__BATCH;
@@ -455,7 +457,10 @@ static uint64_t ai_qwen_3__moe__zzprivate_mask_picks(sys__engine__ctx* ctx, cons
  * ahead (NN-138).
  * ⭐ WITH 1 AFTER THE TIER, ITS VISIT ALONE (▶ nn's `nn__routed__visit`): the picks marked and the card waited for — the
  *   hand `pre_expert` queued is whole — and nothing computed; the next call without it computes the card's picks. In
- *   between the CPUs start on theirs, so they run beside the card's (▶ lisp/qwen3_5.lisp ⑤). */
+ *   between the CPUs start on theirs, so they run beside the card's (▶ lisp/qwen3_5.lisp ⑤). It answers how many picks
+ *   it left the CPUs, so a position whose every pick the card holds hands them nothing (▶ lisp/qwen4_exp.lisp `close`).
+ * ⭐ WITH THE TABLE'S CELL 4, A's PRODUCTS APART (▶ AI_QWEN_3__EXP__INT8): `routed` K·H floats, each pick this worker
+ *   computes its `w · down` in its own slot and every other slot 0 — summed once every worker's are in, by `experts_sum`. */
 static sys__heap_node ai_qwen_3__experts__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
     if (argc != 4u && argc != 5u && argc != 6u && argc != 8u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     const bool visit_only = argc == 6u;
@@ -482,22 +487,25 @@ static sys__heap_node ai_qwen_3__experts__zzabi_apply(const sys__heap_node* argv
     const uint64_t K = v[AI_QWEN_3__EXP__TOP_K];
     if (H == 0u || I == 0u || K == 0u || K > E || K > AI_QWEN_3__HAND__WEIGHTS || K > NN__ROUTED__PICKS_MAX
      || H > (1ull << 24) || I > (1ull << 24)
-     || !nn__primitives__fits(AI_QWEN_3__HAND__HALVES(H, I), hand_room) || !nn__primitives__fits(H, routed_room)
-     || !nn__primitives__fits(H, room[AI_QWEN_3__EXP__ZERO]))
+     || !nn__primitives__fits(AI_QWEN_3__HAND__HALVES(H, I), hand_room) || !nn__primitives__fits(H, room[AI_QWEN_3__EXP__ZERO]))
         return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
     uint64_t mk[3], mroom[3];
     bool masked = false;
     if (!ai_qwen_3__table__zzpackage_mask(table, AI_QWEN_3__EXP__MASK, mk, mroom, &masked))
         return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
-    /* the products in integers where the table says so (▶ AI_QWEN_3__EXP__INT8) */
-    bool int8 = false;
+    /* the products' arithmetic where the table says it (▶ AI_QWEN_3__EXP__INT8): exact, nn's int8 gemvs, A, or A with each
+     *   pick's product apart — `routed` then K·H floats, a slot a pick, and no mask (its terms are halves onto a sum) */
+    uint64_t arithmetic = 0u;
     if (sys__node_array__length(table) > AI_QWEN_3__EXP__INT8) {
         const sys__heap_node f = sys__node_array__borrow(table, AI_QWEN_3__EXP__INT8);
-        if (f.dtype != SYS__KIND__VALUE_INT || f.args[0] > 1u) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
-        int8 = f.args[0] == 1u;
+        if (f.dtype != SYS__KIND__VALUE_INT || (f.args[0] != 0u && f.args[0] != 1u && f.args[0] != 3u && f.args[0] != 4u))
+            return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
+        arithmetic = f.args[0];
     }
+    if (!nn__primitives__fits(arithmetic == 4u ? 2u * K * H : H, routed_room) || (arithmetic == 4u && masked))
+        return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
     nn__routed r;
-    if (!ai_qwen_3__moe__zzprivate_routed(table, at, room, v, int8, &r)) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
+    if (!ai_qwen_3__moe__zzprivate_routed(table, at, room, v, arithmetic, &r)) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
     /* ⭐ A CARD'S TIER: the picks it holds computed here and marked held; the CPU's skip them. With a mask each side adds
      *   its own picks' terms — the card's tier table carries the card's copy of the routed `r` and `V` — and the sums add */
     nn__expert_tier tier;
@@ -508,7 +516,7 @@ static sys__heap_node ai_qwen_3__experts__zzabi_apply(const sys__heap_node* argv
     if (ahead) {
         uint64_t nat[AI_QWEN_3__EXP__TABLE], nroom[AI_QWEN_3__EXP__TABLE], nv[AI_QWEN_3__EXP__TABLE];
         if (!ai_qwen_3__table__zzpackage_read(argv[5].args[0], AI_QWEN_3__EXP__LAYER, AI_QWEN_3__EXP__BACKING, nat, nroom, nv)
-         || !ai_qwen_3__moe__zzprivate_routed(argv[5].args[0], nat, nroom, nv, int8, &next))
+         || !ai_qwen_3__moe__zzprivate_routed(argv[5].args[0], nat, nroom, nv, arithmetic, &next))
             return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
         r.ahead_next = &next; r.ahead_guess = argv[4].args[0];
         r.ahead_count = argv[6].args[0]; r.ahead_parts = argv[7].args[0];
@@ -518,7 +526,16 @@ static sys__heap_node ai_qwen_3__experts__zzabi_apply(const sys__heap_node* argv
         const uint64_t f = nn__routed__visit(ctx, &r, argv[1].args[0], &tier);
         if (f != 0u) return sys__engine__abi__error(f);
         if (!sys__device__completed(ctx->family)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-        return nn_abi__answer__operand(&argv[3]);
+        uint64_t left = 0u;                                /* the picks not marked held: the CPUs' (▶ nn's `nn__routed__visit`) */
+        for (uint64_t j = 0u; j < K; ++j) {
+            const sys__heap_node n = sys__node_array__borrow(argv[1].args[0], j);
+            if (n.dtype != SYS__KIND__VALUE_INT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+            left += n.args[0] < E ? 1u : 0u;
+        }
+        sys__heap_node answer = sys__heap_node__nothing();
+        answer.dtype = SYS__KIND__VALUE_INT;
+        answer.args[0] = left;
+        return answer;
     }
     const nn__dispatcher* nn = nn__dispatcher__for(ctx);
     if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
@@ -528,6 +545,41 @@ static sys__heap_node ai_qwen_3__experts__zzabi_apply(const sys__heap_node* argv
         f = ai_qwen_3__moe__zzprivate_mask_picks(ctx, nn, ctx->fault_word, mk, mroom, &r, hand, routed, &done);
     if (f != 0u) return sys__engine__abi__error(f);
     return nn_abi__answer__operand(&argv[3]);
+}
+
+/* `(ai_qwen_3__experts_sum products [others] picks planes routed)` -> `routed`: a position's picks' products, which each
+ * worker computing them left apart (its experts table's cell 4), added once in ascending expert index into `routed` —
+ * `others`, where it is handed, another worker's slots added in, each slot one worker's and the other's 0. The answer is
+ * the one a worker computing every pick gives with cell 3, to the bit (▶ nn's `nn__routed__sum`): where an expert ran
+ * changes nothing. `planes` is an experts table of the worker that sums — its shape and its zeros; its products A's (cell 3
+ * or 4), the only ones kept apart. */
+static sys__heap_node ai_qwen_3__experts_sum__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 4u && argc != 5u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    const unsigned at = argc - 4u;                         /* 1 where `others` is handed */
+    uint64_t products = 0, p_room = 0, others = 0, o_room = 0, routed = 0, r_room = 0;
+    if (!nn__primitives__room(&argv[0], &products, &p_room) || (at == 1u && !nn__primitives__room(&argv[1], &others, &o_room))
+     || !nn__primitives__room(&argv[3u + at], &routed, &r_room)
+     || !sys__heap_node__carries_reference(argv[1u + at].dtype) || !sys__node_array__is(argv[1u + at].args[0])
+     || !sys__heap_node__carries_reference(argv[2u + at].dtype) || !sys__node_array__is(argv[2u + at].args[0]))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t table = argv[2u + at].args[0];
+    uint64_t cells[AI_QWEN_3__EXP__TABLE], room[AI_QWEN_3__EXP__TABLE], v[AI_QWEN_3__EXP__TABLE];
+    if (!ai_qwen_3__table__zzpackage_read(table, AI_QWEN_3__EXP__LAYER, AI_QWEN_3__EXP__BACKING, cells, room, v)
+     || sys__node_array__length(table) <= AI_QWEN_3__EXP__INT8)
+        return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
+    const sys__heap_node f = sys__node_array__borrow(table, AI_QWEN_3__EXP__INT8);
+    const uint64_t H = v[AI_QWEN_3__EXP__HIDDEN], K = v[AI_QWEN_3__EXP__TOP_K], E = v[AI_QWEN_3__EXP__EXPERTS];
+    if (f.dtype != SYS__KIND__VALUE_INT || (f.args[0] != 3u && f.args[0] != 4u)
+     || H == 0u || K == 0u || K > E || K > AI_QWEN_3__HAND__WEIGHTS || K > NN__ROUTED__PICKS_MAX || H > (1ull << 24)
+     || !nn__primitives__fits(2u * K * H, p_room) || (at == 1u && !nn__primitives__fits(2u * K * H, o_room))
+     || !nn__primitives__fits(H, r_room) || !nn__primitives__fits(H, room[AI_QWEN_3__EXP__ZERO]))
+        return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
+    nn__routed r;
+    if (!ai_qwen_3__moe__zzprivate_routed(table, cells, room, v, f.args[0], &r)) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const uint64_t fault = nn__routed__sum(ctx, nn, &r, products, others, argv[1u + at].args[0], routed);
+    return fault != 0u ? sys__engine__abi__error(fault) : nn_abi__answer__operand(&argv[3u + at]);
 }
 
 /* `(ai_qwen_3__prefetch x pre_planes ex_planes)` -> `x`. ⭐ THE READS OF THE EXPERTS A LAYER WILL PROBABLY PICK,
@@ -897,13 +949,24 @@ static sys__heap_node ai_qwen_3__post_expert_rows__zzabi_apply(const sys__heap_n
     sh.codes[0] = at[AI_QWEN_3__POST__SHARED_DOWN]; sh.luts[0] = at[AI_QWEN_3__POST__SHARED_DOWN_LUT];
     sh.rows[0] = H; sh.d[0] = v[AI_QWEN_3__POST__SHARED_D]; sh.count = 1u;
     nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)outs, (const uint16_t*)(uintptr_t)h1s, (const uint16_t*)(uintptr_t)routed, n * H, over);
-    for (uint64_t t = 0u; t < n; ++t) {
-        const uint64_t out = outs + 2u * t * H, hand = hands + t * row, w = hand + 2u * H, sactr = w + 2u * AI_QWEN_3__HAND__WEIGHTS;
-        nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16((uint16_t*)(uintptr_t)out, sh, (const uint16_t*)(uintptr_t)sactr,
-                                          (const uint16_t*)(uintptr_t)(one != 0u ? one : w + 2u * K), (const uint16_t*)(uintptr_t)out, H, I, over);
-    }
+    /* the shared expert's down over every row in one launch (NN-238): a row's activation and gate a hand row after the last's
+     *   (a hand row is 8-byte whole, so its stride in halves is whole), the constant one a single weight for all; each row the
+     *   one-row door's answer. A width with no rows door, a launch a row. */
+    const uint64_t w0 = hands + 2u * H, sactr0 = w0 + 2u * AI_QWEN_3__HAND__WEIGHTS, gate0 = one != 0u ? one : w0 + 2u * K;
+    const uint64_t gate_stride = one != 0u ? 0u : row / 2u;
+    if (sh.d[0] == 8u)
+        nn->nn__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16((uint16_t*)(uintptr_t)outs, H, sh, (const uint16_t*)(uintptr_t)sactr0, row / 2u,
+                                                                    (const uint16_t*)(uintptr_t)gate0, gate_stride, (const uint16_t*)(uintptr_t)outs, H, H, I, n, over);
+    else if (sh.d[0] == 4u)
+        nn->nn__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16((uint16_t*)(uintptr_t)outs, H, sh, (const uint16_t*)(uintptr_t)sactr0, row / 2u,
+                                                                    (const uint16_t*)(uintptr_t)gate0, gate_stride, (const uint16_t*)(uintptr_t)outs, H, H, I, n, over);
+    else
+        for (uint64_t t = 0u; t < n; ++t) {
+            const uint64_t out = outs + 2u * t * H, hand = hands + t * row, w = hand + 2u * H, sactr = w + 2u * AI_QWEN_3__HAND__WEIGHTS;
+            nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16((uint16_t*)(uintptr_t)out, sh, (const uint16_t*)(uintptr_t)sactr,
+                                              (const uint16_t*)(uintptr_t)(one != 0u ? one : w + 2u * K), (const uint16_t*)(uintptr_t)out, H, I, over);
+        }
     /* the shared expert's mask over every row: a row's activation and gate are a hand row after the last's */
-    const uint64_t w0 = hands + 2u * H;
     const uint64_t f = ai_qwen_3__moe__zzprivate_mask_shared(nn, over, argv[3].args[0], AI_QWEN_3__POST__MASK, outs,
                                                              w0 + 2u * AI_QWEN_3__HAND__WEIGHTS, w0 + 2u * K, n, row / 2u, H, I);
     if (f != 0u) return sys__engine__abi__error(f);
@@ -957,15 +1020,17 @@ static sys__heap_node ai_qwen_3__experts_rows__zzabi_apply(const sys__heap_node*
     bool tier_ok = true;
     const bool holds = ai_qwen_3__moe__zzprivate_tier(argv, argc, 4u, v[AI_QWEN_3__EXP__LAYER], &tier, &tier_ok);
     if (!tier_ok) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
-    /* a prompt's rows on the CPU in integers unless the table says exact, a card's tier's exactly (▶ AI_QWEN_3__EXP__INT8) */
-    bool int8 = !holds;
-    if (!holds && sys__node_array__length(table) > AI_QWEN_3__EXP__INT8) {
+    /* a prompt's rows on the CPU in integers unless the table says exact, a card's tier's exactly — and A on either side
+     *   where the table says A (▶ AI_QWEN_3__EXP__INT8) */
+    uint64_t arithmetic = holds ? 0u : 1u;
+    if (sys__node_array__length(table) > AI_QWEN_3__EXP__INT8) {
         const sys__heap_node f = sys__node_array__borrow(table, AI_QWEN_3__EXP__INT8);
-        if (f.dtype != SYS__KIND__VALUE_INT || f.args[0] > 1u) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
-        int8 = f.args[0] == 1u;
+        if (f.dtype != SYS__KIND__VALUE_INT || (f.args[0] != 0u && f.args[0] != 1u && f.args[0] != 3u))
+            return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
+        if (!holds || f.args[0] == 3u) arithmetic = f.args[0];
     }
     nn__routed r;
-    if (!ai_qwen_3__moe__zzprivate_routed(table, at, room, v, int8, &r)) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
+    if (!ai_qwen_3__moe__zzprivate_routed(table, at, room, v, arithmetic, &r)) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
     const nn__dispatcher* nn = nn__dispatcher__for(ctx);
     if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     const uint64_t f = nn__routed__rows(ctx, nn, &r, hands, n, holds ? &tier : 0, routed,
@@ -975,6 +1040,7 @@ static sys__heap_node ai_qwen_3__experts_rows__zzabi_apply(const sys__heap_node*
 
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_3__pre_expert__zzabi_adapter,  ai_qwen_3__pre_expert__zzabi_apply)
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_3__experts__zzabi_adapter,     ai_qwen_3__experts__zzabi_apply)
+SYS__ENGINE__ABI__BRIDGE(ai_qwen_3__experts_sum__zzabi_adapter, ai_qwen_3__experts_sum__zzabi_apply)
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_3__post_expert__zzabi_adapter, ai_qwen_3__post_expert__zzabi_apply)
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_3__prefetch__zzabi_adapter,    ai_qwen_3__prefetch__zzabi_apply)
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_3__experts_up__zzabi_adapter,   ai_qwen_3__experts_up__zzabi_apply)

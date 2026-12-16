@@ -19,7 +19,7 @@ import re
 import shutil
 import sys
 
-from .model_folder import DEV, Refused, choose, newer, program_dir
+from .model_folder import DEV, Refused, choose, major, newer, program_dir
 from .version import RELEASE, parse
 
 # a pack's name: its repository, its size, and the model it was made from — the makers' own repository, whose license
@@ -36,6 +36,8 @@ KNOWN = {
     "silvann_tq_D8E4_glm_5.3_flash": ("eval-apply/silvann_tq_D8E4_glm_5.3_flash", "166 GB", "zai-org/GLM-5.3-Flash"),
     "silvann_tq_D8E4_deepseek_v4.1_flash_1017": ("eval-apply/silvann_tq_D8E4_deepseek_v4.1_flash_1017", "492 GB",
                                                  "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+    "silvann_tq_D8E4_deepseek_v4.1_flash_1214": ("eval-apply/silvann_tq_D8E4_deepseek_v4.1_flash_1214", "492 GB",
+                                                 "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
     "silvann_tq_D4_ministral_3_14b": ("eval-apply/silvann_tq_D4_ministral_3_14b", "7.4 GB",
                                       "mistralai/Ministral-3-14B-Instruct-2512"),
     "silvann_tq_D8_ministral_3_14b": ("eval-apply/silvann_tq_D8_ministral_3_14b", "13.5 GB",
@@ -54,7 +56,7 @@ KNOWN = {
 #   fetched by its name, updated where it is here, and sent its release's program.
 LISTED = ("silvann_tq_D4_qwen3.5_2b", "silvann_tq_D8E4_minicpm5_15b_a2.5b", "silvann_tq_D8E4_qwen4_35b_a3b",
           "silvann_tq_D8E4_inkling2_mini", "silvann_tq_D8E4_qwen3.8_flash_next", "silvann_tq_D8E4_glm_5.3_flash",
-          "silvann_tq_D8E4_deepseek_v4.1_flash_1017", "silvann_tq_D8_qwen_image_2.1")
+          "silvann_tq_D8E4_deepseek_v4.1_flash_1214", "silvann_tq_D8_qwen_image_2.1")
 PACKS_PAGE = "https://huggingface.co/eval-apply"
 
 
@@ -85,6 +87,8 @@ def programs(path):
         whole = json.load(open(os.path.join(path, "config.json")))
     except (OSError, ValueError):
         return []
+    from .model_loader import register             # the folder's own loader names its program's files
+    register(path)
     cls = ARCHITECTURES.get(whole.get("text_config", whole).get("model_type", ""))
     return [(os.path.join(path, "lisp"), cls.PROGRAM)] if cls is not None else []
 
@@ -161,8 +165,9 @@ def pack_version(repo):
 
 def state(path, repo, release=None):
     """What the UI says of a model: {"state": "download" (not here) · "update" (the pack's version is above the
-    folder's, or the folder has none) · "done" · "unknown" (the pack has no version, or the Hub cannot be asked — "why"),
-    "here", "pack": the two versions, "newer": the pack has a program for a later release than this one}."""
+    folder's, or the folder has none) · "done" · "unknown" (the pack has no version, the Hub cannot be asked, or the
+    pack has no program of this release's major and the folder none either — "why"), "here", "pack": the two versions,
+    "newer": the pack has a program for a later release than this one}."""
     if not present(path):
         return {"state": "download"}
     here = folder_version(path)
@@ -176,6 +181,10 @@ def state(path, repo, release=None):
     out = {"here": here, "pack": pack, "newer": later > parse(release or RELEASE)}
     if here is None or int(here.get("version", 0)) < int(pack.get("version", 0)):
         return dict(out, state="update")
+    # the pack's newest program an earlier major's: it has none of this one's, and an update would fetch nothing
+    if (pack.get("release") and later[0] < major(release)
+            and not any(program_dir(lisp, release) for lisp, _ in programs(path))):
+        return dict(out, state="unknown", why="its pack has no program for SiLVANN %d.x yet" % major(release))
     if pack.get("release") and later <= parse(release or RELEASE) and not holds_program(path, pack, release):
         return dict(out, state="update", why="this release's program")    # a folder updated under an older release
     return dict(out, state="done")
@@ -183,16 +192,16 @@ def state(path, repo, release=None):
 
 def holds_program(path, pack, release=None):
     """Whether the folder holds the program this release reads of the pack whose version is `pack`: its `lisp/dev/`
-    (a program of its own), or the pack's newest — `pack["release"]`, at or below this release — in each of its
-    `lisp/`. A pack whose newest program is a later release's, or that names none, is not known so: its programs are
-    listed (▶ `update_program`). A folder updated under an older release is at the pack's version without the program
-    a newer one reads — measurements/2026-11-06_program_update_node03.md."""
+    (a program of its own), or the pack's newest — `pack["release"]`, at or below this release and of its major — in
+    each of its `lisp/`. A pack whose newest program is a later release's or another major's, or that names none, is not
+    known so: its programs are listed (▶ `update_program`). A folder updated under an older release is at the pack's
+    version without the program a newer one reads — measurements/2026-11-06_program_update_node03.md."""
     top = pack.get("release")
-    if not top or parse(top) is None or parse(top) > parse(release or RELEASE):
+    if not top or parse(top) is None or parse(top) > parse(release or RELEASE) or parse(top)[0] != major(release):
         return False
     for lisp, _ in programs(path):
         held = program_dir(lisp, release)
-        if os.path.basename(held) not in (DEV, "v" + top):
+        if held is None or os.path.basename(held) not in (DEV, "v" + top):
             return False
     return True
 
@@ -214,8 +223,9 @@ _LISP = re.compile(r"^((?:[^/]+/)*?lisp/)(.+)$")
 
 def programs_of(names, release=None):
     """Of a pack's file names: (the names that count for this release — every file that is not a program's, and of each
-    `lisp/` the files of the program this release reads: its `v<X.Y.Z>/` at or below the release, else the files in
-    `lisp/` itself — and the folders of programs for a later release, e.g. `lisp/v0.25.0`)."""
+    `lisp/` the files of the program this release reads: its `v<X.Y.Z>/` at or below the release and of its major, else,
+    for a release of major 0, the files in `lisp/` itself — and the folders of programs for a later release, e.g.
+    `lisp/v0.25.0`)."""
     roots = {}
     for n in names:
         m = _LISP.match(n)
@@ -225,7 +235,8 @@ def programs_of(names, release=None):
     for root, rest in sorted(roots.items()):
         subs = sorted({r.split("/", 1)[0] for r in rest if "/" in r})
         chosen = choose(subs, release)
-        keep += [root + r for r in rest if (r.startswith(chosen + "/") if chosen else "/" not in r)]
+        keep += [root + r for r in rest
+                 if (r.startswith(chosen + "/") if chosen else "/" not in r and major(release) == 0)]
         later += [root + v for v in newer(subs, release)]
     return set(keep), later
 
@@ -393,7 +404,7 @@ def said(d, fetched=False):
     return line
 
 
-def update_program(path, repo, say=True):
+def update_program(path, repo, say=True, release=None):
     """This release's program from the pack where the folder's is not it — at a boot, and for every model here after
     an update of SiLVANN (`silvann_core.py update-programs`): a few files of text, fetched without asking, the folder
     being the pack's and the program what its weights run. A file the folder lacks is fetched, and one the pack changed
@@ -401,6 +412,8 @@ def update_program(path, repo, say=True):
     `silvann download` fetches the pack's over it. Nothing is asked of the pack beyond its version when the folder is at
     it and holds its program for this release (▶ `holds_program`); a development box's `lisp/dev/` is left as it is; a
     pack that cannot be reached (offline, `HF_HUB_OFFLINE=1`) leaves the folder's own program, and the boot reads it.
+    A folder with no program of this release's major (▶ `model_folder.choose`) gets the pack's; where the pack has none
+    either, that is said, and the boot refuses. `release` is this one's (`version.RELEASE`) unless named.
     Answers {"fetched", "kept", "newer", "why"} — `why` when nothing was asked or fetched — and says it when `say`."""
     def told(line):
         if say:
@@ -412,10 +425,10 @@ def update_program(path, repo, say=True):
     try:
         here, pack = folder_version(path), pack_version(repo)
         if (here is not None and pack is not None and int(here.get("version", 0)) >= int(pack.get("version", 0))
-                and holds_program(path, pack)):
+                and holds_program(path, pack, release)):
             out["why"] = "at the pack's version %s, this release's program held" % pack.get("version")
             return out
-        d = differences(path, repo, programs_only=True)
+        d = differences(path, repo, programs_only=True, release=release)
     except Exception as ex:                 # offline, or the pack unreachable: the folder's own program runs
         out["why"] = "the pack's program was not checked (%s): the folder's own runs" % (str(ex).splitlines() or ["?"])[0]
         told(out["why"])
@@ -433,7 +446,11 @@ def update_program(path, repo, say=True):
     if out["newer"]:
         told("the pack has a program for a later release (%s) — a newer SiLVANN is out" % ", ".join(out["newer"]))
     if not (out["fetched"] or out["kept"]):
-        out["why"] = "its program is this release's" + ("" if not d["linked"] else ", %d linked here" % len(d["linked"]))
+        if not all(program_dir(lisp, release) for lisp, _ in programs(path)):
+            out["why"] = "its pack has no program for SiLVANN %d.x yet" % major(release)
+            told(out["why"])
+        else:
+            out["why"] = "its program is this release's" + ("" if not d["linked"] else ", %d linked here" % len(d["linked"]))
     return out
 
 

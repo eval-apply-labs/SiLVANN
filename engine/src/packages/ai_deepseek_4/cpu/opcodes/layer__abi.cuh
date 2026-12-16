@@ -680,6 +680,106 @@ static inline void ai_deepseek_4__rows__zzprivate_group(nn__expert_groups* g, un
     g->out_at[i] = out_at; g->pairs_at[i] = pairs_at; g->pairs[i] = pairs;
 }
 
+/* ⭐ A CHUNK'S ATTENTION OVER ITS ROWS AT ONCE, each row's answer `ai_deepseek_4__attention__zzprivate_core`'s to the bit:
+ * row `t` is position `first + t`, its query `q` and latent `kv` rows of the chunk's, its answer over its query. The
+ * latents are normed a row at a time into `fresh` (`n` rows of `HD` halves) and their tails turned at once, the queries'
+ * tails at once; the source's step runs a row at a time first, since a row reads only the latents completed by its own
+ * position. Then in blocks of `block` rows: each row's keys gathered in the ring's place order as its own position left
+ * it, then its latents (`nn__matrix__attention_ring_gather`; `most` rows of `HD` a row of `keys`); past `topk` latents a
+ * row's indexer and its chosen latents, its count `window + topk`; each row's scores — the one-row door, whose kernel its
+ * length chooses; the block's softmaxes with their sink and its mixes at once. The answers' tails turned back at once, and
+ * the ring written last, the chunk's last `window` rows into their places. `lens` holds `block + 2` counts, `scores`
+ * `block · heads · most` floats. */
+static void ai_deepseek_4__attention__zzprivate_core_rows(const nn__dispatcher* nn, unsigned int* over, const uint64_t* at, const float* r,
+                                                          const ai_deepseek_4__compressed* cmp, uint64_t q, uint64_t kv, uint64_t ck,
+                                                          uint64_t cwork, uint64_t iq, uint64_t iw, uint64_t sel, uint64_t sel_bytes,
+                                                          uint64_t cand, uint64_t cand_bytes, uint64_t fresh, uint64_t keys, uint64_t scores,
+                                                          uint64_t lens, uint64_t block, uint64_t most, uint64_t first, uint64_t n, uint64_t heads,
+                                                          uint64_t HD, uint64_t RD, uint64_t W) {
+    const uint64_t ring = at[AI_DEEPSEEK_4__ATT__RING], angles = at[AI_DEEPSEEK_4__ATT__ANGLES], QW = heads * HD;
+    const uint64_t tail = 2u * (HD - RD), turn = angles + 4u * first * RD, keys_row = most * HD, scores_row = heads * most;
+    const float eps = r[AI_DEEPSEEK_4__ATT__EPS];
+    for (uint64_t t = 0u; t < n; ++t)
+        nn->nn__vector__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)(fresh + 2u * t * HD), (const uint16_t*)(uintptr_t)(kv + 2u * t * HD),
+                                               (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ATT__KV_NORM], HD, eps, over);
+    nn->nn__matrix__rotate_adjacent_pairs((uint16_t*)(uintptr_t)(fresh + tail), (const uint16_t*)(uintptr_t)(fresh + tail), (const float*)(uintptr_t)turn,
+                                          n, 1u, HD, HD, RD, 0u, over);
+    nn->nn__matrix__rotate_adjacent_pairs((uint16_t*)(uintptr_t)(q + tail), (const uint16_t*)(uintptr_t)(q + tail), (const float*)(uintptr_t)turn,
+                                          n, heads, HD, QW, RD, 0u, over);
+    if (cmp->ratio != 0u && cmp->source)
+        for (uint64_t t = 0u; t < n; ++t)
+            ai_deepseek_4__attention__zzprivate_place(nn, over, cmp, ck + 2u * t * HD, ck + 2u * (n + t) * HD, cwork, HD, RD, first + t, angles, eps);
+    /* a layer without latents gathers none: a ratio past every position */
+    const uint64_t ratio = cmp->ratio != 0u ? cmp->ratio : (1ull << 40);
+    const uint64_t pooled = cmp->ratio != 0u ? cmp->cache : ring;
+    for (uint64_t u0 = 0u; u0 < n; u0 += block) {
+        const uint64_t b = block < n - u0 ? block : n - u0;
+        nn->nn__matrix__attention_ring_gather((uint16_t*)(uintptr_t)keys, keys_row, (uint32_t*)(uintptr_t)lens, (const uint16_t*)(uintptr_t)ring,
+                                              (const uint16_t*)(uintptr_t)fresh, (const uint16_t*)(uintptr_t)pooled, W, ratio, HD, first, first + u0,
+                                              most, b);
+        uint64_t chosen = b;            /* the block's first row whose latents the indexer chose */
+        for (uint64_t u = 0u; u < b; ++u) {
+            const uint64_t t = u0 + u, pos = first + t, len = pos + 1u < W ? pos + 1u : W, latents = (pos + 1u) / ratio;
+            const uint64_t row_keys = keys + 2u * u * keys_row;
+            uint64_t attend = len + latents;
+            if (cmp->ratio != 0u && latents > cmp->topk) {
+                /* ⭐ THE INDEXER, as a position at a time runs it (▶ `ai_deepseek_4__attention__zzprivate_core`) */
+                const uint64_t row_sel = sel + t * sel_bytes, row_cand = cand != 0u ? cand + t * cand_bytes : 0u;
+                if (cmp->indexer) {
+                    const uint64_t IH = cmp->heads, ID = cmp->dim, row_iq = iq + 2u * t * IH * ID, row_iw = iw + 2u * t * IH;
+                    const uint64_t cs = angles + 4u * pos * RD;
+                    nn->nn__vector__rotate_adjacent_pairs((uint16_t*)(uintptr_t)(row_iq + 2u * (ID - RD)), (const uint16_t*)(uintptr_t)(row_iq + 2u * (ID - RD)),
+                                                          (const float*)(uintptr_t)cs, IH, ID, RD, 0u, over);
+                    nn->nn__vector__attention_index_scores((float*)(uintptr_t)cmp->at[AI_DEEPSEEK_4__IDX__SCORES], (const uint16_t*)(uintptr_t)row_iq,
+                                                           (const uint16_t*)(uintptr_t)row_iw, (const uint16_t*)(uintptr_t)cmp->at[AI_DEEPSEEK_4__IDX__KEYS],
+                                                           IH, ID, latents, 1.0f / sqrtf((float)ID));
+                    const uint64_t scored = cmp->at[AI_DEEPSEEK_4__IDX__SCORES], cb = cmp->cand_block;
+                    const uint64_t reach = cmp->cand_blocks * cb, last = cmp->cand_role != 0u ? (latents - 1u) / cb : 0u;
+                    if (cmp->cand_role == 2u && latents > reach) {
+                        const uint64_t c = (cmp->cand_blocks - 1u) * cb + latents - last * cb, picked = cmp->cscratch + 4u * reach;
+                        nn->nn__vector__attention_index_gather((uint16_t*)(uintptr_t)cmp->cscratch, (const uint16_t*)(uintptr_t)scored,
+                                                               (const uint32_t*)(uintptr_t)row_cand, c, 2u);
+                        nn->nn__vector__attention_index_select((uint32_t*)(uintptr_t)picked, (uint32_t*)(uintptr_t)(picked + 4u * cmp->topk),
+                                                               (const float*)(uintptr_t)cmp->cscratch, c, cmp->topk, 1u, c, 0u);
+                        nn->nn__vector__attention_index_gather((uint16_t*)(uintptr_t)row_sel, (const uint16_t*)(uintptr_t)row_cand,
+                                                               (const uint32_t*)(uintptr_t)picked, cmp->topk, 2u);
+                        nn->nn__vector__copy((uint16_t*)(uintptr_t)(row_sel + 4u * cmp->topk), (const uint16_t*)(uintptr_t)(picked + 4u * cmp->topk), 2u);
+                    } else {
+                        nn->nn__vector__attention_index_select((uint32_t*)(uintptr_t)row_sel, (uint32_t*)(uintptr_t)(row_sel + 4u * cmp->topk),
+                                                               (const float*)(uintptr_t)scored, latents, cmp->topk, 1u, latents, 0u);
+                    }
+                    if (cmp->cand_role == 1u && latents > reach) {
+                        nn->nn__vector__attention_index_blocks((float*)(uintptr_t)cmp->cscratch, (const float*)(uintptr_t)scored, last * cb, cb);
+                        nn->nn__vector__attention_index_select((uint32_t*)(uintptr_t)row_cand, (uint32_t*)(uintptr_t)(row_cand + 4u * reach),
+                                                               (const float*)(uintptr_t)cmp->cscratch, last, cmp->cand_blocks - 1u, cb, last * cb,
+                                                               latents - last * cb);
+                    }
+                }
+                nn->nn__vector__attention_index_gather((uint16_t*)(uintptr_t)(row_keys + 2u * len * HD), (const uint16_t*)(uintptr_t)cmp->cache,
+                                                       (const uint32_t*)(uintptr_t)row_sel, cmp->topk, HD);
+                attend = len + cmp->topk;
+                if (chosen == b) chosen = u;
+            }
+            nn->nn__vector__attention_score((float*)(uintptr_t)(scores + 4u * u * scores_row), (const uint16_t*)(uintptr_t)(q + 2u * t * QW),
+                                            (const uint16_t*)(uintptr_t)row_keys, heads, 1u, HD, attend);
+        }
+        /* the chosen rows' counts, every one `window + topk` (▶ the fit in `attention_rows`): written two a pair */
+        if (chosen != b)
+            nn->nn__expert__pairs_rows((uint32_t*)(uintptr_t)(lens + 4u * chosen), (b - chosen + 1u) / 2u, 0u, W + cmp->topk, 0u, W + cmp->topk);
+        nn->nn__matrix__attention_softmax_sink((float*)(uintptr_t)scores, scores_row, (const uint32_t*)(uintptr_t)lens,
+                                               (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__ATT__SINK], heads, b);
+        nn->nn__matrix__attention_mix((uint16_t*)(uintptr_t)(q + 2u * u0 * QW), QW, (const float*)(uintptr_t)scores, scores_row,
+                                      (const uint16_t*)(uintptr_t)keys, keys_row, (const uint32_t*)(uintptr_t)lens, heads, 1u, HD, b, over);
+    }
+    nn->nn__matrix__rotate_adjacent_pairs((uint16_t*)(uintptr_t)(q + tail), (const uint16_t*)(uintptr_t)(q + tail), (const float*)(uintptr_t)turn,
+                                          n, heads, HD, QW, RD, 1u, over);
+    for (uint64_t t = n > W ? n - W : 0u; t < n;) {
+        const uint64_t place = (first + t) % W, run = W - place < n - t ? W - place : n - t;
+        nn->nn__matrix__copy((uint16_t*)(uintptr_t)(ring + 2u * place * HD), HD, (const uint16_t*)(uintptr_t)(fresh + 2u * t * HD), HD, HD, run);
+        t += run;
+    }
+}
+
 /* `(ai_deepseek_4__attention_rows streams table first n amixes bmixes work [group sums])` -> `streams`. The attention site
  * over `n` rows: each row's own mix into its record of `amixes`, its streams collapsed by its record of `bmixes` and normed;
  * the query's rank, the latent, the compressor's maps and the indexer's over every row; a row at a time its attention; the
@@ -775,13 +875,30 @@ static sys__heap_node ai_deepseek_4__attention_rows__zzabi_apply(const sys__heap
                                             cmp->at[AI_DEEPSEEK_4__IDX__WP + 1u], cmp->room[AI_DEEPSEEK_4__IDX__WP + 1u], iw, hr, pairs, n,
                                             cmp->di[1], IH, H);
     }
-    /* a row at a time, in position order: what it reads of the rows before it */
-    for (uint64_t t = 0u; t < n; ++t)
-        ai_deepseek_4__attention__zzprivate_core(nn, over, at, s.r, cmp, q + 2u * t * QW, kv + 2u * t * HD, ck + 2u * t * HD,
-                                                 ck + 2u * (n + t) * HD, cwork, iq + 2u * t * IH * ID, iw + 2u * t * IH,
-                                                 cmp->at[AI_DEEPSEEK_4__IDX__SELECT] + t * sel_bytes,
-                                                 cmp->cand_role != 0u ? cmp->cand + t * cand_bytes : 0u, q + 2u * t * QW, first + t, heads,
-                                                 HD, RD, W);
+    /* the attention over the rows at once where the work holds a block of rows' keys and scores and a chosen row's count is
+       the window's and the indexer's (its position past the window); else a row at a time, in position order */
+    const uint64_t last = first + n - 1u, last_latents = cmp->ratio != 0u ? (last + 1u) / cmp->ratio : 0u;
+    const uint64_t most = (last + 1u < W ? last + 1u : W) + (last_latents < cmp->topk ? last_latents : cmp->topk);
+    const uint64_t fresh = ai_deepseek_4__rows__zzprivate_take(&next, end, 2u * n * HD);
+    const uint64_t lens = ai_deepseek_4__rows__zzprivate_take(&next, end, 4u * (n + 2u));
+    const uint64_t per_row = 2u * most * HD + 4u * heads * most, left = next + 512u;      /* two takes, each 256-aligned */
+    uint64_t block = fresh == 0u || lens == 0u || left >= end ? 0u : (end - left) / per_row;
+    if (block > n) block = n;
+    const uint64_t keys = block != 0u ? ai_deepseek_4__rows__zzprivate_take(&next, end, block * 2u * most * HD) : 0u;
+    const uint64_t scores = block != 0u ? ai_deepseek_4__rows__zzprivate_take(&next, end, block * 4u * heads * most) : 0u;
+    const bool chosen_whole = cmp->ratio == 0u || (cmp->topk + 1u) * cmp->ratio >= W;
+    if (keys != 0u && scores != 0u && chosen_whole) {
+        ai_deepseek_4__attention__zzprivate_core_rows(nn, over, at, s.r, cmp, q, kv, ck, cwork, iq, iw, cmp->at[AI_DEEPSEEK_4__IDX__SELECT],
+                                                      sel_bytes, cmp->cand_role != 0u ? cmp->cand : 0u, cand_bytes, fresh, keys, scores, lens,
+                                                      block, most, first, n, heads, HD, RD, W);
+    } else {
+        for (uint64_t t = 0u; t < n; ++t)
+            ai_deepseek_4__attention__zzprivate_core(nn, over, at, s.r, cmp, q + 2u * t * QW, kv + 2u * t * HD, ck + 2u * t * HD,
+                                                     ck + 2u * (n + t) * HD, cwork, iq + 2u * t * IH * ID, iw + 2u * t * IH,
+                                                     cmp->at[AI_DEEPSEEK_4__IDX__SELECT] + t * sel_bytes,
+                                                     cmp->cand_role != 0u ? cmp->cand + t * cand_bytes : 0u, q + 2u * t * QW, first + t, heads,
+                                                     HD, RD, W);
+    }
     /* ⭐ THE OUTPUT over every row: row `t`'s group `j` of heads, `GW` wide, through group `j`'s `OR` rows of wo_a — the
      *   answer viewed as `n · G` rows of `GW`, the groups' as `n · G` rows of `OR` — then wo_b */
     nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)orot, (const uint16_t*)(uintptr_t)q, (const uint16_t*)(uintptr_t)signs, n * QW, over);
@@ -847,9 +964,9 @@ static sys__heap_node ai_deepseek_4__route_rows__zzabi_apply(const sys__heap_nod
                                                  r[AI_DEEPSEEK_4__MOE__HC_EPS]);
     nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)xrows, (const uint16_t*)(uintptr_t)work, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__SIGNS],
                            n * H, over);
+    nn->nn__matrix__copy((uint16_t*)(uintptr_t)hands, hand_bytes / 2u, (const uint16_t*)(uintptr_t)xrows, H, H, n);
     for (uint64_t t = 0u; t < n; ++t) {
         const uint64_t hand = hands + t * hand_bytes;
-        nn->nn__vector__copy((uint16_t*)(uintptr_t)hand, (const uint16_t*)(uintptr_t)(xrows + 2u * t * H), H);
         nn->nn__expert__multiply_fp16((uint16_t*)(uintptr_t)logits, (const uint16_t*)(uintptr_t)at[AI_DEEPSEEK_4__MOE__ROUTER],
                                     (const uint16_t*)(uintptr_t)(work + 2u * t * H), E, H, over);
         nn->nn__vector__top_k_scored((uint64_t*)(uintptr_t)(hand + AI_DEEPSEEK_4__HAND_PICKS(H, K)), 1ull, (uint16_t*)(uintptr_t)(hand + 2u * H),
@@ -908,8 +1025,9 @@ static sys__heap_node ai_deepseek_4__close_rows__zzabi_apply(const sys__heap_nod
         const uint64_t mf = ai_deepseek_4__table__zzpackage_masked(nn, over, argv[1].args[0], AI_DEEPSEEK_4__MOE__MASK, y, actr + 2u * t * I, H,
                                                                    I, AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
         if (mf != 0u) return sys__engine__abi__error(mf);
-        nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)y, (const uint16_t*)(uintptr_t)(routed + 2u * t * H), H, over);
     }
+    /* each row's routed sum added, every row at once: an element its own sum */
+    nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)sh, (const uint16_t*)(uintptr_t)sh, (const uint16_t*)(uintptr_t)routed, n * H, over);
     uint64_t tp[3] = {0u, 0u, 0u};
     if (argc == 9u && !ai_deepseek_4__layer__zzprivate_tp(argv, 7u, 1u, tp)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
     uint64_t out = sh;

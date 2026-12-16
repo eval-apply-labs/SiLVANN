@@ -8,27 +8,29 @@
 #include <stdint.h>
 #include "kernels.cuh"      /* what the overrides share */
 
-/* ⭐ THE POOLS' SCORES, A HALF-WAVE A POOL — nn's `nn__vector__attention_index_scores` and `nn__matrix__attention_index_scores` (DeepSeek's indexer, pooled as
- *   GLM 5.3 Flash pools it): nn's body gives a pool a block of 64 lanes, lane `h` a head's 128-long chain of products
- *   and the 32 lanes past the heads zeros, then the fold. Here each half of a wave takes a pool, lane `h` of it the same
- *   chain over the same products in the same order, its head's query held in registers for 16 pools of one row; the
- *   half's parts are exchanged 1, 2 … 16 apart, as the fold's first steps add them, and its last adds the other half's
- *   zeros — so every score is nn's to the bit, and a row's pools a few dozen waves rather than a block each. */
-#define AMD_ROCM_BASE__ZZPRIVATE_INDEX_POOLS  8u       /* pool pairs a wave walks with one query */
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_index_scores(float* scores, uint64_t scores_row,
-                                                                                                   const uint16_t* query, const uint16_t* weight,
-                                                                                                   const uint16_t* pooled, uint64_t heads,
-                                                                                                   uint64_t len0, uint64_t kpool,
-                                                                                                   uint64_t rows, float scale) {
-    const uint32_t D = 128u, HALF = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u, G = AMD_ROCM_BASE__ZZPRIVATE_INDEX_POOLS;
+/* ⭐ THE POOLS' SCORES, A HALF-WAVE OR A WAVE A POOL — nn's `nn__vector__attention_index_scores` and
+ *   `nn__matrix__attention_index_scores` (DeepSeek's indexer, pooled as GLM 5.3 Flash pools it; ERNIE 5.5's, a pool a
+ *   position): nn's body gives a pool a block of 64 lanes, lane `h` a head's 128-long chain of products and the lanes past
+ *   the heads zeros, then the fold. Here `SPAN` lanes of a wave take a pool — 32 to 32 heads, the whole wave to 64 — lane
+ *   `h` of them the same chain over the same products in the same order, its head's query held in registers for the
+ *   wave's pools of one row; the parts are exchanged 1, 2 … `SPAN / 2` apart, as the fold's first steps add them, and
+ *   at a half-wave its last adds the other half's zeros — so every score is nn's to the bit, and a row's pools a few
+ *   dozen waves rather than a block each. At 64 heads nn's body cost ERNIE 5.5's 3,043-position prompt 4.1 s of the
+ *   card's time, 774 µs a row's call (`MEASURED` rocprof, node-01's MI50). */
+#define AMD_ROCM_BASE__ZZPRIVATE_INDEX_POOLS  8u       /* steps a wave walks with one query, a pool a `SPAN` a step */
+template <uint32_t SPAN>
+static __device__ inline void amd_rocm_base__zzprivate_index_scores_run(float* scores, uint64_t scores_row, const uint16_t* query, const uint16_t* weight,
+                                                                           const uint16_t* pooled, uint64_t heads, uint64_t len0, uint64_t kpool,
+                                                                           uint64_t rows, float scale) {
+    const uint32_t D = 128u, PW = AMD_ROCM_BASE__ZZPRIVATE_WAVE / SPAN, G = AMD_ROCM_BASE__ZZPRIVATE_INDEX_POOLS;
     const uint32_t lane = (uint32_t)nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint32_t wave = (uint32_t)nn__silicon__lane() / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    const uint32_t half = lane / HALF, h = lane % HALF;
+    const uint32_t half = lane / SPAN, h = lane % SPAN;
     const uint64_t waves = nn__silicon__lanes() / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    const uint64_t groups = ((len0 + rows - 1u) / kpool + 2u * G - 1u) / (2u * G), items = rows * groups;
+    const uint64_t groups = ((len0 + rows - 1u) / kpool + PW * G - 1u) / (PW * G), items = rows * groups;
     const float per_head = 1.0f / nn__silicon__sqrtf((float)heads);
     for (uint64_t x = (uint64_t)nn__silicon__block() * waves + wave; x < items; x += (uint64_t)nn__silicon__blocks() * waves) {
-        const uint64_t u = x / groups, base = (x - u * groups) * 2u * G, pools = (len0 + u) / kpool;
+        const uint64_t u = x / groups, base = (x - u * groups) * PW * G, pools = (len0 + u) / kpool;
         const bool head = h < heads;
         uint32_t qv[64];
         const uint32_t* qw = (const uint32_t*)(const void*)(query + u * heads * D + (head ? h : 0u) * D);
@@ -36,7 +38,7 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
         for (uint32_t i = 0u; i < 64u; ++i) qv[i] = qw[i];
         const float wh = head ? nn__silicon__half_to_float(weight[u * heads + h]) : 0.0f;
         for (uint32_t i = 0u; i < G; ++i) {
-            const uint64_t p = base + 2u * i + half;
+            const uint64_t p = base + PW * i + half;
             const bool real = p < pools;
             const uint32_t* kw = (const uint32_t*)(const void*)(pooled + (real ? p : 0u) * D);
             float part = 0.0f;
@@ -52,29 +54,48 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
                 part += (dot > 0.0f ? dot : 0.0f) * wh * per_head;
             }
 #pragma unroll
-            for (uint32_t m = 1u; m < HALF; m <<= 1) part = part + amd_rocm_base__zzpackage_xor(part, m);
-            part = part + 0.0f;                                              /* the fold's last step: the idle lanes' zeros */
+            for (uint32_t m = 1u; m < SPAN; m <<= 1) part = part + amd_rocm_base__zzpackage_xor(part, m);
+            if (SPAN < AMD_ROCM_BASE__ZZPRIVATE_WAVE) part = part + 0.0f;    /* the fold's last step: the idle half's zeros */
             if (h == 0u && real) scores[u * scores_row + p] = part;
         }
     }
 }
-/* Heads of 128, at most 32 of them, queries and pools on 4 bytes; anything else is nn's. */
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_index_scores(float* scores, uint64_t scores_row,
+                                                                                                   const uint16_t* query, const uint16_t* weight,
+                                                                                                   const uint16_t* pooled, uint64_t heads,
+                                                                                                   uint64_t len0, uint64_t kpool,
+                                                                                                   uint64_t rows, float scale) {
+    amd_rocm_base__zzprivate_index_scores_run<AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u>(scores, scores_row, query, weight, pooled, heads, len0, kpool, rows, scale);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_index_scores_wave(float* scores, uint64_t scores_row,
+                                                                                                        const uint16_t* query, const uint16_t* weight,
+                                                                                                        const uint16_t* pooled, uint64_t heads,
+                                                                                                        uint64_t len0, uint64_t kpool,
+                                                                                                        uint64_t rows, float scale) {
+    amd_rocm_base__zzprivate_index_scores_run<AMD_ROCM_BASE__ZZPRIVATE_WAVE>(scores, scores_row, query, weight, pooled, heads, len0, kpool, rows, scale);
+}
+/* Heads of 128, at most 64 of them — nn's block's lanes, a wave here — queries and pools on 4 bytes; anything else is nn's. */
 static bool amd_rocm_base__zzprivate_index_scores_fit(const uint16_t* query, const uint16_t* pooled, uint64_t heads, uint64_t dim) {
-    return dim == 128u && heads != 0u && heads <= AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u && ((uint64_t)(uintptr_t)query) % 4u == 0u
+    return dim == 128u && heads != 0u && heads <= AMD_ROCM_BASE__ZZPRIVATE_WAVE && ((uint64_t)(uintptr_t)query) % 4u == 0u
         && ((uint64_t)(uintptr_t)pooled) % 4u == 0u;
 }
 static void amd_rocm_base__zzprivate_index_scores_launch(float* scores, uint64_t scores_row, const uint16_t* query, const uint16_t* weight,
                                                             const uint16_t* pooled, uint64_t heads, uint64_t len0, uint64_t kpool,
                                                             uint64_t rows, float scale) {
-    const uint64_t G2 = 2u * AMD_ROCM_BASE__ZZPRIVATE_INDEX_POOLS;
+    const bool half = heads <= AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u;                   /* a half-wave a pool, or a wave */
+    const uint64_t G2 = (half ? 2u : 1u) * AMD_ROCM_BASE__ZZPRIVATE_INDEX_POOLS;
     const uint64_t items = rows * (((len0 + rows - 1u) / kpool + G2 - 1u) / G2);
     const uint64_t want = (items + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_ROWS;
     const uint32_t blocks = want == 0u ? 1u : want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
     void* args[] = { &scores, &scores_row, &query, &weight, &pooled, &heads, &len0, &kpool, &rows, &scale };
     const size_t sizes[] = { sizeof scores, sizeof scores_row, sizeof query, sizeof weight, sizeof pooled, sizeof heads, sizeof len0, sizeof kpool,
                              sizeof rows, sizeof scale };
-    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_index_scores, "amd_rocm_base__zzprivate_index_scores", blocks,
-                        AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 10u);
+    if (half)
+        nn__silicon__launch((const void*)amd_rocm_base__zzprivate_index_scores, "amd_rocm_base__zzprivate_index_scores", blocks,
+                            AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 10u);
+    else
+        nn__silicon__launch((const void*)amd_rocm_base__zzprivate_index_scores_wave, "amd_rocm_base__zzprivate_index_scores_wave", blocks,
+                            AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 10u);
 }
 static void nn_amd_rocm_base__vector__attention_index_scores(float* scores, const uint16_t* query, const uint16_t* weight, const uint16_t* pooled,
                                                     uint64_t heads, uint64_t dim, uint64_t pools, float scale) {

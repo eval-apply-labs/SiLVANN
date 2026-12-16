@@ -35,7 +35,7 @@
 #include "../silicon_families/manifest.cuh"
 
 #include "launch.cuh"        /* how a kernel is started — a call, or a thread pool. ▶ the file for why */
-#include "bindings.cuh"      /* why the environment is ONE object — it is `sys__bindings`           */
+#include "bindings.cuh"      /* why the environment is ONE object — it is `sys__closure_bindings`   */
 #include "eval.cuh"          /* the evaluator: a flat scan, and apply is the call of the opcodes in it */
 #include "opcodes.cuh"       /* and what a worker does between programs: wait for one, run it, say so  */
 #include "boot.cuh"          /* standing the machine up: memory, a published allocator, a started worker */

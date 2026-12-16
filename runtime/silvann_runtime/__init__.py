@@ -2,6 +2,7 @@
 serves.
 
   model_folder   a packed bundle, the model's own files, its LoRAs, and the identity a conversation records
+  entry          the engine's management, one door: boot it, load a model folder by the init script, speak to it
   machine        the engine, booted once, and the conveniences every model needs
   qwen3_5        the Qwen 3.5 family, dense or with routed experts — its tables, its procedures, a token's program
   glm5           GLM 5.3 Flash: the fixed matrices on the card, the routed experts on the CPU
@@ -18,6 +19,7 @@ import os
 
 from .model_folder import ModelFolder, Refused, architecture_of, retired_options
 from .machine import Machine, EngineError, Panic
+from .entry import Engine, family_of
 # ⚖ 2026-12-05 *"the families get rebuilt from the macro composability … the model families get commented out for now in
 #   v2"*: a model family is registered as its program is on v2's verbs and its packages are in the engine's build
 #   (▶ src/packages/manifest__header.cuh); opening one that is not refuses (HELD). Ministral's program is nn's alone.
@@ -229,10 +231,11 @@ def open_model(path, lora=None, max_context=4096, silicon=None, progress=None, *
     folder = ModelFolder(path, lora=lora)
     arch = ARCHITECTURES.get(folder.architecture)
     if arch is None and folder.architecture in HELD:
-        raise Refused("v2 holds the %r family out of the build: nn's composites generate the model families"
+        raise Refused("v3 holds the %r family out of the build: nn's composites generate the model families"
                       % folder.architecture)
     if arch is None:
-        raise Refused("no runtime for a %r model" % folder.architecture)
+        from . import model_loader
+        raise model_loader.unconfirmed(folder.path) or Refused("no runtime for a %r model" % folder.architecture)
     retired_options(options, inspect.signature(arch.__init__).parameters)
     options = experts_placement(arch, os.path.basename(folder.path), options)
     machine = Machine(silicon=silicon)
@@ -284,7 +287,7 @@ def programs_key(folder, architecture, max_context, options, silicon):
         h.update(f.read())
     h.update(json.dumps([architecture, max_context, folder.lora, options, silicon], sort_keys=True, default=str).encode())
     here = os.path.dirname(os.path.abspath(__file__))
-    for src in sorted(glob.glob(os.path.join(here, "*.py")) + glob.glob(os.path.join(folder.lisp, "*.lisp"))) + [NL.__file__]:
+    for src in sorted(glob.glob(os.path.join(here, "*.py")) + (glob.glob(os.path.join(folder.lisp, "*.lisp")) if folder.lisp else [])) + [NL.__file__]:
         with open(src, "rb") as f:
             h.update(f.read())
     return h.hexdigest()[:32]

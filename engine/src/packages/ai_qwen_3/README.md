@@ -28,6 +28,7 @@ A position at a time (decode):
 | `ai_qwen_3__attention_tiered` | the same over the tiered cache: the first and the most recent positions in halves, older ones at TurboQuant 8 or 4 bits |
 | `ai_qwen_3__moe` | the whole MoE site in one verb: router, the picked experts, the shared expert, the sum |
 | `ai_qwen_3__pre_expert` · `ai_qwen_3__experts` · `ai_qwen_3__post_expert` | the same site cut where another worker takes over: the router and shared expert's first half on the card, the routed experts wherever they live (the CPU, for the small-card tier), the sums back on the card |
+| `ai_qwen_3__experts_sum` | a position's routed sum from A's products kept apart (the table's cell 4) by every worker that computed some — a card's tier and the CPU, or two sockets — added once in ascending expert index: the one-worker sum's bits |
 | `ai_qwen_3__experts_up` · `ai_qwen_3__experts_down` | the routed experts split by output rows over two CPU sockets |
 | `ai_qwen_3__prefetch` | the reads of the experts a layer will probably pick, started early |
 

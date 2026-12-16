@@ -92,7 +92,7 @@ e.shutdown()
 ```
 
 Underneath, the module's calls are the engine's C interface, `engine/abi/`: boot and shut down, build
-lists, cells, strings and names, freeze a program into a picture and thaw one back, run it, and keep a
+lists, cells, strings and names, freeze a program into a closure form and thaw one back, run it, and keep a
 machine resident and schedule work onto it. Each package's own calls sit under its name — `e.sys`
 (looking inside the heap, the allocator, the fault channel) and `e.nn` (bytes in and out of a buffer on
 the card). `e.kinds()`, `e.verbs()` and `e.packages()` list the vocabulary; `e.cards()` and

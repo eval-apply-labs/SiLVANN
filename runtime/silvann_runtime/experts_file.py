@@ -24,7 +24,7 @@ import os
 
 import numpy as np
 
-from .machine import EngineError, x86_avx512
+from .machine import EngineError
 from .model_folder import Refused, retired_value
 from .system import BINARY, WINDOWS, lock, lockable, memory, resident, spans, write_at
 
@@ -107,7 +107,7 @@ def own():
 
 def cache_bytes(total, ram_gb=None, beside=0):
     """How much of `total` bytes of experts a cache in memory holds: `ram_gb` when a config says so, else what the process
-    may hold less what everything else takes — a quarter of it, at least 3 GB and at most 8, or (under a cgroup, whose
+    may hold less what everything else takes — a quarter of it, at least 3 GB and at most 4, or (under a cgroup, whose
     limit counts it) what the process holds of its own already and 3 GB more, whichever is larger — and less `beside`, what the process holds in RAM beside its
     experts by the config's word (an n-gram table, ▶ `ram_table`). `MEASURED` on node03, the 35B under an 8 GB cap: with
     2 GB kept the cgroup killed the process (5.7 GB of its own memory and 1.5 GB of mapped files at the kill) — the card's
@@ -120,12 +120,12 @@ def cache_bytes(total, ram_gb=None, beside=0):
         SIZED = dict(cache=got, named=True)
         return got
     held = limit() - int(beside)
-    reserve = max(min(8 << 30, max(3 << 30, held // 4)), own() + (3 << 30))
+    reserve = max(min(4 << 30, max(3 << 30, held // 4)), own() + (3 << 30))
     if capped() is None:
         # ⛳ WITH NO CGROUP, WHAT THE SYSTEM SAYS IS AVAILABLE ALREADY LEAVES OUT THIS PROCESS'S OWN MEMORY — so it is not
         #   kept again: on Windows a 16 GB PC with a GTX 1660 left Inkling 2 Mini's cache 0 experts after the search's
         #   first trial (its private bytes, CUDA's committed memory among them, counted twice; a tester, 2026-12-02)
-        reserve = max(3 << 30, min(8 << 30, held // 4))
+        reserve = max(3 << 30, min(4 << 30, held // 4))
     got = max(0, min(total, held - reserve))
     SIZED = dict(cache=got, named=False, held=held, reserve=reserve, cgroup=capped() is not None)
     return got
@@ -211,12 +211,71 @@ def choose(experts_from, need, video=0):
     return experts_from
 
 
+# ⭐ THE CARD FAMILIES THAT MULTIPLY EXPERTS IN INTEGERS: amd_rocm_base's (the MI50's ROCm 6 and ROCm 7's) answer nn's
+#   integer expert doors — the grouped int8 GEMVs a position's experts run and the int8 expert-major GEMM a prompt's rows
+#   run (▶ its overrides' turboquant.cuh and expert.cuh, NN-265) — so a card's experts table there takes `experts_int8`
+#   as the CPU's does, and a position's experts and a prompt's rows are one arithmetic on either side. Every other card
+#   would run them on nn's generic bodies (an MI50's prompt 35× slower, measurements/2026-12-08_inkling_int8_card_node03.md):
+#   its tables stay exact.
+INT8_CARD_FAMILIES = ("amd_rocm6_wave64", "amd_rocm10")
+
+# ⭐ THE ROUTED EXPERTS' ARITHMETIC, ONE FOR THE MACHINE (NN-272, ▶ src/docs/design/pending/integer_experts.md §3): A — x
+#   in int8 with one scale a vector, a row's products one int32, nn's `int8_vector` doors — or exact, chosen for every
+#   worker at once from where the experts run and what each family declares: whether the CPU's family prefers A
+#   (`prefers_a`: x86_base and x86_avx2, with AVX-512 or without — ⚖ 2026-12-14, NN-292) and whether a family
+#   answers A's doors (`A_FAMILIES`). The card families that answer them prefer exact on their own: the MI50's A GEMVs are
+#   1.6 – 2.4× its exact ones (measurements/2026-12-09_nn272_int16_prototype_node03.md), the 5060 Ti's prompt GEMM in A
+#   3.5 – 8× its exact one on the tensor cores (measurements/2026-12-09_nn272_cuda_a_precision.md).
+A_FAMILIES = ("x86_base", "x86_avx2", "amd_rocm6_wave64", "amd_rocm10", "nvidia_cuda12", "nvidia_opencl1")
+
+
+def prefers_a(machine):
+    """Whether the CPU's family prefers A: x86_base and x86_avx2, on every x86 processor."""
+    return getattr(machine, "cpu", None) in ("x86_base", "x86_avx2")
+
+
+# ⭐ THE RULE WHERE NO CONFIG NAMES `experts_int8` (⚖ 2026-12-10 *"yes for A when mixed setup, precise stays precise for
+#   now, ok, ok"*), by where the experts run:
+#   · MIXED — the CPU computes some of a token's experts and a card the rest (a card's tier beside the CPU): A on both
+#     sides where the card's family and the CPU's answer A's doors — one arithmetic for a position's experts and a prompt's
+#     rows on either side, and each pick's product kept apart and summed once in ascending expert index, the answer the
+#     CPU alone gives (▶ integer_experts.md §2). Beside a card without A's doors the CPU keeps its integers on x86_base (⚖
+#     12-08, ▶ `int8`), and both sides are exact elsewhere. `MEASURED` node03: Qwen 4 beside a 1 GB tier a token ~6 %
+#     faster in A than exact; A's perplexity within 0.23 % of exact's, Inkling 2 Mini's and Qwen 4's, on the CPU alone and
+#     beside a 2 GB tier (measurements/2026-12-10_nn272_a_quality_node03.md).
+#   · THE CPU ALONE — A where its family prefers it, in the per-32 int8's place: every x86 processor; exact on Arm. ⚖
+#     2026-12-14 (NN-292) *"if they are the same then yea we promote it, it is just a config change and the users can set
+#     experts_int8 = false manually"*, then A on every x86 CPU. `MEASURED` the DL380's Gold 6252 (AVX-512 with VNNI), four
+#     interleaved rounds an arm: the prompt within 1 % of exact's, the decode 2.6 % (GLM 5.3 Flash) and 9.0 % (Qwen 3.6
+#     35B-A3B) faster alone, 12.8 % beside one MI50 with no tier; HF's checks pass in each
+#     (measurements/2026-12-13_v300_rows_dl380.md ④). `REASONED` from the Precision's W-2123 (AVX-512 without VNNI) beside
+#     a tier, A 5 – 12 % slower there (measurements/2026-12-13_v300_rows_precision.md): such a processor pays for the one
+#     rule, and `experts_int8` false gives its exact back.
+#   · A CARD ALONE — every expert on the card, or a group's cards — exact: "precise stays precise".
+#   A named `experts_int8` decides for every worker: true A, false exact.
+def arithmetic(experts_int8, machine, cpu=True, card=False):
+    """The routed experts' arithmetic for the whole machine, `"a"` or `"exact"`: `experts_int8` as a config names it — true
+    A, false exact — or, left out (`None`), the rule above for where the experts run: `cpu` whether the CPU computes any of
+    them, `card` whether a card does. A named A beside a card without A's doors is the CPU's alone."""
+    if experts_int8 is not None:
+        return "a" if experts_int8 else "exact"
+    cpu_family, card_family = getattr(machine, "cpu", None), getattr(machine, "silicon", None)
+    if cpu and card:
+        if card_family in A_FAMILIES and cpu_family in A_FAMILIES:
+            return "a"
+        return "a" if cpu_family == "x86_base" else "exact"
+    if cpu:
+        return "a" if prefers_a(machine) else "exact"
+    return "exact"
+
+
 def int8(experts_int8, machine, applies=True, tier=False):
     """`experts_int8` as a config says it, or where it leaves it out (`None`) the CPU's own: the products in integers where
-    the experts are the CPU's (`applies`) and its family multiplies with AVX or AVX2 — x86_base, and x86_avx2 on a processor
-    without AVX-512 (`machine.x86_avx512`) — and exact where x86_avx2 runs its AVX-512 bodies, and on Arm. ⛳ AND EXACT
+    the experts are the CPU's (`applies`) and its family is x86's — x86_base, and x86_avx2 with AVX-512 or without (⚖
+    2026-12-14, NN-292: ▶ the rule above `arithmetic`) — and exact on Arm. ⛳ AND EXACT
     BESIDE A CARD'S TIER (`tier`), unless a config names it (NN-265): the card computes its tier's experts, and a prompt's
-    streamed onto it, exactly — no card family answers the integer doors — so a position's experts on the CPU in integers
+    streamed onto it, exactly where its family answers no integer doors (▶ INT8_CARD_FAMILIES: there a named int8 is the
+    card's tables' too) — so a position's experts on the CPU in integers
     and the same expert in a prompt's rows on the card would be two arithmetics, and the prompt read as rows parts from it
     read a position at a time (Qwen 4's check 0.266 against the model's own 0.263; Inkling 2's steps after the prompt
     1.513 against 1.166 — measurements/2026-12-08_inkling_int8_card_node03.md). x86_base keeps its integers beside a tier
@@ -230,7 +289,7 @@ def int8(experts_int8, machine, applies=True, tier=False):
     SSSE3's, nn's own bytes (NN-252)."""
     if experts_int8 is None:
         cpu = getattr(machine, "cpu", None)
-        return bool(applies) and (cpu == "x86_base" or cpu == "x86_avx2" and not x86_avx512() and not tier)
+        return bool(applies) and (cpu == "x86_base" or cpu == "x86_avx2" and not tier)
     return bool(experts_int8)
 
 
@@ -240,6 +299,56 @@ def cpu_device(machine, need=0):
     return 0
 
 
+def _socket_available(s):
+    """What socket `s`'s node has free for the experts, in bytes — its free memory and its reclaimable page cache
+    (`/sys/devices/system/node/node<n>/meminfo`, the nodes in order); None where the system does not say."""
+    try:
+        nodes = sorted(int(d[4:]) for d in os.listdir("/sys/devices/system/node") if d.startswith("node") and d[4:].isdigit())
+        with open("/sys/devices/system/node/node%d/meminfo" % nodes[s]) as f:
+            kb = {k.strip(): int(v.split()[0]) for k, v in (re.split(r"Node \d+ ", line, maxsplit=1)[1].split(":", 1) for line in f)}
+        return (kb["MemFree"] + kb.get("Inactive(file)", 0)) * 1024
+    except (OSError, IndexError, KeyError, ValueError):
+        return None
+
+
+def _socket_fits(s, need, what="SILVANN_CPU_SOCKET %d"):
+    """Refused where socket `s`'s node has not room for `need` bytes of experts beside the system's spare: a page a bound
+    node cannot give is a failed allocation, not a far one."""
+    room = _socket_available(s)
+    if room is not None and need + SPARE > room:
+        raise Refused("%s: its node has %.1f GiB free, the experts in RAM %.1f GiB" % (what % s, room / 2 ** 30, need / 2 ** 30))
+
+
+def sockets(experts_sockets, machine, need, applies=True, why=""):
+    """`experts_sockets` as a config says it — how many CPU workers hold the routed experts: 1, the whole machine's (▶
+    `cpu_device`); 2, a worker a socket (the x86 family's devices 1 and 2), each holding its share of every layer's experts
+    (▶ `shares`) in its own node's memory and its pool on its own cores, so each socket's threads read only the pages on
+    their socket. `need`: the bytes of experts in RAM, half on each node. Refused where it does not apply (`applies`
+    false, `why` the reason), where the processors' family has not two sockets here, or a node has not room for its half.
+    NN-250: the whole machine's pool reads each expert half from the other node — its pages interleaved, its threads on
+    both sockets — and two sockets read their experts no faster than one, `MEASURED` node03 44 – 50 GB/s in integers
+    against 45 – 50 (measurements/2026-12-03_nn252_x86_base_experts_node03.md ⑥). `MEASURED` node03 a socket each, every
+    expert on the CPU (measurements/2026-12-09_nn250_sockets_node03.md ④): Inkling's decode 1.043×; the 35B's 0.773× and
+    Qwen 4's 0.780×, whose pictures renumber the picks (ai_qwen_3's verb takes no range, ▶ qwen3_5_cpu.lisp `socket_xq`)."""
+    if isinstance(experts_sockets, bool) or experts_sockets not in (1, 2):
+        raise Refused("experts_sockets is 1 or 2, not %r" % (experts_sockets,))
+    if experts_sockets == 1:
+        return 1
+    if not applies:
+        raise Refused("experts_sockets 2: %s" % why)
+    devices = machine.e.devices(machine.cpu) if machine is not None else 0
+    if devices < 3:
+        raise Refused("experts_sockets 2 needs two NUMA nodes, a CPU worker each — the processors' family %s has %d "
+                      "socket(s) here" % (getattr(machine, "cpu", "?"), max(0, devices - 1)))
+    for s in range(experts_sockets):
+        _socket_fits(s, need // experts_sockets, "experts_sockets 2, socket %d")
+    return experts_sockets
+
+
+def shares(experts, workers):
+    """Each CPU worker's share of a layer's experts, (first, count) — the experts first … first + count − 1, a contiguous
+    run, as a tensor-parallel group's card holds its range (nn's `nn__routed` `first` and `count`)."""
+    return [(w * experts // workers, (w + 1) * experts // workers - w * experts // workers) for w in range(workers)]
 
 
 def of_part(value, part):

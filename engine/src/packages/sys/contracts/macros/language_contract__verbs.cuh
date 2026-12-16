@@ -83,17 +83,17 @@
       SYS__SYSTEM_REGISTER__GET)                                                                       \
     X(PKG, 4, "sys__system_register__set", sys_abi__system_register__set,                        \
       SYS__SYSTEM_REGISTER__SET)                                                                             \
-    /* The bindings: what each name means, scope by scope, in the environment a form runs in.           */ \
+    /* The closure bindings: what each name means, scope by scope, in the environment a form runs in.   */ \
     /* Assignment. It is published where reading a name is not, because a program ASKS to assign and     */ \
     /* only MENTIONS a name — so the read is the evaluator's own step and has no caller to be given one. */ \
-    X(PKG, 5, "sys__bindings__set", sys_abi__bindings__set,                                      \
-      SYS__BINDINGS__SET)                                                                                    \
-    /* What a first program needs. `let` binds inline and leaves a `sys__bindings__remove` behind it, and */ \
-    /* both of those are published on their own too, so a scope is an instruction in the list rather than */ \
-    /* a shape in the evaluator's control flow — whether a program writes it or a `let` does.             */ \
+    X(PKG, 5, "sys__closure_bindings__set", sys_abi__closure_bindings__set,                      \
+      SYS__CLOSURE_BINDINGS__SET)                                                                            \
+    /* What a first program needs. `let` binds inline and leaves a `sys__closure_bindings__remove` behind */ \
+    /* it, and both of those are published on their own too, so a scope is an instruction in the list     */ \
+    /* rather than a shape in the evaluator's control flow — whether a program writes it or a `let` does. */ \
     /* ⛳ 11 IS NOT REUSED: a number a program has held must not come to mean a different verb.            */ \
-    X(PKG, 6, "sys__bindings__add",    sys_abi__bindings__add,      SYS__BINDINGS__ADD)            \
-    X(PKG, 7, "sys__bindings__remove", sys_abi__bindings__remove, SYS__BINDINGS__REMOVE)         \
+    X(PKG, 6, "sys__closure_bindings__add",    sys_abi__closure_bindings__add,    SYS__CLOSURE_BINDINGS__ADD)    \
+    X(PKG, 7, "sys__closure_bindings__remove", sys_abi__closure_bindings__remove, SYS__CLOSURE_BINDINGS__REMOVE) \
     X(PKG, 8, "sys__eq",              sys_abi__eq  ,              SYS__OPCODES__EQ)              \
     X(PKG, 9, "sys__add",             sys_abi__add,               SYS__OPCODES__ADD)             \
     X(PKG, 10, "sys__if",             sys_abi__if,                SYS__OPCODES__IF)              \
@@ -130,12 +130,12 @@
     X(PKG, 16, "sys__defun",          sys_abi__defun,             SYS__OPCODES__DEFUN)         \
     /* A scope, as one word rather than three forms a program has to place in the right order. It is the   */ \
     /* environment's, beside `set!`, because binding and unbinding is what it does.                        */ \
-    X(PKG, 17, "sys__let",            sys_abi__let,            SYS__BINDINGS__LET)          \
+    X(PKG, 17, "sys__let",            sys_abi__let,            SYS__CLOSURE_BINDINGS__LET)  \
     /* The word that makes the names a dispatch sends (`sys__scheduler__add`, below), and the two that read  */ \
     /* what it answers. A program sends a COPY of its program and a COPY of what its names mean; the worker   */ \
     /* that receives them builds its own of each, so two workers share a snapshot and neither writes anything  */ \
     /* the other reads.                                                                                      */ \
-    X(PKG, 18, "sys__bindings__viewonly", sys_abi__bindings__viewonly,  SYS__BINDINGS__VIEWONLY)  \
+    X(PKG, 18, "sys__closure_bindings__viewonly", sys_abi__closure_bindings__viewonly, SYS__CLOSURE_BINDINGS__VIEWONLY) \
     X(PKG, 20, "sys__answer__ready",         sys_abi__answer__ready, SYS__OPCODES__ANSWER_READY) \
     /* A package stood up: the call of its init in the list of inits the boot evaluates.                */ \
     /* Standing this package up, which is a call in a list the boot evaluates rather than a C entry     */ \
@@ -220,20 +220,25 @@
     X(PKG, 60, "sys__answer__wait",        sys_abi__answer__wait,         SYS__ANSWER__WAIT)                    \
     X(PKG, 61, "sys__worker__wait_idle",        sys_abi__worker__wait_idle,    SYS__WORKER__WAIT_IDLE)               \
     /* a name assigned where it has a scope here, given its first where it has none — what `define` lowers to (NN-193) */ \
-    X(PKG, 62, "sys__bindings__define",       sys_abi__bindings__define,       SYS__BINDINGS__DEFINE) \
+    X(PKG, 62, "sys__closure_bindings__define", sys_abi__closure_bindings__define, SYS__CLOSURE_BINDINGS__DEFINE) \
     /* a procedure chosen as a value, called with the arguments — Common Lisp's `funcall` (▶ `cpu/opcodes/opcodes_abi.cuh`) */ \
     X(PKG, 63, "sys__funcall",                sys_abi__funcall,               SYS__FUNCALL) \
     /* whether this engine was built with a package — a program's choice between its verbs and nn's (▶ opcodes_abi.cuh) */ \
     X(PKG, 64, "sys__package__has",           sys_abi__package__has,           SYS__PACKAGE__HAS) \
     /* whether a name is bound in an environment, and whether this engine has a verb of a name (▶ opcodes_abi.cuh)       */ \
-    X(PKG, 65, "sys__bindings__has",          sys_abi__bindings__has,          SYS__BINDINGS__HAS) \
+    X(PKG, 65, "sys__closure_bindings__has",    sys_abi__closure_bindings__has,    SYS__CLOSURE_BINDINGS__HAS) \
     /* A verb: a word of the engine's own, compiled into one of its packages — what a program calls by name.             */ \
     X(PKG, 66, "sys__verb__has",              sys_abi__verb__has,              SYS__VERB__HAS) \
     /* A string made from parts, and the name it spells — a generic's conversion named from two datatypes, then called   */ \
     /* with `funcall` (▶ opcodes_abi.cuh)                                                                                  */ \
     X(PKG, 67, "sys__string__concatenate",    sys_abi__string__concatenate,    SYS__STRING__CONCATENATE) \
     X(PKG, 68, "sys__string__to_name",        sys_abi__string__to_name,        SYS__STRING__TO_NAME) \
-    X(PKG, 69, "sys__list__position", sys_abi__list__position, SYS__LIST__POSITION)
+    X(PKG, 69, "sys__list__position", sys_abi__list__position, SYS__LIST__POSITION) \
+    X(PKG, 70, "sys__int__quotient",  sys_abi__int__quotient,  SYS__OPCODES__INT_QUOTIENT) \
+    X(PKG, 71, "sys__int__remainder", sys_abi__int__remainder, SYS__OPCODES__INT_REMAINDER) \
+    /* An error: what a computation answers where it went wrong, a value like any other, carrying its fault word —    */ \
+    /* asked about without a raise (▶ `cpu/error.cuh`, `cpu/opcodes/opcodes_abi.cuh`)                                  */ \
+    X(PKG, 72, "sys__error__is",              sys_abi__error__is,              SYS__ERROR__IS)
 
 /* ── AND THE OPCODES, NAMED ──────────────────────────────────────────────────────────────────────────
  * ⚖ ARCHITECT: *"the enum addition on the opcodes."* A published verb had a number and no name, so every

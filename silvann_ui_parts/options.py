@@ -1,11 +1,14 @@
 """The Options view: this machine's model and config, its server started and stopped, the server the UI talks to, the server's tools."""
 import asyncio
+import hashlib
 import json
+import subprocess
+import sys
 from typing import Optional
 
 from nicegui import ui
 
-from .local import LOCAL_APP, LOCAL_AVAILABLE, MODELS_DIR, ensure_config, list_model_configs, list_models, model_configs_dir, model_default_config, new_config
+from .local import CORE_SCRIPT, LOCAL_APP, LOCAL_AVAILABLE, MODELS_DIR, REPO_ROOT, ensure_config, list_model_configs, list_models, model_configs_dir, model_default_config, new_config
 from .client import unattended
 from .part import Part
 from .server_process import SERVER
@@ -240,6 +243,43 @@ class OptionsView(Part):
         self.start_btn.set_enabled(not SERVER.is_running())
         self.stop_btn.set_enabled(SERVER.is_running())
 
+    async def loader_agreed(self, model) -> bool:
+        """⭐ A MODEL THE ENGINE DOES NOT RECOGNISE RUNS ITS OWN PYTHON ONLY AFTER A YES (▶ silvann_runtime/model_loader.py):
+        True where the model carries no initializer of its own or the person already said yes to this one; else the
+        question, with the code a click away, and their answer — a yes kept for the bytes that were shown."""
+        def core(*args):
+            r = subprocess.run([sys.executable, str(CORE_SCRIPT), *args], capture_output=True, text=True, cwd=str(REPO_ROOT))
+            if r.returncode != 0:
+                raise RuntimeError(((r.stderr or r.stdout).strip().splitlines() or ["exit %d" % r.returncode])[-1])
+            return json.loads(r.stdout.strip().splitlines()[-1])
+        now = await asyncio.to_thread(core, "loader-status", model)
+        if now is None or now["allowed"]:
+            return True
+        with open(now["file"], "rb") as f:
+            code = f.read()
+        shown = hashlib.sha256(code).hexdigest()              # the yes is to the bytes on the screen
+        with self.page_client, ui.dialog() as dlg, ui.card().classes("gap-2").style("max-width: 60rem").mark("model-loader"):
+            ui.label("This model is not recognised").classes("font-bold")
+            ui.label("Do you really want to execute its Python initializer? It runs on this machine as you, with "
+                     "everything you can reach. Run it only if you trust who published the model."
+                     ).classes("text-sm max-w-xl whitespace-normal")
+            ui.label("%s · SHA-256 %s" % (now["file"], shown[:16])).classes("text-xs opacity-70 break-all")
+            box = ui.column().classes("w-full")
+            box.set_visibility(False)
+            with box:
+                ui.code(code.decode("utf-8", errors="replace"), language="python"
+                        ).classes("w-full text-xs").style("max-height: 60vh; overflow: auto")
+            link = ui.link("show code").classes("text-sm cursor-pointer").mark("model-loader-code")
+            link.on("click", lambda: (box.set_visibility(not box.visible),
+                                      link.set_text("hide code" if box.visible else "show code")), [])
+            with ui.row().classes("justify-end w-full gap-2"):
+                ui.button("cancel", on_click=lambda: dlg.submit(False)).props("flat")
+                ui.button("run it", on_click=lambda: dlg.submit(True)).props("color=negative").mark("model-loader-run")
+        if not await dlg:
+            return False
+        await asyncio.to_thread(core, "loader-allow", model, shown)
+        return True
+
     async def do_start(self):
         if not self.model_select.value:
             self.safe_notify("Pick a model first", type="warning")
@@ -253,6 +293,8 @@ class OptionsView(Part):
             self.state["selected_config"] = made
             self.safe_notify(said, type="positive")
         try:
+            if not await self.loader_agreed(self.model_select.value):
+                return
             model_dir = str(MODELS_DIR / self.model_select.value)
             # a --local app starts it again when it is next started, once it has booted
             SERVER.start(model_dir, self.config_select.value, int(self.port_in.value),

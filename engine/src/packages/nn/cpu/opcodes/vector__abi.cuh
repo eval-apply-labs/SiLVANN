@@ -93,8 +93,8 @@ static inline uint64_t nn__vector__zzprivate_listed(const sys__engine__ctx* ctx,
      * written. */
     if (value.dtype == SYS__KIND__BINDING_REFERENCE)        value.dtype = SYS__KIND__QUOTED_NAME;
     if (value.dtype == SYS__KIND__STRING_BINDING_REFERENCE) value.dtype = SYS__KIND__QUOTED_STRING_NAME;
-    if (sys__bindings__numbered(value.dtype) || sys__bindings__spelled(value.dtype)) {
-        *held = sys__bindings__get(ctx->base->args[SYS__COMPUTING_BASE__BINDINGS], &value);
+    if (sys__closure_bindings__numbered(value.dtype) || sys__closure_bindings__spelled(value.dtype)) {
+        *held = sys__closure_bindings__get(ctx->base->args[SYS__COMPUTING_BASE__BINDINGS], &value);
         value = *held;
     }
     return nn__vector__zzpackage_operand(&value, values_at, datatype, length);
@@ -458,9 +458,24 @@ static sys__heap_node nn_abi__vector__datatype(const sys__heap_node* argv, unsig
     if (datatype == NN__DATATYPE_NONE) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_DATATYPE);
     return nn__primitives__zzpackage_datatype_name(datatype, ctx);
 }
+/* `(nn__vector__length vector)` — how many elements the vector holds, as an int: a typed vector's, or a TurboQuant
+ * vector's weights. A buffer nobody typed is no vector, and is refused as `nn__vector__datatype` refuses it (NPDT). */
+static sys__heap_node nn_abi__vector__length(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at = 0ull, room = 0ull, datatype = 0ull, length = 0ull;
+    if (!nn__primitives__room(&argv[0], &at, &room) || !nn__primitives__shape(&argv[0], &datatype, &length))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (datatype == NN__DATATYPE_NONE) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_DATATYPE);
+    sys__heap_node answer = sys__heap_node__nothing();
+    answer.dtype = SYS__KIND__VALUE_INT; answer.num_args = 0u; answer.op_code = 0ull;
+    answer.args[0] = length;
+    return answer;
+}
 
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__add)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__datatype)
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__length)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__zero)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__copy)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__exp)
@@ -648,5 +663,199 @@ SYS__ENGINE__ABI__ENTRY(nn_abi__vector__scale_fp16_fp16)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__scale_by_element)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__scale_by_element_fp16_fp16_fp16)
 SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__top_k)
+
+/* `(nn__vector__top_k_scored_pair logits k picks weights bias factor score)` — a router of two: `logits` an fp16 vector
+ * of two routers' logits over the same experts, one router's after the other's; an expert's score the sum of its two
+ * (`score` as `top_k_scored` names it: 0 the logit, 1 its sigmoid, 2 √softplus) plus its `bias`; the `k` highest into
+ * `picks`, a node array, their sums — without the bias — normalised to one and each times its expert's `factor` into
+ * `weights`. The bias and the factor are fp16 vectors of half the logits' length. Answers `picks`; it waits for its
+ * kernel, as `top_k` does. */
+static sys__heap_node nn_abi__vector__top_k_scored_pair(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 7u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argv[1].dtype != SYS__KIND__VALUE_INT || !sys__heap_node__carries_reference(argv[2].dtype) || !sys__node_array__is(argv[2].args[0])
+     || argv[6].dtype != SYS__KIND__VALUE_INT || argv[6].args[0] > NN__VECTOR__SCORE_SQRT_SOFTPLUS)
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const unsigned logits_index[1] = { 0u }, weights_index[1] = { 3u }, planes_index[2] = { 4u, 5u };
+    uint64_t logits_at[1] = { 0ull }, weights_at[1] = { 0ull }, planes_at[2] = { 0ull, 0ull }, length = 0ull, weights_length = 0ull, experts = 0ull;
+    uint64_t fault_reason = nn__vector__zzpackage_operands(argv, logits_index, 1u, NN__DATATYPE_FP16, logits_at, &length);
+    if (fault_reason == 0ull) fault_reason = nn__vector__zzpackage_operands(argv, weights_index, 1u, NN__DATATYPE_FP16, weights_at, &weights_length);
+    if (fault_reason == 0ull) fault_reason = nn__vector__zzpackage_operands(argv, planes_index, 2u, NN__DATATYPE_FP16, planes_at, &experts);
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    const uint64_t k = argv[1].args[0], picks = argv[2].args[0];
+    if (experts == 0ull || length != 2ull * experts || experts > (1ull << 24) || k == 0ull || k > NN__VECTOR__ROUTER_K_MAX || k > experts
+     || sys__node_array__length(picks) < k || weights_length < k)
+        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const uint64_t fault = nn__routed__top_k_scored_pair(ctx, nn, picks, weights_at[0], logits_at[0], planes_at[0], planes_at[1], experts, k,
+                                                         argv[6].args[0], 0);
+    return fault != 0u ? sys__engine__abi__error(fault) : nn_abi__answer__operand(&argv[2]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__top_k_scored_pair)
+
+/* `(nn__matrix__top_k_scored_pair logits k out picks_at weights_at row_bytes bias factor score)` — `top_k_scored_pair`
+ * over each row of an fp16 matrix of logits, into a buffer of rows `row_bytes` apart as `nn__matrix__top_k` writes
+ * them: a row's picks as 8-byte words at byte `picks_at` of its row of `out`, its weights as halves at byte
+ * `weights_at` — a chunk's hands. Answers `out`. */
+static sys__heap_node nn_abi__matrix__top_k_scored_pair(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 9u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    for (unsigned a = 1u; a < 6u; ++a)
+        if (a != 2u && argv[a].dtype != SYS__KIND__VALUE_INT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (argv[8].dtype != SYS__KIND__VALUE_INT || argv[8].args[0] > NN__VECTOR__SCORE_SQRT_SOFTPLUS) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    nn__matrix__read_out values;
+    uint64_t fault_reason = nn__matrix__read(&argv[0], &values);
+    if (fault_reason == 0ull && values.vector) fault_reason = NN__MATRIX__FAULT_NOT;
+    if (fault_reason == 0ull && values.datatype != NN__DATATYPE_FP16) fault_reason = NN__MATRIX__FAULT_DATATYPE;
+    const unsigned planes_index[2] = { 6u, 7u };
+    uint64_t planes_at[2] = { 0ull, 0ull }, experts = 0ull;
+    if (fault_reason == 0ull) fault_reason = nn__vector__zzpackage_operands(argv, planes_index, 2u, NN__DATATYPE_FP16, planes_at, &experts);
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    uint64_t out_at = 0ull, out_room = 0ull;
+    if (!nn__primitives__room(&argv[2], &out_at, &out_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t k = argv[1].args[0], rows = values.rows;
+    const uint64_t picks_at = argv[3].args[0], weights_at = argv[4].args[0], row = argv[5].args[0];
+    if (experts == 0ull || values.cols != 2ull * experts || experts > (1ull << 24) || k == 0ull || k > NN__VECTOR__ROUTER_K_MAX || k > experts
+     || rows == 0ull || rows > (1ull << 24) || row == 0ull || row % 8ull != 0ull || picks_at % 8ull != 0ull || weights_at % 2ull != 0ull
+     || picks_at + 8ull * k > row || weights_at + 2ull * k > row || (picks_at < weights_at + 2ull * k && weights_at < picks_at + 8ull * k)
+     || row > 0xFFFFFFFFFFFFull / rows || rows * row > out_room)
+        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    for (uint64_t r = 0ull; r < rows; ++r)
+        nn->nn__vector__top_k_scored_pair((uint64_t*)(uintptr_t)(out_at + r * row + picks_at), 1ull, (uint16_t*)(uintptr_t)(out_at + r * row + weights_at),
+                                        (const uint16_t*)(uintptr_t)(values.data_at + 4ull * r * experts), (const uint16_t*)(uintptr_t)planes_at[0],
+                                        (const uint16_t*)(uintptr_t)planes_at[1], experts, k, argv[8].args[0]);
+    return nn_abi__answer__operand(&argv[2]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__top_k_scored_pair)
+
+/* `(nn__vector__attention_index_pool keys gates places out pools dimension count)` — `pools` groups of `count`
+ * positions pooled into one row each: channel `c` of a pool the softmax over its positions of `gates` plus `places`,
+ * weighing their `keys` — `keys` and `gates` a row of `dimension` halves a position, `places` a row a place in the
+ * group, `out` a row a pool. Answers `out`. */
+static sys__heap_node nn_abi__vector__attention_index_pool(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 7u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at[4] = { 0ull, 0ull, 0ull, 0ull }, room[4] = { 0ull, 0ull, 0ull, 0ull };
+    for (unsigned a = 0u; a < 4u; ++a)
+        if (!nn__primitives__room(&argv[a], &at[a], &room[a])) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    for (unsigned a = 4u; a < 7u; ++a)
+        if (argv[a].dtype != SYS__KIND__VALUE_INT || argv[a].args[0] == 0ull || argv[a].args[0] > (1ull << 20)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t pools = argv[4].args[0], dimension = argv[5].args[0], count = argv[6].args[0];
+    if (!nn__primitives__fits(pools * count * dimension, room[0]) || !nn__primitives__fits(pools * count * dimension, room[1])
+     || !nn__primitives__fits(count * dimension, room[2]) || !nn__primitives__fits(pools * dimension, room[3]))
+        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__vector__attention_index_pool((uint16_t*)(uintptr_t)at[3], (const uint16_t*)(uintptr_t)at[0], (const uint16_t*)(uintptr_t)at[1],
+                                       (const uint16_t*)(uintptr_t)at[2], 0ull, pools, dimension, count, ctx->fault_word);
+    return nn_abi__answer__operand(&argv[3]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__attention_index_pool)
+
+/* `(nn__vector__multimax values knees out)` — each value bent at four knees: y + t0·relu(r0 − y) + t1·relu(y − r1)
+ * + t2·relu(r2 − y)² + t3·relu(y − r3)², `knees` the four knees r then the four slopes t, halves; `values` and `out`
+ * fp16 vectors of one length, which may be one vector. Answers `out`. */
+static sys__heap_node nn_abi__vector__multimax(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    const unsigned index[2] = { 0u, 2u };
+    uint64_t at[2] = { 0ull, 0ull }, length = 0ull, knees_at = 0ull, knees_room = 0ull;
+    const uint64_t fault_reason = nn__vector__zzpackage_operands(argv, index, 2u, NN__DATATYPE_FP16, at, &length);
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    if (!nn__primitives__room(&argv[1], &knees_at, &knees_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (length == 0ull || !nn__primitives__fits(8ull, knees_room)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__vector__multimax((uint16_t*)(uintptr_t)at[1], (const uint16_t*)(uintptr_t)at[0], (const uint16_t*)(uintptr_t)knees_at, length, ctx->fault_word);
+    return nn_abi__answer__operand(&argv[2]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__multimax)
+
+/* `(nn__matrix__rmsnorm values weight epsilon out)` — `nn__vector__rmsnorm` over each row of a matrix, fp16 or fp32,
+ * every row by the same `weight` (halves, a row's columns at the least), into `out`, an fp16 matrix of its shape, which
+ * may be an fp16 `values`: a chunk's rows normed, or a position's heads each by its own size. An fp16 `values` wider
+ * than `out` gives each row's first columns, `out`'s count, normed: a part of each row of a wider record. Answers
+ * `out`. */
+static sys__heap_node nn_abi__matrix__rmsnorm(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argv[2].dtype != SYS__KIND__VALUE_FLOAT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    nn__matrix__read_out values, out;
+    uint64_t fault_reason = nn__matrix__read(&argv[0], &values);
+    if (fault_reason == 0ull) fault_reason = nn__matrix__read(&argv[3], &out);
+    if (fault_reason == 0ull && (values.vector || out.vector)) fault_reason = NN__MATRIX__FAULT_NOT;
+    if (fault_reason == 0ull && ((values.datatype != NN__DATATYPE_FP16 && values.datatype != NN__DATATYPE_FP32) || out.datatype != NN__DATATYPE_FP16))
+        fault_reason = NN__MATRIX__FAULT_DATATYPE;
+    if (fault_reason == 0ull && (values.rows != out.rows || values.cols < out.cols
+                                 || (values.cols != out.cols && values.datatype != NN__DATATYPE_FP16)))
+        fault_reason = NN__MATRIX__FAULT_SHAPE;
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    uint64_t weight_at = 0ull, weight_room = 0ull;
+    if (!nn__primitives__room(&argv[1], &weight_at, &weight_room)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (!nn__primitives__fits(out.cols, weight_room)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    if (values.datatype == NN__DATATYPE_FP32) {
+        nn->nn__matrix__rmsnorm_fp32_fp16_fp16((uint16_t*)(uintptr_t)out.data_at, (const float*)(uintptr_t)values.data_at, (const uint16_t*)(uintptr_t)weight_at,
+                                               values.cols, values.rows, 1ull, (float)sys__heap_node__real(argv[2].args[0]), ctx->fault_word);
+        return nn_abi__answer__operand(&argv[3]);
+    }
+    nn->nn__matrix__rmsnorm_fp16_fp16_fp16((uint16_t*)(uintptr_t)out.data_at, (const uint16_t*)(uintptr_t)values.data_at, (const uint16_t*)(uintptr_t)weight_at,
+                                         out.cols, values.rows, values.cols, out.cols, (float)sys__heap_node__real(argv[2].args[0]), ctx->fault_word);
+    return nn_abi__answer__operand(&argv[3]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__rmsnorm)
+
+/* The operands of `nn__vector__quotient` and `nn__vector__remainder`: `values` and `out` int32 vectors of one length,
+ * the divisor an int32 vector of that length — `second_at` its address — or an int that fits 32 bits, not 0 —
+ * `second_at` 0 and `divisor` it. 0, or the fault to answer with. */
+static inline uint64_t nn__vector__zzprivate_division(const sys__heap_node* argv, unsigned argc, uint64_t* at, uint64_t* second_at,
+                                                      int32_t* divisor, uint64_t* length) {
+    if (argc != 3u) return SYS__OPCODES__FAULT_ARITY;
+    const unsigned ends[2] = { 0u, 2u }, middle[1] = { 1u };
+    uint64_t fault_reason = nn__vector__zzpackage_operands(argv, ends, 2u, NN__DATATYPE_INT32, at, length);
+    if (fault_reason != 0ull) return fault_reason;
+    *second_at = 0ull; *divisor = 0;
+    if (argv[1].dtype == SYS__KIND__VALUE_INT) {
+        const int64_t by = (int64_t)argv[1].args[0];
+        if (by == 0 || by < -2147483648ll || by > 2147483647ll) return NN__PRIMITIVES__FAULT_BOUNDS;
+        *divisor = (int32_t)by;
+        return 0ull;
+    }
+    uint64_t second_length = 0ull;
+    fault_reason = nn__vector__zzpackage_operands(argv, middle, 1u, NN__DATATYPE_INT32, second_at, &second_length);
+    if (fault_reason == 0ull && second_length != *length) fault_reason = NN__PRIMITIVES__FAULT_LENGTH;
+    return fault_reason;
+}
+
+/* `(nn__vector__quotient values divisor out)` — each element of an int32 vector divided, rounded toward zero as
+ * `sys__int__quotient` rounds: `divisor` an int32 vector of its length, an element each, or an int, every element's;
+ * `out` int32 of its length, which may be `values`. Answers `out`. An int divisor of 0 refused (NPBN); a vector's
+ * element of 0 gives 0 and is the card's fault, raised when the program ends. */
+static sys__heap_node nn_abi__vector__quotient(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    uint64_t at[2] = {0}, second_at = 0ull, length = 0ull;
+    int32_t divisor = 0;
+    const uint64_t fault_reason = nn__vector__zzprivate_division(argv, argc, at, &second_at, &divisor, &length);
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__vector__quotient_int32_int32_int32((int32_t*)(uintptr_t)at[1], (const int32_t*)(uintptr_t)at[0], (const int32_t*)(uintptr_t)second_at, divisor,
+                                               length, ctx->fault_word);
+    return nn_abi__answer__operand(&argv[2]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__quotient)
+
+/* `(nn__vector__remainder values divisor out)` — what `nn__vector__quotient` leaves an element, its sign the element's,
+ * as `sys__int__remainder`: the operands and the refusals `nn__vector__quotient`'s. Answers `out`. */
+static sys__heap_node nn_abi__vector__remainder(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    uint64_t at[2] = {0}, second_at = 0ull, length = 0ull;
+    int32_t divisor = 0;
+    const uint64_t fault_reason = nn__vector__zzprivate_division(argv, argc, at, &second_at, &divisor, &length);
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__vector__remainder_int32_int32_int32((int32_t*)(uintptr_t)at[1], (const int32_t*)(uintptr_t)at[0], (const int32_t*)(uintptr_t)second_at, divisor,
+                                                length, ctx->fault_word);
+    return nn_abi__answer__operand(&argv[2]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__remainder)
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_VECTOR__ABI_CUH */

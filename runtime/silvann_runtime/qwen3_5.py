@@ -51,7 +51,7 @@ class Qwen35(Generates):
                  experts_from="auto", experts_dir=None, layers=None, chunk=256, experts_ram_gb=None, card_experts_gb=0,
                  card_landing="auto", card_line=None, card_shared="auto", experts_int8=None, experts_lock=False, experts_register="auto", igpu_cpu=None, picture_pixels=1 << 22,
                  picture_weights="auto", tensor_parallel=1, lend_cache=True, mtp="no", mtp_rows=False, mtp_pairs=True,
-                 stream=False, embed_on="auto", experts_ahead="auto", seats=1, cards=None):
+                 stream=False, embed_on="auto", experts_ahead="auto", seats=1, cards=None, experts_sockets=1):
         if folder.architecture not in ARCHITECTURES:
             raise Refused("%s is a %r model, not one of %s" % (folder.path, folder.architecture, ARCHITECTURES))
         c, b = folder.config, folder.bundle
@@ -208,7 +208,7 @@ class Qwen35(Generates):
         self._mtp_have, self._mtp_hid, self._mtp_next = -1, -1, None
         self.MTP_HISTORY, self.mtp_stats = 8, dict(passes=0, kept=0)
         # the experts on the CPU: a check's hand-off as two rows (▶ `_mtp_procedures`) — off: ⚖ MEASURED 2026-10-20 node-01,
-        # the 35B, two rows' hand-off 0.84x the plain rate and two one-position hand-offs in one picture 1.12x
+        # the 35B, two rows' hand-off 0.84x the plain rate and two one-position hand-offs in one closure form 1.12x
         self.CHECK_ROWS = bool(mtp_rows)
         self.CHECK_PAIRS = bool(mtp_pairs)            # a check's both positions in one word a site (`deltanet_n`, `moe_n`)
         if mtp:
@@ -250,8 +250,8 @@ class Qwen35(Generates):
         if experts_on not in ("card", "cpu"):
             raise Refused("experts_on is 'card' or 'cpu', not %r" % (experts_on,))
         self.CPU_EXPERTS = experts_on == "cpu"
-        # a prompt's hand row with the experts on the CPU: the hand, then its picks as words — ▶ AI_QWEN_3__HAND__ROW
-        self.HAND_ROW = ((2 * (self.H + 16 + self.INTER) + 7) & ~7) + 8 * self.TOPK if self.MOE else 0
+        # a prompt's handed input row with the experts on the CPU: the handed input, then its picks as words — ▶ AI_QWEN_3__HAND__ROW
+        self.HANDED_INPUT_ROW = ((2 * (self.H + 16 + self.INTER) + 7) & ~7) + 8 * self.TOPK if self.MOE else 0
         if self.CPU_EXPERTS and not self.MOE:
             raise Refused("experts on the CPU: this model has no routed experts")
         if self.CPU_EXPERTS:
@@ -447,6 +447,21 @@ class Qwen35(Generates):
             self.cpu_arena = self.SLOTS * self.EPLAN.slot_bytes
         # the CPU worker's device: the whole machine (▶ `experts_file.cpu_device`)
         self.CPU_DEVICE = experts_file.cpu_device(machine, self.cpu_arena if self.CPU_EXPERTS else 0) if self.CPU_WORKER else 0
+        # ⭐ THE CPU'S EXPERTS A SOCKET EACH (`experts_sockets` 2, NN-250 — ▶ `experts_file.sockets`): worker CPU + s on socket
+        #   s's cores and memory holds its share of every layer's experts (▶ `experts_file.shares`). ai_qwen_3's experts verb
+        #   takes the experts its table counts from the first, so a socket's table counts its share, and each socket's
+        #   closure form hands the verb a position's picks in the share's own numbers — a pick of the share less its first, any
+        #   other past its count, which the verb leaves to another worker (▶ qwen3_5_cpu.lisp `socket_xq`). A chunk's handed
+        #   input rows carry their picks in the model's numbers, which a share's table cannot read: a prompt's experts are the
+        #   card's, streamed (`stream`), or the prompt is read a position at a time (▶ `_prefill`).
+        self.SOCKETS = experts_file.sockets(
+            experts_sockets, machine, self.cpu_arena,
+            self.CPU_EXPERTS and self.EXPERTS_FROM == "ram" and self.CARDS == 1 and self.NCARDS == 1 and self.CARD_SEATS == 1
+            and self.MTP is None and not self.DENSE and not self.EMBED_CPU and self.IGPU is None
+            and self.EXPERTS % 2 == 0 and b.lora is None and b.mask is None,
+            "a socket's share is handed a position's picks in its own numbers — the experts from RAM, one card of one seat, "
+            "no MTP layer, no dense layer, no LoRA or mask, the embedding on the card")
+        self.SHARES = experts_file.shares(self.EXPERTS, self.SOCKETS) if self.CPU_EXPERTS else [(0, 0)]
         # ⭐ THE NEXT LAYER'S EXPERTS READ AHEAD (NN-138), as glm5.py's: from the disk, each layer's router also runs the next
         #   layer's on its input — its likeliest picks, `GUESS` of them the likeliest first — and the CPU worker reads the first
         #   of them it does not hold while the layer computes and the next one's mixer runs. `experts_ahead`: "auto" as many as
@@ -607,14 +622,14 @@ class Qwen35(Generates):
             self.T_STREAM = after + 1
             coll.append((self.T_STREAM, self.CPLAN, 2 * expert_tier.STREAM_BATCH_MAX))
         # ⭐ A PROMPT READ LAYER-MAJOR (NN-115 ③): a slice of SLICE_CHUNKS chunks held on the card from one layer to the
-        #   next — its residual rows, its mixed rows, its routed rows, its hands, and the experts' scratch over all its rows
+        #   next — its residual rows, its mixed rows, its routed rows, its handed inputs, and the experts' scratch over all its rows
         #   — one slot of a collection of its own, each part a plane of it (▶ `_slice_planes`)
         self.T_SLICE, self.SLICE = None, None
         if self.STREAM_ON:
             self.T_SLICE = self.T_STREAM + 1
             S = self.SLICE_CHUNKS * min(self.CHUNK_WANT, self.max_context)
             P = S * self.TOPK
-            parts = [("xs", S * self.H * 2), ("h1s", S * self.H * 2), ("rrows", S * self.H * 2), ("hands", S * self.HAND_ROW),
+            parts = [("xs", S * self.H * 2), ("h1s", S * self.H * 2), ("rrows", S * self.H * 2), ("handed_inputs", S * self.HANDED_INPUT_ROW),
                      ("scratch", 2 * S * self.H + 16 * P + 2 * P + 8 * P * self.INTER + 4 * S * self.TOPK * self.H + 4096)]
             self.SLICE, at = dict(rows=S), 0
             for name, size in parts:
@@ -661,13 +676,13 @@ class Qwen35(Generates):
             P, n = self.CHUNK * self.TOPK, self.CHUNK
             self.KRSCRATCH = 2 * n * self.H + 16 * P + 2 * P + 8 * P * self.INTER + 4 * n * self.TOPK * self.H + 4096
             big, tier = max(big, self.KRSCRATCH), 2
-        # a prompt's MoE in three on the card (sixteen picks, or an ungated shared expert): experts_rows' scratch, the hand
-        #   rows and the routed rows, three more of the largest class
+        # a prompt's MoE in three on the card (sixteen picks, or an ungated shared expert): experts_rows' scratch, the handed
+        #   input rows and the routed rows, three more of the largest class
         self.CARD_SPLIT = bool(self.MOE and not self.CPU_EXPERTS and (self.TOPK > 12 or not self.SHARED_GATED))
         if self.CARD_SPLIT:
             P, n = self.CHUNK * self.TOPK, self.CHUNK
             self.KRSCRATCH = 2 * n * self.H + 16 * P + 2 * P + 8 * P * self.INTER + 4 * n * self.TOPK * self.H + 4096
-            big, tier = max(big, self.KRSCRATCH, self.CHUNK * self.HAND_ROW, self.CHUNK * self.H * 2), 3
+            big, tier = max(big, self.KRSCRATCH, self.CHUNK * self.HANDED_INPUT_ROW, self.CHUNK * self.H * 2), 3
         types = "".join("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:%d\n"
                         % (t, p.up_bytes, t, p.down_bytes, t, n) for t, p, n in self.collections)
         if self.LEND:                                  # the links for the slots the tier may be lent (▶ nn's `__lendable`)
@@ -693,51 +708,58 @@ class Qwen35(Generates):
                 % (big, 6 + (self.MASK_BYTES[CARD] > 0) + tier, (self.arena + (256 << 20)) >> 20, len(self.kinds) - n_d, n_d,
                    self._layer_types(), len(self.collections), types,
                    256 if self.EMBED_CPU or self.TABLE_ON_CARD else self.TABLE_BYTES))
-        card = self._pools(card, self._mtp_asks() + self._seat_asks())
+        card = self._pools(card, self._mtp_asks() + self._seat_asks() + [self.H * 2] * (self.SOCKETS - 1))
         cards = {k: card for k in range(max(self.CARDS, self.NCARDS))}   # every card the same collections, each its own part
         if not self.CPU_WORKER:
             return cards if self.CARDS > 1 else card
         # the CPU worker's section: its one collection, the experts, and small pools for the hand-off's buffers — and a
-        # prompt's: its hand rows, its routed rows and `experts_rows`' scratch (▶ ai_qwen_3's `experts_rows`). A dense model's,
+        # prompt's: its handed input rows, its routed rows and `experts_rows`' scratch (▶ ai_qwen_3's `experts_rows`). A dense model's,
         # the embedding's alone: a collection of one small slot, which nn asks of every section
         if self.CPU_EXPERTS:
             p = self.EPLAN
             P, I = self.CHUNK * self.TOPK, self.INTER
             self.RSCRATCH = 2 * self.CHUNK * self.H + 16 * P + 2 * P + 8 * P * I + 4 * self.CHUNK * self.TOPK * self.H + 64
-            cbig = max(1 << 20, self.RSCRATCH, self.CHUNK * self.HAND_ROW, self.MASK_BYTES[self.CPU])
+            cbig = max(1 << 20, self.RSCRATCH, self.CHUNK * self.HANDED_INPUT_ROW, self.MASK_BYTES[self.CPU])
             up, down, slots = p.up_bytes, p.down_bytes, self.SLOTS if self.SLOTS is not None else self.EXPERTS * len(self.run_layers)
         else:
             cbig = max(1 << 20, self.CHUNK * self.H * 2)
             up, down, slots = 4096, 4096, 1
-        cpu = ("nn__buffer_resid__size_bytes:2097152\nnn__buffer_resid__qty:8\n"
-               "nn__buffer_main__size_bytes:4194304\nnn__buffer_main__qty:1\n"
-               "nn__buffer_attn_out__size_bytes:1048576\nnn__buffer_attn_out__qty:16\n"
-               "nn__buffer_logits__size_bytes:%d\nnn__buffer_logits__qty:%d\n"
-               "nn__buffer_partials__size_bytes:1048576\nnn__buffer_partials__qty:8\n"
-               "nn__expert_cache_l1__size_mb:%d\n"
-               "nn__cartridge_sink__tokens:1\nnn__cartridge_sink__bytes_per_token_layer:64\n"
-               "nn__cartridge_tq4__tokens:1\nnn__cartridge_tq4__bytes_per_token_layer:64\n"
-               "nn__cartridge_tq6__tokens:1\nnn__cartridge_tq6__bytes_per_token_layer:64\n"
-               "nn__cartridge_fp32__tokens:1\nnn__cartridge_fp32__bytes_per_token_layer:64\n"
-               "nn__model__kv_cache_layers_fullattn:%d\nnn__model__kv_cache_layers_deltanet:%d\n"
-               "nn__conversation__text_size_kb:4\nnn__deltanet_state__bytes_per_layer:64\n"
-               "nn__model__layer_types:%s\nnn__expert__types:1\n"
-               "nn__expert__type0__up_bytes:%d\nnn__expert__type0__down_bytes:%d\nnn__expert__type0__slots:%d\n"
-               % (cbig, 5 + (self.MASK_BYTES[self.CPU] > 0), (self.cpu_arena + (256 << 20)) >> 20, len(self.kinds) - n_d, n_d,
-                  self._layer_types(), up, down, slots))
-        if self.EMBED_CPU:                              # the embedding's table in the CPU worker's RAM (▶ `__init__`)
-            cpu += ("nn__ram_buffer_result__size_bytes:64\nnn__ram_buffer_result__qty:1\n"
-                    "nn__ram_buffer_experts__size_bytes:64\nnn__ram_buffer_experts__qty:1\n"
-                    "nn__ram_buffer_table__size_bytes:%d\nnn__ram_buffer_table__qty:1\n" % self.TABLE_BYTES)
-        cpu = self._pools(cpu, ([2 * (self.H + 16), self.H * 2] if self.MTP is not None else [])     # c_hand2, c_routed2
-                          + ([self.H * 2, self.CHUNK * self.H * 2] if self.EMBED_CPU else [])       # c_emb, c_embs
-                          + [2 * (self.H + 16), self.H * 2] * ((self.CARD_SEATS - 1) * self.NCARDS)  # a seat's c_hand, c_routed
-                          + ([1024, self.H * 2, 2 * (self.H + 16), self.H * 2, 131072, self.CHUNK * self.HAND_ROW,
-                              self.CHUNK * self.H * 2, self.RSCRATCH] * (self.NCARDS - 1) if self.CPU_EXPERTS else []))
-        # ▲ each card past the first its own hand-off on the CPU (▶ `_cpu_hand_off`)
-        if self.IGPU is not None and self.CARD_GB:      # a tier beside the integrated GPU: its room the host's (NN-216)
-            cpu += "nn__room__in_host_ram:1\n"
-        return {**cards, self.CPU: cpu}
+        def section(arena, slots):
+            """The CPU worker's section — with `experts_sockets` a socket's, `slots` its share of the experts."""
+            cpu = ("nn__buffer_resid__size_bytes:2097152\nnn__buffer_resid__qty:8\n"
+                   "nn__buffer_main__size_bytes:4194304\nnn__buffer_main__qty:1\n"
+                   "nn__buffer_attn_out__size_bytes:1048576\nnn__buffer_attn_out__qty:16\n"
+                   "nn__buffer_logits__size_bytes:%d\nnn__buffer_logits__qty:%d\n"
+                   "nn__buffer_partials__size_bytes:1048576\nnn__buffer_partials__qty:8\n"
+                   "nn__expert_cache_l1__size_mb:%d\n"
+                   "nn__cartridge_sink__tokens:1\nnn__cartridge_sink__bytes_per_token_layer:64\n"
+                   "nn__cartridge_tq4__tokens:1\nnn__cartridge_tq4__bytes_per_token_layer:64\n"
+                   "nn__cartridge_tq6__tokens:1\nnn__cartridge_tq6__bytes_per_token_layer:64\n"
+                   "nn__cartridge_fp32__tokens:1\nnn__cartridge_fp32__bytes_per_token_layer:64\n"
+                   "nn__model__kv_cache_layers_fullattn:%d\nnn__model__kv_cache_layers_deltanet:%d\n"
+                   "nn__conversation__text_size_kb:4\nnn__deltanet_state__bytes_per_layer:64\n"
+                   "nn__model__layer_types:%s\nnn__expert__types:1\n"
+                   "nn__expert__type0__up_bytes:%d\nnn__expert__type0__down_bytes:%d\nnn__expert__type0__slots:%d\n"
+                   % (cbig, 5 + (self.MASK_BYTES[self.CPU] > 0), (arena + (256 << 20)) >> 20, len(self.kinds) - n_d, n_d,
+                      self._layer_types(), up, down, slots))
+            if self.EMBED_CPU:                              # the embedding's table in the CPU worker's RAM (▶ `__init__`)
+                cpu += ("nn__ram_buffer_result__size_bytes:64\nnn__ram_buffer_result__qty:1\n"
+                        "nn__ram_buffer_experts__size_bytes:64\nnn__ram_buffer_experts__qty:1\n"
+                        "nn__ram_buffer_table__size_bytes:%d\nnn__ram_buffer_table__qty:1\n" % self.TABLE_BYTES)
+            cpu = self._pools(cpu, ([2 * (self.H + 16), self.H * 2] if self.MTP is not None else [])     # c_handed_input2, c_routed2
+                              + ([self.H * 2, self.CHUNK * self.H * 2] if self.EMBED_CPU else [])       # c_emb, c_embs
+                              + [2 * (self.H + 16), self.H * 2] * ((self.CARD_SEATS - 1) * self.NCARDS)  # a seat's c_handed_input, c_routed
+                              + ([1024, self.H * 2, 2 * (self.H + 16), self.H * 2, 131072, self.CHUNK * self.HANDED_INPUT_ROW,
+                                  self.CHUNK * self.H * 2, self.RSCRATCH] * (self.NCARDS - 1) if self.CPU_EXPERTS else []))
+            # ▲ each card past the first its own hand-off on the CPU (▶ `_cpu_hand_off`)
+            if self.IGPU is not None and self.CARD_GB:      # a tier beside the integrated GPU: its room the host's (NN-216)
+                cpu += "nn__room__in_host_ram:1\n"
+            return cpu
+        if self.SOCKETS == 1:
+            return {**cards, self.CPU: section(self.cpu_arena, slots)}
+        moe = len(self.run_layers)
+        return {**cards, **{self.CPU + s: section(count * moe * p.slot_bytes, count * moe)
+                            for s, (first, count) in enumerate(self.SHARES)}}
 
     def _index_layers(self):
         """The model's layers, as the experts' file names them — the MTP layer's place after them where it is held."""
@@ -787,14 +809,36 @@ class Qwen35(Generates):
             return [(self.m.silicon, k) for k in range(self.CARDS)] + ([(self.m.cpu, self.CPU_DEVICE)] if self.CPU_EXPERTS else [])
         if self.NCARDS > 1:                                # a conversation a card: the cards, then the CPU
             return [(self.m.silicon, c) for c in self.CARD_IDS] + [(self.m.cpu, self.CPU_DEVICE)]
+        if self.SOCKETS > 1:                               # a CPU worker a socket (`experts_sockets`)
+            return [(self.m.silicon, 0)] + [(self.m.cpu, 1 + s) for s in range(self.SOCKETS)]
         return [(self.m.silicon, 0)] + ([self.IGPU or (self.m.cpu, self.CPU_DEVICE)] if self.CPU_WORKER else [])
 
-    # ── ② the load ───────────────────────────────────────────────────────────────────────────────────────────
+    # ── ② the load: the init script's steps (▶ entry.py `init`) ─────────────────────────────────────────────────
     def load(self, progress=None):
+        """Everything after the boot, the init script's steps in its order — what `open_model` runs."""
+        if self.load_by_card(progress):
+            return
+        self.load_weights(progress)
+        self.load_buffers(progress)
+        self.load_names()
+        self.m.define_programs(self._procedures)
+        self.load_after_program()
+
+    def load_by_card(self, progress=None):
+        """A model on several cards loaded a card at a time — a group's cards (`_load_cards`) or a conversation a card
+        (`_load_seat_cards`), each card a pass of its own through the steps: True once it is; False on one card, where
+        the steps run once."""
         if self.CARDS > 1:
-            return self._load_cards(progress)
+            self._load_cards(progress)
+            return True
         if self.NCARDS > 1:
-            return self._load_seat_cards(progress)
+            self._load_seat_cards(progress)
+            return True
+        return False
+
+    def load_weights(self, progress=None):
+        """One card's collections: the head and the embedding, the MTP layer's and the tower's matrices, then each layer's
+        matrices, its experts where the card holds them, and its states' slots; the tier's and the slice's left empty."""
         m, b = self.m, self.b
         loader = m.loader()
         self._head_and_embedding(loader)
@@ -838,6 +882,10 @@ class Qwen35(Generates):
             loader.assign(0, self.T_SLICE, 0, loader.reserve(self.T_SLICE))
         if loader.handed() != 0:
             raise Refused("%d slots were reserved and never published" % loader.handed())
+
+    def load_buffers(self, progress=None):
+        """One card's buffers and its verbs' tables; the CPU worker's experts or embedding; the tier's tables and the
+        cache's rows it is lent."""
         self._buffers()
         self.SEAT_AT_OF = {0: self.SEAT_AT}       # card -> its seats' buffers (▶ `_at`)
         self.MASK_CELLS = {}
@@ -850,10 +898,16 @@ class Qwen35(Generates):
         if self.CPLAN is not None:
             self._tier_tables()
             self._lend()
+
+    def load_names(self):
+        """The names the program is written against: the model's, and the tower's where it has one."""
         self._bindings()
         if self.VIS:
             self._vision_bindings()
-        m.define_programs(self._procedures)
+
+    def load_after_program(self):
+        """What reads the program once it is defined: each seat's view over it, the tier's line and a visit's landings
+        timed; then the pack's files let go."""
         if self.SEATS > 1:
             self._seat_views(0)
         if self.CPLAN is not None:
@@ -1211,7 +1265,7 @@ class Qwen35(Generates):
 
     def _cpu_experts(self, progress):
         """The CPU worker: every layer's experts in its memory or a cache of them read from their file, the hand-off's
-        buffers, each layer's experts table and the picture the card hands it."""
+        buffers, each layer's experts table and the closure form the card hands it."""
         m, H, e = self.m, self.H, self.EPLAN
         layers = [l for l in self.run_layers if l not in self.DENSE]      # a dense layer has no experts to hold
         backing = {}
@@ -1219,17 +1273,25 @@ class Qwen35(Generates):
             backing = experts_file.cache_experts(m, self.b, [(self.CPU, 0, 1)], e, layers, self.EXPERTS, self.experts_dir,
                                                  self._expert_pieces, self._index_layers(), progress=progress)
         else:
-            m.act_as(self.CPU)
-            loader = m.loader()
+            # each CPU worker its share — every expert on one, a socket's with `experts_sockets` — a layer at a time for all
+            #   of them, so a layer's file is read once; an expert's slot its number past its share's first
+            loaders = {}
+            for s in range(self.SOCKETS):
+                m.act_as(self.CPU + s)
+                loaders[s] = m.loader()
             for i, l in enumerate(layers):
-                loader.layer_width(l, 0, self.EXPERTS)
-                for x in range(self.EXPERTS):
-                    loader.load_expert(self.b, e, 0, l, x, self.EXPERTS)
-                    self.SRC.setdefault(l, []).append(loader.placed[-1][3])
+                for s, (first, count) in enumerate(self.SHARES):
+                    m.act_as(self.CPU + s)
+                    loaders[s].layer_width(l, 0, count)
+                    for x in range(first, first + count):
+                        loaders[s].load_expert(self.b, e, 0, l, x, self.EXPERTS, slot=x - first)
+                        self.SRC.setdefault(l, []).append(loaders[s].placed[-1][3])
                 if progress:                       # the experts' load said a layer at a time, on a line of its own
                     progress(i + 1, len(layers), "experts")
-            if loader.handed() != 0:
-                raise Refused("%d expert slots were reserved and never published" % loader.handed())
+            for s in range(self.SOCKETS):
+                m.act_as(self.CPU + s)
+                if loaders[s].handed() != 0:
+                    raise Refused("%d expert slots were reserved and never published" % loaders[s].handed())
         self._backing = backing
         self._cpu_hand_off()
         self.LOCKED_GB = experts_file.lock_experts(self.EXPERTS_LOCK, [a for xs in self.SRC.values() for a in xs], e.slot_bytes)
@@ -1239,7 +1301,7 @@ class Qwen35(Generates):
         m.act_as(CARD)
 
     def _cpu_hand_off(self):
-        """A card's hand-off on the CPU worker: its copies of the card's hand and rows, its routed sums, its scratch, and
+        """A card's hand-off on the CPU worker: its copies of the card's handed input and rows, its routed sums, its scratch, and
         each layer's experts tables over them and the experts the CPU holds once — a conversation a card has one a card
         (▶ `_load_seat_cards`), bound under the program's names as the card's are."""
         m, H, e = self.m, self.H, self.EPLAN
@@ -1249,36 +1311,63 @@ class Qwen35(Generates):
                                           bitorder="little").astype(np.float64)
         m.buffer(1024, "c_signs", _half(signs[:512]))
         m.buffer(H * 2, "c_zero", _half(np.zeros(H)))
-        for seat in range(self.CARD_SEATS):         # a seat's copy of its hand, and its routed sum (▶ SEAT_NAMES)
-            m.buffer(2 * (H + 16), self.seat_name("c_hand", seat))
+        for seat in range(self.CARD_SEATS):         # a seat's copy of its handed input, and its routed sum (▶ SEAT_NAMES)
+            m.buffer(2 * (H + 16), self.seat_name("c_handed_input", seat))
             m.buffer(H * 2, self.seat_name("c_routed", seat))
-        if self.MTP is not None:                       # a draft's check: the second position's hand and sum
-            m.buffer(2 * (H + 16), "c_hand2")
+        if self.MTP is not None:                       # a draft's check: the second position's handed input and sum
+            m.buffer(2 * (H + 16), "c_handed_input2")
             m.buffer(H * 2, "c_routed2")
         m.buffer(131072, "c_scratch")
         if self.EMBED_CPU:
             self._cpu_embedding()
         m.act_as(self.CPU)
-        self.C_HANDS_AT = m.buffer(self.CHUNK * self.HAND_ROW, "c_hands")
+        self.C_HANDED_INPUTS_AT = m.buffer(self.CHUNK * self.HANDED_INPUT_ROW, "c_handed_inputs")
         self.C_RROWS_AT = m.buffer(self.CHUNK * H * 2, "c_rrows")
         m.buffer(self.RSCRATCH, "c_rscratch")
         self._mask_buffers(cpu=True)
-        for l in layers:
-            if l in self.DENSE:
-                continue
-            cells = ["c_signs", "c_scratch", "c_zero", l, 0, e.at_up_lut, e.at_down_data, e.at_down_lut,
-                     H, self.INTER, self.EXPERTS, self.TOPK, int(self.b.record(l, GU).d),
-                     backing.get((self.CPU, l), 0)] + self._masked(l, "moe", 16, 14)
-            if self.EXPERTS_INT8:                          # ▶ AI_QWEN_3__EXP__INT8, past the mask's cells
-                cells += [0] * (19 - len(cells)) + [1]
-            m.table("exc%d" % l, cells)
-            # a prompt's: the chunk's scratch in place of a position's, and a picture over the chunk
-            m.table("exrc%d" % l, ["c_signs", "c_rscratch", "c_zero", l, 0, e.at_up_lut, e.at_down_data, e.at_down_lut,
-                                   H, self.INTER, self.EXPERTS, self.TOPK, int(self.b.record(l, GU).d),
-                                   backing.get((self.CPU, l), 0)] + self._masked(l, "moe", 16, 14))
-        m.array("EXPERTS_CPU", ["exc%d" % l if l not in self.DENSE else 0 for l in layers])
-        m.array("EXPERTS_CPU_ROWS", ["exrc%d" % l if l not in self.DENSE else 0 for l in layers])
+        # each CPU worker's tables over its experts — with `experts_sockets` a socket's over its share, which its table
+        #   counts, its own copy of the card's picks in the share's numbers, and its hand-off's buffers (the first socket's
+        #   the ones above, under the one CPU worker's names)
+        for s, (first, count) in enumerate(self.SHARES):
+            nm = lambda name: self._socket_name(name, s)      # noqa: E731
+            m.act_as(self.CPU + s)
+            if s > 0:
+                m.buffer(1024, nm("c_signs"), _half(signs[:512]))
+                m.buffer(H * 2, nm("c_zero"), _half(np.zeros(H)))
+                for name, nbytes in (("c_handed_input", 2 * (H + 16)), ("c_routed", H * 2), ("c_scratch", 131072),
+                                     ("c_handed_inputs", self.CHUNK * self.HANDED_INPUT_ROW), ("c_rrows", self.CHUNK * H * 2),
+                                     ("c_rscratch", self.RSCRATCH)):
+                    m.buffer(nbytes, nm(name))
+            if self.SOCKETS > 1:
+                m.node_array(nm("c_picks"), self.TOPK)
+            for l in layers:
+                if l in self.DENSE:
+                    continue
+                cells = [nm("c_signs"), nm("c_scratch"), nm("c_zero"), l, 0, e.at_up_lut, e.at_down_data, e.at_down_lut,
+                         H, self.INTER, count, self.TOPK, int(self.b.record(l, GU).d),
+                         backing.get((self.CPU, l), 0)] + self._masked(l, "moe", 16, 14)
+                if self.EXPERTS_INT8:                          # ▶ AI_QWEN_3__EXP__INT8, past the mask's cells
+                    cells += [0] * (19 - len(cells)) + [1]
+                m.table(nm("exc%d" % l), cells)
+                # a prompt's: the chunk's scratch in place of a position's, and a closure form over the chunk
+                m.table(nm("exrc%d" % l), [nm("c_signs"), nm("c_rscratch"), nm("c_zero"), l, 0, e.at_up_lut, e.at_down_data,
+                                           e.at_down_lut, H, self.INTER, count, self.TOPK, int(self.b.record(l, GU).d),
+                                           backing.get((self.CPU, l), 0)] + self._masked(l, "moe", 16, 14))
+            m.array(nm("EXPERTS_CPU"), [nm("exc%d" % l) if l not in self.DENSE else 0 for l in layers])
+            m.array(nm("EXPERTS_CPU_ROWS"), [nm("exrc%d" % l) if l not in self.DENSE else 0 for l in layers])
+        if self.SOCKETS > 1:                       # a socket's names, the program's arrays indexed by its worker past CPU
+            for array, name in (("SOCKET_HANDED_INPUT", "c_handed_input"), ("SOCKET_ROUTED", "c_routed"), ("SOCKET_PICKS", "c_picks"),
+                                ("SOCKET_EXPERTS", "EXPERTS_CPU")):
+                m.array(array, [self._socket_name(name, s) for s in range(self.SOCKETS)])
+            m.array("SOCKET_FIRST", [first for first, count in self.SHARES])
+            m.array("SOCKET_COUNT", [count for first, count in self.SHARES])
         m.act_as(CARD)
+
+    @staticmethod
+    def _socket_name(name, s):
+        """A CPU worker's buffer's or table's name on socket `s` (`experts_sockets`): the first socket's are the one CPU
+        worker's names."""
+        return name if s == 0 else "%s_%d" % (name, s)
 
     def _named(self, name, card):
         """A buffer's or a table's name on card `card` of a tensor-parallel group: card 0's are the one-card names."""
@@ -1317,8 +1406,8 @@ class Qwen35(Generates):
             else:
                 m.buffer(self.CHUNK * self.QH * self.max_context * 4, nm("scores_rows"))
             if self.CPLAN is not None:
-                # a tier on this card too: its router's hand and picks, and its share of a position's experts
-                m.buffer(2 * (H + 16 + self.INTER), nm("hand"))
+                # a tier on this card too: its router's handed input and picks, and its share of a position's experts
+                m.buffer(2 * (H + 16 + self.INTER), nm("handed_input"))
                 m.node_array(nm("picks"), self.TOPK + 1)      # past the picks: 1 where this card adds the shared expert
                 m.vector(H, "fp16", nm("routed_k"))
                 m.buffer(2 * (self.TOPK * 2 * self.INTER + 2 * self.TOPK * self.INTER), nm("kscratch"))
@@ -1371,10 +1460,10 @@ class Qwen35(Generates):
         self.H1S_AT = m.buffer(self.CHUNK * H * 2, "h1s")
         self.ROWPOS_AT = m.buffer(self.CHUNK * 12, "rowpos")      # a chunk's rotary positions, three uint32 a row
         if self.MOE:
-            # the router's hand and its picks, and the experts verb's scratch — the MoE in three reads them on the card as
-            # the CPU's experts read the hand and the picks; the router's scratch is the prompt rows' (`pf_scratch`), idle
+            # the router's handed input and its picks, and the experts verb's scratch — the MoE in three reads them on the card as
+            # the CPU's experts read the handed input and the picks; the router's scratch is the prompt rows' (`pf_scratch`), idle
             # between the rows verbs and while a position runs
-            own("hand", lambda name: m.buffer(2 * (H + 16 + self.INTER), name))
+            own("handed_input", lambda name: m.buffer(2 * (H + 16 + self.INTER), name))
             for seat in range(self.CARD_SEATS):
                 m.node_array(self.seat_name("picks", seat), self.TOPK + (1 if self.CARDS > 1 and self.CPLAN is not None else 0))
             if self.AHEAD is not None:
@@ -1383,12 +1472,12 @@ class Qwen35(Generates):
         if self.MTP is not None:
             self._mtp_buffers()
         if self.CPU_EXPERTS:
-            # a prompt's hand rows and the routed rows the CPU hands back
-            self.HANDS_AT = m.buffer(self.CHUNK * self.HAND_ROW, "hands")
+            # a prompt's handed input rows and the routed rows the CPU hands back
+            self.HANDED_INPUTS_AT = m.buffer(self.CHUNK * self.HANDED_INPUT_ROW, "handed_inputs")
             m.vector(self.CHUNK * H, "fp16", "rrows")
             m.node_array("nrows", 1)
         if self.CARD_SPLIT:                          # ...and a prompt's MoE in three on the card, the same and its scratch
-            self.HANDS_AT = m.buffer(self.CHUNK * self.HAND_ROW, "hands")
+            self.HANDED_INPUTS_AT = m.buffer(self.CHUNK * self.HANDED_INPUT_ROW, "handed_inputs")
             m.vector(self.CHUNK * H, "fp16", "rrows")
             self.KRS_AT = m.buffer(self.KRSCRATCH, "krscratch")
         if self.CPLAN is not None:
@@ -1397,6 +1486,8 @@ class Qwen35(Generates):
             m.buffer(2 * (self.TOPK * 2 * self.INTER + 2 * self.TOPK * self.INTER), "kscratch")
             self.RROWS_K_AT = m.vector(self.CHUNK * H, "fp16", "rrows_k")
             self.KRS_AT = m.buffer(self.KRSCRATCH, "krscratch")
+        if self.SOCKETS > 1:                         # the second socket's sum, copied across (▶ qwen3_5.lisp `socket_experts`)
+            m.vector(H, "fp16", "routed_socket")
 
     def _mtp_buffers(self):
         """The MTP layer's and a draft's check's (▶ `_mtp_procedures`): its three norms' gains (`1 + w`, as `fnw`), its input
@@ -1418,7 +1509,7 @@ class Qwen35(Generates):
         m.vector(2 * H, "fp16", "mcat")
         m.vector(2 * H, "fp16", "mcatr")
         if self.MOE:
-            m.buffer(2 * (H + 16 + self.INTER), "hand2")
+            m.buffer(2 * (H + 16 + self.INTER), "handed_input2")
             m.node_array("picks2", self.TOPK)
         for l in self.run_layers:
             if self.kinds[l] == "d":
@@ -1694,9 +1785,9 @@ class Qwen35(Generates):
         """`nn__expert_major__vram_promotion_threshold_picks`, measured and bound (▶ `expert_tier.calibrate`): the card
         loading now's copy (card 0 but with a conversation a card) against the CPU's `experts_rows` over its hand-off."""
         self.CALIBRATION = expert_tier.calibrate(
-            self.m, self._card_k, self.CPU, self.KRS_AT, self.EPLAN.slot_bytes, self.C_HANDS_AT, self.HAND_ROW, 2 * self.H,
+            self.m, self._card_k, self.CPU, self.KRS_AT, self.EPLAN.slot_bytes, self.C_HANDED_INPUTS_AT, self.HANDED_INPUT_ROW, 2 * self.H,
             (2 * (self.H + 16 + self.INTER) + 7) & ~7, self.TOPK, self.EXPERTS,
-            lambda n: "(ai_qwen_3__experts_rows c_hands exrc%d c_rrows %d)" % (self.run_layers[0], n),
+            lambda n: "(ai_qwen_3__experts_rows c_handed_inputs exrc%d c_rrows %d)" % (self.run_layers[0], n),
             self.CHUNK, fixed=self.CARD_LINE)
 
     def _tier_owners(self):
@@ -1737,7 +1828,7 @@ class Qwen35(Generates):
     def _slice_vector(self, name):
         """A part of the slice the program reads whole, as a vector of its halves over the slot: `part_rows` and
         `embed_slice` take views of it, and nn's typed verbs refuse a buffer nobody typed (NPDT). Every part the program
-        names — the residual rows, the mixed rows, the hands, the routed rows — holds halves."""
+        names — the residual rows, the mixed rows, the handed inputs, the routed rows — holds halves."""
         return "(nn__vector__view %s 0 %d nn__vector__datatype__fp16)" % (self._slice_plane(name), self.SLICE[name][1] // 2)
 
     def _tier(self, card):
@@ -1762,7 +1853,7 @@ class Qwen35(Generates):
         the slice and a visit's landings from them, and every card's tier made again with them."""
         m, l, card = self.m, self.run_layers[0], self._card_k
         cpu_s, card_s = expert_tier.speeds(m, card, self.CPU, "picks", list(range(self.TOPK)),
-                                           "(ai_qwen_3__experts c_hand picks exc%d c_routed)" % l,
+                                           "(ai_qwen_3__experts c_handed_input picks exc%d c_routed)" % l,
                                            self.EPLAN.slot_bytes / expert_tier.head_bytes(self.HPLAN))
         calibrated = (getattr(self, "CALIBRATION", None) or {}).get("copy_ms")
         copy_s = calibrated / 1e3 if calibrated else expert_tier.copy_seconds(m, card, self.HEAD_AT + self.HPLAN.at_up_data,
@@ -1884,18 +1975,18 @@ class Qwen35(Generates):
                       FUSED=bool(self.MOE and self.FUSED), EXPERTS_ON_CPU=bool(self.CPU_EXPERTS), EMBED_ON_CPU=bool(self.EMBED_CPU),
                       EMBED_ROWS_ON_CPU=bool(self.EMBED_CPU and self.ROTATED),
                       CARD_TIER=self.CPLAN is not None, CARD=self._card_k, CPU=self.CPU, AHEAD=self.AHEAD or 0,
-                      CHAIN=self.SEATS > 1, MIXED=bool(self.DENSE))
+                      CHAIN=self.SEATS > 1, MIXED=bool(self.DENSE), SOCKETS=self.SOCKETS, PICK_COUNT=self.TOPK if self.MOE else 0)
         if self.CPU_EXPERTS:
-            values.update(HAND_BYTES=2 * (H + 16), HANDS_BYTES=self.CHUNK * self.HAND_ROW, ROWS_BYTES=self.CHUNK * H * 2,
-                          ROWS_HALVES=self.CHUNK * H, HAND_ROW=self.HAND_ROW, HAND_PICKS_AT=self.HAND_ROW - 8 * self.TOPK)
+            values.update(HANDED_INPUT_BYTES=2 * (H + 16), HANDED_INPUTS_BYTES=self.CHUNK * self.HANDED_INPUT_ROW, ROWS_BYTES=self.CHUNK * H * 2,
+                          ROWS_HALVES=self.CHUNK * H, HANDED_INPUT_ROW=self.HANDED_INPUT_ROW, HANDED_INPUT_PICKS_AT=self.HANDED_INPUT_ROW - 8 * self.TOPK)
         values.update(STREAM=self.T_SLICE is not None, CHUNK=self.CHUNK, NOTE_STREAM=expert_tier.NOTE_STREAM)
         if self.TABLE_ON_CARD:                      # the table a matrix over its slot on the card (▶ `__init__`)
             values["EMBEDDING"] = m.matrix_turboquant_text("(nn__element_cache__view 0 %d 0 0 %d)" % (self.T_EMB, self.BPLAN.slot_bytes),
                                                            self.VOCAB * row // 2, self.BPLAN.at_down_lut // 2, self.VOCAB, H,
                                                            self.EMB_BITS)
         if self.T_SLICE is not None:
-            values.update(HAND_HALVES=self.HAND_ROW // 2,
-                          **{name.upper() + "_S": self._slice_vector(name) for name in ("xs", "h1s", "rrows", "hands")})
+            values.update(HANDED_INPUT_HALVES=self.HANDED_INPUT_ROW // 2,
+                          **{name.upper() + "_S": self._slice_vector(name) for name in ("xs", "h1s", "rrows", "handed_inputs")})
         if self.MTP is not None:
             fc = lambda at, size: "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_FC, at, size)
             values.update(FC_CODES=fc(self.FCPLAN.at_up_data, self.FCPLAN.up_data),
@@ -1905,6 +1996,11 @@ class Qwen35(Generates):
             m.node_array("EMB_TOK", 2)          # the token the CPU decodes the row of, and a prompt chunk's rows
         m.array("DELTANET", [self.kinds[l] == "d" for l in run])
         m.array("LAYER", list(run))
+        # a DeltaNet layer's state as `(reset)` zeroes it: the collection, each half's place and size in a layer's slot,
+        #   and each seat's slot on its card — a seat's view binds its own as STATE_SLOT (▶ SEAT_NAMES)
+        m.bind_values(dict(STATE_TABLE=self.T_STATE, STATE_UP_AT=self.SPLAN.at_up_data, STATE_UP_BYTES=self.SPLAN.up_bytes,
+                           STATE_DOWN_AT=self.SPLAN.at_down_data, STATE_DOWN_BYTES=self.SPLAN.down_bytes,
+                           **{self.seat_name("STATE_SLOT", seat): seat for seat in range(self.CARD_SEATS)}))
         rows = lambda l: ("dr%d" if self.kinds[l] == "d" else "atr%d" if self.TIERED else "ar%d") % l    # noqa: E731
         for seat in range(self.CARD_SEATS):         # seat k's mixers over its state: its view binds them as MIXER
             m.array(self.seat_name("MIXER", seat), [self.seat_name("mx%d" % l, seat) for l in run])
@@ -1930,7 +2026,7 @@ class Qwen35(Generates):
             if self.CARD_SPLIT:
                 m.array("EXPERTS_ROWS", ["exr%d" % l if l not in self.DENSE else 0 for l in run])
         else:
-            for seat in range(self.CARD_SEATS):  # the layer a CPU picture runs (▶ lisp/qwen3_5_cpu.lisp), and a seat's
+            for seat in range(self.CARD_SEATS):  # the layer a CPU closure form runs (▶ lisp/qwen3_5_cpu.lisp), and a seat's
                 m.node_array(self.seat_name("HERE", seat), 3)   # chain its position and its ending (▶ the chain)
         if self.CPLAN is not None:
             m.array("EXPERTS_TIER", ["exk%d" % l for l in run])
@@ -1967,16 +2063,16 @@ class Qwen35(Generates):
                     m.array(self._named("PRE", k), [self._named("pre%d" % l, k) for l in run])
                     m.array(self._named("EXPERTS_TIER", k), [self._named("exk%d" % l, k) for l in run])
                     m.array(self._named("POST", k), [self._named("post%d" % l, k) for l in run])
-                names += [("PRE_OF", "PRE"), ("HAND_OF", "hand"), ("PICKS_OF", "picks"), ("ROUTED_K_OF", "routed_k"),
+                names += [("PRE_OF", "PRE"), ("HANDED_INPUT_OF", "handed_input"), ("PICKS_OF", "picks"), ("ROUTED_K_OF", "routed_k"),
                           ("EXPERTS_TIER_OF", "EXPERTS_TIER"), ("POST_OF", "POST")]
             else:
-                for name in ("PRE_OF", "HAND_OF", "PICKS_OF", "ROUTED_K_OF", "EXPERTS_TIER_OF", "POST_OF"):
+                for name in ("PRE_OF", "HANDED_INPUT_OF", "PICKS_OF", "ROUTED_K_OF", "EXPERTS_TIER_OF", "POST_OF"):
                     m.array(name, [0] * P)
         for name, of in names:
             m.array(name, [self._named(of, k) for k in range(P)])
 
     def _procedures(self):
-        """The program: `lisp/qwen3_5.lisp`, the sampler's, and — the experts on the CPU — the pictures the card hands it.
+        """The program: `lisp/qwen3_5.lisp`, the sampler's, and — the experts on the CPU — the closure forms the card hands it.
         Read from `programs.lisp` instead by the boots that have the same key (▶ `Machine.define_programs`)."""
         self.m.load_source(self.folder.program("qwen3_5"))
         if self.CARDS > 1:
@@ -2026,9 +2122,9 @@ class Qwen35(Generates):
         m.defun("(defun (row_hidden r) (begin (nn__vector__rmsnorm (nn__vector__view xs (* r HIDDEN) HIDDEN) fnw EPSILON hB) "
                 "(type hB)))")
         # ⭐ THE EXPERTS ON THE CPU: the two positions are a prompt's two rows — the residuals rows 0 and 1 of xs, the mixers'
-        #   answers of h1s — so the card routes both in one call into their hand rows, the CPU runs each expert once over
+        #   answers of h1s — so the card routes both in one call into their handed input rows, the CPU runs each expert once over
         #   the rows that picked it (`experts_rows`, the prompt's), and the card closes both. `mtp_rows` false keeps
-        #   two one-position hand-offs in one picture instead
+        #   two one-position hand-offs in one closure form instead
         rows2 = self.CPU_EXPERTS and self.CHECK_ROWS
         # ⭐ BOTH POSITIONS SIDE BY SIDE (`mtp_pairs`): a DeltaNet layer's two in one word, `deltanet_n`, which reads its
         #   matrices once for both and keeps its state and window as the first leaves them
@@ -2040,14 +2136,14 @@ class Qwen35(Generates):
             m.act_as(self.CPU)
             # each position's experts a computation of its own, queued one behind the other on the CPU's worker, each
             # answered as the buffer it computed into
-            m.picture("xq1", "(begin (nn__buffer__copy hand c_hand HAND_BYTES) "
-                      "(ai_qwen_3__experts c_hand picks (nth EXPERTS_CPU (nth HERE 0)) c_routed) c_routed)")
-            m.picture("xq2", "(begin (nn__buffer__copy hand2 c_hand2 HAND_BYTES) "
-                      "(ai_qwen_3__experts c_hand2 picks2 (nth EXPERTS_CPU (nth HERE 0)) c_routed2) c_routed2)")
-            m.picture("xr2", "(begin (nn__buffer__copy hands c_hands %d) "
-                      "(ai_qwen_3__experts_rows c_hands (nth EXPERTS_CPU_ROWS (nth HERE 0)) c_rrows 2) c_rrows)" % (2 * self.HAND_ROW))
+            m.closure_form("xq1", "(begin (nn__buffer__copy handed_input c_handed_input HANDED_INPUT_BYTES) "
+                           "(ai_qwen_3__experts c_handed_input picks (nth EXPERTS_CPU (nth HERE 0)) c_routed) c_routed)")
+            m.closure_form("xq2", "(begin (nn__buffer__copy handed_input2 c_handed_input2 HANDED_INPUT_BYTES) "
+                           "(ai_qwen_3__experts c_handed_input2 picks2 (nth EXPERTS_CPU (nth HERE 0)) c_routed2) c_routed2)")
+            m.closure_form("xr2", "(begin (nn__buffer__copy handed_inputs c_handed_inputs %d) "
+                           "(ai_qwen_3__experts_rows c_handed_inputs (nth EXPERTS_CPU_ROWS (nth HERE 0)) c_rrows 2) c_rrows)" % (2 * self.HANDED_INPUT_ROW))
             m.act_as(CARD)
-            m.view("names")
+            m.closure_starter_bindings("names")
         for i, l in enumerate(main):
             if self.kinds[l] == "d" and xb:
                 mix = "(ai_qwen_3__deltanet_n %s mx%d %s 2 kbS%d kbW%d)" % (xb, l, hb, l, l)
@@ -2061,27 +2157,27 @@ class Qwen35(Generates):
             if not self.MOE:
                 ffn = "(nn__vector__mlp %s ml%d %s) (nn__vector__mlp %s ml%d %s)" % (h1, l, x, h12, l, x2)
             elif rows2:
-                ffn = ("(ai_qwen_3__pre_expert_rows h1s pre%d hands 2) (sys__node_array__set HERE 0 %d) "
+                ffn = ("(ai_qwen_3__pre_expert_rows h1s pre%d handed_inputs 2) (sys__node_array__set HERE 0 %d) "
                        "(let ((expert_sums (sys__scheduler__add CPU names xr2))) (nn__buffer__copy (sys__answer__wait expert_sums) rrows %d)) "
-                       "(ai_qwen_3__post_expert_rows h1s hands rrows post%d xs 2)"
+                       "(ai_qwen_3__post_expert_rows h1s handed_inputs rrows post%d xs 2)"
                        % (l, i, 4 * H, l))
             elif self.CPU_EXPERTS:
-                ffn = ("(ai_qwen_3__pre_expert %s pre%d hand picks) (ai_qwen_3__pre_expert %s pre%d hand2 picks2) "
+                ffn = ("(ai_qwen_3__pre_expert %s pre%d handed_input picks) (ai_qwen_3__pre_expert %s pre%d handed_input2 picks2) "
                        "(sys__node_array__set HERE 0 %d) "
                        "(let ((expert_sum (sys__scheduler__add CPU names xq1)) (expert_sum2 (sys__scheduler__add CPU names xq2))) "
                        "(nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES) "
                        "(nn__buffer__copy (sys__answer__wait expert_sum2) routed2 HIDDEN_BYTES)) "
-                       "(ai_qwen_3__post_expert %s hand routed post%d %s) (ai_qwen_3__post_expert %s hand2 routed2 post%d %s)"
+                       "(ai_qwen_3__post_expert %s handed_input routed post%d %s) (ai_qwen_3__post_expert %s handed_input2 routed2 post%d %s)"
                        % (h1, l, h12, l, i, h1, l, x, h12, l, x2))
             elif self.FUSED and pairs:
                 ffn = "(ai_qwen_3__moe_n %s mr%d %s 2)" % (hb, l, xb)       # both positions, one wait for their picks
             elif self.FUSED:
                 ffn = "(ai_qwen_3__moe %s mr%d %s) (ai_qwen_3__moe %s mr%d %s)" % (h1, l, x, h12, l, x2)
             else:
-                ffn = ("(ai_qwen_3__pre_expert %s pre%d hand picks) (ai_qwen_3__experts hand picks ex%d routed) "
-                       "(ai_qwen_3__post_expert %s hand routed post%d %s) "
-                       "(ai_qwen_3__pre_expert %s pre%d hand2 picks2) (ai_qwen_3__experts hand2 picks2 ex%d routed2) "
-                       "(ai_qwen_3__post_expert %s hand2 routed2 post%d %s)" % (h1, l, l, h1, l, x, h12, l, l, h12, l, x2))
+                ffn = ("(ai_qwen_3__pre_expert %s pre%d handed_input picks) (ai_qwen_3__experts handed_input picks ex%d routed) "
+                       "(ai_qwen_3__post_expert %s handed_input routed post%d %s) "
+                       "(ai_qwen_3__pre_expert %s pre%d handed_input2 picks2) (ai_qwen_3__experts handed_input2 picks2 ex%d routed2) "
+                       "(ai_qwen_3__post_expert %s handed_input2 routed2 post%d %s)" % (h1, l, l, h1, l, x, h12, l, l, h12, l, x2))
             m.defun("(defun (ck%d p q) (begin %s %s (type x)))" % (l, mix, ffn))
         heads = " ".join("(nn__vector__rmsnorm %s fnw EPSILON %s) (nn__hadamard__rotate %s signs mhr HIDDEN) %s "
                          "(nn__result__argmax logits_h res) (sys__node_array__set CHECK %d (nn__result__read res))"
@@ -2114,13 +2210,13 @@ class Qwen35(Generates):
     #   `prefill`), so the session drives each seat from a thread of its own (▶ session's `ALONE`)
     ALONE = True
     # what a seat's view binds (▶ `load`): the names its programs read a conversation by and carry across a step's end —
-    #   its residual, the mixer's output, the router's hand and picks, the routed sum, its angles, the logits its head
-    #   leaves, what its chain carries, its mixers over its state, and the CPU's copy of its hand and its routed sum. The
+    #   its residual, the mixer's output, the router's handed input and picks, the routed sum, its angles, the logits its head
+    #   leaves, what its chain carries, its mixers over its state, and the CPU's copy of its handed input and its routed sum. The
     #   scratch a step uses and leaves is every seat's (a card's worker runs one step at a time); a prompt's rows are its
     #   card's, under its lock (▶ `prefill`)
-    SEAT_NAMES = ("x", "h1", "hand", "picks", "routed", "cs", "logits_h", "HERE", "MIXER", "MIXER_ROWS", "c_hand",
-                  "c_routed")
-    SEAT_BUFS = ("x", "h1", "routed", "cs", "logits_h", "hand")      # the buffers among them, a seat's own
+    SEAT_NAMES = ("x", "h1", "handed_input", "picks", "routed", "cs", "logits_h", "HERE", "MIXER", "MIXER_ROWS", "c_handed_input",
+                  "c_routed", "STATE_SLOT")
+    SEAT_BUFS = ("x", "h1", "routed", "cs", "logits_h", "handed_input")      # the buffers among them, a seat's own
 
     @property
     def SEAT(self):
@@ -2145,9 +2241,9 @@ class Qwen35(Generates):
         """Seat `seat`'s own names bound over the program's — or left again — for its views (▶ `load`)."""
         m = self.m
         if enter:
-            text = " ".join("(sys__bindings__add %d '%s %s)" % (m.env, n, self.seat_name(n, seat)) for n in self.SEAT_NAMES)
+            text = " ".join("(sys__closure_bindings__add %d '%s %s)" % (m.env, n, self.seat_name(n, seat)) for n in self.SEAT_NAMES)
         else:
-            text = " ".join("(sys__bindings__remove %d '%s)" % (m.env, n) for n in self.SEAT_NAMES)
+            text = " ".join("(sys__closure_bindings__remove %d '%s)" % (m.env, n) for n in self.SEAT_NAMES)
         m.must("(begin %s (< 0 1))" % text, "seat %d's names" % seat, "sys__value_true")
 
     def _seat_views(self, card):
@@ -2158,8 +2254,8 @@ class Qwen35(Generates):
         for seat in reversed(range(self.CARD_SEATS)):          # card `card`'s seats, bound over its names
             if seat:
                 self._seat_names(seat, True)
-            self.m.view("names")
-            self.m.view(self.view_of(card * self.CARD_SEATS + seat))
+            self.m.closure_starter_bindings("names")
+            self.m.closure_starter_bindings(self.view_of(card * self.CARD_SEATS + seat))
             if seat:
                 self._seat_names(seat, False)
 
@@ -2201,22 +2297,19 @@ class Qwen35(Generates):
             self.m.act_as(was)
 
     def reset(self):
-        """A conversation from nothing on the seat `on_seat` chose: every DeltaNet layer's state and window to zero. The
-        attention caches need nothing — a position reads only rows it has written."""
-        zeros, seat = [], self.place(self.SEAT)[1]          # the seat's slot on its card
-        for l in self.run_layers:
-            if self.kinds[l] == "d":
-                zeros += ["(nn__vector__zero %s)" % self.state_bytes(l, "up", seat),
-                          "(nn__vector__zero %s)" % self.state_bytes(l, "down", seat)]
+        """A conversation from nothing on the seat `on_seat` chose: the program's `(reset)` — every DeltaNet layer's state
+        and window to zero; the attention caches need nothing, a position reads only rows it has written — run on each
+        card of a group for its own states, or in the seat's view on its card; then every lent slot the tier's again, and
+        the MTP layer holding nothing."""
         for k in range(1, self.CARDS):                  # every other card of a tensor-parallel group: its own states
             self.m.act_as(k)
-            self.m.must("(begin %s (type x))" % " ".join(zeros), "the reset of card %d" % k)
+            self.m.must("(reset)", "the reset of card %d" % k)
         if self.CARDS > 1:
             self.m.act_as(-1)
         if self.SEATS > 1:                               # on the seat's card, in its view
-            self._run("(begin %s (type x))" % " ".join(zeros), "seat %d's reset" % self.SEAT)
+            self._run("(reset)", "seat %d's reset" % self.SEAT)
         else:
-            self.m.must("(begin %s (type x))" % " ".join(zeros), "the reset")
+            self.m.must("(reset)", "the reset")
         self._room(0, exact=True)                       # a conversation from nothing: every lent slot the tier's again
         self._mtp_have, self._mtp_hid, self._mtp_next = -1, -1, None
 
@@ -2399,6 +2492,17 @@ class Qwen35(Generates):
             raise Refused("pictures are one card's: not under tensor parallelism yet")
         if self.T_SLICE is not None and positions is None and not rows and self.MTP is None:
             return self._prefill_streamed(tokens, first, greedy, sample)
+        if self.SOCKETS > 1:
+            # ⭐ THE EXPERTS A SOCKET EACH (▶ `__init__`): a chunk's handed input rows carry the model's numbers, which a share's
+            #   table cannot read — a prompt not streamed is read a position at a time, its last position's head the answer
+            if positions is not None or rows:
+                raise Refused("with the experts a socket each a picture's prompt, whose rows are the CPU's, is refused "
+                              "(experts_sockets 1)")
+            self._room(first + len(tokens))
+            for k, tok in enumerate(tokens[:-1]):
+                self._run("(begin (set! LAG 0) (position %d %d) 0)" % (tok, first + k), "position %d" % (first + k))
+                progress.read(k + 1)
+            return self.step(tokens[-1], first + len(tokens) - 1, greedy, sample)
         self._room(first + len(tokens))
         step = min(self.CHUNK, self.HOT) if self.TIERED else self.CHUNK      # a chunk never outgrows the hot ring
         for at in range(0, len(tokens), step):

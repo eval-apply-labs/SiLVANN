@@ -71,6 +71,7 @@ def yarn_inv_freq(head_dim, rope):
 class Ministral3(Generates):
     PROGRAM = ("mistral3", "mistral3_cpu", "sampling", "generate")        # the model folder's lisp/ files (▶ `ModelFolder.program`)
     SAMPLES_ON_CARD = True          # `head_sample` — ▶ `sampling`
+    BINDINGS = 512                  # the names the program's environment holds
 
     def __init__(self, folder, machine, max_context=8192, layers=None, embed_on="auto"):
         if folder.architecture not in ARCHITECTURES:
@@ -219,8 +220,22 @@ class Ministral3(Generates):
     def workers(self):
         return [(self.m.silicon, 0)] + ([(self.m.cpu, 0)] if self.EMBED_CPU else [])
 
-    # ── ② the load ───────────────────────────────────────────────────────────────────────────────────────────
+    # ── ② the load: the init script's steps (▶ entry.py `init`) ─────────────────────────────────────────────────
     def load(self, progress=None):
+        """Everything after the boot, the init script's steps in its order — what `open_model` runs."""
+        self.load_weights(progress)
+        self.load_buffers(progress)
+        self.load_names()
+        self.m.define_programs(self._procedures)
+        self.load_after_program()
+
+    def load_by_card(self, progress=None):
+        """A model on several cards loaded a card at a time: never here, one card holds it — False, the steps run once."""
+        return False
+
+    def load_weights(self, progress=None):
+        """The head into its slot and the embedding into its RAM buffer, then each layer's matrices into their collections
+        and a slot of the cache reserved for it."""
         m, b = self.m, self.b
         loader = m.loader()
         self._head_and_embedding(loader)
@@ -237,10 +252,6 @@ class Ministral3(Generates):
                 progress(i + 1, len(self.run_layers))
         if loader.handed() != 0:
             raise Refused("%d slots were reserved and never published" % loader.handed())
-        self._buffers()
-        self._bindings()
-        m.define_programs(self._procedures)
-        self.global_ = None                         # what was left of global.pkl, read by the buffers
 
     def _head_and_embedding(self, loader):
         """The head into its slot and the embedding into its RAM buffer, before any layer — then the program lets go of
@@ -271,6 +282,17 @@ class Ministral3(Generates):
             del self.global_[name]
         self.head_rec = self.emb_rec = None
         self.head_data = self.head_lut = self.emb_data = self.emb_lut = None
+
+    def load_buffers(self, progress=None):
+        """The scratch, the angles' tables, the answer's buffers (▶ `_buffers`)."""
+        self._buffers()
+
+    def load_names(self):
+        """The names lisp/mistral3.lisp is written against (▶ `_bindings`)."""
+        self._bindings()
+
+    def load_after_program(self):
+        """What reads the program once it stands: nothing for this family — no seats, no tier."""
 
     def _buffers(self):
         m, H = self.m, self.H
@@ -317,7 +339,7 @@ class Ministral3(Generates):
                            ("queries_by_head_turned", "(nn__matrix__create_tqfp16 queries_turned %d %d)" % (self.QH, self.AH)),
                            ("answers_by_head_turned", "(nn__matrix__create_tqfp16 answers_turned %d %d)" % (self.QH, self.AH)),
                            ("answers_by_head", "(nn__matrix__create_fp16 answers %d %d)" % (self.QH, self.AH))):
-            m.must("(sys__bindings__add %d '%s %s)" % (m.env, name, text), "the matrix %r" % name, "sys__value_true")
+            m.must("(sys__closure_bindings__add %d '%s %s)" % (m.env, name, text), "the matrix %r" % name, "sys__value_true")
         # every position's cosines then sines, fp32, a row each: the keys', and the queries' with their scale in them
         keys, queries = [], []
         for pos in range(self.max_context):
@@ -331,6 +353,7 @@ class Ministral3(Generates):
         self.LOGITS_AT = m.vector(self.VOCAB, "fp16", "logits_h")
         m.buffer(64, "res")
         sampling.buffers(m)
+        self.global_ = None                         # what was left of global.pkl, read by the buffers
 
     # ── ③ the names the program is written against, and the program ──────────────────────────────────────────
     def plane(self, l, n, which):
@@ -399,7 +422,7 @@ class Ministral3(Generates):
             m.array("ATTENTION", ["at%d" % l for l in run])
 
     def _procedures(self):
-        """The program: `lisp/mistral3.lisp`, the sampler's and `generate` — and, the embedding on the CPU, its pictures."""
+        """The program: `lisp/mistral3.lisp`, the sampler's and `generate` — and, the embedding on the CPU, its closure forms."""
         self.m.load_source(self.folder.program("mistral3"))
         self.m.load_source(self.folder.program("sampling"))
         self.m.load_source(self.folder.program("generate"))

@@ -94,6 +94,30 @@ SYS__ENGINE__ABI__ENTRY(nn_abi__swiglu__combine)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__silu_multiply)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__softcap_silu_multiply)
 
+/* `(nn__matrix__softcap_silu_multiply gate_up gate_cap up_cap out)` — `nn__vector__softcap_silu_multiply` over each row
+ * of an fp16 matrix in one launch: a row of `gate_up` its gates then its ups, each as long as a row of `out`, an fp16
+ * matrix of its rows. Answers `out`. A cap not above 0 refused (NPBN). */
+static sys__heap_node nn_abi__matrix__softcap_silu_multiply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argv[1].dtype != SYS__KIND__VALUE_FLOAT || argv[2].dtype != SYS__KIND__VALUE_FLOAT)
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const float gate_cap = (float)sys__heap_node__real(argv[1].args[0]), up_cap = (float)sys__heap_node__real(argv[2].args[0]);
+    if (!(gate_cap > 0.0f) || !(up_cap > 0.0f)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    nn__matrix__read_out gate_up, out;
+    uint64_t fault_reason = nn__matrix__read(&argv[0], &gate_up);
+    if (fault_reason == 0ull) fault_reason = nn__matrix__read(&argv[3], &out);
+    if (fault_reason == 0ull && (gate_up.vector || out.vector)) fault_reason = NN__MATRIX__FAULT_NOT;
+    if (fault_reason == 0ull && (gate_up.datatype != NN__DATATYPE_FP16 || out.datatype != NN__DATATYPE_FP16)) fault_reason = NN__MATRIX__FAULT_DATATYPE;
+    if (fault_reason == 0ull && (gate_up.rows != out.rows || gate_up.cols != 2ull * out.cols)) fault_reason = NN__MATRIX__FAULT_SHAPE;
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__vector__softcap_silu_multiply((uint16_t*)(uintptr_t)out.data_at, (const uint16_t*)(uintptr_t)gate_up.data_at, out.rows, out.cols, gate_cap,
+                                          up_cap, ctx->fault_word);
+    return nn_abi__answer__operand(&argv[3]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__softcap_silu_multiply)
+
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__clamp_silu_multiply)
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_SWIGLU__ABI_CUH */

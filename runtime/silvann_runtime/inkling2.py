@@ -61,22 +61,22 @@ JOINED.update({"controllers.%s.forget_gain" % w: ("controllers.%s.forget_weight"
 LAYER_MATRICES, LAYER_CELLS = 22, 87
 APPLICATION_CELLS = ("keys_%d", "values_%d", "key_history_%d", "value_history_%d", "attention_history_%d",
                      "experts_history_%d")
-WORK_BUFFERS = ("stream", "states", "pass_states", "messages", "hand", "residual", "inputs", "attention_answer",
+WORK_BUFFERS = ("stream", "states", "pass_states", "messages", "handed_input", "residual", "inputs", "attention_answer",
                 "attention_convolved", "experts_mix", "scores", "bias", "mix_scores", "signs", "ones", "POSITION_SCALE",
                 "work_scratch")
 CONVOLUTIONS = (("key", "self_attn.k_sconv."), ("value", "self_attn.v_sconv."), ("attention", "attn_sconv."),
                 ("experts", "mlp_sconv."))
 # A prompt read as rows (▶ the package's layer.cuh, "A chunk"): the chunk's work table, laid as WORK — its buffers that
 # hold a row a position the chunk's, the others a position's, the same as WORK's.
-WORK_ROWS_BUFFERS = ("stream_rows", "states_rows", "pass_states_rows", "messages_rows", "hands", "residual_rows", "inputs",
+WORK_ROWS_BUFFERS = ("stream_rows", "states_rows", "pass_states_rows", "messages_rows", "handed_inputs", "residual_rows", "inputs",
                      "answer_rows", "attention_convolved", "experts_mix", "scores_rows", "bias", "mix_scores", "signs", "ones",
                      "POSITION_SCALE", "rows_scratch")
 ROWS_MAX, STATES_ROWS = 256, 5         # the package's ROWS_MAX and STATES__ROWS
 SLICE_ROWS_MAX = 16384                 # the package's SLICE_ROWS_MAX: a slice's rows the experts verb takes at once
 # a slice's parts (▶ `_plan`'s SLICE) that stand for WORK_ROWS's buffers, chunk by chunk
 SLICE_OF_ROWS = dict(stream_rows="stream", states_rows="states", pass_states_rows="pass_states",
-                     messages_rows="messages", hands="hands", residual_rows="residual", answer_rows="answer")
-SLICE_PARTS = ("stream", "loop_start", "states", "pass_states", "hands", "routed")   # the slice's parts the program reads whole
+                     messages_rows="messages", handed_inputs="handed_inputs", residual_rows="residual", answer_rows="answer")
+SLICE_PARTS = ("stream", "loop_start", "states", "pass_states", "handed_inputs", "routed")   # the slice's parts the program reads whole
 
 
 
@@ -101,7 +101,8 @@ class Inkling2(Generates):
 
     def __init__(self, folder, machine, max_context=1024, experts_from="auto", experts_dir=None, experts_ram_gb=None,
                  experts_int8=None, experts_on=None, embed_on="auto", prompt_rows=ROWS_MAX, card_experts_gb=0,
-                 card_line=None, card_landing=1, lend_cache=True, tensor_parallel=1, kv="tiered", tiers=None, stream=False):
+                 card_line=None, card_landing=1, lend_cache=True, tensor_parallel=1, kv="tiered", tiers=None, stream=False,
+                 experts_sockets=1, experts_arithmetic=None):
         if folder.architecture not in ARCHITECTURES:
             raise Refused("%s is a %r model, not one of %s" % (folder.path, folder.architecture, ARCHITECTURES))
         c, b = folder.config, folder.bundle
@@ -147,9 +148,28 @@ class Inkling2(Generates):
         if experts_on not in ("cpu", "card"):
             raise Refused("experts_on is \"cpu\" or \"card\", not %r" % (experts_on,))
         self.EXPERTS_ON = experts_on
-        # a position's experts on the CPU in integers (`experts_int8`); unnamed, where the CPU multiplies with AVX or AVX2 (▶
-        #   `experts_file.int8`)
-        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, experts_on == "cpu", float(card_experts_gb or 0) > 0)
+        # ⭐ THE EXPERTS' ARITHMETIC, ONE FOR THE MACHINE (▶ `experts_file.arithmetic`, NN-272): A — x in int8 with one scale
+        #   a vector, a row one integer — or exact, by where the experts run: the CPU's (`experts_on` "cpu") beside a card's
+        #   tier (`card_experts_gb`) mixed — A where the card's family answers A's doors; the CPU's alone A where its family
+        #   prefers it; the card's (`experts_on` "card", a group's cards) exact. `experts_int8` true A on every side whose
+        #   family answers A's doors, false exact. The table's cell: 0 exact, 1 int8 a block of 32, 3 A, 4 A with each pick's
+        #   product apart (▶ EXPERTS_APART) — and, for a comparison, `experts_arithmetic` names exact, int8, x in int16
+        #   ("int16", 2) or A ("int8_vector").
+        tier = float(card_experts_gb or 0)
+        if experts_arithmetic not in (None, "exact", "int8", "int16", "int8_vector"):
+            raise Refused("experts_arithmetic is \"exact\", \"int8\", \"int16\" or \"int8_vector\", not %r" % (experts_arithmetic,))
+        if experts_arithmetic is None:
+            a = experts_file.arithmetic(experts_int8, machine, cpu=experts_on == "cpu",
+                                        card=experts_on == "card" or tier > 0) == "a"
+            self.CPU_CELL = 3 if a and experts_on == "cpu" else 0
+            self.CARD_CELL = 3 if a and machine.silicon in experts_file.A_FAMILIES else 0
+        elif experts_arithmetic == "int8":
+            self.CPU_CELL = 1
+            self.CARD_CELL = 1 if machine.silicon in experts_file.INT8_CARD_FAMILIES else 0
+        else:
+            self.CPU_CELL = self.CARD_CELL = {"exact": 0, "int16": 2, "int8_vector": 3}[experts_arithmetic]
+        # whether any side's experts compute in integers — the two forms' bound reads it (▶ test/two_forms.py)
+        self.EXPERTS_INT8 = self.CPU_CELL != 0 or self.CARD_CELL != 0
         # ⭐ OVER SEVERAL CARDS (`tensor_parallel`, ⚖ 2026-11-27 *"add tensor parallelism to inkling then"* — its experts
         #   split across the cards): each card its share of every layer's heads — its query heads' rows of the attention's
         #   products, the key and value heads they read with their cache and their short convolutions, those heads'
@@ -270,6 +290,29 @@ class Inkling2(Generates):
         self.cpu_arena = (self.SLOTS if self.SLOTS is not None else self.EXPERTS * self.LAYERS) * self.EPLAN.slot_bytes
         # the CPU worker's device: the whole machine (▶ `experts_file.cpu_device`)
         self.CPU_DEVICE = experts_file.cpu_device(machine, self.cpu_arena if experts_on == "cpu" else 0)
+        # ⭐ THE CPU'S EXPERTS A SOCKET EACH (`experts_sockets` 2, NN-250 — ▶ `experts_file.sockets`): worker CPU + s on
+        #   socket s's cores and memory holds its share of every layer's experts (▶ `experts_file.shares`), its table's FIRST
+        #   and COUNT as a group's card holds its range; each is given a position's handed input and a chunk's handed inputs, sums the
+        #   picks in its share, and the card adds the two sums (▶ inkling2.lisp `experts`, inkling2_cpu.lisp). The experts
+        #   from RAM, on one card, the embedding the card's.
+        self.SOCKETS = experts_file.sockets(experts_sockets, machine, self.cpu_arena,
+                                            experts_on == "cpu" and self.EXPERTS_FROM == "ram" and P == 1 and not self.EMBED_CPU,
+                                            "the CPU's experts from RAM (experts_from 'ram'), on one card, the embedding there")
+        self.SHARES = experts_file.shares(self.EXPERTS, self.SOCKETS)
+        if self.SOCKETS > 1:                       # the card's copy of the second socket's sums, a position's and a chunk's
+            self.BUFS.update(routed_socket=self.H * 2, routed_rows_socket=max(self.ROWS, 1) * self.H * 2)
+        # ⭐ A's PRODUCTS APART (src/docs/design/pending/integer_experts.md §2): where A's routed experts are summed over two
+        #   workers — a card's tier beside the CPU — each keeps its picks' products apart, a slot a pick (the tables' cell 4),
+        #   and the card sums them all in ascending expert index (▶ inkling2.lisp `experts`): a position's sum, and a
+        #   chunk's, the one-worker sum's bits whichever worker computed each pick. ⛳ Not yet a socket each: the card holds
+        #   no experts table there to sum by, so two sockets' sums are added as halves, as before.
+        self.EXPERTS_APART = (self.CARDS == 1 and self.EXPERTS_ON == "cpu" and self.SOCKETS == 1 and self.CARD_TIER
+                              and self.CPU_CELL == 3 and self.CARD_CELL == 3)
+        if self.EXPERTS_APART:
+            self.CPU_CELL = self.CARD_CELL = 4
+        if self.EXPERTS_APART:                     # the card's products and its copy of the CPU's, a slot a pick
+            slots, rows_slots = 4 * self.TOPK * self.H, max(self.ROWS, 1) * 4 * self.TOPK * self.H
+            self.BUFS.update(routed_tier=slots, routed_rows_tier=rows_slots, routed_others=slots, routed_rows_others=rows_slots)
 
     # ── what goes where ─────────────────────────────────────────────────────────────────────────────────────────────
     def loops(self, l):
@@ -393,10 +436,10 @@ class Inkling2(Generates):
         scratch = (3 * H + 6 * H + 4 * H + 2 * self.RANK + 2 * H + 3 * QW + 4 * KVW + KVH * self.CONV_K
                    + 4 * RW + QH + 5 * QW + 2 * H + self.EXPERTS + H)
         # a chunk of a prompt as rows: a row a position of the stream, its states, what a pass leaves, the messages, the
-        #   hand (its picks in it), the residual, the attention's answer, the experts' sums; the scratch a position's
+        #   handed input (its picks in it), the residual, the attention's answer, the experts' sums; the scratch a position's
         #   parts and then the chunk's (▶ layer__abi.cuh `chunk`); nn's rows routine's scratch over the chunk's picks
         R = max(self.ROWS, 1)
-        self.HAND_ROW = ((2 * (H + 16) + 7) & ~7) + 8 * self.TOPK
+        self.HANDED_INPUT_ROW = ((2 * (H + 16) + 7) & ~7) + 8 * self.TOPK
         per_row = (4 + 25 * H + 7 * QW + 4 * RW + QH + 4 * KVW + 2 * KVH * self.CONV_K + 2 * self.RANK
                    + self.EXPERTS)             # ▶ layer__abi.cuh `chunk`: its parts, a row a position
         picks = R * self.TOPK
@@ -404,7 +447,7 @@ class Inkling2(Generates):
         self.BUFS = dict(
             signs=1024, ones512=1024, signs_row=H * 2, ones=H * 2, zeros=H * 2, res=64, stream=H * 2, loop_start=H * 2,
             states=STATES_ROWS * H * 2, pass_states=2 * H * 2, messages=4 * H * 2, mix_scores=4 * 8 * 4, inputs=3 * H * 2,
-            attention_answer=H * 2, attention_convolved=H * 2, residual=H * 2, experts_mix=H * 2, hand=2 * (H + 16),
+            attention_answer=H * 2, attention_convolved=H * 2, residual=H * 2, experts_mix=H * 2, handed_input=2 * (H + 16),
             routed=H * 2, bias=QH * ctx * 4, scores=QH * ctx * 4,
             POSITION_SCALE=max(64, ctx * 2 if ctx > self.TAU_FLOOR else 64), work_scratch=scratch * 2,
             # the card's experts' scratch: a chunk's where it computes any; with a tier also an expert's copy, what the
@@ -415,7 +458,7 @@ class Inkling2(Generates):
             final_normed=H * 2, final_normed_rotated=H * 2, logits_h=self.VOCAB * 2)
         self.BUFS.update(
             stream_rows=R * H * 2, loop_start_rows=R * H * 2, states_rows=R * STATES_ROWS * H * 2,
-            pass_states_rows=R * 2 * H * 2, messages_rows=R * 4 * H * 2, hands=R * self.HAND_ROW,
+            pass_states_rows=R * 2 * H * 2, messages_rows=R * 4 * H * 2, handed_inputs=R * self.HANDED_INPUT_ROW,
             residual_rows=R * H * 2, answer_rows=R * H * 2, routed_rows=R * H * 2,
             rows_scratch=(scratch + 4 + R * per_row + 2 * (self.WINDOW + R) * KVW) * 2,
             # the chunk's attention scores, a row's heads over its window: as many rows as 64 MB holds, one at the least
@@ -470,7 +513,7 @@ class Inkling2(Generates):
             w *= 2
         # ⭐ THE RING AND THE SLICE (`stream`, ▶ deepseek4.py's): the ring two of the largest batch of whole experts, a
         #   collection of its own, so streaming a layer gives up none of the tier's; the slice one slot of its rows — their
-        #   streams, the loop's start, their states, what a pass leaves, the messages, the hands, the residuals, the
+        #   streams, the loop's start, their states, what a pass leaves, the messages, the handed inputs, the residuals, the
         #   attention's answers, the experts' sums — and nn's rows routine's scratch over all the slice's picks
         self.T_STREAM = self.T_SLICE = self.SLICE = self.SLICE_PLAN = None
         if self.STREAM:
@@ -483,7 +526,7 @@ class Inkling2(Generates):
             S = self.SLICE_ROWS
             sp = S * self.TOPK
             parts = [("stream", S * H * 2), ("loop_start", S * H * 2), ("states", S * STATES_ROWS * H * 2),
-                     ("pass_states", S * 2 * H * 2), ("messages", S * 4 * H * 2), ("hands", S * self.HAND_ROW),
+                     ("pass_states", S * 2 * H * 2), ("messages", S * 4 * H * 2), ("handed_inputs", S * self.HANDED_INPUT_ROW),
                      ("residual", S * H * 2), ("answer", S * H * 2), ("routed", S * H * 2),
                      ("scratch", max(1 << 20, 2 * S * H + 18 * sp + 8 * sp * I + 4 * sp * H + 64))]
             self.SLICE, at = {}, 0
@@ -618,29 +661,38 @@ class Inkling2(Generates):
         if self.EXPERTS_ON == "card":
             slots = 1                              # the CPU worker holds none
         self.cpu_arena = slots * p.slot_bytes
-        self.CPU_BUFS = dict(cpu_signs=1024, cpu_zeros=H * 2, cpu_hand=2 * (H + 16), cpu_routed=H * 2,
+        self.CPU_BUFS = dict(cpu_signs=1024, cpu_zeros=H * 2, cpu_handed_input=2 * (H + 16), cpu_routed=H * 2,
                              cpu_scratch=self.ROUTED_ROWS_SCRATCH,
-                             # a chunk's hands and the experts' sums over it (▶ inkling2_cpu.lisp)
-                             cpu_hands=max(self.ROWS, 1) * self.HAND_ROW, cpu_routed_rows=max(self.ROWS, 1) * H * 2)
+                             # a chunk's handed inputs and the experts' sums over it (▶ inkling2_cpu.lisp)
+                             cpu_handed_inputs=max(self.ROWS, 1) * self.HANDED_INPUT_ROW, cpu_routed_rows=max(self.ROWS, 1) * H * 2)
+        if self.EXPERTS_APART:                     # the CPU's picks' products, a slot a pick (▶ EXPERTS_APART)
+            self.CPU_BUFS.update(cpu_routed=4 * self.TOPK * H, cpu_routed_rows=max(self.ROWS, 1) * 4 * self.TOPK * H)
         if self.EMBED_CPU:
             self.CPU_BUFS["c_emb"] = H * 2         # a token's row, decoded from the CPU's table (▶ inkling2_cpu.lisp)
         cpu_asks = list(self.CPU_BUFS.values())
         cpu_classes = self.CLASSES[:-1] + [max(self.CLASSES[-1], _Sizes._room(max(cpu_asks)))]
-        cpu = (_Sizes._pools(cpu_classes, cpu_asks, 1, max(cpu_asks))   # ▶ qwen4_exp.py's CPU_SPARES (the Precision, 12-02)
-               + "nn__expert_cache_l1__size_mb:%d\n" % ((self.cpu_arena + (256 << 20)) >> 20) + common
-               + "nn__expert__types:1\nnn__expert__type0__up_bytes:%d\nnn__expert__type0__down_bytes:%d\n"
-                 "nn__expert__type0__slots:%d\n" % (p.up_bytes, p.down_bytes, slots))
-        if self.EMBED_CPU:                         # the table's room in the CPU worker's RAM, not the card's
-            cpu += ("nn__ram_buffer_result__size_bytes:64\nnn__ram_buffer_result__qty:1\n"
-                    "nn__ram_buffer_experts__size_bytes:64\nnn__ram_buffer_experts__qty:1\n"
-                    "nn__ram_buffer_table__size_bytes:%d\nnn__ram_buffer_table__qty:1\n" % self.TABLE_BYTES)
+
+        def cpu(slots):
+            """A CPU worker's section, holding `slots` experts — every one, or with `experts_sockets` its socket's share."""
+            return (_Sizes._pools(cpu_classes, cpu_asks, 1, max(cpu_asks))   # ▶ qwen4_exp.py's CPU_SPARES (the Precision, 12-02)
+                    + "nn__expert_cache_l1__size_mb:%d\n" % ((slots * p.slot_bytes + (256 << 20)) >> 20) + common
+                    + "nn__expert__types:1\nnn__expert__type0__up_bytes:%d\nnn__expert__type0__down_bytes:%d\n"
+                      "nn__expert__type0__slots:%d\n" % (p.up_bytes, p.down_bytes, slots))
         sections = {k: card(k) for k in range(self.CARDS)}
-        sections[self.CPU] = cpu
+        sections[self.CPU] = cpu(slots if self.SOCKETS == 1 else self.SHARES[0][1] * self.LAYERS)
+        if self.EMBED_CPU:                         # the table's room in the CPU worker's RAM, not the card's
+            sections[self.CPU] += ("nn__ram_buffer_result__size_bytes:64\nnn__ram_buffer_result__qty:1\n"
+                                   "nn__ram_buffer_experts__size_bytes:64\nnn__ram_buffer_experts__qty:1\n"
+                                   "nn__ram_buffer_table__size_bytes:%d\nnn__ram_buffer_table__qty:1\n" % self.TABLE_BYTES)
+        for s in range(1, self.SOCKETS):
+            sections[self.CPU + s] = cpu(self.SHARES[s][1] * self.LAYERS)
         return sections
 
     def workers(self):
-        """The card — a group's cards, worker `k` device `k` — then the CPU."""
-        return [(self.m.silicon, k) for k in range(self.CARDS)] + [(self.m.cpu, self.CPU_DEVICE)]
+        """The card — a group's cards, worker `k` device `k` — then the CPU: the whole machine's pool, or with
+        `experts_sockets` 2 a worker a socket, device 1 + s."""
+        cpus = [(self.m.cpu, self.CPU_DEVICE)] if self.SOCKETS == 1 else [(self.m.cpu, 1 + s) for s in range(self.SOCKETS)]
+        return [(self.m.silicon, k) for k in range(self.CARDS)] + cpus
 
     # ── the load ────────────────────────────────────────────────────────────────────────────────────────────────────
     def load(self, progress=None):
@@ -915,17 +967,21 @@ class Inkling2(Generates):
             out += [(data_into, view[d:d + nd]), (lut_into, view[s:s + ns])]
         return out
 
-    def _experts_table(self, name, l, signs, zero, scratch, type_id, backing=0, held=None, cpu=False):
+    def _experts_table(self, name, l, signs, zero, scratch, type_id, backing=0, held=None, cpu=False, alone=False):
         """A layer's experts table, ai_thinkingmachines__inkling_2's cells (▶ its contracts/objects/experts.cuh): three
         buffers, the integers, the activation's two caps, the backing — and `held`, a group's card's range of the experts
-        (first, count). The integers are the CPU's table's alone (`cpu`): `experts_int8` is the CPU's arithmetic, and a
-        card's table — its experts, its tier, a streamed slice — names the exact products, the doors its family answers
-        (no family answers the int8 rows' doors: on a card they are nn's generic bodies, 35× the prompt's time on an MI50,
-        `MEASURED` measurements/2026-12-08_inkling_int8_card_node03.md)."""
+        (first, count). The arithmetic is the CPU's table's (`cpu`, `CPU_CELL`) or a card's — its experts, its tier, a
+        streamed slice — (`CARD_CELL`), one for the machine (▶ `experts_file.arithmetic`); a card whose family answers no
+        integer doors names the exact products (the integer doors on nn's generic bodies are 35× the prompt's time on an
+        MI50, `MEASURED` measurements/2026-12-08_inkling_int8_card_node03.md). `alone`: a table whose worker computes every
+        pick it is handed — a streamed slice's — sums them itself, A's products never apart (▶ EXPERTS_APART)."""
         e = self.EPLAN
+        cell = self.CPU_CELL if cpu else self.CARD_CELL
         self.m.table(name, [signs, zero, scratch, l, type_id, e.at_up_lut, e.at_down_data, e.at_down_lut,
                             self.H, self.INTER, self.EXPERTS, self.TOPK, int(self.b.record(l, GU).d),
-                            1 if cpu and self.EXPERTS_INT8 else 0, self.GATE_CAP, self.UP_CAP, backing] + list(held or ()))
+                            3 if alone and cell == 4 else cell,
+                            self.GATE_CAP, self.UP_CAP, backing]
+                     + list(held or ()))
 
     def _card_experts(self, progress, card=0):
         """Every layer's experts on the card — a group's card its range of them, the experts numbered from its share's
@@ -966,32 +1022,57 @@ class Inkling2(Generates):
             backing = self._backing = experts_file.cache_experts(m, self.b, [(self.CPU, 0, 1)], e, layers, self.EXPERTS, self.experts_dir,
                                                  self._expert_pieces, layers, progress=progress)
         else:
-            m.act_as(self.CPU)
-            loader = m.loader()
+            # each CPU worker its share — every expert on one, a socket's range with `experts_sockets` — a layer at a time
+            #   for all of them, so a layer's file is read once; an expert's slot its number past its share's first
+            loaders = {}
+            for s in range(self.SOCKETS):
+                m.act_as(self.CPU + s)
+                loaders[s] = m.loader()
             self.SRC = {}                          # every expert's address in the CPU's memory: what a card's tier copies
             for i, l in enumerate(layers):
-                loader.layer_width(l, 0, self.EXPERTS)
-                self.SRC[l] = [loader.load_expert(self.b, e, 0, l, x, self.EXPERTS) for x in range(self.EXPERTS)]
+                self.SRC[l] = []
+                for s, (first, count) in enumerate(self.SHARES):
+                    m.act_as(self.CPU + s)
+                    loaders[s].layer_width(l, 0, count)
+                    self.SRC[l] += [loaders[s].load_expert(self.b, e, 0, l, x, self.EXPERTS, slot=x - first)
+                                    for x in range(first, first + count)]
                 if progress:
                     progress(i + 1, len(layers), "experts")
-            if loader.handed() != 0:
-                raise Refused("%d expert slots were reserved and never published" % loader.handed())
-        m.act_as(self.CPU)
+            for s in range(self.SOCKETS):
+                m.act_as(self.CPU + s)
+                if loaders[s].handed() != 0:
+                    raise Refused("%d expert slots were reserved and never published" % loaders[s].handed())
         given = dict(cpu_signs=_half(self._signs()[:512]), cpu_zeros=_half(np.zeros(H)))
         self.CPU_AT = {}
-        for name, n in self.CPU_BUFS.items():          # c_emb the embedding's row, decoded and still turned: a vector
-            self.CPU_AT[name] = (m.vector(n // 2, "tqfp16", name, given.get(name)) if name == "c_emb"
-                                 else m.buffer(n, name, given.get(name)))
-        for l in layers:
-            self._experts_table("exc%d" % l, l, "cpu_signs", "cpu_zeros", "cpu_scratch", 0, backing.get((self.CPU, l), 0),
-                                cpu=True)
-        m.array("EXPERTS_CPU", ["exc%d" % l for l in layers])
+        for s, (first, count) in enumerate(self.SHARES):
+            m.act_as(self.CPU + s)
+            nm = lambda name: self._socket_name(name, s)      # noqa: E731
+            for name, n in self.CPU_BUFS.items():      # c_emb the embedding's row, decoded and still turned: a vector
+                at = (m.vector(n // 2, "tqfp16", nm(name), given.get(name)) if name == "c_emb"
+                      else m.buffer(n, nm(name), given.get(name)))
+                if s == 0:
+                    self.CPU_AT[name] = at
+            for l in layers:
+                self._experts_table(nm("exc%d" % l), l, nm("cpu_signs"), nm("cpu_zeros"), nm("cpu_scratch"), 0,
+                                    backing.get((self.CPU, l), 0), cpu=True,
+                                    held=(first, count) if self.SOCKETS > 1 else None)
+            m.array(nm("EXPERTS_CPU"), [nm("exc%d" % l) for l in layers])
+        if self.SOCKETS > 1:                       # a socket's names, the program's arrays indexed by its worker past CPU
+            for array, name in (("SOCKET_HANDED_INPUT", "cpu_handed_input"), ("SOCKET_ROUTED", "cpu_routed"), ("SOCKET_HANDED_INPUTS", "cpu_handed_inputs"),
+                                ("SOCKET_ROUTED_ROWS", "cpu_routed_rows"), ("SOCKET_EXPERTS", "EXPERTS_CPU")):
+                m.array(array, [self._socket_name(name, s) for s in range(self.SOCKETS)])
         if self.CARD_TIER and self.EXPERTS_FROM != "disk":   # from the disk the tier reads the cache's slots (NN-164)
             for l in layers:
                 m.array("src%d" % l, self.SRC[l])
         m.act_as(CARD)
         if self.CARDS == 1:                        # a group's cards each have their own (▶ `_card_experts`)
             m.array("EXPERTS_CARD", ["exk%d" % l if self.EXPERTS_ON == "card" else 0 for l in layers])
+
+    @staticmethod
+    def _socket_name(name, s):
+        """A CPU worker's buffer's or table's name on socket `s` (`experts_sockets`): the first socket's are the one CPU
+        worker's names."""
+        return name if s == 0 else "%s_%d" % (name, s)
 
     def _tier(self):
         """The card's tier (▶ nn's `nn__expert_tier`, `card_experts_gb`): each layer's experts table over its slots, a
@@ -1005,7 +1086,7 @@ class Inkling2(Generates):
         m.array("EXPERTS_TIER", ["ext%d" % l for l in layers])
         if self.T_SLICE is not None:               # a slice's: the experts' scratch over all its rows
             for l in layers:
-                self._experts_table("exs%d" % l, l, "signs", "zeros", self._slice_plane("scratch"), self.T_CEXP)
+                self._experts_table("exs%d" % l, l, "signs", "zeros", self._slice_plane("scratch"), self.T_CEXP, alone=True)
             m.array("EXPERTS_SLICE", ["exs%d" % l for l in layers])
         disk = self.EXPERTS_FROM == "disk"
         streamed = dict(stream=self.T_STREAM) if self.T_STREAM is not None else {}
@@ -1018,12 +1099,12 @@ class Inkling2(Generates):
         picks_at = (2 * (self.H + 16) + 7) & ~7     # the package's HAND__PICKS
         if self.ROWS:
             self.CALIBRATION = expert_tier.calibrate(
-                m, CARD, self.CPU, self.AT["experts_scratch"], e.slot_bytes, self.CPU_AT["cpu_hands"], self.HAND_ROW, 2 * self.H,
+                m, CARD, self.CPU, self.AT["experts_scratch"], e.slot_bytes, self.CPU_AT["cpu_handed_inputs"], self.HANDED_INPUT_ROW, 2 * self.H,
                 picks_at, self.TOPK, self.EXPERTS,
-                lambda n: "(ai_thinkingmachines__inkling_2__experts_rows cpu_hands %d exc%d cpu_routed_rows)" % (n, layers[0]),
+                lambda n: "(ai_thinkingmachines__inkling_2__experts_rows cpu_handed_inputs %d exc%d cpu_routed_rows)" % (n, layers[0]),
                 self.ROWS, fixed=self.CARD_LINE)
         else:                                      # no prompt as rows: no chunk is noted
-            m.must("(sys__bindings__add %d '%s %d)" % (m.env, expert_tier.THRESHOLD, 1), "the promotion threshold",
+            m.must("(sys__closure_bindings__add %d '%s %d)" % (m.env, expert_tier.THRESHOLD, 1), "the promotion threshold",
                    "sys__value_true")
         m.act_as(CARD)
 
@@ -1033,14 +1114,17 @@ class Inkling2(Generates):
         hp = self.GLOBAL["head"]
         values = dict(
             HIDDEN=H, VOCAB=self.VOCAB, EPSILON=self.EPSILON, LAYERS=self.LAYERS, LOOP_FROM=self.LOOP_FROM,
-            LOOP_TO=self.LOOP_TO, HIDDEN_BYTES=2 * H, HAND_BYTES=2 * (H + 16), RING_STEPS=len(self.RING_POW),
+            LOOP_TO=self.LOOP_TO, HIDDEN_BYTES=2 * H, HANDED_INPUT_BYTES=2 * (H + 16), RING_STEPS=len(self.RING_POW),
             STOPS=STOPS_MOST, SEEN=sampling.SEEN, EXPERTS_ON_CARD=self.EXPERTS_ON == "card", CARD=CARD, CPU=self.CPU,
             LOGIT_CAP=self.LOGIT_CAP, LOGIT_CAP_INVERSE=1.0 / self.LOGIT_CAP, EMBEDDING_HALVES=self.EMB_ROW_BYTES // 2,
             EMBEDDING_SCALES=self.EMB_DATA_BYTES // 2, EMBEDDING_BITS=self.EMB_BITS,
             HEAD_CODES=plane(hp.at_up_data, hp.up_data), HEAD_SCALES=plane(hp.at_down_lut, hp.down_lut),
             HEAD_BITS=self.HEAD_BITS, EMBED_ON_CPU=bool(self.EMBED_CPU), STATES_ROWS=STATES_ROWS,
-            STATES_HALVES=STATES_ROWS * H, HAND_ROW_BYTES=self.HAND_ROW, CARD_TIER=self.CARD_TIER,
-            HAND_PICKS_AT=(2 * (H + 16) + 7) & ~7, STREAM=self.T_SLICE is not None, NOTE_STREAM=expert_tier.NOTE_STREAM)
+            STATES_HALVES=STATES_ROWS * H, HANDED_INPUT_ROW_BYTES=self.HANDED_INPUT_ROW, CARD_TIER=self.CARD_TIER,
+            HANDED_INPUT_PICKS_AT=(2 * (H + 16) + 7) & ~7, STREAM=self.T_SLICE is not None, NOTE_STREAM=expert_tier.NOTE_STREAM,
+            SOCKETS=self.SOCKETS, EXPERTS_APART=self.EXPERTS_APART,
+            # a worker's products apart, a position's and a row's (▶ EXPERTS_APART): what the card copies of the CPU's answer
+            PRODUCTS_BYTES=4 * self.TOPK * H, PRODUCTS_ROW_BYTES=4 * self.TOPK * H)
         if self.T_SLICE is not None and self.CARDS == 1:   # the slice's parts the program reads whole (▶ inkling2.lisp
             values.update(**{name.upper() + "_S": self._slice_vector(name) for name in SLICE_PARTS})  # `rows_slice`)
         self.m.bind_values(values)
@@ -1064,19 +1148,19 @@ class Inkling2(Generates):
         m.node_array("TP_N", 1)
         for name in ("TP_A", "TP_R", "TP_ASKED"):
             m.node_array(name, P)
-        names = ("stream", "loop_start", "states", "pass_states", "ones", "hand", "picks", "routed", "WORK", "LAYER_TABLES",
+        names = ("stream", "loop_start", "states", "pass_states", "ones", "handed_input", "picks", "routed", "WORK", "LAYER_TABLES",
                  "APPLICATION_TABLES", "EXPERTS_CARD", "stream_rows", "loop_start_rows", "states_rows", "pass_states_rows",
-                 "hands", "routed_rows", "WORK_ROWS")
+                 "handed_inputs", "routed_rows", "WORK_ROWS")
         if self.T_SLICE is not None:               # a slice: each card's parts of it, its chunks' work, its experts tables
             names += tuple(name.upper() + "_S" for name in SLICE_PARTS) + ("WORK_SLICE", "EXPERTS_SLICE")
             m.node_array("TP_SLICE", 4)            # the slice's chunks, its last chunk's rows, a chunk's rows, all its rows
-            m.node_array("TP_C", P)                # the chunk a card's picture is at
+            m.node_array("TP_C", P)                # the chunk a card's closure form is at
         for of in names:
             m.array(of.upper() + "_OF", [self._named(of, k) for k in range(P)])
 
     def _procedures(self):
-        """The program: `lisp/inkling2.lisp` — over several cards `lisp/inkling2_tp.lisp` after it — and the picture the
-        card hands the CPU (▶ `Machine.define_programs`)."""
+        """The program: `lisp/inkling2.lisp` — over several cards `lisp/inkling2_tp.lisp` after it — and the closure forms
+        the card hands the CPU (▶ `Machine.define_programs`)."""
         self.m.load_source(self.folder.program("inkling2"))
         if self.CARDS > 1:
             self.m.load_source(self.folder.program("inkling2_tp"))

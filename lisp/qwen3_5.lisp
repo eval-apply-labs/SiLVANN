@@ -23,7 +23,10 @@
 ;;                   EXPERTS_TIER_ROWS (the card's tier), AHEAD_NEXT (the next layer's place in RUN where its experts are
 ;;                   read ahead, 0 where they are not). A table is a node array of planes and integers; the cells each
 ;;                   verb reads are named in its package's contracts/objects/ — ai_qwen_3's, and nn's for the dense MLP.
-;;   the buffers     x h h1 hand picks guess routed xs h1s hands rrows logits_h res … (▶ qwen3_5.py `_buffers`)
+;;   the states      STATE_TABLE — the collection of the DeltaNet layers' states; STATE_UP_AT STATE_UP_BYTES and
+;;                   STATE_DOWN_AT STATE_DOWN_BYTES — a layer's slot's two halves, its state and its convolution's window;
+;;                   STATE_SLOT — the slot of the seat whose view runs (each seat's view binds its own)
+;;   the buffers     x h h1 handed_input picks guess routed xs h1s handed_inputs rrows logits_h res … (▶ qwen3_5.py `_buffers`)
 
 
 ;; ── the token: its row of the embedding, decoded where it is wanted ─────────────────────────────────────────────────
@@ -121,16 +124,16 @@
 
 ;; ── a layer at a position, and a layer over a prompt's rows: the mixer, then the MLP — one of five ──────────────────
 ;; ① dense · ② the MoE as one word · ③ the MoE in three on the card · ④ the routed experts on the CPU · ⑤ and a card's
-;; tier of them beside the CPU's · ⑥ dense layers before routed ones, each layer ① or ④ as DENSE says. With the experts on the CPU the card routes into `hand`, the CPU worker runs the
-;; picture `xq` over the layer named in HERE (▶ qwen3_5_cpu.lisp), and the card closes the layer with the routed sum:
+;; tier of them beside the CPU's · ⑥ dense layers before routed ones, each layer ① or ④ as DENSE says. With the experts on the CPU the card routes into `handed_input`, the CPU worker runs the
+;; closure form `xq` over the layer named in HERE (▶ qwen3_5_cpu.lisp), and the card closes the layer with the routed sum:
 ;; the answer `sys__scheduler__add` returns is the buffer the CPU computed into, so the card waits on that answer, not on
 ;; the CPU, and copies from the buffer it is left holding.
-;; the router into `hand` — and, where the experts are read ahead from the disk (AHEAD_NEXT, NN-138), the next layer's
+;; the router into `handed_input` — and, where the experts are read ahead from the disk (AHEAD_NEXT, NN-138), the next layer's
 ;; router on the same input, its likeliest picks into `guess` for the CPU to read the first of (▶ qwen3_5_cpu.lisp `xq`)
 (defun (route i)
   (if (< 0 (nth AHEAD_NEXT i))
-      (ai_qwen_3__pre_expert h1 (nth PRE i) hand picks (nth PRE (nth AHEAD_NEXT i)) guess)
-      (ai_qwen_3__pre_expert h1 (nth PRE i) hand picks)))
+      (ai_qwen_3__pre_expert h1 (nth PRE i) handed_input picks (nth PRE (nth AHEAD_NEXT i)) guess)
+      (ai_qwen_3__pre_expert h1 (nth PRE i) handed_input picks)))
 (if MIXED
     (defun (layer i pos)                               ; ⑥
       (if (nth DENSE i)
@@ -141,27 +144,27 @@
                      (sys__node_array__set HERE 0 i)
                      (let ((expert_sum (sys__scheduler__add CPU names xq)))
                        (nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES))
-                     (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
+                     (ai_qwen_3__post_expert h1 handed_input routed (nth POST i) x)
                      (type x))
               (begin (mixer i pos h1)                  ; ③'s words: the experts on the card
-                     (ai_qwen_3__pre_expert h1 (nth PRE i) hand picks)
-                     (ai_qwen_3__experts hand picks (nth EXPERTS i) routed)
-                     (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
+                     (ai_qwen_3__pre_expert h1 (nth PRE i) handed_input picks)
+                     (ai_qwen_3__experts handed_input picks (nth EXPERTS i) routed)
+                     (ai_qwen_3__post_expert h1 handed_input routed (nth POST i) x)
                      (type x)))))
 (if ROUTED
     (if EXPERTS_ON_CPU
         (if CARD_TIER
             (defun (layer i pos)                       ; ⑤
               (begin (mixer i pos h1)
-                     (ai_qwen_3__pre_expert h1 (nth PRE i) hand picks)
+                     (ai_qwen_3__pre_expert h1 (nth PRE i) handed_input picks)
                      ;; the tier's visit first, so the CPU starts on its picks beside the card's, not after them
-                     (ai_qwen_3__experts hand picks (nth EXPERTS_TIER i) routed_k nn__expert_tier 1)
+                     (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER i) routed_k nn__expert_tier 1)
                      (sys__node_array__set HERE 0 i)
                      (let ((expert_sum (sys__scheduler__add CPU names xq_ready)))
-                       (ai_qwen_3__experts hand picks (nth EXPERTS_TIER i) routed_k nn__expert_tier)
+                       (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER i) routed_k nn__expert_tier)
                        (nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES))
                      (nn__vector__add routed routed_k routed)
-                     (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
+                     (ai_qwen_3__post_expert h1 handed_input routed (nth POST i) x)
                      (type x)))
             (defun (layer i pos)                       ; ④
               (begin (mixer i pos h1)
@@ -169,21 +172,51 @@
                      (sys__node_array__set HERE 0 i)
                      (let ((expert_sum (sys__scheduler__add CPU names xq)))
                        (nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES))
-                     (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
+                     (ai_qwen_3__post_expert h1 handed_input routed (nth POST i) x)
                      (type x))))
         (if FUSED
             (defun (layer i pos)                       ; ②
               (begin (mixer i pos h1) (ai_qwen_3__moe h1 (nth MOE i) x) (type x)))
             (defun (layer i pos)                       ; ③
               (begin (mixer i pos h1)
-                     (ai_qwen_3__pre_expert h1 (nth PRE i) hand picks)
-                     (ai_qwen_3__experts hand picks (nth EXPERTS i) routed)
-                     (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
+                     (ai_qwen_3__pre_expert h1 (nth PRE i) handed_input picks)
+                     (ai_qwen_3__experts handed_input picks (nth EXPERTS i) routed)
+                     (ai_qwen_3__post_expert h1 handed_input routed (nth POST i) x)
                      (type x)))))
     (defun (layer i pos)                               ; ①
       (begin (mixer i pos h) (nn__vector__mlp h (nth MLP i) x) (type x)))))
 
-;; a prompt's: with the experts on the CPU, the card routes every row into its hand row, the CPU runs each expert once
+;; ⭐ THE EXPERTS A SOCKET EACH (SOCKETS 2, ▶ qwen3_5.py `experts_sockets`): ④ and ⑤ with both sockets' CPU workers handed
+;;   the layer — each sums the picks in its share of the experts (▶ qwen3_5_cpu.lisp `socket_xq`) — and the two sums
+;;   added; beside a card's tier its own picks computed while the CPUs compute theirs, and added after them.
+;; ⛔ A TOP-LEVEL `if` ANSWERS TRUE ON EITHER ARM: the boot defines it as it defines a `defun` (▶ machine.py `defun`)
+(defun (socket_experts i)
+  (begin (sys__node_array__set HERE 0 i)
+         (let ((first_sum (sys__scheduler__add CPU names socket_xq))
+               (second_sum (sys__scheduler__add (+ CPU 1) names socket_xq)))
+           (if CARD_TIER (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER i) routed_k nn__expert_tier) 0)
+           (nn__buffer__copy (sys__answer__wait first_sum) routed HIDDEN_BYTES)
+           (nn__buffer__copy (sys__answer__wait second_sum) routed_socket HIDDEN_BYTES))
+         (nn__vector__add routed routed_socket routed)))
+(if (eq? SOCKETS 2)
+    (if CARD_TIER
+        (defun (layer i pos)                           ; ⑤, a socket each
+          (begin (mixer i pos h1)
+                 (ai_qwen_3__pre_expert h1 (nth PRE i) handed_input picks)
+                 (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER i) routed_k nn__expert_tier 1)
+                 (socket_experts i)
+                 (nn__vector__add routed routed_k routed)
+                 (ai_qwen_3__post_expert h1 handed_input routed (nth POST i) x)
+                 (type x)))
+        (defun (layer i pos)                           ; ④, a socket each
+          (begin (mixer i pos h1)
+                 (route i)
+                 (socket_experts i)
+                 (ai_qwen_3__post_expert h1 handed_input routed (nth POST i) x)
+                 (type x))))
+    (< 0 1))
+
+;; a prompt's: with the experts on the CPU, the card routes every row into its handed input row, the CPU runs each expert once
 ;; over the rows that picked it, the card closes every row — waited for without a bound, as a chunk's experts read from
 ;; the disk can outlast `sys__answer__wait`'s wait. A card's tier takes its share of the chunk first and computes it while
 ;; the CPU computes the rest.
@@ -193,42 +226,42 @@
           (begin (mixer_rows i first n) (nn__matrix__mlp h1s (nth MLP_ROWS i) xs n) (type xs))
           (if EXPERTS_ON_CPU
               (begin (mixer_rows i first n)
-                     (ai_qwen_3__pre_expert_rows h1s (nth PRE i) hands n)
+                     (ai_qwen_3__pre_expert_rows h1s (nth PRE i) handed_inputs n)
                      (sys__node_array__set HERE 0 i) (sys__node_array__set nrows 0 n)
                      (let ((expert_sums (sys__scheduler__add CPU names xr)))
                        (while '(eq? (sys__answer__ready expert_sums) (< 1 0)) '(< 0 1))
                        (nn__buffer__copy (sys__answer__wait expert_sums) rrows ROWS_BYTES))
-                     (ai_qwen_3__post_expert_rows h1s hands rrows (nth POST i) xs n)
+                     (ai_qwen_3__post_expert_rows h1s handed_inputs rrows (nth POST i) xs n)
                      (type xs))
               (begin (mixer_rows i first n)            ; the MoE in three on the card
-                     (ai_qwen_3__pre_expert_rows h1s (nth PRE i) hands n)
-                     (ai_qwen_3__experts_rows hands (nth EXPERTS_ROWS i) rrows n)
-                     (ai_qwen_3__post_expert_rows h1s hands rrows (nth POST i) xs n)
+                     (ai_qwen_3__pre_expert_rows h1s (nth PRE i) handed_inputs n)
+                     (ai_qwen_3__experts_rows handed_inputs (nth EXPERTS_ROWS i) rrows n)
+                     (ai_qwen_3__post_expert_rows h1s handed_inputs rrows (nth POST i) xs n)
                      (type xs)))))
 (if ROUTED
     (if EXPERTS_ON_CPU
         (if CARD_TIER
             (defun (rows_layer i first n)              ; ⑤
               (begin (mixer_rows i first n)
-                     (ai_qwen_3__pre_expert_rows h1s (nth PRE i) hands n)
-                     (nn__expert_tier__note hands nn__expert_tier (nth LAYER i) n HAND_ROW HAND_PICKS_AT
+                     (ai_qwen_3__pre_expert_rows h1s (nth PRE i) handed_inputs n)
+                     (nn__expert_tier__note handed_inputs nn__expert_tier (nth LAYER i) n HANDED_INPUT_ROW HANDED_INPUT_PICKS_AT
                                             nn__expert_major__vram_promotion_threshold_picks)
                      (sys__node_array__set HERE 0 i) (sys__node_array__set nrows 0 n)
                      (let ((expert_sums (sys__scheduler__add CPU names xr)))
-                       (ai_qwen_3__experts_rows hands (nth EXPERTS_TIER_ROWS i) rrows_k n nn__expert_tier)
+                       (ai_qwen_3__experts_rows handed_inputs (nth EXPERTS_TIER_ROWS i) rrows_k n nn__expert_tier)
                        (while '(eq? (sys__answer__ready expert_sums) (< 1 0)) '(< 0 1))
                        (nn__buffer__copy (sys__answer__wait expert_sums) rrows ROWS_BYTES))
                      (nn__vector__add rrows rrows_k rrows)
-                     (ai_qwen_3__post_expert_rows h1s hands rrows (nth POST i) xs n)
+                     (ai_qwen_3__post_expert_rows h1s handed_inputs rrows (nth POST i) xs n)
                      (type xs)))
             (defun (rows_layer i first n)              ; ④
               (begin (mixer_rows i first n)
-                     (ai_qwen_3__pre_expert_rows h1s (nth PRE i) hands n)
+                     (ai_qwen_3__pre_expert_rows h1s (nth PRE i) handed_inputs n)
                      (sys__node_array__set HERE 0 i) (sys__node_array__set nrows 0 n)
                      (let ((expert_sums (sys__scheduler__add CPU names xr)))
                        (while '(eq? (sys__answer__ready expert_sums) (< 1 0)) '(< 0 1))
                        (nn__buffer__copy (sys__answer__wait expert_sums) rrows ROWS_BYTES))
-                     (ai_qwen_3__post_expert_rows h1s hands rrows (nth POST i) xs n)
+                     (ai_qwen_3__post_expert_rows h1s handed_inputs rrows (nth POST i) xs n)
                      (type xs))))
         (defun (rows_layer i first n)                  ; ② ③ — a chunk's MoE is one word either way
           (begin (mixer_rows i first n) (ai_qwen_3__moe_rows h1s (nth MOE i) xs n) (type xs))))
@@ -250,7 +283,7 @@
 
 ;; ── a prompt read layer-major: a slice of chunks, every layer once over all of it (NN-115 ③) ─────────────────────────
 ;; With STREAM (▶ qwen3_5.py `_prefill_streamed`) a slice of chunks is held on the card — XS_S its residual rows, H1S_S
-;; its mixed rows, HANDS_S its hands, RROWS_S its routed rows — and each layer runs once over it: every chunk's mixer and
+;; its mixed rows, HANDED_INPUTS_S its handed inputs, RROWS_S its routed rows — and each layer runs once over it: every chunk's mixer and
 ;; router in order, then the layer's experts once over all the slice's rows, streamed onto the card through the tier's
 ;; ring (a note with NOTE_STREAM: every pick the card's, the ones picked the line's times or more into the tier first, so
 ;; the tier is as warm after the prompt as read a chunk at a time), then every chunk's close. An expert crosses the link once a slice,
@@ -282,15 +315,15 @@
                  '(begin (set! n (if (eq? c (- k 1)) last_n w))
                          (slice_mixer i (+ first (* c w)) (part_rows XS_S c n HIDDEN w) (part_rows H1S_S c n HIDDEN w) n)
                          (ai_qwen_3__pre_expert_rows (part_rows H1S_S c n HIDDEN w) (nth PRE i)
-                                                     (part_rows HANDS_S c n HAND_HALVES w) n)
+                                                     (part_rows HANDED_INPUTS_S c n HANDED_INPUT_HALVES w) n)
                          (set! c (+ c 1))))
-          (nn__expert_tier__note HANDS_S nn__expert_tier (nth LAYER i) all HAND_ROW HAND_PICKS_AT
+          (nn__expert_tier__note HANDED_INPUTS_S nn__expert_tier (nth LAYER i) all HANDED_INPUT_ROW HANDED_INPUT_PICKS_AT
                                  (+ nn__expert_major__vram_promotion_threshold_picks NOTE_STREAM))
-          (ai_qwen_3__experts_rows HANDS_S (nth EXPERTS_SLICE_ROWS i) RROWS_S all nn__expert_tier)
+          (ai_qwen_3__experts_rows HANDED_INPUTS_S (nth EXPERTS_SLICE_ROWS i) RROWS_S all nn__expert_tier)
           (set! c 0)
           (while '(< c k)
                  '(begin (set! n (if (eq? c (- k 1)) last_n w))
-                         (ai_qwen_3__post_expert_rows (part_rows H1S_S c n HIDDEN w) (part_rows HANDS_S c n HAND_HALVES w)
+                         (ai_qwen_3__post_expert_rows (part_rows H1S_S c n HIDDEN w) (part_rows HANDED_INPUTS_S c n HANDED_INPUT_HALVES w)
                                                       (part_rows RROWS_S c n HIDDEN w) (nth POST i)
                                                       (part_rows XS_S c n HIDDEN w) n)
                          (set! c (+ c 1))))
@@ -305,6 +338,24 @@
 ;; a token's position: its embedding, the angles, the layers
 (defun (position tok pos)
   (begin (embed tok) (nn__vector__rope_angles cs pos THETA ROTARY) (layers pos)))
+
+
+;; ── a conversation from nothing ─────────────────────────────────────────────────────────────────────────────────────
+;; `(reset)`: every DeltaNet layer's state and its convolution's window to zero — the slot of the seat whose view runs
+;; it, on the worker that runs it, so each card of a group zeroes its own. An attention layer's cache needs nothing: a
+;; position reads only the rows it has written.
+(defun (state_half i half_at half_bytes)                ; layer `i`'s state, one half of its slot, as the bytes it holds
+  (nn__vector__view (nn__element_cache__view (nth LAYER i) STATE_TABLE STATE_SLOT half_at half_bytes)
+                    0 half_bytes nn__vector__datatype__byte))
+(defun (reset)
+  (let ((i 0))
+    (while '(< i RUN)
+           '(begin (if (nth DELTANET i)
+                       (begin (nn__vector__zero (state_half i STATE_UP_AT STATE_UP_BYTES))
+                              (nn__vector__zero (state_half i STATE_DOWN_AT STATE_DOWN_BYTES)))
+                       0)
+                   (set! i (+ i 1))))
+    (type x)))
 
 
 ;; ── a seat's position as a chain of steps, a layer's experts between two (CHAIN: the model holds seats) ──────────────
@@ -329,7 +380,7 @@
       (defun (chain_close)
         (let ((i (nth HERE 0)))
           (nn__buffer__copy expert_sum routed HIDDEN_BYTES)
-          (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
+          (ai_qwen_3__post_expert h1 handed_input routed (nth POST i) x)
           (if (< (+ i 1) RUN) (chain_ask (+ i 1)) (ends (nth HERE 2)))))
       ;; with a card's tier (CARD_TIER — a conversation a card keeps one, NN-166): the tier's visit before the CPU is asked,
       ;; the card's own picks beside it, its share added at the close (▶ ⑤, and qwen4_exp.lisp's tiered chain)
@@ -338,16 +389,16 @@
             (defun (chain_ask i)
               (begin (mixer i (nth HERE 1) h1)
                      (route i)
-                     (ai_qwen_3__experts hand picks (nth EXPERTS_TIER i) routed_k nn__expert_tier 1)
+                     (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER i) routed_k nn__expert_tier 1)
                      (sys__node_array__set HERE 0 i)
                      (let ((expert_sum (sys__scheduler__add CPU names xq_ready)))
-                       (ai_qwen_3__experts hand picks (nth EXPERTS_TIER i) routed_k nn__expert_tier)
+                       (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER i) routed_k nn__expert_tier)
                        (sys__scheduler__continue CARD 0 c_close '(expert_sum)))))
             (defun (chain_close)
               (let ((i (nth HERE 0)))
                 (nn__buffer__copy expert_sum routed HIDDEN_BYTES)
                 (nn__vector__add routed routed_k routed)
-                (ai_qwen_3__post_expert h1 hand routed (nth POST i) x)
+                (ai_qwen_3__post_expert h1 handed_input routed (nth POST i) x)
                 (if (< (+ i 1) RUN) (chain_ask (+ i 1)) (ends (nth HERE 2))))))
           (< 0 1))
       ;; the position's first step: its token in, its angles at its rotary position, the first layer's experts asked
@@ -362,4 +413,4 @@
 ;; what a seat's step continues as: the layer's close and the next one's ask — a top-level form, the machine's (▶
 ;; machine.py `load_source`), frozen whether or not the model holds seats and run only where it does; inline, as every
 ;; step of a seat's (▶ qwen3_5.py `_run`): it keeps the card's scratch between its verbs (NN-159)
-(picture c_close (sys__scheduler__compute_inline '(chain_close)))
+(closure_form c_close (sys__scheduler__compute_inline '(chain_close)))

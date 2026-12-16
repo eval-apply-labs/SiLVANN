@@ -33,6 +33,8 @@ static sys__heap_node nn_abi__vector__add_fp32_fp32_fp32(const sys__heap_node* a
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__add_fp32_fp32_fp32);
 static sys__heap_node nn_abi__vector__datatype(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__datatype);
+static sys__heap_node nn_abi__vector__length(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__length);
 static sys__heap_node nn_abi__vector__zero(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__zero);
 static sys__heap_node nn_abi__vector__copy(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
@@ -85,6 +87,16 @@ static sys__heap_node nn_abi__vector__top_k_biased(const sys__heap_node* argv, u
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__top_k_biased);
 static sys__heap_node nn_abi__vector__top_k_scored(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__top_k_scored);
+static sys__heap_node nn_abi__vector__top_k_scored_pair(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__top_k_scored_pair);
+static sys__heap_node nn_abi__matrix__top_k_scored_pair(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__top_k_scored_pair);
+static sys__heap_node nn_abi__vector__attention_index_pool(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__attention_index_pool);
+static sys__heap_node nn_abi__vector__multimax(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__multimax);
+static sys__heap_node nn_abi__matrix__rmsnorm(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__rmsnorm);
 static sys__heap_node nn_abi__vector__penalize(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__penalize);
 static sys__heap_node nn_abi__matrix__l2_clip(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
@@ -93,5 +105,10 @@ static sys__heap_node nn_abi__matrix__from_vectors(const sys__heap_node* argv, u
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__from_vectors);
 static sys__heap_node nn_abi__matrix__top_k(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__top_k);
+
+static sys__heap_node nn_abi__vector__quotient(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__quotient);
+static sys__heap_node nn_abi__vector__remainder(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__remainder);
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_VECTOR__ABI__HEADER_CUH */

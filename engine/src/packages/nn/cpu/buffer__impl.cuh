@@ -267,32 +267,12 @@ static __device__ inline uint64_t nn__buffer__zzprivate_take(uint64_t form, uint
     return nn__buffer__zzprivate_take_shaped(want.args[0], 0ull, first, last, got);
 }
 
-/* `(nn__vector__getnew length datatype)` and `_ram`'s: `length` elements of `datatype`, from the smallest class that
- * holds their bytes. A length of 0, a datatype that is not one, or bytes past what a shape records, are refused. A
- * TurboQuant datatype takes its codes and its scale, one after the other in one buffer, and answers the vector object
- * over them (the matrix's layout, ▶ `contracts/objects/matrix.cuh`). */
-static __device__ inline uint64_t nn__buffer__zzprivate_take_vector(uint64_t form, uint64_t first, uint64_t last,
-                                                                    sys__heap_node* got) {
-    if (sys__sublist__length(form) != 3ull) return SYS__OPCODES__FAULT_ARITY;
-    const sys__heap_node length = sys__sublist__nth(form, 1ull);
-    const sys__heap_node datatype = sys__sublist__nth(form, 2ull);
-    if (length.dtype != SYS__KIND__VALUE_INT || datatype.dtype != SYS__KIND__VALUE_INT) return SYS__OPCODES__FAULT_TYPE;
-    if (NN__DATATYPE_IS_TURBOQUANT(datatype.args[0])) {
-        if (length.args[0] == 0ull || length.args[0] > 0xFFFFFFFFull) return NN__BUFFER__FAULT_SIZE;
-        const uint64_t codes = nn__turboquant__row_bytes(NN__DATATYPE_TURBOQUANT_BITS(datatype.args[0]), length.args[0]);
-        sys__heap_node buffer;
-        const uint64_t fault_reason = nn__buffer__zzprivate_take_shaped(codes + 2ull, 0ull, first, last, &buffer);
-        if (fault_reason != 0ull) return fault_reason;
-        return nn__matrix__zzpackage_vector_over(&buffer, codes, length.args[0], datatype.args[0], got);
-    }
-    if (!NN__DATATYPE_IS_ELEMENT(datatype.args[0])) return NN__PRIMITIVES__FAULT_DATATYPE;   /* a vector's elements */
-    const uint64_t width = NN__DATATYPE_WIDTH(datatype.args[0]);
-    if (length.args[0] == 0ull || length.args[0] > NN__SHAPE__BYTES_MASK / width) return NN__BUFFER__FAULT_SIZE;
-    const uint64_t bytes = length.args[0] * width;
-    return nn__buffer__zzprivate_take_shaped(bytes, NN__SHAPE_OF_VECTOR(datatype.args[0], bytes), first, last, got);
-}
-
-static __device__ inline uint64_t nn__buffer__zzpackage_take_scratch(uint64_t bytes, sys__heap_node* got) {
+/* A take of `bytes` of shape `shape`: from the smallest class among `first` … `last` that holds them (▶ `take_shaped`) —
+ * or, `scratch`, from the smallest of the card's classes that holds them and has a buffer free, as a verb's scratch is
+ * taken. */
+static __device__ inline uint64_t nn__buffer__zzprivate_take_from(uint64_t bytes, uint64_t shape, uint64_t first,
+                                                                  uint64_t last, bool scratch, sys__heap_node* got) {
+    if (!scratch) return nn__buffer__zzprivate_take_shaped(bytes, shape, first, last, got);
     uint64_t chosen = (uint64_t)NN__BUFFER__CLASSES, chosen_bytes = 0ull;
     for (uint64_t k = 0ull; k < (uint64_t)NN__BUFFER__CLASSES; ++k) {
         const uint64_t size = nn__buffer__sizeof(k);
@@ -301,26 +281,56 @@ static __device__ inline uint64_t nn__buffer__zzpackage_take_scratch(uint64_t by
         if (chosen == (uint64_t)NN__BUFFER__CLASSES || size < chosen_bytes) { chosen = k; chosen_bytes = size; }
     }
     if (chosen == (uint64_t)NN__BUFFER__CLASSES) return NN__BUFFER__FAULT_EXHAUSTED;
-    return nn__buffer__zzprivate_take_shaped(bytes, 0ull, chosen, chosen + 1ull, got);
+    return nn__buffer__zzprivate_take_shaped(bytes, shape, chosen, chosen + 1ull, got);
 }
 
-/* `(nn__matrix__getnew rows columns datatype)` and `_ram`'s: one buffer of the matrix's values and scales, and the matrix
- * over views of it (the matrix's layout, ▶ `contracts/objects/matrix.cuh`). */
-static __device__ inline uint64_t nn__buffer__zzprivate_take_matrix(uint64_t form, uint64_t first, uint64_t last,
+/* `length` elements of `datatype`, taken as `take_from` takes them. A length of 0, a datatype that is not one, or bytes
+ * past what a shape records, are refused. A TurboQuant datatype takes its codes and its scale, one after the other in
+ * one buffer, and answers the vector object over them (the matrix's layout, ▶ `contracts/objects/matrix.cuh`). */
+static __device__ inline uint64_t nn__buffer__zzprivate_vector_sized(uint64_t length, uint64_t datatype, uint64_t first,
+                                                                     uint64_t last, bool scratch, sys__heap_node* got) {
+    if (NN__DATATYPE_IS_TURBOQUANT(datatype)) {
+        if (length == 0ull || length > 0xFFFFFFFFull) return NN__BUFFER__FAULT_SIZE;
+        const uint64_t codes = nn__turboquant__row_bytes(NN__DATATYPE_TURBOQUANT_BITS(datatype), length);
+        sys__heap_node buffer;
+        const uint64_t fault_reason = nn__buffer__zzprivate_take_from(codes + 2ull, 0ull, first, last, scratch, &buffer);
+        if (fault_reason != 0ull) return fault_reason;
+        return nn__matrix__zzpackage_vector_over(&buffer, codes, length, datatype, got);
+    }
+    if (!NN__DATATYPE_IS_ELEMENT(datatype)) return NN__PRIMITIVES__FAULT_DATATYPE;   /* a vector's elements */
+    const uint64_t width = NN__DATATYPE_WIDTH(datatype);
+    if (length == 0ull || length > NN__SHAPE__BYTES_MASK / width) return NN__BUFFER__FAULT_SIZE;
+    const uint64_t bytes = length * width;
+    return nn__buffer__zzprivate_take_from(bytes, NN__SHAPE_OF_VECTOR(datatype, bytes), first, last, scratch, got);
+}
+
+/* `(nn__vector__getnew length datatype)` and `_ram`'s: `length` elements of `datatype`, from the smallest class that
+ * holds their bytes (▶ `vector_sized`). */
+static __device__ inline uint64_t nn__buffer__zzprivate_take_vector(uint64_t form, uint64_t first, uint64_t last,
                                                                     sys__heap_node* got) {
-    if (sys__sublist__length(form) != 4ull) return SYS__OPCODES__FAULT_ARITY;
-    const sys__heap_node rows = sys__sublist__nth(form, 1ull), cols = sys__sublist__nth(form, 2ull);
-    const sys__heap_node datatype = sys__sublist__nth(form, 3ull);
-    if (rows.dtype != SYS__KIND__VALUE_INT || cols.dtype != SYS__KIND__VALUE_INT || datatype.dtype != SYS__KIND__VALUE_INT)
-        return SYS__OPCODES__FAULT_TYPE;
-    const uint64_t r = rows.args[0], c = cols.args[0], dt = datatype.args[0];
+    if (sys__sublist__length(form) != 3ull) return SYS__OPCODES__FAULT_ARITY;
+    const sys__heap_node length = sys__sublist__nth(form, 1ull);
+    const sys__heap_node datatype = sys__sublist__nth(form, 2ull);
+    if (length.dtype != SYS__KIND__VALUE_INT || datatype.dtype != SYS__KIND__VALUE_INT) return SYS__OPCODES__FAULT_TYPE;
+    return nn__buffer__zzprivate_vector_sized(length.args[0], datatype.args[0], first, last, false, got);
+}
+
+static __device__ inline uint64_t nn__buffer__zzpackage_take_scratch(uint64_t bytes, sys__heap_node* got) {
+    return nn__buffer__zzprivate_take_from(bytes, 0ull, 0ull, (uint64_t)NN__BUFFER__CLASSES, true, got);
+}
+
+/* `rows` × `columns` of `datatype`, one buffer of the matrix's values and scales taken as `take_from` takes it, and the
+ * matrix over views of it (the matrix's layout, ▶ `contracts/objects/matrix.cuh`). A datatype no matrix has (NMDT), a
+ * shape of 0 or past 2³² rows or 2²⁴ columns (NMSH), refused. */
+static __device__ inline uint64_t nn__buffer__zzprivate_matrix_sized(uint64_t r, uint64_t c, uint64_t dt, uint64_t first,
+                                                                     uint64_t last, bool scratch, sys__heap_node* got) {
     if (dt != NN__DATATYPE_FP16 && dt != NN__DATATYPE_TQFP16 && dt != NN__DATATYPE_FP32 && !NN__DATATYPE_IS_TURBOQUANT(dt))
         return NN__MATRIX__FAULT_DATATYPE;
     if (r == 0ull || c == 0ull || r > 0xFFFFFFFFull || c > (1ull << 24)) return NN__MATRIX__FAULT_SHAPE;
     const uint64_t row = nn__matrix__row_bytes(dt, c), scale = NN__DATATYPE_IS_TURBOQUANT(dt) ? 2ull : 0ull;
     if (r > NN__SHAPE__BYTES_MASK / (row + scale)) return NN__BUFFER__FAULT_SIZE;
     sys__heap_node buffer;
-    const uint64_t fault_reason = nn__buffer__zzprivate_take_shaped(r * (row + scale), 0ull, first, last, &buffer);
+    const uint64_t fault_reason = nn__buffer__zzprivate_take_from(r * (row + scale), 0ull, first, last, scratch, &buffer);
     if (fault_reason != 0ull) return fault_reason;
     const uint64_t where = nn__matrix__zzpackage_over(&buffer, r * row, r * scale, r, c, dt, false);
     /* ⛳ THE TAKE'S HOLD GOES BACK: the matrix's views hold the buffer now — and with no matrix, it was the last. */
@@ -328,6 +338,17 @@ static __device__ inline uint64_t nn__buffer__zzprivate_take_matrix(uint64_t for
     if (where == 0ull) return SYS__OPCODES__FAULT_TYPE;
     *got = sys__heap_object__reference_to(where);
     return 0ull;
+}
+
+/* `(nn__matrix__getnew rows columns datatype)` and `_ram`'s (▶ `matrix_sized`). */
+static __device__ inline uint64_t nn__buffer__zzprivate_take_matrix(uint64_t form, uint64_t first, uint64_t last,
+                                                                    sys__heap_node* got) {
+    if (sys__sublist__length(form) != 4ull) return SYS__OPCODES__FAULT_ARITY;
+    const sys__heap_node rows = sys__sublist__nth(form, 1ull), cols = sys__sublist__nth(form, 2ull);
+    const sys__heap_node datatype = sys__sublist__nth(form, 3ull);
+    if (rows.dtype != SYS__KIND__VALUE_INT || cols.dtype != SYS__KIND__VALUE_INT || datatype.dtype != SYS__KIND__VALUE_INT)
+        return SYS__OPCODES__FAULT_TYPE;
+    return nn__buffer__zzprivate_matrix_sized(rows.args[0], cols.args[0], datatype.args[0], first, last, false, got);
 }
 
 static __device__ SYS__NOINLINE void nn_abi__matrix__getnew(sys__heap_node* base, uint64_t form) {
@@ -392,6 +413,55 @@ static __device__ SYS__NOINLINE void nn_abi__vector__getnew_ram(sys__heap_node* 
     (void)sys__heap_object__release(got.args[0]);
 }
 SYS__ENGINE__FORM__ENTRY(nn_abi__vector__getnew_ram)
+
+/* ⭐ SCRATCH SHAPED LIKE AN OPERAND — ⚖ 2026-12-10 *"go with b"*: a generic of nn's init routes by name and converts
+ * into scratch, and the scratch's shape is read here, in C, where the sizes are checked; the program writes no size. Each
+ * is taken as a verb's scratch is (▶ `take_from`): from the smallest of the card's classes that holds it and has a
+ * buffer free. */
+/* `(nn__vector__getnew_like vector datatype)` — a vector of the vector's length in `datatype` (`nn__vector__datatype__tqfp16`
+ * …). A vector it cannot read refused as `nn__vector__datatype` refuses it (OPCT, NPDT), a datatype no vector has (NPDT),
+ * a pool with no buffer free that holds it (NBEX). */
+static __device__ SYS__NOINLINE void nn_abi__vector__getnew_like(sys__heap_node* base, uint64_t form) {
+    (void)base;
+    if (sys__sublist__length(form) != 3ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
+    const sys__heap_node vector = sys__sublist__nth(form, 1ull), datatype = sys__sublist__nth(form, 2ull);
+    uint64_t at = 0ull, room = 0ull, its_datatype = 0ull, length = 0ull;
+    if (datatype.dtype != SYS__KIND__VALUE_INT || !nn__primitives__room(&vector, &at, &room)
+        || !nn__primitives__shape(&vector, &its_datatype, &length)) {
+        sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE);
+        return;
+    }
+    if (its_datatype == NN__DATATYPE_NONE) { sys__opcodes__fails(form, NN__PRIMITIVES__FAULT_DATATYPE); return; }
+    sys__heap_node got;
+    const uint64_t fault_reason = nn__buffer__zzprivate_vector_sized(length, datatype.args[0], 0ull,
+                                                                     (uint64_t)NN__BUFFER__CLASSES, true, &got);
+    if (fault_reason != 0ull) { sys__opcodes__fails(form, fault_reason); return; }
+    sys__opcodes__becomes(form, &got);
+    (void)sys__heap_object__release(got.args[0]);
+}
+SYS__ENGINE__FORM__ENTRY(nn_abi__vector__getnew_like)
+
+/* `(nn__matrix__getnew_like matrix datatype)` — a matrix of the matrix's rows and columns in `datatype`
+ * (`nn__matrix__datatype__tqfp16` …), its values and a TurboQuant matrix's scales in one buffer. A matrix it cannot read
+ * refused as `nn__matrix__datatype` refuses it (NMNO for a vector), a datatype no matrix has (NMDT), a pool with no buffer
+ * free that holds it (NBEX). */
+static __device__ SYS__NOINLINE void nn_abi__matrix__getnew_like(sys__heap_node* base, uint64_t form) {
+    (void)base;
+    if (sys__sublist__length(form) != 3ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
+    const sys__heap_node matrix = sys__sublist__nth(form, 1ull), datatype = sys__sublist__nth(form, 2ull);
+    if (datatype.dtype != SYS__KIND__VALUE_INT) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE); return; }
+    nn__matrix__read_out read;
+    uint64_t fault_reason = nn__matrix__read(&matrix, &read);
+    if (fault_reason == 0ull && read.vector) fault_reason = NN__MATRIX__FAULT_NOT;
+    sys__heap_node got;
+    if (fault_reason == 0ull)
+        fault_reason = nn__buffer__zzprivate_matrix_sized(read.rows, read.cols, datatype.args[0], 0ull,
+                                                          (uint64_t)NN__BUFFER__CLASSES, true, &got);
+    if (fault_reason != 0ull) { sys__opcodes__fails(form, fault_reason); return; }
+    sys__opcodes__becomes(form, &got);
+    (void)sys__heap_object__release(got.args[0]);
+}
+SYS__ENGINE__FORM__ENTRY(nn_abi__matrix__getnew_like)
 
 /* ── nn's C INTERFACE — THE ORACLE'S TWO ENDS ── ▶ `contracts/abi/cpu.cuh`. ──────────────────────────────
  * ⛳ THROUGH THE WORKER'S FAMILY, AFTER ITS WORK HAS COMPLETED. The worker is the verb context the boot

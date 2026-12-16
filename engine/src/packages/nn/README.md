@@ -96,8 +96,10 @@ deltanet            nn__deltanet__rank_1_update  nn__vector__deltanet_readout  n
                     nn__vector__attention_kimi_delta_step — Kimi Delta Attention's step, GLM 5.3 Flash's linear attention
 turboquant codec    nn__turboquant__gemv  nn__vector__matrix_multiply_vector_int8_tqN_tqfp16_fp16
 matrix              nn__matrix__create_turboquant  nn__matrix__create_fp16  nn__vector__matrix_row
-                    nn__matrix__convert — the conversion the two datatypes name:
-                    nn__matrix__convert_tq4_tqfp16  nn__matrix__convert_tqfp16_tq4
+                    nn__matrix__convert — the conversion the two datatypes name, built by its name and called (a
+                    defun of init.lisp): nn__matrix__convert_tq4_tqfp16  nn__matrix__convert_tqfp16_tq4 …
+                    nn__vector__length  nn__matrix__dimensions — a vector's length, a matrix's (rows columns)
+                    nn__vector__getnew_like  nn__matrix__getnew_like — scratch shaped like an operand
 hadamard            nn__hadamard__rotate
                     nn__hadamard__blocks — the rotation a head at a time
 experts, weights    nn__element_cache__layer_create  nn__element_cache__reserve  nn__element_cache__assign_address  nn__element_cache__revoke

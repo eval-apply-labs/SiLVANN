@@ -5,7 +5,7 @@
 #include "../heap_object__header.cuh"   /* holds, and what a kind answers when asked */
 #include "../heap_node__header.cuh"   /* the node every value in this language is made of */
 #include "../error.cuh"                /* what a verb answers with when it refuses */
-#include "../bindings__header.cuh"     /* the scope verbs are one line over an environment */
+#include "../closure_bindings__header.cuh"     /* the scope verbs are one line over an environment */
 #include "../list__header.cuh"         /* every one of them is handed a form and rewrites it */
 #include "../../contracts/objects/opcodes.cuh" /* its constants and fault words */
 /* ══ the opcodes a first program needs ═══════════════════════════════════════════════════════════════
@@ -13,7 +13,7 @@
  * The verbs here and in `opcodes_abi.cuh` are a whole small language between them: names can be given
  * values, taken away and changed, two things can be compared, two numbers added, and a program can
  * choose what to do next. Everything else a lisp has is built out of those. This file holds the helpers
- * every verb finishes with and the evaluator's own control flow — `begin`, `prog1`, `sys__bindings__remove`;
+ * every verb finishes with and the evaluator's own control flow — `begin`, `prog1`, `sys__closure_bindings__remove`;
  * the verbs that take their operands as `argv` are in `opcodes_abi.cuh`.
  *
  * ── WHAT AN OPCODE IS HANDED, AND WHAT IT ANSWERS ───────────────────────────────────────────────────
@@ -103,7 +103,7 @@ static __device__ inline sys__heap_node sys__opcodes__truth(bool yes) {
  * which none of these needs and all of them are handed, because a published verb has one shape.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 
-/* `(sys__bindings__remove env:env 'name:name …) -> truth` — remove the last assigned layer of bindings for the specified
+/* `(sys__closure_bindings__remove env:env 'name:name …) -> truth` — remove the last assigned layer of bindings for the specified
  * names; `#t` when every name had one to leave.
  * ⭐ A CALL'S UNBINDING IS THE CASE THAT DECIDED IT: a procedure of four parameters ends four scopes at
  * once, in ONE list and ONE cycle of the loop, where a form per name would be four of each to call this
@@ -115,7 +115,7 @@ static __device__ inline sys__heap_node sys__opcodes__truth(bool yes) {
  * name owns its own stack, so for distinct names the order is unobservable — but two scopes entered for
  * the SAME name have to be left innermost-first or the wrong one survives. Mirroring the entry order is
  * correct without having to know whether the caller repeated itself. */
-static __device__ SYS__NOINLINE void sys_abi__bindings__remove(sys__heap_node* base, uint64_t form) {
+static __device__ SYS__NOINLINE void sys_abi__closure_bindings__remove(sys__heap_node* base, uint64_t form) {
     (void)base;
     const uint64_t n = sys__sublist__length(form);
     if (n < 3ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
@@ -123,12 +123,12 @@ static __device__ SYS__NOINLINE void sys_abi__bindings__remove(sys__heap_node* b
     bool ok = true;
     for (uint64_t i = n; i > 2ull; --i) {
         const sys__heap_node name = sys__sublist__nth(form, i - 1ull);
-        if (!sys__bindings__remove(env, &name)) ok = false;
+        if (!sys__closure_bindings__remove(env, &name)) ok = false;
     }
     const sys__heap_node said = sys__opcodes__truth(ok);
     sys__opcodes__becomes(form, &said);
 }
-SYS__ENGINE__FORM__ENTRY(sys_abi__bindings__remove)
+SYS__ENGINE__FORM__ENTRY(sys_abi__closure_bindings__remove)
 
 /* ══ ⭐⭐⭐ REAL NUMBERS — THE BITS, AND THE TWO DOMAINS ══════════════════════════════════════════════
  *

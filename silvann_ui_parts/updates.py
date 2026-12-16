@@ -49,6 +49,15 @@ def newer(a: str, than: str) -> bool:
     return numbers(a) > numbers(than)
 
 
+def major_line(new: str, was: str) -> str:
+    """What an update across a major says — the installers' own line (install.sh's `major_notice`, ⚖ 2026-12-11 *"the
+    updater should let it roll … so yes a notice is fine"*) — or "" where the two versions share a major."""
+    if not numbers(new) or not numbers(was) or numbers(new)[0] == numbers(was)[0]:
+        return ""
+    return ("SiLVANN %s is a new major release (was %s): a model's program is fetched anew; a program you wrote yourself "
+            "may need its words renamed — docs/release_logs/v%d.md says which." % (new, was, numbers(new)[0]))
+
+
 def kind(root: Path = REPO_ROOT) -> str:
     """How this copy is updated: "portable" — a portable app's part, run by the Python it carries; "container";
     "install" — install.sh's or install.ps1's clone, `silvann` beside it; "source" — a tree of its own."""
@@ -128,6 +137,8 @@ def how(release: Optional[dict], now: str, of: str, updater: Optional[bool] = No
     if not newer(release["version"], now):
         return "This is the latest release."
     there = "SiLVANN %s is out (%s). " % (release["version"], release["page"])
+    if major_line(release["version"], now):
+        there += major_line(release["version"], now) + " "
     if of == "portable":
         if not ((REPO_ROOT.parent / "update").is_dir() if updater is None else updater):
             return there + ("This folder has no updater: unzip the release's %s over it once, and from then on %s "

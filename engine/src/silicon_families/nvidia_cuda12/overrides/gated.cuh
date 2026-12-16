@@ -24,7 +24,7 @@
 static __device__ __forceinline__ uint16_t nvidia_cuda12__zzprivate_gated_act(const uint16_t* a, uint64_t i, float scale, unsigned int* overflowed) {
     const float s = nn__silicon__half_to_float(nvidia_cuda12__zzpackage_to_half(nn__silicon__half_to_float(a[i]) * scale, overflowed));
     const float clamped = (s < -88.0f) ? -88.0f : ((s > 88.0f) ? 88.0f : s);
-    return nvidia_cuda12__zzpackage_to_half(clamped / (1.0f + nn__silicon__expf(-clamped)) * 1.0f, overflowed);
+    return nvidia_cuda12__zzpackage_to_half(clamped / (1.0f + nn_base__float__exp(-clamped)) * 1.0f, overflowed);   /* nn's exponential: a CPU's bits */
 }
 #define NVIDIA_CUDA12__ZZPRIVATE_GATED_WARPS 8u
 #define NVIDIA_CUDA12__ZZPRIVATE_GATED_BOUNDS __launch_bounds__(256)

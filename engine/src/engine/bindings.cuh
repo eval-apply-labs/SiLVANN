@@ -1,7 +1,7 @@
 #ifndef SILVANN__ENGINE_BINDINGS_CUH
 #define SILVANN__ENGINE_BINDINGS_CUH
 /* ══ THE BINDINGS OBJECT — "the environment becomes simply a pointer" (architect) ═══════════════════════
- * ⭐ THE ENVIRONMENT IS ONE OBJECT, NOT LOOSE LOCALS: it is `sys__bindings`, an object in the package with
+ * ⭐ THE ENVIRONMENT IS ONE OBJECT, NOT LOOSE LOCALS: it is `sys__closure_bindings`, an object in the package with
  *   its own header, its own rows and its own verbs, and the evaluator is handed a reference to it.
  * ⭐ AND THE EVALUATOR'S ARGUMENT COUNT IS HELD DOWN. It is
  *   `engine__eval(uint64_t bindings, uint64_t program, sys__heap_node* computing_base)`: three, and the
@@ -18,7 +18,7 @@
 struct engine__eval_paged_arm;
 
 struct engine__bindings {
-    engine__eval_paged_arm* arm;    /* the environment is `sys__bindings` — see above                      */
+    engine__eval_paged_arm* arm;    /* the environment is `sys__closure_bindings` — see above              */
     /* ⛳ the RETURN ADDRESS is deliberately ABSENT: the caller places the returned value, which is the
      *   architect's *"this prevents us randomly trusting a return address."* */
 };

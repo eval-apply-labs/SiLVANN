@@ -299,6 +299,38 @@ static void nn_arm_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp
     arm_base__groups_call c = { out, g, arm_base__zzprivate_xf, w, residual, rows, cols, over };
     arm_base__zzpackage_run_every(arm_base__zzprivate_blocks_for(rows), arm_base__zzprivate_groups_sum, &c);
 }
+/* The weighted sum over `length` inputs (NN-238, the shared down over a chunk's rows), a door a width: each input through
+ *   the one-input door above, as `x86_avx2`'s — `out`, `values`, `weight` and `residual` each `k` strides on (in halves), a
+ *   `weight_stride` 0 one weight for all; input `k` that door's bytes, as nn's contract asks, and `length` inputs the cost
+ *   of `length` one-input calls. One body answers both widths' doors: the one-input door reads each group's width from the
+ *   groups. */
+static void arm_base__zzprivate_grouped_sum_inputs(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate, const uint16_t* values,
+                                                   uint64_t values_stride, const uint16_t* weight, uint64_t weight_stride,
+                                                   const uint16_t* residual, uint64_t residual_stride, uint64_t rows, uint64_t columns,
+                                                   uint64_t length, unsigned int* overflowed) {
+    for (uint64_t k = 0u; k < length; ++k)
+        nn_arm_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out + k * out_stride, gate, values + k * values_stride,
+                                                                             weight + k * weight_stride, residual + k * residual_stride,
+                                                                             rows, columns, overflowed);
+}
+static void nn_arm_base__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate,
+                                                                          const uint16_t* values, uint64_t values_stride,
+                                                                          const uint16_t* weight, uint64_t weight_stride,
+                                                                          const uint16_t* residual, uint64_t residual_stride,
+                                                                          uint64_t rows, uint64_t columns, uint64_t length,
+                                                                          unsigned int* overflowed) {
+    arm_base__zzprivate_grouped_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual, residual_stride,
+                                           rows, columns, length, overflowed);
+}
+static void nn_arm_base__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate,
+                                                                          const uint16_t* values, uint64_t values_stride,
+                                                                          const uint16_t* weight, uint64_t weight_stride,
+                                                                          const uint16_t* residual, uint64_t residual_stride,
+                                                                          uint64_t rows, uint64_t columns, uint64_t length,
+                                                                          unsigned int* overflowed) {
+    arm_base__zzprivate_grouped_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual, residual_stride,
+                                           rows, columns, length, overflowed);
+}
 
 /* ── ⭐⭐ THE EXPERT-MAJOR GEMM — `nn__expert__rows`, `nn__expert__rows_sum`, `nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16`: a prompt's routed experts ──────────
  * nn's definitions (`kernels.cuh`), `x86_avx2`'s body in NEON. A pool block takes a run of a matrix's rows and decodes them
@@ -1050,11 +1082,8 @@ static void nn_arm_base__vector__hadamard_blocks(uint16_t* out, const uint16_t* 
 typedef struct arm_base__hyper_logits_call {
     float* lg; const float* streams; const uint16_t* fn; uint64_t n; double eps;
 } arm_base__hyper_logits_call;
-static void arm_base__zzprivate_hyper_logits_fp32(void* a) {
-    const arm_base__hyper_logits_call* c = (const arm_base__hyper_logits_call*)a;
-    const uint64_t r = nn__silicon__block(), n = c->n;
-    const float* s = c->streams;
-    const uint16_t* f = c->fn + r * n;
+/* One row of the map against one position's streams: the logit. */
+static inline float arm_base__zzprivate_hyper_logit(const float* s, const uint16_t* f, uint64_t n, double eps) {
     float64x2_t q[4], d[4];
     for (int k = 0; k < 4; ++k) { q[k] = vdupq_n_f64(0.0); d[k] = vdupq_n_f64(0.0); }
     uint64_t i = 0u;
@@ -1074,7 +1103,12 @@ static void arm_base__zzprivate_hyper_logits_fp32(void* a) {
         sq += v * v;
         dot += (double)nn__silicon__half_to_float(f[i]) * v;
     }
-    c->lg[r] = (float)(dot / sqrt(sq / (double)n + c->eps));
+    return (float)(dot / sqrt(sq / (double)n + eps));
+}
+static void arm_base__zzprivate_hyper_logits_fp32(void* a) {
+    const arm_base__hyper_logits_call* c = (const arm_base__hyper_logits_call*)a;
+    const uint64_t r = nn__silicon__block();
+    c->lg[r] = arm_base__zzprivate_hyper_logit(c->streams, c->fn + r * c->n, c->n, c->eps);
 }
 static void nn_arm_base__vector__attention_hyper_connection_logits_fp32(float* lg, const float* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult,
                                                  float norm_eps) {
@@ -1085,6 +1119,27 @@ static void nn_arm_base__vector__attention_hyper_connection_logits_fp32(float* l
     (void)arm_base__zzpackage_start();
     arm_base__hyper_logits_call c = { lg, streams, fn, mult * hidden, (double)norm_eps };
     arm_base__zzpackage_run((uint32_t)rows, arm_base__zzprivate_hyper_logits_fp32, &c);
+}
+
+/* The same for `rows` positions, a pool block a (position, row of the map): each logit the one-position door's to the
+ * bit — `REASONED` from the one body both call; `x86_avx2`'s twin is `MEASURED` (test/src_nn_rows_words.py, node-01),
+ * this one has run on no ARM machine. */
+typedef struct arm_base__hyper_logits_rows_call {
+    float* lg; const float* streams; const uint16_t* fn; uint64_t n; double eps; uint64_t mix; uint64_t lg_stride;
+} arm_base__hyper_logits_rows_call;
+static void arm_base__zzprivate_hyper_logits_rows_fp32(void* a) {
+    const arm_base__hyper_logits_rows_call* c = (const arm_base__hyper_logits_rows_call*)a;
+    const uint64_t b = nn__silicon__block(), t = b / c->mix, r = b - t * c->mix;
+    c->lg[t * c->lg_stride + r] = arm_base__zzprivate_hyper_logit(c->streams + t * c->n, c->fn + r * c->n, c->n, c->eps);
+}
+static void nn_arm_base__matrix__attention_hyper_connection_logits_fp32(float* lg, const float* streams, const uint16_t* fn, uint64_t hidden,
+                                                                        uint64_t mult, float norm_eps, uint64_t rows, uint64_t lg_stride) {
+    if (hidden == 0u || mult == 0u || mult > NN__HYPER__MULT_MAX || rows == 0u || rows * NN__HYPER__MIX(mult) > 0xffffffffull) {
+        nn_base__matrix__attention_hyper_connection_logits_fp32(lg, streams, fn, hidden, mult, norm_eps, rows, lg_stride); return;
+    }
+    (void)arm_base__zzpackage_start();
+    arm_base__hyper_logits_rows_call c = { lg, streams, fn, mult * hidden, (double)norm_eps, NN__HYPER__MIX(mult), lg_stride };
+    arm_base__zzpackage_run((uint32_t)(rows * NN__HYPER__MIX(mult)), arm_base__zzprivate_hyper_logits_rows_fp32, &c);
 }
 
 /* ── THE LAYER'S OTHER DOORS, a file a verb group as nn files them — after the doors above, which they do not use ──── */
@@ -1099,10 +1154,13 @@ static inline void arm_base__override_doors(nn__dispatcher* nn) {
     nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16     = nn_arm_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16;
     nn->nn__matrix__matrix_multiply_grouped_tq_tqfp16_fp16   = nn_arm_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16 = nn_arm_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16;
     nn->nn__expert__rows                = nn_arm_base__expert__rows;
     nn->nn__expert__rows_sum            = nn_arm_base__expert__rows_sum;
     nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16              = nn_arm_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16;
     nn->nn__vector__attention_hyper_connection_logits_fp32          = nn_arm_base__vector__attention_hyper_connection_logits_fp32;
+    nn->nn__matrix__attention_hyper_connection_logits_fp32          = nn_arm_base__matrix__attention_hyper_connection_logits_fp32;
     nn->nn__vector__hadamard_rotate            = nn_arm_base__vector__hadamard_rotate;
     nn->nn__matrix__hadamard_ladder       = nn_arm_base__matrix__hadamard_ladder;
     nn->nn__vector__hadamard_blocks            = nn_arm_base__vector__hadamard_blocks;

@@ -35,7 +35,7 @@
  * ⛳ AND BOTH REQUIREMENTS ARE CHECKED THERE. The body half is that tag test. The parameter half walks the
  * elements, and refuses any that is not a quoted name, numbered or spelled — the same element test `let`
  * makes — so a procedure reaching the expansion carries names only, and the expansion hands each one to
- * `sys__bindings__add` as the cell it is. ⛔ Without the walk, a quoted list of integers would be adopted
+ * `sys__closure_bindings__add` as the cell it is. ⛔ Without the walk, a quoted list of integers would be adopted
  * as a procedure whose parameters are read as symbol numbers.
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 

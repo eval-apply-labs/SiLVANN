@@ -21,7 +21,7 @@
  * refusals' shape. */
 #include "../doors.cuh"
 #include "../../../sys/contracts/objects/computing_base.cuh"   /* where a verb finds the names its program bound */
-#include "../../../sys/cpu/bindings__header.cuh"                 /* and reads one: the pack's rotation signs */
+#include "../../../sys/cpu/closure_bindings__header.cuh"         /* and reads one: the pack's rotation signs */
 
 /* The datatype of an operand: a matrix's own (`vector` false), a vector's — typed, or a TurboQuant vector — (`vector`
  * true); NONE for anything else, the other kind included. */
@@ -77,9 +77,9 @@ static inline uint64_t nn__matrix__zzprivate_signs(sys__engine__ctx* ctx, uint64
     static const char spelled[] = "nn__rotation__signs";
     *held = sys__heap_node__nothing();
     sys__heap_node name;
-    if (ctx == 0 || !sys__bindings__quoted_name(ctx->base, (const uint8_t*)spelled, sizeof spelled - 1ull, &name))
+    if (ctx == 0 || !sys__closure_bindings__quoted_name(ctx->base, (const uint8_t*)spelled, sizeof spelled - 1ull, &name))
         return NN__MATRIX__FAULT_SIGNS;
-    *held = sys__bindings__get(ctx->base->args[SYS__COMPUTING_BASE__BINDINGS], &name);
+    *held = sys__closure_bindings__get(ctx->base->args[SYS__COMPUTING_BASE__BINDINGS], &name);
     uint64_t datatype = 0ull, length = 0ull, room = 0ull;
     if (!nn__primitives__shape(held, &datatype, &length) || !nn__primitives__room(held, signs_at, &room)
         || datatype != NN__DATATYPE_FP16 || length < count) return NN__MATRIX__FAULT_SIGNS;
@@ -359,9 +359,10 @@ static sys__heap_node nn_abi__vector__convert_tqfp16_fp16(const sys__heap_node* 
 }
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__convert_tqfp16_fp16)
 
-/* ══ THE GENERIC CONVERSION ═════════════════════════════════════════════════════════════════════════════════════════════
+/* ══ THE GENERIC CONVERSION OF A VECTOR ═══════════════════════════════════════════════════════════════════════════════
  * ⚖ 2026-12-06 *"should nn__matrix__decode be nn__matrix__convert?"* · *"do it now, send me the diff"*: the generic over the
- * typed conversions is named for their method, and one verb serves both directions, out's datatype saying which.
+ * typed conversions is named for their method, and one verb serves both directions, out's datatype saying which. A
+ * matrix's, `nn__matrix__convert`, is nn's defun (▶ `init.lisp`): it builds its typed word's name and calls it.
  * The pairs that decode: TurboQuant into tqfp16 (decoded) or into fp16 (decoded, then turned back), and tqfp16 into
  * fp16 (turned back). */
 static sys__heap_node nn__matrix__zzprivate_decode(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx,
@@ -424,19 +425,73 @@ static sys__heap_node nn__matrix__zzprivate_convert(const sys__heap_node* argv, 
         return nn__matrix__zzprivate_turn(argv, argc, ctx, from_datatype, to_datatype, vector);
     return nn__matrix__zzprivate_decode(argv, argc, ctx, vector);
 }
-/* `(nn__matrix__convert matrix out)` — the matrix into out, a matrix of its shape, in out's datatype: the conversion the
- * pair of datatypes names. TurboQuant is decoded into tqfp16, or decoded and turned back into fp16; tqfp16 is encoded
- * into TurboQuant at 4 or 8 bits, or turned back into fp16; fp16 is turned into tqfp16, or turned and encoded into
- * TurboQuant; every datatype into its own is copied. A pair with no conversion is refused (NMDT). */
-static sys__heap_node nn_abi__matrix__convert(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    return nn__matrix__zzprivate_convert(argv, argc, ctx, false);
-}
 /* `(nn__vector__convert vector out)` — the vector into out, a vector of its length, in out's datatype: the conversion the
  * pair of datatypes names, as for a matrix — and fp16 into fp32, each element exactly; a vector into its own datatype
  * copied. */
 static sys__heap_node nn_abi__vector__convert(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
     return nn__matrix__zzprivate_convert(argv, argc, ctx, true);
 }
+
+/* ⭐ A DATATYPE INTO ITSELF, A WORD EACH — ⚖ 2026-12-10 *"go with b"*, the typed identity copies, so the name
+ * `nn__matrix__convert` builds from two datatypes is a word for every pair it takes, the same pair too:
+ * `nn__matrix__convert_tq8_tq8` and the rest (▶ the header, a line each) — the matrix copied into out, a matrix of its
+ * shape and datatype (▶ `copy` above); a vector given (NMNO), or a matrix of another datatype (NMDT), refused. */
+static sys__heap_node nn__matrix__zzprivate_copy_typed(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx,
+                                                       uint64_t datatype) {
+    if (argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    nn__matrix__read_out source, out;
+    uint64_t fault_reason = nn__matrix__read(&argv[0], &source);
+    if (fault_reason == 0ull) fault_reason = nn__matrix__read(&argv[1], &out);
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    if (source.vector || out.vector) return sys__engine__abi__error(NN__MATRIX__FAULT_NOT);
+    if (source.datatype != datatype || out.datatype != datatype) return sys__engine__abi__error(NN__MATRIX__FAULT_DATATYPE);
+    return nn__matrix__zzprivate_copy(argv, argc, ctx, false);
+}
+static sys__heap_node nn_abi__matrix__convert_fp16_fp16(const sys__heap_node* argv, unsigned argc,
+                                                        sys__engine__ctx* ctx) {
+    return nn__matrix__zzprivate_copy_typed(argv, argc, ctx, NN__DATATYPE_FP16);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__convert_fp16_fp16)
+static sys__heap_node nn_abi__matrix__convert_fp32_fp32(const sys__heap_node* argv, unsigned argc,
+                                                        sys__engine__ctx* ctx) {
+    return nn__matrix__zzprivate_copy_typed(argv, argc, ctx, NN__DATATYPE_FP32);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__convert_fp32_fp32)
+static sys__heap_node nn_abi__matrix__convert_tqfp16_tqfp16(const sys__heap_node* argv, unsigned argc,
+                                                            sys__engine__ctx* ctx) {
+    return nn__matrix__zzprivate_copy_typed(argv, argc, ctx, NN__DATATYPE_TQFP16);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__convert_tqfp16_tqfp16)
+static sys__heap_node nn_abi__matrix__convert_tq1_tq1(const sys__heap_node* argv, unsigned argc,
+                                                      sys__engine__ctx* ctx) {
+    return nn__matrix__zzprivate_copy_typed(argv, argc, ctx, NN__DATATYPE_TQ1);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__convert_tq1_tq1)
+static sys__heap_node nn_abi__matrix__convert_tq2_tq2(const sys__heap_node* argv, unsigned argc,
+                                                      sys__engine__ctx* ctx) {
+    return nn__matrix__zzprivate_copy_typed(argv, argc, ctx, NN__DATATYPE_TQ2);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__convert_tq2_tq2)
+static sys__heap_node nn_abi__matrix__convert_tq3_tq3(const sys__heap_node* argv, unsigned argc,
+                                                      sys__engine__ctx* ctx) {
+    return nn__matrix__zzprivate_copy_typed(argv, argc, ctx, NN__DATATYPE_TQ3);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__convert_tq3_tq3)
+static sys__heap_node nn_abi__matrix__convert_tq4_tq4(const sys__heap_node* argv, unsigned argc,
+                                                      sys__engine__ctx* ctx) {
+    return nn__matrix__zzprivate_copy_typed(argv, argc, ctx, NN__DATATYPE_TQ4);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__convert_tq4_tq4)
+static sys__heap_node nn_abi__matrix__convert_tq5_tq5(const sys__heap_node* argv, unsigned argc,
+                                                      sys__engine__ctx* ctx) {
+    return nn__matrix__zzprivate_copy_typed(argv, argc, ctx, NN__DATATYPE_TQ5);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__convert_tq5_tq5)
+static sys__heap_node nn_abi__matrix__convert_tq8_tq8(const sys__heap_node* argv, unsigned argc,
+                                                      sys__engine__ctx* ctx) {
+    return nn__matrix__zzprivate_copy_typed(argv, argc, ctx, NN__DATATYPE_TQ8);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__convert_tq8_tq8)
 
 /* ══ A MATRIX'S ROWS IN A NEW ORDER, INTO ANOTHER ════════════════════════════════════════════════════════
  * ⚖ 2026-12-05 *"i think a method to extract a subspace could be interesting"* · *"rows with 0 are simply not exported"* ·
@@ -659,16 +714,11 @@ static sys__heap_node nn_abi__matrix__transpose(const sys__heap_node* argv, unsi
  * and then the typed operators"*. A typed operator is a word a pair of datatypes — the weights' and the input's — and
  * answers fp16: a TurboQuant matrix times tqfp16 (the codec turned the matrix's rows, so its input is turned the same
  * way: `(W·Rᵀ)·(R·x) = W·x`), an fp16 matrix times fp16. `out[r] = Σ_c weights[r][c]·in[c]`, a TurboQuant row decoded
- * as it is read and never expanded, the sum in fp32. The generic verbs turn an input the operator does not take into
- * the one it does, and turn the product into out's datatype — fp16 as it is, tqfp16 turned. A matrix of inputs is a
- * row an input, out a row a product. ▶ `gpu/kernels/kernels.cuh`'s gemv, its groups and the fp16 matvec. */
-
-/* The input a matrix of `weights_datatype` is multiplied by: tqfp16 for TurboQuant, fp16 for fp16; NONE for any other. */
-static inline uint64_t nn__matrix__zzprivate_input_for(uint64_t weights_datatype) {
-    if (NN__DATATYPE_IS_TURBOQUANT(weights_datatype)) return NN__DATATYPE_TQFP16;
-    if (weights_datatype == NN__DATATYPE_FP16) return NN__DATATYPE_FP16;
-    return NN__DATATYPE_NONE;
-}
+ * as it is read and never expanded, the sum in fp32. A matrix of inputs is a row an input, out a row a product. The
+ * generic verbs, `nn__vector__matrix_multiply_vector` and `nn__matrix__matrix_multiply`, are nn's defuns (▶ `init.lisp`,
+ * ⚖ 2026-12-10 *"we want the method to call the function by string construction"*): each builds its typed operator's
+ * name and calls it, an input the operator does not take converted first, the product converted into out's datatype.
+ * ▶ `gpu/kernels/kernels.cuh`'s gemv, its groups and the fp16 matvec. */
 
 /* `inputs` rows of `weights.cols` halves at `in_at` — the input the weights take — each times the weights, into `inputs`
  * rows of `weights.rows` halves at `out_at`, fp16: one input through the gemv door, more through its groups four inputs a
@@ -743,60 +793,6 @@ static sys__heap_node nn__matrix__zzprivate_multiply_typed(const sys__heap_node*
     nn__matrix__zzprivate_product(ctx, nn, &weights, in_at, out_at, inputs, integers);
     return nn_abi__answer__operand(&argv[2]);
 }
-
-/* ⭐ THE GENERIC — the typed operator the weights name, its input turned into the one it takes where it is not (fp16 into
- * tqfp16 for a TurboQuant matrix, tqfp16 back into fp16 for an fp16 one) in scratch of the pool's, and the product turned
- * into out's datatype where out is tqfp16. One vector, or (`rows`) a matrix of inputs. A pair with no operator, or an
- * input or out that is neither fp16 nor tqfp16, refused (NMDT). Answers out. */
-static sys__heap_node nn__matrix__zzprivate_multiply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx,
-                                                     bool rows) {
-    if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    nn__matrix__read_out weights;
-    uint64_t fault_reason = nn__matrix__zzprivate_weights(&argv[0], &weights);
-    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
-    const uint64_t takes = nn__matrix__zzprivate_input_for(weights.datatype);
-    const uint64_t input_datatype = nn__matrix__zzprivate_datatype_of(&argv[1], !rows);
-    const uint64_t out_datatype = nn__matrix__zzprivate_datatype_of(&argv[2], !rows);
-    const bool halves_in = input_datatype == NN__DATATYPE_FP16 || input_datatype == NN__DATATYPE_TQFP16;
-    const bool halves_out = out_datatype == NN__DATATYPE_FP16 || out_datatype == NN__DATATYPE_TQFP16;
-    if (takes == NN__DATATYPE_NONE || !halves_in || !halves_out) return sys__engine__abi__error(NN__MATRIX__FAULT_DATATYPE);
-    uint64_t inputs = 0ull, input_width = 0ull, in_at = 0ull, out_at = 0ull;
-    fault_reason = nn__matrix__zzprivate_read_halves(&argv[1], input_datatype, !rows, &inputs, &input_width, &in_at);
-    if (fault_reason == 0ull && input_width != weights.cols)
-        fault_reason = rows ? NN__MATRIX__FAULT_SHAPE : NN__PRIMITIVES__FAULT_LENGTH;
-    if (fault_reason == 0ull)
-        fault_reason = nn__matrix__zzprivate_halves(&argv[2], out_datatype, inputs, weights.rows, !rows, &out_at);
-    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
-    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
-    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
-    /* ⛳ AT MOST TWO SCRATCHES, both given back once the work that reads them is queued — the work runs in order. */
-    sys__heap_node turned = sys__heap_node__nothing(), product = sys__heap_node__nothing();
-    uint64_t input_at = in_at, product_at = out_at;
-    if (input_datatype != takes) {
-        fault_reason = nn__matrix__zzprivate_scratch(inputs * weights.cols * 2ull, &turned, &input_at);
-        if (fault_reason == 0ull)
-            fault_reason = nn__matrix__zzprivate_rotate(ctx, nn, input_at, in_at, inputs, weights.cols,
-                                                        takes == NN__DATATYPE_FP16);
-    }
-    if (fault_reason == 0ull && out_datatype != NN__DATATYPE_FP16)
-        fault_reason = nn__matrix__zzprivate_scratch(inputs * weights.rows * 2ull, &product, &product_at);
-    if (fault_reason == 0ull) {
-        nn__matrix__zzprivate_product(ctx, nn, &weights, input_at, product_at, inputs, false);
-        if (out_datatype != NN__DATATYPE_FP16)
-            fault_reason = nn__matrix__zzprivate_rotate(ctx, nn, out_at, product_at, inputs, weights.rows, false);
-    }
-    if (sys__heap_node__carries_reference(turned.dtype) && turned.args[0] != 0ull) (void)sys__heap_object__release(turned.args[0]);
-    if (sys__heap_node__carries_reference(product.dtype) && product.args[0] != 0ull) (void)sys__heap_object__release(product.args[0]);
-    return fault_reason != 0ull ? sys__engine__abi__error(fault_reason) : nn_abi__answer__operand(&argv[2]);
-}
-static sys__heap_node nn_abi__vector__matrix_multiply_vector(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    return nn__matrix__zzprivate_multiply(argv, argc, ctx, false);
-}
-static sys__heap_node nn_abi__matrix__matrix_multiply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    return nn__matrix__zzprivate_multiply(argv, argc, ctx, true);
-}
-SYS__ENGINE__ABI__ENTRY(nn_abi__vector__matrix_multiply_vector)
-SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__matrix_multiply)
 
 /* ⭐ A·Bᵀ — `(nn__matrix__multiply_transpose A B out)`, ⚖ 2026-12-08 *"that operand can be nn__matrix__multiply_transpose
  * and it will be the way a gemm is done between the attention head matrices and the kv cache vectors turned into a matrix
@@ -1053,11 +1049,40 @@ static sys__heap_node nn_abi__matrix__datatype(const sys__heap_node* argv, unsig
     return nn__primitives__zzpackage_datatype_name(matrix.datatype, ctx);
 }
 
-SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__convert)
+/* `(nn__matrix__dimensions matrix)` — the matrix's rows and columns, a list of two ints: `(rows columns)`. A vector is
+ * refused as `nn__matrix__datatype` refuses it (NMNO). */
+static sys__heap_node nn_abi__matrix__dimensions(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    nn__matrix__read_out matrix;
+    const uint64_t fault_reason = nn__matrix__read(&argv[0], &matrix);
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    if (matrix.vector) return sys__engine__abi__error(NN__MATRIX__FAULT_NOT);
+    const uint64_t list = sys__list__create();
+    if (list == 0ull) return sys__heap_node__nothing();             /* the making already raised */
+    sys__heap_node cell = sys__heap_node__nothing();
+    cell.dtype = SYS__KIND__VALUE_INT; cell.num_args = 0u; cell.op_code = 0ull;
+    cell.args[0] = matrix.rows;
+    bool ok = sys__sublist__append(list, &cell);
+    cell.args[0] = matrix.cols;
+    ok = ok && sys__sublist__append(list, &cell);
+    if (!ok) {
+        (void)sys__heap_object__release(list);
+        return sys__heap_node__nothing();                          /* the append already raised */
+    }
+    /* ⛳ A LIST ANSWERED AS DATA, `QUOTED_LIST`, so the evaluator does not run it (▶ `nn__vector__elements_at`); the
+     *   maker's hold is the answer's, and the bridge gives it back after publishing. */
+    sys__heap_node answer = sys__heap_node__nothing();
+    answer.dtype = SYS__KIND__QUOTED_LIST; answer.num_args = 0u; answer.op_code = 0ull;
+    answer.args[0] = list;
+    return answer;
+}
+
 SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__row_reorder)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__copy_matrix_row)
 SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__transpose)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__convert)
 SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__datatype)
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__dimensions)
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_MATRIX__ABI_CUH */

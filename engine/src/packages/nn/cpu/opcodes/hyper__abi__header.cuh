@@ -11,6 +11,10 @@ static sys__heap_node nn_abi__vector__attention_hyper_connection_post_fp32(const
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__attention_hyper_connection_post_fp32);
 static sys__heap_node nn_abi__vector__attention_hyper_connection_collapse_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__attention_hyper_connection_collapse_fp32);
+static sys__heap_node nn_abi__matrix__attention_hyper_connection_pre_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__attention_hyper_connection_pre_fp32);
+static sys__heap_node nn_abi__matrix__attention_hyper_connection_post_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__attention_hyper_connection_post_fp32);
 static sys__heap_node nn_abi__vector__engram_gate_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__engram_gate_fp32);
 static sys__heap_node nn_abi__vector__attention_kimi_delta_step(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);

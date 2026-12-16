@@ -32,6 +32,15 @@ and a later turn continues from it.
               <|content_model_end_sampling|>. `decode` shows them as the other families' answers read: the thinking in
               a <think> block, then the text. Thinking off: effort level 0.
 ```
+```
+  ERNIE 5.5   <|ERNIE_MASK|><|ernie:im_start|>system\\n<ernie:system_setting>\\n … \\n</ernie:system_setting>\\n
+              <ernie:global_setting>\\nreasoning_effort=high\\n</ernie:global_setting><|ernie:im_end|>\\n
+              <|ernie:im_start|>user\\n … <|ernie:im_end|>\\n<|ernie:im_start|>assistant\\n<ernie:think>
+              a later turn: \\n<|ernie:im_start|>user\\n …   (the answer ended on <|ernie:im_end|>)
+              thinking off: no effort in the global setting, and <ernie:think></ernie:think> after the header; the
+              system setting only where there is a system prompt. Its repository's encoding_ernie.py, which no chat
+              template carries. `decode` shows its think tags as the other families' <think> and </think>.
+```
 A turn with pictures puts each before the text, as the chat template renders a message whose content is the pictures
 then the text: Qwen's `<|vision_start|>`, a pad a token of the picture, `<|vision_end|>` (▶ `vision.py`); GLM's
 `<|begin_of_image|>`, an `<|image|>` a token, `<|end_of_image|>` (▶ `vision_glm.py`); DeepSeek's a
@@ -158,6 +167,8 @@ class Chat:
             self.default_system = open(sp, encoding="utf-8").read() if os.path.isfile(sp) else None
         elif self.arch.startswith("deepseek_v41"):
             self.think_end = self.tok.token_to_id("</think>")
+        elif self.arch.startswith("ernie5"):
+            self.stop.add(self.tok.token_to_id("<|ernie:im_end|>"))
         elif self.arch.startswith("inkling2"):
             # the tokens a message of the model's is made of: its header, what its content is, its end
             self.ink = {k: self.tok.token_to_id(t) for k, t in (
@@ -171,10 +182,12 @@ class Chat:
         # a call's first token, and the one it ends on where that is not the turn's end (Mistral's and DeepSeek's end on
         #   theirs); `call_lead` the text before the first token, which a call's markup opens with — DeepSeek's `<`
         mistral, deepseek = self.arch.startswith("ministral3"), self.arch.startswith("deepseek_v41")
-        inkling = self.arch.startswith("inkling2")
+        inkling, ernie = self.arch.startswith("inkling2"), self.arch.startswith("ernie5")
         self.call_start = (self.ink["call"] if inkling else
-                           self.tok.token_to_id("[TOOL_CALLS]" if mistral else "｜DSML｜" if deepseek else "<tool_call>"))
-        self.call_end = None if mistral or deepseek or inkling else self.tok.token_to_id("</tool_call>")
+                           self.tok.token_to_id("[TOOL_CALLS]" if mistral else "｜DSML｜" if deepseek else
+                                                "<ernie:tool_call>" if ernie else "<tool_call>"))
+        self.call_end = (None if mistral or deepseek or inkling else
+                         self.tok.token_to_id("</ernie:tool_call>" if ernie else "</tool_call>"))
         if self.arch.startswith(MINICPM):                # `<function name="lisp"><param name="form">…</param></function>`
             self.call_start, self.call_end = self.tok.token_to_id("<function"), self.tok.token_to_id("</function>")
         self.call_lead = "<" if deepseek else ""
@@ -191,7 +204,10 @@ class Chat:
     def decode(self, ids):
         if self.arch.startswith("inkling2"):
             return self._inkling_text(ids)
-        return self.tok.decode([i for i in ids if i not in self.stop], skip_special_tokens=False)
+        text = self.tok.decode([i for i in ids if i not in self.stop], skip_special_tokens=False)
+        if self.arch.startswith("ernie5"):         # its think tags as the other families' read
+            text = text.replace("<ernie:think>", "<think>").replace("</ernie:think>", "</think>")
+        return text
 
     def _inkling_text(self, ids):
         """Inkling 2's answer as the other families' read: each message the model wrote, its thinking in a `<think>`
@@ -263,6 +279,24 @@ class Chat:
             return self.encode(s + "<|message_user|><|content_text|>%s<|end_message|>" % text)
         if videos and not self.arch.startswith(("qwen3_5", "glm5")):
             raise Refused("a %r model is not given videos here" % self.arch)
+        if self.arch.startswith("ernie5"):
+            # as its repository's encoding_ernie.py renders a conversation: the system block always — the system
+            #   prompt in a system setting where there is one, the reasoning's effort in the global setting (its own
+            #   default, high; none with the thinking off), the tools' list after it, their keys sorted
+            s = ""
+            if first:
+                if files:
+                    system = (system + "\n\n" if system else "") + files
+                s = "<|ERNIE_MASK|><|ernie:im_start|>system\n"
+                if system:
+                    s += "<ernie:system_setting>\n%s\n</ernie:system_setting>\n" % system
+                s += ("<ernie:global_setting>" + ("\nreasoning_effort=high" if thinking else "")
+                      + ("\nparallel_tool_calls=True" if tools else "") + "\n</ernie:global_setting>")
+                if tools:
+                    s += "\n<ernie:tool_list>\n[%s]\n</ernie:tool_list>" % json.dumps(TOOL, ensure_ascii=False, sort_keys=True)
+                s += "<|ernie:im_end|>"
+            return self.encode(s + "\n<|ernie:im_start|>user\n%s<|ernie:im_end|>\n<|ernie:im_start|>assistant\n" % text
+                               + ("<ernie:think>" if thinking else "<ernie:think></ernie:think>"))
         if self.arch.startswith("glm5"):
             # a video as its template and Hugging Face's processor frame it: each pair of frames a picture, its time after it
             text = ("".join("<|begin_of_image|>" + "<|image|>" * n + "<|end_of_image|>" for n in images)
@@ -378,6 +412,8 @@ class Chat:
             return calls
         if self.arch.startswith("deepseek_v41"):
             return self._dsml_calls(answer)
+        if self.arch.startswith("ernie5"):
+            return self._ernie_calls(text)
         if self.arch.startswith("glm5"):
             got = re.match(r"<tool_call>\s*([^<]*?)\s*<arg_key>[^<]*</arg_key><arg_value>(.*)</arg_value>\s*</tool_call>$",
                            text, re.S)
@@ -444,9 +480,25 @@ class Chat:
                 calls.append(value)
         return calls or [ToolMarkup("the <｜DSML｜ calls> block holds no invoke: %s" % block.group(1)[:200])]
 
+    def _ernie_calls(self, text):
+        """ERNIE's calls: the `<ernie:tool_call>` block's invokes, a call each, its one parameter the form whatever the
+        model named it — its text, or JSON's string where it wrote one."""
+        calls = []
+        for name, body in re.findall(r'<invoke name="([^"]*)">(.*?)</invoke>', text, re.S):
+            params = re.findall(r'<parameter name="[^"]*">(.*?)</parameter>', body, re.S)
+            if name.strip() != "lisp":
+                calls.append(ToolMarkup("the one tool is lisp, not %s" % name.strip()))
+            elif len(params) != 1:
+                calls.append(ToolMarkup("the call's arguments do not read as one parameter, form: %s" % body[:200]))
+            else:
+                calls.append(params[0])
+        return calls or [ToolMarkup("the <ernie:tool_call> block holds no invoke: %s" % text[:200])]
+
     def close_call(self):
         """The tokens that end a turn after a call left unanswered (an answer stopped there), where the template has the
         turn end after the call: Qwen's `<|im_end|>` — the next turn's framing follows it."""
+        if self.arch.startswith("ernie5"):
+            return self.encode("<|ernie:im_end|>")
         return self.encode("<|im_end|>") if self.arch.startswith(QWEN + MINICPM) else []
 
     def tool_response(self, answers, thinking=True, pictures=None):
@@ -460,6 +512,10 @@ class Chat:
             return self.encode("".join("[TOOL_RESULTS]%s[/TOOL_RESULTS]" % a for a in answers))
         if self.arch.startswith("inkling2"):       # a tool's message each; the model writes its own header after them
             return self.encode("".join("<|message_tool|>lisp<|content_text|>%s<|end_message|>" % a for a in answers))
+        if self.arch.startswith("ernie5"):          # the call's turn ended, one tool turn of an output each, the header
+            return self.encode("<|ernie:im_end|>\n<|ernie:im_start|>tool" + "".join(
+                "\n<ernie:tool_output>%s</ernie:tool_output>" % a for a in answers)
+                + "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n" + ("<ernie:think>" if thinking else "<ernie:think></ernie:think>"))
         if self.arch.startswith("deepseek_v41"):
             return self.encode("<｜User｜>" + "\n\n".join(
                 "<tool_result>%s%s</tool_result>" % ("".join("<｜deepseek_image｜>" * n + "\n\n" for n in ps), a)

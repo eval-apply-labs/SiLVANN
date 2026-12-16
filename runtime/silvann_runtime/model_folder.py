@@ -21,6 +21,7 @@ _PY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PY not in sys.path:
     sys.path.insert(0, _PY)
 import nn_load_bundle as NL                                         # noqa: E402
+from .composer import ComposerError, read_all                      # noqa: E402
 from .version import RELEASE, parse                                 # noqa: E402
 
 
@@ -46,8 +47,7 @@ RETIRED_WORDS = {"sys__compute": "(sys__scheduler__add cu names program [answer]
 #   any longer than strictly necessary and the lisp program versioned was a good save for this scenario"*): the same
 #   verbs, renamed — a pack's lisp/ for a v1 release names them, and v2.0.0's is fetched in its place.
 RETIRED_WORDS.update({old: "%s, its name from v2.0.0" % new for old, new in (
-    ("sys__clone", "sys__list__clone"), ("sys__add_bindings", "sys__bindings__add"),
-    ("sys__remove_bindings", "sys__bindings__remove"), ("sys__result", "sys__answer__ready"),
+    ("sys__clone", "sys__list__clone"), ("sys__result", "sys__answer__ready"),
     ("sys__wait_for_result", "sys__answer__wait"), ("sys__wait_for_device", "sys__worker__wait_idle"),
     ("sys__worker", "sys__worker__id"), ("sys__type", "sys__object__type"), ("sys__create", "sys__object__create"))})
 # ⭐ AND nn's TWO RENAMED WITH THE VECTORS (⚖ 2026-12-05 *"we rename it now"*): the same doors, their operands vectors
@@ -202,19 +202,109 @@ RETIRED_WORDS.update({old: "%s, its name from v2.0.0, its count its vectors'" % 
     ("nn__vector__widen", "nn__vector__convert_fp16_fp32"), ("nn__vector__add_fp32", "nn__vector__add_fp32_fp32_fp32"),
     ("nn__vector__l2clip", "nn__matrix__l2_clip"), ("nn__vector__top_k_rows", "nn__matrix__top_k"),
     ("nn__softmax__apply", "nn__vector__softmax"), ("nn__sigmoid__apply", "nn__vector__sigmoid"))})
+# ⭐ AND THE CLOSURE BINDINGS' WORDS FROM v3.0.0 (NN-277, ⚖ 2026-12-10 *"we should likewise do the bindings to be
+#   closure_bindings"*; NN-288, ⚖ 2026-12-11 *"i would go v3"*): a frozen form is a closure form, and the names it is read
+#   in are closure bindings — the closure made where it runs, the form queued on a worker by `sys__scheduler__add`. The
+#   two that v2.0.0 renamed into the bindings' words name today's.
+RETIRED_WORDS.update({old: "%s, its name from v3.0.0" % new for old, new in (
+    ("sys__bindings__add", "sys__closure_bindings__add"), ("sys__bindings__remove", "sys__closure_bindings__remove"),
+    ("sys__bindings__set", "sys__closure_bindings__set"), ("sys__bindings__define", "sys__closure_bindings__define"),
+    ("sys__bindings__has", "sys__closure_bindings__has"), ("sys__bindings__viewonly", "sys__closure_bindings__viewonly"),
+    ("sys__bindings", "sys__closure_bindings"),
+    ("sys__add_bindings", "sys__closure_bindings__add"), ("sys__remove_bindings", "sys__closure_bindings__remove"))})
 _RETIRED = re.compile(r"(?<![\w-])(%s)(?![\w-])" % "|".join(RETIRED_WORDS))
 
 
 def retired_words(text):
     """The retired words a program's text names and does not define, in the order it first names them — its `;`
     comments left out, so a comment that mentions one refuses nothing."""
+    return _named(_RETIRED, text)
+
+
+# ⭐ AND THE NAMES A LOADER BOUND BEFORE v3.0.0, each with the name it binds now (NN-277, ⚖ 2026-12-11 *"refuse the
+#   program and tell him to download the latest one"*): Qwen 3.5's, Inkling 2's, GLM 5.3's and ERNIE 5.5's loaders bind
+#   the experts' handed input as `handed_input` and its sizes and places as HANDED_INPUT_*, where a program written for
+#   an earlier release reads `hand` and HAND_*. Such a program is refused at its boot, as one naming a retired word is,
+#   where it would otherwise stop at its first token on a name nothing binds.
+RETIRED_NAMES = {old: "%s, its name from v3.0.0" % new for old, new in (
+    ("hand", "handed_input"), ("hands", "handed_inputs"), ("c_hand", "c_handed_input"), ("c_hands", "c_handed_inputs"),
+    ("cpu_hand", "cpu_handed_input"), ("cpu_hands", "cpu_handed_inputs"), ("HAND", "HANDED_INPUT"),
+    ("HAND_BYTES", "HANDED_INPUT_BYTES"), ("HANDS_BYTES", "HANDED_INPUTS_BYTES"),
+    ("ROWS_HANDS_BYTES", "ROWS_HANDED_INPUTS_BYTES"), ("HAND_HALVES", "HANDED_INPUT_HALVES"),
+    ("HAND_PICKS_AT", "HANDED_INPUT_PICKS_AT"), ("HAND_ROW", "HANDED_INPUT_ROW"), ("HAND_OF", "HANDED_INPUT_OF"),
+    ("HANDS_OF", "HANDED_INPUTS_OF"), ("HANDS_S", "HANDED_INPUTS_S"), ("HANDS_S_OF", "HANDED_INPUTS_S_OF"),
+    ("SOCKET_HAND", "SOCKET_HANDED_INPUT"), ("SOCKET_HANDS", "SOCKET_HANDED_INPUTS"), ("C_HAND", "C_HANDED_INPUT"),
+    ("C_HANDS", "C_HANDED_INPUTS"), ("C_HAND_OF", "C_HANDED_INPUT_OF"), ("HAND_ROW_HALVES", "HANDED_INPUT_HALVES"))}
+RETIRED_NAMES["HAND_ROW_BYTES"] = "HANDED_INPUT_ROW_BYTES (ERNIE 5.5's HANDED_INPUT_ROW), its name from v3.0.0"
+_RETIRED_NAMES = re.compile(r"(?<![\w-])(%s)(?![\w-])" % "|".join(RETIRED_NAMES))
+
+
+def retired_names(text):
+    """The names a loader bound before v3.0.0 that a program's text reads (▶ `RETIRED_NAMES`), in the order it first
+    reads them — its `;` comments left out."""
+    return _named(_RETIRED_NAMES, text)
+
+
+# ⭐ AND THE LOADER'S TWO FORMS BEFORE v3.0.0 (NN-277), each with the form it reads now (▶ machine.py's `load_source`): a
+#   program written for an earlier release says `(picture name form)` and `(view name)` among its top-level forms.
+RETIRED_FORMS = {"picture": "(closure_form …), its name from v3.0.0",
+                 "view": "(closure_starter_bindings …), its name from v3.0.0"}
+
+
+def retired_forms(text):
+    """The loader's forms before v3.0.0 (▶ `RETIRED_FORMS`) a program's text says where the loader reads a form of its
+    own — at its top level, or inside a `(worker N …)` — in the order it first says them. A text the reader cannot read
+    says none: the loader says what is wrong with it."""
+    said = []
+
+    def walk(forms):
+        for form in forms:
+            head = form[0] if isinstance(form, list) and form else None
+            if head == "worker":
+                walk(form[2:])
+            elif head in RETIRED_FORMS and head not in said:
+                said.append(head)
+    try:
+        walk(read_all(text))
+    except ComposerError:
+        return []
+    return said
+
+
+def _named(pattern, text):
+    """What `pattern` finds in a program's code, `;` comments left out, each once, in order — but a name the program
+    defines itself (a `defun` of it), which answers it."""
     text = re.sub(r";[^\n]*", "", text)
     named = []
-    for m in _RETIRED.finditer(text):
+    for m in pattern.finditer(text):
         word = m.group(1)
         if word not in named and not re.search(r"\(defun\s*\(\s*%s[\s)]" % re.escape(word), text):
             named.append(word)
     return named
+
+
+# ⚖ 2026-12-11 the latest program, from the place a person updates a model: the UI's Download models, or the command
+_LATEST = ("update the model in the UI's Download models, or `silvann download %s` (`silvann update` brings the newest "
+           "release and every model's program). Nothing in the folder was changed.")
+
+
+def older_program(folder, shown, model, words, names, forms):
+    """The refusal of a program written for an older release: the retired words it names (▶ `RETIRED_WORDS`), the names
+    its loader bound before that it reads (▶ `RETIRED_NAMES`) and the loader's forms before that it says (▶
+    `RETIRED_FORMS`), each with what stands for it now, and how to get the model's latest program."""
+    said = []
+    if words:
+        said.append("names %s, which this engine does not have" % ", ".join(words))
+    if names:
+        said.append("reads %s, which this release's loader does not bind" % ", ".join(names))
+    if forms:
+        said.append("says %s, which this release's loader does not read" % ", ".join("(%s …)" % f for f in forms))
+    return ("%s's %s was written for an older release: it %s. Download the model's latest program — %s A program of your "
+            "own uses %s"
+            % (folder, shown, ", and ".join(said), _LATEST % model,
+               "; ".join(["%s for %s" % (RETIRED_WORDS[w], w) for w in words]
+                         + ["%s for %s" % (RETIRED_NAMES[n], n) for n in names]
+                         + ["%s for (%s …)" % (RETIRED_FORMS[f], f) for f in forms])))
 
 
 # ⭐ THE OPTIONS RETIRED, each with what does its work now (⚖ 2026-11-26 *"yes agreed that card exclusive and experts from
@@ -261,14 +351,26 @@ def retired_options(options, takes):
 #   subfolders and you only pick ones with your version number or lower … this way we dont need to backport older verbs
 #   as defun either"*. `lisp/dev/` — a development box's, the tree's files (▶ scripts/model_lisp.py) — comes before
 #   them all; a `lisp/` with neither holds its files itself, a pack's layout before v0.24.0.
+# ⭐ AND A MAJOR READS ITS OWN MAJOR'S PROGRAMS ALONE (⚖ 2026-12-11 *"what i think we should add is the version check, so
+#   each major only looks for programs related to their major version"*): a major's release renames words, so a
+#   program written for another major's engine is refused at its boot or fails at its first token. The folder of the
+#   highest release at or below this one is taken among those of this one's major; the files in `lisp/` itself, the
+#   releases' before v0.24.0, are major 0's. A folder that holds none of this major has no program for this engine:
+#   its boot fetches the pack's (▶ fetch.update_program), and refuses where the pack has none either (▶ `no_program`).
 DEV = "dev"
+
+
+def major(release=None):
+    """The major version of `release` (this one's, `version.RELEASE`): 3 for "3.0.0"."""
+    return parse(release or RELEASE)[0]
 
 
 def choose(names, release=None):
     """Of a `lisp/`'s subfolder names, the `v<X.Y.Z>` of the highest release at or below `release` (this one's,
-    `version.RELEASE`); None when none is."""
+    `version.RELEASE`) and of its major; None when none is."""
     top = parse(release or RELEASE)
-    found = [(parse(n), n) for n in names if n.startswith("v") and parse(n) is not None and parse(n) <= top]
+    found = [(parse(n), n) for n in names
+             if n.startswith("v") and parse(n) is not None and parse(n)[0] == top[0] and parse(n) <= top]
     return max(found)[1] if found else None
 
 
@@ -282,12 +384,39 @@ def newer(names, release=None):
 
 def program_dir(lisp, release=None):
     """The folder within a `lisp/` whose files this engine reads as the program: `dev/` when there is one, else the
-    `v<X.Y.Z>/` of the highest release at or below this one's, else `lisp/` itself."""
+    `v<X.Y.Z>/` of the highest release at or below this one's and of its major (▶ `choose`), else — for an engine of
+    major 0 — `lisp/` itself; None where the folder holds no program of this one's major."""
     if os.path.isdir(os.path.join(lisp, DEV)):
         return os.path.join(lisp, DEV)
     names = [n for n in os.listdir(lisp) if os.path.isdir(os.path.join(lisp, n))] if os.path.isdir(lisp) else []
     chosen = choose(names, release)
-    return os.path.join(lisp, chosen) if chosen else lisp
+    if chosen:
+        return os.path.join(lisp, chosen)
+    return lisp if major(release) == 0 else None
+
+
+def no_program(folder, lisp, release=None):
+    """The refusal of a model folder that holds no program of this engine's major in `lisp` (▶ `program_dir`): what it
+    holds, and how to get the program — the pack's, where it has one, which an update fetches."""
+    names = sorted((n for n in os.listdir(lisp) if os.path.isdir(os.path.join(lisp, n)) and parse(n)),
+                   key=parse) if os.path.isdir(lisp) else []
+    flat = os.path.isdir(lisp) and any(n.endswith(".lisp") for n in os.listdir(lisp))
+    held = ["%s/" % n for n in names] + (["the files of a release before v0.24.0"] if flat else [])
+    model = os.path.basename(folder.rstrip(os.sep))
+    return ("%s has no program for SiLVANN %d.x yet: its %s holds %s, which this engine does not read. Download the "
+            "model's latest program when its pack has one — %s"
+            % (folder, major(release), os.path.relpath(lisp, folder) + "/",
+               ", ".join(held) if held else "no program", _LATEST % model))
+
+
+def program_file(folder, name, release=None):
+    """`<name>.lisp` of the program this engine reads in `folder`'s `lisp/` (▶ `program_dir`): an image pack's transformer
+    and decoder read theirs so. Refused where the folder holds no program of this engine's major (▶ `no_program`)."""
+    lisp = os.path.join(os.path.abspath(folder), "lisp")
+    held = program_dir(lisp, release)
+    if held is None:
+        raise Refused(no_program(os.path.abspath(folder), lisp, release))
+    return os.path.join(held, name + ".lisp")
 
 
 def architecture_of(path):
@@ -297,6 +426,8 @@ def architecture_of(path):
     if not os.path.isfile(cfg):
         raise Refused("%s has no config.json" % os.path.abspath(path))
     whole = json.load(open(cfg))
+    from .model_loader import register             # the folder's own loader, where it carries one, is its family's class
+    register(path)
     return whole.get("text_config", whole).get("model_type", "")
 
 
@@ -308,6 +439,8 @@ class ModelFolder:
             raise Refused("%s has no config.json — carry the model's files into it with "
                           "`nn_pack_model.py --raw RAW --out %s --carry-only`" % (self.path, self.path))
         whole = json.load(open(cfg))
+        from .model_loader import register         # the folder's own loader, where it carries one (▶ model_loader.py)
+        register(self.path)
         self.config = whole.get("text_config", whole)
         # the end of a turn where no generation config names it (DeepSeek-V4.1's repository carries none), as Hugging Face's
         # generate falls back to the model's config
@@ -327,16 +460,19 @@ class ModelFolder:
     @property
     def lisp(self):
         """The folder this engine reads the model's program from (▶ `program_dir`): `lisp/dev/`, `lisp/v<X.Y.Z>/` or
-        `lisp/`."""
+        `lisp/`; None where the folder holds no program of this engine's major."""
         return program_dir(os.path.join(self.path, "lisp"))
 
     def has_program(self, name):
         """Whether the program this engine reads has the file `<name>.lisp` — a part a release before it did not have."""
-        return os.path.isfile(os.path.join(self.lisp, name + ".lisp"))
+        return self.lisp is not None and os.path.isfile(os.path.join(self.lisp, name + ".lisp"))
 
     def program(self, name):
         """`<name>.lisp` of the program this engine reads in this folder (▶ `lisp`) — a file of the model's program,
-        which travels with the model: the boot reads it and the evaluator runs it. Refused when the folder has none."""
+        which travels with the model: the boot reads it and the evaluator runs it. Refused when the folder has none, or
+        no program of this engine's major (▶ `no_program`)."""
+        if self.lisp is None:
+            raise Refused(no_program(self.path, os.path.join(self.path, "lisp")))
         path = os.path.join(self.lisp, name + ".lisp")
         shown = os.path.relpath(path, self.path)
         model = os.path.basename(self.path.rstrip(os.sep))
@@ -346,12 +482,10 @@ class ModelFolder:
                           "uploader's to fix. A folder of your own takes its family's files from the release's lisp/"
                           % (self.path, shown, model))
         with open(path, encoding="utf-8", errors="replace") as f:
-            named = retired_words(f.read())
-        if named:
-            raise Refused("%s's %s names %s, which this engine does not have: the program was written for an older "
-                          "release. `silvann download %s` fetches this release's program from the pack; a program of "
-                          "your own uses %s" % (self.path, shown, ", ".join(named), model,
-                                                "; ".join("%s for %s" % (RETIRED_WORDS[w], w) for w in named)))
+            text = f.read()
+        words, names, forms = retired_words(text), retired_names(text), retired_forms(text)
+        if words or names or forms:
+            raise Refused(older_program(self.path, shown, model, words, names, forms))
         return path
 
     def loras(self):

@@ -137,10 +137,10 @@
  *   you began       computation you did not begin cannot succeed — but only because the id will not match.
  *   one collection  `read_result` hands the value over ONCE and puts the base away. A second caller gets
  *                   nothing, and that is the surface rather than an implementation detail.
- *   two references  `init` takes a bindings base and a PICTURE of a program, and takes a HOLD OF ITS OWN
+ *   two references  `init` takes a bindings base and a CLOSURE FORM of a program, and takes a HOLD OF ITS OWN
  *                   on each. The caller keeps the hold it arrived with and owes nothing.
  *                   ⛔ IT IS A RETAIN AND NOT A TRANSFER, and the reason is the whole shape of a fan-out:
- *                   ONE picture is scheduled onto MANY bases, so a hold that moved could only ever feed
+ *                   ONE closure form is scheduled onto MANY bases, so a hold that moved could only ever feed
  *                   the first of them. What each base needs is to say "this may not go while I have it",
  *                   which is a count and not a chunk.
  *
@@ -166,9 +166,9 @@
  *   else up to `SYS__COMPUTING_BASE__WAIT_NS` by the clock with that same back-off between its looks. Every question — `status`, `fault`, an answer's state — is a read,
  *   and a refused `claim` answers at once.
  *   It does not COPY in `init`: bindings and program are references handed over and held, not duplicated.
- *   ⛔ `begin` DOES, and it is the one verb here that allocates — it thaws the picture into a list of its
+ *   ⛔ `begin` DOES, and it is the one verb here that allocates — it thaws the closure form into a list of its
  *   own with `sys__list__deep_copy_from_node_array`, and over a scheduled SNAPSHOT it builds an
- *   environment with `sys__bindings__create`. Both carve, so both can come up short, which is what
+ *   environment with `sys__closure_bindings__create`. Both carve, so both can come up short, which is what
  *   `SYS__COMPUTING_BASE__FAULT_NO_THAW` and `SYS__COMPUTING_BASE__FAULT_NO_ENV` say and why the life
  *   cycle above shows `begin` reaching ERROR.
  *   It does not decide WHO. A worker id is data here; what makes it true is that one worker passes its own.
@@ -195,11 +195,11 @@ static __device__ inline sys__heap_node* sys__computing_base__claim (sys__heap_n
 static __device__ inline bool        sys__computing_base__init  (sys__heap_node* computing_base,
                                                                  uint32_t worker_id,
                                                                  uint64_t bindings_viewonly,
-                                                                 uint64_t program_picture);
+                                                                 uint64_t program_closure_form);
 static __device__ inline sys__heap_node* sys__computing_base__begin (sys__heap_node* computing_base,
                                                                  uint32_t worker_id);
 /* Whether the program the next `init` on this worker hands its base is a copy already under way — a computation that
- * moved here (▶ `sys__scheduler__continue_on`) — which `begin` then runs as it stands instead of thawing a picture.
+ * moved here (▶ `sys__scheduler__continue_on`) — which `begin` then runs as it stands instead of thawing a closure form.
  * Said by the scheduler as it takes the request, and taken back by `begin`, or by the request's put-away when it never
  * began. */
 static __device__ inline void        sys__computing_base__zzpackage_under_way(bool under_way);

@@ -93,10 +93,18 @@ and `engine/scripts/third_party/`, carried code.
 
 A model's program is Lisp, written by hand, and it travels with the model: a model folder carries it in `lisp/`, and
 its pack on Hugging Face with it — a program for each release that changed it, `lisp/v<X.Y.Z>/`, of which a boot reads
-the highest release at or below its own (`silvann_runtime/version.py`'s `RELEASE`); `lisp/dev/` before them all (a
-program of your own, or a development tree's: `scripts/model_lisp.py FOLDER --link`); the files in `lisp/` itself are
-the programs of the releases before v0.24.0. A release that retires a word sends its program as a new folder, and the
-older releases keep reading theirs. A pack's `version.json` (`{"version", "release", "updated"}`) is raised by every
+the highest release at or below its own and of its own major (`silvann_runtime/version.py`'s `RELEASE`: a 3.x engine
+reads a `v3.*` folder alone); `lisp/dev/` before them all (a program of your own, or a development tree's:
+`scripts/model_lisp.py FOLDER --link`); the files in `lisp/` itself are the programs of the releases before v0.24.0,
+major 0's. A folder with no program of the engine's major gets its pack's at the boot, and where the pack has none
+either the boot refuses, saying so. A release that retires a word sends its program as a new folder, and the
+older releases keep reading theirs. A program written for an older release is refused at the boot, before it runs,
+when it names a retired word, reads a name its loader no longer binds or says a form the loader no longer reads — from
+v3.0.0 sys's bindings' words (`sys__bindings__add` is `sys__closure_bindings__add`), the names the loader binds for
+the experts' handed input (`hand` is `handed_input`, `HAND_BYTES` `HANDED_INPUT_BYTES`) and the loader's
+`(picture …)` and `(view …)` (`(closure_form …)` and `(closure_starter_bindings …)`). The refusal names each one and
+its new name, says how to download the model's latest program and that nothing in the folder was changed
+(`model_folder.py`'s RETIRED_WORDS, RETIRED_NAMES and RETIRED_FORMS). A pack's `version.json` (`{"version", "release", "updated"}`) is raised by every
 upload that changes its files — `scripts/model_lisp.py --upload` raises it with the program it sends,
 `scripts/pack_version.py NAME` after any other change — and a folder that is there then says **update**. The boot reads the folder's files and hands every form to the evaluator, as a REPL
 would; a procedure is then a binding like any other, which a program can call or define again. The files are one a
@@ -131,9 +139,11 @@ written out one by one (99.5-102.5 tok/s against 99.8-102.9), the host's work hi
 The family's runtime class (`qwen3_5.py` …) makes what the program reads — the collections, the load, the buffers,
 the tables (a node array of a matrix's planes and the shape's integers; the cells each verb reads are named in its
 package's `contracts/objects/`) — and binds the names the file is written against: `_bindings`. Three forms are the
-machine's rather than the language's: `(worker N …)` defines its forms as worker N, `(picture name form)` freezes a form
-for `sys__scheduler__add` to hand another worker, `(view name)` snapshots the bindings a computed worker sees — and a
-top-level `if` choosing between `defun`s is defined as it stands (▶ `Machine.load_source`).
+machine's rather than the language's: `(worker N …)` defines its forms as worker N, `(closure_form name form)` freezes
+a form — a closure form, which carries no environment — for `sys__scheduler__add` to queue on another worker,
+`(closure_starter_bindings name)` snapshots the bindings that closure form starts from where it runs — and a top-level
+`if` choosing between `defun`s is defined as it stands (▶ `Machine.load_source`). A program written for an engine
+before v3.0.0 says `(picture name form)` and `(view name)`, and is refused at the boot (▶ `model_folder.py`'s RETIRED_FORMS).
 
 **Memory is counted**: a value is taken apart when its last holder lets go of it. A program can put that off with
 `(sys__garbage_collection__manual #t)`, and what dies meanwhile waits until `(sys__garbage_collection__collect)`,
@@ -143,12 +153,13 @@ mode it replaced: `(let ((was (sys__garbage_collection__manual #t))) … (sys__g
 
 **A verb refuses; the evaluator panics.** A verb that cannot do what it was asked leaves an error value, and the
 program goes on — and so does a form whose head is not a verb (`((if c 'f 'g) x)`, a name nobody bound): an error
-carrying `EVAV`, where the form stood. A procedure chosen as a value is called with `funcall`: `(funcall (if c 'f 'g)
-x)`. The evaluator itself stops in three places — a call it cannot make, a procedure given the wrong number of
-arguments (`EVAV`), a form it has no room to make (`EVNR`), a descent it has no room to remember (`EVAD`) — and each
+carrying `EVAV`, where the form stood; and a procedure given another number of arguments than it has parameters: an
+error carrying `OPCA`, as a verb's is. A procedure chosen as a value is called with `funcall`: `(funcall (if c 'f 'g)
+x)`. The evaluator itself stops in three places — a call it cannot make (`EVAV`, a procedure it cannot read), a form
+it has no room to make (`EVNR`), a descent it has no room to remember (`EVAD`) — and each
 abandons the evaluation where it stands, so the machine stops with it: every door refuses (`e.panic()` names the word) until a
 shutdown and a boot. The runtime's `Machine` shuts down at once and raises `Panic`, the word first; the server answers
-the turn with it, writes `⛔ stopped: EVAV — …` as its last line and ends, and nothing boots it again — starting it
+the turn with it, writes `⛔ stopped: EVNR — …` as its last line and ends, and nothing boots it again — starting it
 again is yours (the UI's start).
 
 **A token** is one program the runtime writes a step — `(begin (position TOKEN POS) (head))` — the token's embedding read
@@ -211,7 +222,7 @@ silvann_base_repl -e '(+ 1 2)'         each form's answer, a line each
 So another program runs it as it would `java`: it writes forms, reads an answer a line, and closes the pipe when it is
 done. An answer is a value as the reader reads it again (`3`, `2.5`, `#t`, `(1 a (2 b))`), an object by its kind
 (`#<nn__buffer @753>`), an error (`#<error BNDU>`, the machine and its names kept), `#<refused …>` (nothing ran), or
-`#<panic EVAV>` — the machine stopped, every form refused until `,reboot`. SIGINT (Ctrl-C) kills the form running and
+`#<panic EVNR>` — the machine stopped, every form refused until `,reboot`. SIGINT (Ctrl-C) kills the form running and
 nothing else: it answers `#<error SCKL>`. The commands are `,help`, `,quit`, `,reboot`, `,load FILE`,
 `,verbs [TEXT]` and `,tools FORM`, which runs the form by the model's tool (below); `--silicon` names another family. nn's buffers come from pools carved once at the boot, so it boots
 none unless asked — `nn__buffer__getnew` answers `#<error NBNP>` — and `--nn` boots small ones (1 MiB at most a buffer),
@@ -264,7 +275,7 @@ tiles on the matrix cores (`v_mfma`), `nvidia_cuda12`
 the GEMMs, the gemvs and the attention's scores on the tensor cores (`mma.sync`), and `x86_avx2` its matrix products
 with AVX-512 where the processor has it, and its int8 products with VNNI where it has that too, chosen when the
 library loads (`SILVANN_CPU_AVX512=0` keeps AVX2, `SILVANN_CPU_VNNI=0` AVX-512's int8); and `x86_base`, a processor
-without AVX2, its experts' products — in integers through SSSE3, which it runs by default as `x86_avx2` does without AVX-512
+without AVX2, its experts' products — in integers through SSSE3, which it runs by default as `x86_avx2` does
 (`experts_int8`), and in floats
 through AVX without FMA where the processor has AVX and F16C, the Xeon E5 v2's (`SILVANN_CPU_AVX=0` keeps nn's there).
 An override takes a call

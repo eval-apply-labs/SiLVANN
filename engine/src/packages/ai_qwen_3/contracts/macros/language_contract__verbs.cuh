@@ -54,6 +54,9 @@
     /* ⭐ A DRAFT'S CHECK — a few positions through the one-position words at once, each row theirs to the bit, the      */ \
     /* matrices read once for all of them. ▶ `cpu/opcodes/mixer__abi.cuh`.                                              */ \
     X(PKG, 23, "ai_qwen_3__deltanet_n",    ai_qwen_3__deltanet_n__zzabi_adapter,    AI_QWEN_3__DELTANET_N) \
-    X(PKG, 24, "ai_qwen_3__moe_n",         ai_qwen_3__moe_n__zzabi_adapter,         AI_QWEN_3__MOE_N)
+    X(PKG, 24, "ai_qwen_3__moe_n",         ai_qwen_3__moe_n__zzabi_adapter,         AI_QWEN_3__MOE_N) \
+    /* ⭐ A POSITION'S ROUTED SUM FROM A's PRODUCTS KEPT APART — every worker's picks added once, in ascending expert   */ \
+    /* index, where a card's tier and the CPU, or two sockets, computed them: the one-worker sum's bits.               */ \
+    X(PKG, 25, "ai_qwen_3__experts_sum",   ai_qwen_3__experts_sum__zzabi_adapter,   AI_QWEN_3__EXPERTS_SUM)
 
 #endif /* SILVANN__PACKAGES_AI_QWEN_3_CONTRACTS_MACROS_LANGUAGE_CONTRACT__VERBS_CUH */

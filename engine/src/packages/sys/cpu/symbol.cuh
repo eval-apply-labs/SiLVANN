@@ -39,7 +39,7 @@
  *
  * ── WHAT IT DOES NOT DO ─────────────────────────────────────────────────────────────────────────────
  * It never gives a number back — the reason, and what giving one back would take, is at the top of
- * `bindings__header.cuh`. It takes no lock: the tables are written by `sys`'s init and then by whoever
+ * `closure_bindings__header.cuh`. It takes no lock: the tables are written by `sys`'s init and then by whoever
  * registers names, which is the C door a composer uses, one launch at a time. It publishes no verb: a
  * program MENTIONS names, and the composer is what registers them.
  * ⛔ AND IT READS A ROW WITHOUT KEEPING ITS HOLD. The register's get hands back a hold, and each table is

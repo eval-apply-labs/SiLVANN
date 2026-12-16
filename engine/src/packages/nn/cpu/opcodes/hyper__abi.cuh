@@ -126,6 +126,63 @@ static sys__heap_node nn_abi__vector__attention_hyper_connection_collapse_fp32(c
     return nn_abi__answer__operand(&argv[2]);
 }
 
+/* `(nn__matrix__attention_hyper_connection_pre_fp32 streams map biases scales out mix hidden stream_count iterations
+ * norm_epsilon epsilon rows)` — `nn__vector__attention_hyper_connection_pre_fp32` for `rows` rows in two launches: row
+ * `t`'s streams `stream_count · hidden` floats on, its collapse `hidden` floats on in `out`, its weights a record of
+ * twice (2 + stream_count)·stream_count floats on in `mix` — what `nn__matrix__attention_hyper_connection_post_fp32`
+ * reads. The map, its biases and its scales are every row's. */
+static sys__heap_node nn_abi__matrix__attention_hyper_connection_pre_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 12u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at[6] = {0}, room[6] = {0};
+    for (unsigned i = 0u; i < 6u; ++i)
+        if (!nn__primitives__room(&argv[i], &at[i], &room[i])) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (argv[6].dtype != SYS__KIND__VALUE_INT || argv[7].dtype != SYS__KIND__VALUE_INT || argv[8].dtype != SYS__KIND__VALUE_INT
+     || argv[9].dtype != SYS__KIND__VALUE_FLOAT || argv[10].dtype != SYS__KIND__VALUE_FLOAT || argv[11].dtype != SYS__KIND__VALUE_INT)
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t hidden = argv[6].args[0], mult = argv[7].args[0], iters = argv[8].args[0], rows = argv[11].args[0];
+    if (hidden == 0ull || hidden > (1ull << 24) || mult == 0ull || mult > NN__HYPER__MULT_MAX || iters == 0ull || iters > 256ull
+     || rows == 0ull || rows > (1ull << 24))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t mix = NN__HYPER__MIX(mult), n = mult * hidden;
+    if (4ull * rows * n > room[0] || !nn__primitives__fits(mix * n, room[1]) || !nn__primitives__fits(mix, room[2])
+     || !nn__primitives__fits(3ull, room[3]) || 4ull * rows * hidden > room[4] || rows * 2ull * mix * 4ull > room[5])
+        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__matrix__attention_hyper_connection_logits_fp32((float*)(uintptr_t)at[5] + mix, (const float*)(uintptr_t)at[0], (const uint16_t*)(uintptr_t)at[1],
+                                                           hidden, mult, (float)sys__heap_node__real(argv[9].args[0]), rows, 2ull * mix);
+    nn->nn__matrix__attention_hyper_connection_pre_fp32((float*)(uintptr_t)at[4], (float*)(uintptr_t)at[5], (const float*)(uintptr_t)at[0],
+                                                        (const uint16_t*)(uintptr_t)at[2], (const uint16_t*)(uintptr_t)at[3], hidden, mult, iters,
+                                                        (float)sys__heap_node__real(argv[10].args[0]), rows, 2ull * mix);
+    return nn_abi__answer__operand(&argv[4]);
+}
+
+/* `(nn__matrix__attention_hyper_connection_post_fp32 streams sublayer_output mix out hidden stream_count rows)` —
+ * `nn__vector__attention_hyper_connection_post_fp32` for `rows` rows in one launch: row `t`'s streams and `out`
+ * `stream_count · hidden` floats on, its sublayer's output `hidden` halves on, its weights the record
+ * `nn__matrix__attention_hyper_connection_pre_fp32` left in `mix`. `out` may be `streams`. */
+static sys__heap_node nn_abi__matrix__attention_hyper_connection_post_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 7u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at[4] = {0}, room[4] = {0};
+    for (unsigned i = 0u; i < 4u; ++i)
+        if (!nn__primitives__room(&argv[i], &at[i], &room[i])) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (argv[4].dtype != SYS__KIND__VALUE_INT || argv[5].dtype != SYS__KIND__VALUE_INT || argv[6].dtype != SYS__KIND__VALUE_INT)
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t hidden = argv[4].args[0], mult = argv[5].args[0], rows = argv[6].args[0];
+    if (hidden == 0ull || hidden > (1ull << 24) || mult == 0ull || mult > NN__HYPER__MULT_MAX || rows == 0ull || rows > (1ull << 24))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t mix = NN__HYPER__MIX(mult);
+    if (4ull * rows * mult * hidden > room[0] || !nn__primitives__fits(rows * hidden, room[1]) || rows * 2ull * mix * 4ull > room[2]
+     || 4ull * rows * mult * hidden > room[3])
+        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__matrix__attention_hyper_connection_post_fp32((float*)(uintptr_t)at[3], (const float*)(uintptr_t)at[0], (const uint16_t*)(uintptr_t)at[1],
+                                                         (const float*)(uintptr_t)at[2] + mult, 2ull * mix, (const float*)(uintptr_t)at[2] + 2ull * mult,
+                                                         2ull * mix, hidden, mult, rows);
+    return nn_abi__answer__operand(&argv[3]);
+}
+
 /* `(nn__vector__engram_gate_fp32 streams key_value weights hidden stream_count epsilon)` — DeepSeek-V4's n-gram memory's
  * write: each of the `stream_count` streams (floats) takes the value (`key_value`'s last `hidden` halves) gated by how
  * well it matches its key (`key_value`'s first `stream_count · hidden`), `weights` the gate's maps' product a row a
@@ -185,6 +242,8 @@ SYS__ENGINE__ABI__ENTRY(nn_abi__vector__attention_hyper_connection_post)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__attention_hyper_connection_pre_fp32)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__attention_hyper_connection_post_fp32)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__attention_hyper_connection_collapse_fp32)
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__attention_hyper_connection_pre_fp32)
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__attention_hyper_connection_post_fp32)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__engram_gate_fp32)
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_HYPER__ABI_CUH */

@@ -1,8 +1,8 @@
 #ifndef SILVANN__ENGINE_ABI_BUILDING_CUH
 #define SILVANN__ENGINE_ABI_BUILDING_CUH
 
-/* ══ BUILDING A PROGRAM — LISTS, CELLS, PICTURES, BINDINGS, TEXT AND NAMES ════════════════════════════
- * The doors a caller builds a program with before it runs: a list and its cells, a picture of a
+/* ══ BUILDING A PROGRAM — LISTS, CELLS, CLOSURE FORMS, BINDINGS, TEXT AND NAMES ═══════════════════════
+ * The doors a caller builds a program with before it runs: a list and its cells, a closure form of a
  * program and a program back from one, an environment, text in and out, and names in and out. */
 
 /* ⛔ A NAME SPELLED FROM OUT HERE MUST BE SPELLED WITH THE STRING THE SYMBOL TABLE HOLDS. The cell takes no
@@ -11,7 +11,7 @@
  * where they are asked — one hash and one lookup per spelled name, and nothing for any other cell. */
 static __device__ inline bool engine__machine__zzprivate_names_interned(const sys__heap_node* cells, uint64_t count) {
     for (uint64_t i = 0ull; i < count; ++i)
-        if (sys__bindings__spelled(cells[i].dtype) && !sys__symbol__interned(cells[i].args[0])) return false;
+        if (sys__closure_bindings__spelled(cells[i].dtype) && !sys__symbol__interned(cells[i].args[0])) return false;
     return true;
 }
 
@@ -92,27 +92,28 @@ int engine_abi__list__from_cells(const sys__heap_node* cells, unsigned int count
     return 1;
 }
 
-/* ── A PICTURE OF A PROGRAM, AND A PROGRAM BACK FROM ONE ──────────────────────────────────
- * A picture is a program with nothing writable in it: plain arrays all the way down, so any number of
+/* ── A CLOSURE FORM OF A PROGRAM, AND A PROGRAM BACK FROM ONE ─────────────────────────────
+ * A closure form is a program with nothing writable in it: plain arrays all the way down, so any number of
  * readers hold one at once with nothing coordinating them. Making one costs a walk; reading one costs an
- * addition.
+ * addition. It carries no environment: its names are read in the closure starter bindings it runs in, so one form
+ * serves every environment it is handed with (its kind is `sys__frozen_list`, as a procedure's body is).
  *
  * ⭐ THEY ARE A PAIR BECAUSE NEITHER END IS USEFUL ALONE FROM OUTSIDE. A caller that can freeze and not
  *   thaw holds something it can never run; one that can thaw and not freeze has no way to come by a
- *   picture. Inside the engine the two ends already have different owners — a procedure is frozen where it
+ *   closure form. Inside the engine the two ends already have different owners — a procedure is frozen where it
  *   is defined and thawed where it is called — and a caller reaching across this door needs both halves.
  *
- * ⛳ THE ANSWER'S KIND IS THE ONE A PICTURE ALREADY USES FOR AN ARRAY INSIDE IT: counted, and not part of
- *   any list's structure. That is exactly what a picture is to whoever holds one, so the tag is read
+ * ⛳ THE ANSWER'S KIND IS THE ONE A FROZEN LIST ALREADY USES FOR AN ARRAY INSIDE IT: counted, and not part
+ *   of any list's structure. That is exactly what a closure form is to whoever holds one, so the tag is read
  *   rather than invented. */
-/* Freeze a program into a picture, answered as the cell that names it — so it goes into another call's
+/* Freeze a program into a closure form, answered as the cell that names it — so it goes into another call's
  * cells the way every other answer here does.
- * ⛔ THE PROGRAM IS NOT CONSUMED AND THE PICTURE IS A SECOND THING. A caller holds two afterwards and owes
+ * ⛔ THE PROGRAM IS NOT CONSUMED AND THE CLOSURE FORM IS A SECOND THING. A caller holds two afterwards and owes
  * a word about both; a refused freeze hands back nothing at all, so there is no half-owned case.
  * ⛳ A LIST REACHED TWICE, A LIST INSIDE ITSELF, AN EMPTY ONE, OR ONE TOO LONG TO FIT A CHUNK — the package
- * refuses each of them and says which. This answers only that there is no picture; which refusal it was is
+ * refuses each of them and says which. This answers only that there is no closure form; which refusal it was is
  * a question about what was raised, and has a different door. */
-int engine_abi__picture__freeze(sys__heap_node program, sys__heap_node* answer) {
+int engine_abi__closure_form__freeze(sys__heap_node program, sys__heap_node* answer) {
     if (answer == 0) return 0;
     memset(answer, 0, sizeof *answer);
     answer->dtype = SYS__KIND__VALUE_NULL;
@@ -125,17 +126,17 @@ int engine_abi__picture__freeze(sys__heap_node program, sys__heap_node* answer) 
     return 1;
 }
 
-/* And back: a list of the caller's own, made from a picture the caller is holding.
- * ⛔ THE ANSWER TAKES NO HOLD ON THE PICTURE, which is precisely what lets many callers thaw one picture at
- * the same time — and it is also why the picture is still the caller's to let go of afterwards. Letting go
+/* And back: a list of the caller's own, made from a closure form the caller is holding.
+ * ⛔ THE ANSWER TAKES NO HOLD ON THE CLOSURE FORM, which is precisely what lets many callers thaw one closure
+ * form at the same time — and it is also why the closure form is still the caller's to let go of afterwards. Letting go
  * of it while a thaw is running takes the ground out from under that thaw. */
-int engine_abi__picture__thaw(sys__heap_node picture, sys__heap_node* answer) {
+int engine_abi__closure_form__thaw(sys__heap_node closure_form, sys__heap_node* answer) {
     if (answer == 0) return 0;
     memset(answer, 0, sizeof *answer);
     answer->dtype = SYS__KIND__VALUE_NULL;
-    if (!engine__machine__zzpackage_live() || picture.args[0] == 0ull) return 0;
+    if (!engine__machine__zzpackage_live() || closure_form.args[0] == 0ull) return 0;
     uint64_t got = 0ull;
-    ENGINE__MACHINE__AS_THE_HOST(got = sys__list__deep_copy_from_node_array(picture.args[0]));
+    ENGINE__MACHINE__AS_THE_HOST(got = sys__list__deep_copy_from_node_array(closure_form.args[0]));
     if (got == 0ull) return 0;
     answer->dtype   = SYS__KIND__OBJECT_REFERENCE;
     answer->args[0] = got;
@@ -160,7 +161,7 @@ unsigned int engine_abi__heap_object__release(unsigned long long offset) {
 unsigned long long engine_abi__bindings__create(unsigned long long symbols, unsigned long long base) {
     if (!engine__machine__zzpackage_live()) return 0ull;
     uint64_t got = 0ull;
-    ENGINE__MACHINE__AS_THE_HOST(got = sys__bindings__create(symbols, base));
+    ENGINE__MACHINE__AS_THE_HOST(got = sys__closure_bindings__create(symbols, base));
     return got;
 }
 
@@ -169,13 +170,13 @@ unsigned long long engine_abi__bindings__create(unsigned long long symbols, unsi
 unsigned long long engine_abi__bindings__symbols(unsigned long long bindings) {
     if (!engine__machine__zzpackage_live() || bindings == 0ull) return 0ull;
     uint64_t got = 0ull;
-    ENGINE__MACHINE__AS_THE_HOST(got = sys__bindings__symbols(bindings));
+    ENGINE__MACHINE__AS_THE_HOST(got = sys__closure_bindings__symbols(bindings));
     return got;
 }
 
 /* The widest an environment can be, which is what a composer with no environment spells names against. */
 unsigned long long engine_abi__bindings__width_max(void) {
-    return SYS__BINDINGS__WIDTH_MAX;
+    return SYS__CLOSURE_BINDINGS__WIDTH_MAX;
 }
 
 /* ── TEXT, IN AND OUT ────────────────────────────────────────────────────────────────────────────────

@@ -11,9 +11,15 @@
 /* ══ A MODEL'S ROUTED EXPERTS, AS nn RUNS THEM — ▶ `routed__header.cuh` ══════════════════════════════════════════════ */
 
 /* The router's door: plain top-k without a bias, GLM's sigmoid-and-bias door where `score` is `NN__ROUTED__BIASED`, and
- * the scored door — its score `score` names (▶ `NN__VECTOR__SCORE_*`) — otherwise. */
+ * the scored door — its score `score` names (▶ `NN__VECTOR__SCORE_*`) — otherwise; with a `factor` plane, the scored door
+ * over two routers' logits. */
 static void nn__routed__zzprivate_pick(const nn__dispatcher* nn, uint64_t* values, uint64_t stride, uint64_t weights, uint64_t logits,
-                                       uint64_t bias, float scale, uint64_t length, uint64_t key, uint64_t score) {
+                                       uint64_t bias, float scale, uint64_t length, uint64_t key, uint64_t score, uint64_t factor) {
+    if (factor != 0ull) {
+        nn->nn__vector__top_k_scored_pair(values, stride, (uint16_t*)(uintptr_t)weights, (const uint16_t*)(uintptr_t)logits,
+                                        (const uint16_t*)(uintptr_t)bias, (const uint16_t*)(uintptr_t)factor, length, key, score);
+        return;
+    }
     if (bias == 0ull)
         nn->nn__vector__top_k(values, stride, (uint16_t*)(uintptr_t)weights, (const uint16_t*)(uintptr_t)logits, length, key);
     else if (score == NN__ROUTED__BIASED)
@@ -31,24 +37,31 @@ static uint64_t nn__routed__top_k(sys__engine__ctx* ctx, const nn__dispatcher* n
 
 static uint64_t nn__routed__zzprivate_top_k(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights,
                                             uint64_t logits, uint64_t bias, float scale, uint64_t n, uint64_t k, uint64_t score,
-                                            uint64_t* chosen, bool wait);
+                                            uint64_t* chosen, bool wait, uint64_t factor);
 static uint64_t nn__routed__top_k_scored(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights,
                                          uint64_t logits, uint64_t bias, float scale, uint64_t n, uint64_t k, uint64_t score,
                                          uint64_t* chosen) {
-    return nn__routed__zzprivate_top_k(ctx, nn, picks, weights, logits, bias, scale, n, k, score, chosen, true);
+    return nn__routed__zzprivate_top_k(ctx, nn, picks, weights, logits, bias, scale, n, k, score, chosen, true, 0ull);
+}
+
+static uint64_t nn__routed__top_k_scored_pair(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights,
+                                              uint64_t logits, uint64_t bias, uint64_t factor, uint64_t n, uint64_t k,
+                                              uint64_t score, uint64_t* chosen) {
+    if (bias == 0ull || factor == 0ull) return NN__PRIMITIVES__FAULT_BOUNDS;
+    return nn__routed__zzprivate_top_k(ctx, nn, picks, weights, logits, bias, 1.0f, n, k, score, chosen, true, factor);
 }
 
 static uint64_t nn__routed__guess(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights, uint64_t logits,
                                   uint64_t bias, float scale, uint64_t n, uint64_t k, uint64_t score) {
     if (k > NN__ROUTED__GUESS_MAX) return NN__PRIMITIVES__FAULT_BOUNDS;
-    return nn__routed__zzprivate_top_k(ctx, nn, picks, weights, logits, bias, scale, n, k, score, 0, false);
+    return nn__routed__zzprivate_top_k(ctx, nn, picks, weights, logits, bias, scale, n, k, score, 0, false, 0ull);
 }
 
 /* The router's pick into `picks`' words: on the card's view of the heap, waited for where `wait`; else through a landing,
  *   always waited for. */
 static uint64_t nn__routed__zzprivate_top_k(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights,
                                             uint64_t logits, uint64_t bias, float scale, uint64_t length, uint64_t k, uint64_t score,
-                                            uint64_t* chosen, bool wait) {
+                                            uint64_t* chosen, bool wait, uint64_t factor) {
     if (k == 0ull || k > NN__VECTOR__TOP_K_MAX || (bias != 0ull && k > NN__VECTOR__ROUTER_K_MAX) || sys__node_array__length(picks) < k)
         return NN__PRIMITIVES__FAULT_BOUNDS;
     /* ⛔ ONLY VALUE WORDS ARE WRITTEN, AND ONLY INTO ELEMENTS THAT HOLD NO REFERENCE: an int is written over, a null
@@ -68,7 +81,7 @@ static uint64_t nn__routed__zzprivate_top_k(sys__engine__ctx* ctx, const nn__dis
     const uint64_t words = (uint64_t)(&cells[1].args[0] - &cells[0].args[0]);
     if (ctx->heap_card != 0 && cells >= ctx->heap_host && (uint64_t)(cells - ctx->heap_host) + k <= ctx->heap_nodes) {
         sys__heap_node* card = ctx->heap_card + (cells - ctx->heap_host);
-        nn__routed__zzprivate_pick(nn, &card[0].args[0], words, weights, logits, bias, scale, length, k, score);
+        nn__routed__zzprivate_pick(nn, &card[0].args[0], words, weights, logits, bias, scale, length, k, score, factor);
         if (!wait) return 0u;
         if (!sys__device__completed(ctx->family)) return NN__PRIMITIVES__FAULT_NO_DEVICE;
         if (chosen != 0) for (uint64_t j = 0u; j < k; ++j) chosen[j] = cells[j].args[0];
@@ -77,7 +90,7 @@ static uint64_t nn__routed__zzprivate_top_k(sys__engine__ctx* ctx, const nn__dis
     void* landing = 0;
     uint64_t got[NN__VECTOR__TOP_K_MAX];
     if (!sys__memory__allocate(ctx->family, &landing, k * sizeof(uint64_t))) return NN__PRIMITIVES__FAULT_NO_DEVICE;
-    nn__routed__zzprivate_pick(nn, (uint64_t*)landing, 1ull, weights, logits, bias, scale, length, k, score);
+    nn__routed__zzprivate_pick(nn, (uint64_t*)landing, 1ull, weights, logits, bias, scale, length, k, score, factor);
     const bool read = sys__memory__read(ctx->family, got, landing, k * sizeof(uint64_t));
     sys__memory__free(ctx->family, landing);
     if (!read) return NN__PRIMITIVES__FAULT_NO_DEVICE;
@@ -133,13 +146,18 @@ static void nn__routed__zzprivate_up(const nn__dispatcher* nn, unsigned int* ove
         }
         up.count = m;
         /* in integers where the columns are whole blocks of the int8 gemv's (▶ `nn__routed__rows` on why) */
-        if (r->int8 && r->hidden % NN__TURBOQUANT__INT8_BLOCK == 0u) nn->nn__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
+        /* A at the experts' width — its door the width's (▶ src/docs/design/pending/integer_experts.md §4) */
+        if (r->int8_vector && r->bits == 4u && r->hidden % 32u == 0u) nn->nn__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
+        else if (r->int8_vector && r->bits == 8u && r->hidden % 32u == 0u) nn->nn__vector__matrix_multiply_vector_grouped_int8_tq8_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
+        else if (r->int16 && r->hidden % 32u == 0u) nn->nn__vector__matrix_multiply_vector_grouped_int16_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
+        else if (r->int8 && r->hidden % NN__TURBOQUANT__INT8_BLOCK == 0u) nn->nn__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
         else         nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
     }
 }
 
 /* `routed = zero + Σ w · down(rotate(act(gu)))` over the `n` picks whose gate-and-up rows are `gu`'s first `n` — pick
- * `which[i]` in the slot at `slot[i]`, its weight the hand's `which[i]`-th — summed in that order. */
+ * `which[i]` in the slot at `slot[i]`, its weight the hand's `which[i]`-th — summed in that order; with `apart` each
+ * pick's product into its own slot of `routed`, the hand's `which[i]`-th. */
 static void nn__routed__zzprivate_down(const nn__dispatcher* nn, unsigned int* overflowed, const nn__routed* r, uint64_t hand, uint64_t routed,
                                        uint64_t gu, uint64_t act, uint64_t actr, const uint64_t* slot, const uint64_t* element, uint64_t length) {
     const uint64_t H = r->hidden, I = r->inter;
@@ -155,7 +173,16 @@ static void nn__routed__zzprivate_down(const nn__dispatcher* nn, unsigned int* o
         }
         down.count = m;
         const uint64_t onto = c == 0u ? r->zero : routed, x = actr + 2u * c * I;
-        if (r->int8 && I % NN__TURBOQUANT__INT8_BLOCK == 0u)
+        if (r->apart)                                                /* A's products, a slot a pick (▶ the header) */
+            (r->bits == 4u ? nn->nn__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16 : nn->nn__vector__matrix_multiply_vector_grouped_products_int8_tq8_tqfp16_fp16)(
+                (float*)(uintptr_t)routed, down, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)(hand + 2u * H), H, I);
+        else if (r->int8_vector && (r->bits == 4u || r->bits == 8u) && I % 32u == 0u)
+            (r->bits == 4u ? nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16 : nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq8_tqfp16_fp16)(
+                (uint16_t*)(uintptr_t)routed, down, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)(hand + 2u * H), (const uint16_t*)(uintptr_t)onto, H, I, overflowed);
+        else if (r->int16 && I % 32u == 0u)
+            nn->nn__vector__matrix_multiply_vector_grouped_sum_int16_tq_tqfp16_fp16((uint16_t*)(uintptr_t)routed, down, (const uint16_t*)(uintptr_t)x,
+                                                   (const uint16_t*)(uintptr_t)(hand + 2u * H), (const uint16_t*)(uintptr_t)onto, H, I, overflowed);
+        else if (r->int8 && I % NN__TURBOQUANT__INT8_BLOCK == 0u)
             nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16((uint16_t*)(uintptr_t)routed, down, (const uint16_t*)(uintptr_t)x,
                                                    (const uint16_t*)(uintptr_t)(hand + 2u * H), (const uint16_t*)(uintptr_t)onto, H, I, overflowed);
         else
@@ -414,6 +441,21 @@ static void nn__routed__zzprivate_ahead(sys__engine__ctx* ctx, const nn__routed*
     if (n != 0u) (void)nn__expert__read_ahead(ctx->family, nx->layer, nx->type, ids, n, nn__routed__zzprivate_ahead_count(r), &nx->backing);
 }
 
+/* A pick's expert, its marks taken off: past `2·experts` another card's of a group's share, past `experts` held by a
+ * card's tier (▶ `nn__routed__zzprivate_picks`, `nn__expert_tier__chunk`). */
+static uint64_t nn__routed__zzprivate_expert(uint64_t pick, uint64_t experts) {
+    return pick >= 2u * experts ? pick - 2u * experts : pick >= experts ? pick - experts : pick;
+}
+/* How many of a worker's picks — `first`'s `n_first` and `second`'s `n_second`, each a place in `ids` — have an expert
+ * index under `id`: the pick's place where A's picks are laid out by index (▶ the header). */
+static uint64_t nn__routed__zzprivate_rank(const uint64_t* ids, const uint64_t* first, uint64_t n_first, const uint64_t* second,
+                                           uint64_t n_second, uint64_t id) {
+    uint64_t rank = 0u;
+    for (uint64_t k = 0u; k < n_first; ++k) rank += ids[first[k]] < id ? 1u : 0u;
+    for (uint64_t k = 0u; k < n_second; ++k) rank += ids[second[k]] < id ? 1u : 0u;
+    return rank;
+}
+
 static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__dispatcher* nn, const nn__routed* r, uint64_t hand,
                                      uint64_t picks, const nn__expert_tier* tier, uint64_t routed, nn__routed__done* done) {
     const uint64_t H = r->hidden, I = r->inter, E = r->experts, K = r->top_k, first = r->first, count = r->count;
@@ -423,6 +465,9 @@ static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__dispatcher
      || (tier != 0 && (r->backing.file != 0ull || tier->top_k != K || K > NN__MATRIX_GROUPS__MAX)))
         return NN__ROUTED__FAULT_SHAPE;
     if (r->scratch_room < 8u * K * I) return NN__ROUTED__FAULT_ROOM;
+    if (r->apart && !(r->int8_vector && (r->bits == 4u || r->bits == 8u) && I % 32u == 0u && H % 32u == 0u)) return NN__ROUTED__FAULT_SHAPE;
+    /* A's products apart: every slot 0 first, each pick's then written by the worker that computes it */
+    if (r->apart && !sys__memory__zero(ctx->family, (void*)(uintptr_t)routed, (size_t)(4u * K * H))) return NN__PRIMITIVES__FAULT_NO_DEVICE;
     unsigned int* over = ctx->fault_word;
     /* every pick read once — or, where this worker's tier was visited just before (▶ `nn__routed__visit`), as that visit
      *   read them — and the ones this worker holds, as its collection numbers them */
@@ -481,12 +526,17 @@ static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__dispatcher
         done->n = n; done->actr = actr;
     }
     /* ② the gate-and-up of the ones in memory while the rest arrive; ③ the layer's reads settled — the picks' and any a
-     *   prediction queued — and the rest's; then every pick's down summed in pick order. A pick's place is its rank
-     *   among this worker's picks. */
+     *   prediction queued — and the rest's; then every pick's down summed in that order. A pick's place is its rank
+     *   among this worker's picks: in pick order, or A's by expert index (▶ the header). */
     uint64_t at_ready[NN__ROUTED__PICKS_MAX], at_away[NN__ROUTED__PICKS_MAX];
-    for (uint64_t a = 0u, b = 0u; a < ready || b < n_away; ) {
-        if (b == n_away || (a < ready && which[a] < away[b])) { at_ready[a] = a + b; ++a; }
-        else { at_away[b] = a + b; ++b; }
+    if (r->int8_vector) {
+        for (uint64_t a = 0u; a < ready; ++a) at_ready[a] = nn__routed__zzprivate_rank(ids, which, ready, away, n_away, ids[which[a]]);
+        for (uint64_t b = 0u; b < n_away; ++b) at_away[b] = nn__routed__zzprivate_rank(ids, which, ready, away, n_away, ids[away[b]]);
+    } else {
+        for (uint64_t a = 0u, b = 0u; a < ready || b < n_away; ) {
+            if (b == n_away || (a < ready && which[a] < away[b])) { at_ready[a] = a + b; ++a; }
+            else { at_away[b] = a + b; ++b; }
+        }
     }
     uint64_t all_slot[NN__ROUTED__PICKS_MAX], all_which[NN__ROUTED__PICKS_MAX];
     if (ready != 0u) nn__routed__zzprivate_up(nn, over, r, hand, gu, slot, at_ready, ready);
@@ -506,7 +556,8 @@ static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__dispatcher
         nn__routed__zzprivate_up(nn, over, r, hand, gu, away_slot, at_away, n_away);
     }
     if (n == 0u) {                                                   /* every pick another worker's: a sum of nothing */
-        nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)routed, (const uint16_t*)(uintptr_t)r->zero, (const uint16_t*)(uintptr_t)r->zero, H, over);
+        if (!r->apart)                                               /* (apart, every slot 0 already) */
+            nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)routed, (const uint16_t*)(uintptr_t)r->zero, (const uint16_t*)(uintptr_t)r->zero, H, over);
         if (tier == 0 && r->backing.file != 0ull) nn__expert_tier__drain(ctx->family, layer, type, &r->backing);   /* NN-218 */
         return 0u;
     }
@@ -535,6 +586,10 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
      *   `MEASURED` (measurements/2026-12-03_nn252_x86_base_experts_node03.md): handed 1,152 columns, the int8 body answered
      *   its sum over the first 1,024 to the byte, 0.35 of the largest off the exact body. */
     const bool up8 = r->int8 && H % NN__EXPERT__INT8_BLOCK == 0u, down8 = r->int8 && I % NN__EXPERT__INT8_BLOCK == 0u;
+    const bool up16 = r->int16 && H % 32u == 0u, down16 = r->int16 && I % 32u == 0u;   /* a row one integer: any whole words */
+    /* A at the experts' width (4 or 8 bits): its doors the width's (▶ src/docs/design/pending/integer_experts.md §4) */
+    const bool a_width = r->int8_vector && (D == 4u || D == 8u);
+    const bool up8v = a_width && H % 32u == 0u, down8v = a_width && I % 32u == 0u;
     /* ① every row's picks, read; the ones this worker holds inverted — each expert used, and its picks */
     uint64_t chosen[NN__VECTOR__TOP_K_MAX];
     uint16_t weight[NN__VECTOR__TOP_K_MAX];
@@ -581,7 +636,14 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
             if (marked != holds) continue;
             const uint64_t id = marked ? chosen[j] - E : chosen[j];
             if (id < first || id >= first + count) continue;                       /* another worker's */
-            rows_of[P] = (uint32_t)t; slot_of[P] = (uint32_t)(t * K + j); w_of[P] = weight[j]; expert_of[P] = (uint32_t)(id - first);
+            /* its sum's slot: its place among the row's picks — A's by expert index, so every worker lays a row's sums
+             *   out alike and the rows' sum adds them in that order (▶ the header) */
+            uint64_t place = j;
+            if (a_width) {
+                place = 0u;
+                for (uint64_t q = 0u; q < K; ++q) place += nn__routed__zzprivate_expert(chosen[q], E) < id ? 1u : 0u;
+            }
+            rows_of[P] = (uint32_t)t; slot_of[P] = (uint32_t)(t * K + place); w_of[P] = weight[j]; expert_of[P] = (uint32_t)(id - first);
             ++picked[expert_of[P]];
             ++P;
         }
@@ -605,8 +667,10 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
     }
     for (uint64_t o = 0u, at = 0u; o < used; ++o) { begin[order[o]] = (uint32_t)at; at += picked[order[o]]; }
     const uint64_t xs = r->scratch, pairs_at = xs + ((2u * n * H + 7u) & ~7ull), wj_at = pairs_at + 16u * P;
-    const uint64_t gu = (wj_at + 2u * P + 7u) & ~7ull, act = gu + 4u * P * I, actr = act + 2u * P * I, acc = (actr + 2u * P * I + 7u) & ~7ull;
-    if (fault == 0u && acc + 4u * n * K * H - xs > r->scratch_room) fault = NN__ROUTED__FAULT_ROOM;
+    const uint64_t gu = (wj_at + 2u * P + 7u) & ~7ull, act = gu + 4u * P * I, actr = act + 2u * P * I, sums = (actr + 2u * P * I + 7u) & ~7ull;
+    if (fault == 0u && sums + 4u * n * K * H - xs > r->scratch_room) fault = NN__ROUTED__FAULT_ROOM;
+    const uint64_t acc = r->apart ? routed : sums;                   /* apart, the sums are the caller's slots (▶ the header) */
+    if (r->apart && !(up8v && down8v)) fault = NN__ROUTED__FAULT_SHAPE;
     if (fault == 0u) {
         pairs = (uint32_t*)malloc(sizeof(uint32_t) * 4u * (P + 1u));
         laid = (uint32_t*)malloc(sizeof(uint32_t) * (P + 1u));
@@ -710,7 +774,9 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
             }
             g.count = k;
             if (k > 0u && fault == 0u) {
-                if (up8) nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xs, (const uint32_t*)(uintptr_t)pairs_at, H, over);
+                if (up8v) (D == 4u ? nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq4_tqfp16_fp16 : nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq8_tqfp16_fp16)((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xs, (const uint32_t*)(uintptr_t)pairs_at, H, over);
+                else if (up16) nn->nn__matrix__matrix_multiply_grouped_pairs_int16_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xs, (const uint32_t*)(uintptr_t)pairs_at, H, over);
+                else if (up8) nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xs, (const uint32_t*)(uintptr_t)pairs_at, H, over);
                 else         nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xs, (const uint32_t*)(uintptr_t)pairs_at, H, over);
             }
         }
@@ -723,7 +789,7 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
             const uint64_t e = order[o];
             const uint64_t at = nn__routed__zzprivate_slot_in(r, ring, e);
             if (at == 0ull) { fault = NN__ROUTED__FAULT_EXPERT; break; }
-            (down8 ? nn->nn__expert__rows_sum_int8 : nn->nn__expert__rows_sum)((float*)(uintptr_t)acc, (const uint8_t*)(uintptr_t)(at + r->down),
+            (down8v ? (D == 4u ? nn->nn__expert__rows_sum_int8_tq4 : nn->nn__expert__rows_sum_int8_tq8) : down16 ? nn->nn__expert__rows_sum_int16 : down8 ? nn->nn__expert__rows_sum_int8 : nn->nn__expert__rows_sum)((float*)(uintptr_t)acc, (const uint8_t*)(uintptr_t)(at + r->down),
                                    r->down_lut - r->down, (const uint8_t*)(uintptr_t)(at + r->down_lut), 2u * H,
                                    (const uint16_t*)(uintptr_t)actr, (const uint32_t*)(uintptr_t)(pairs_at + 8u * (P + begin[e])),
                                    (const uint16_t*)(uintptr_t)wj_at, picked[e], D, H, I);
@@ -767,7 +833,7 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
     }
     /* ③ a model's own addition to the picks' sums, then the rows: each its picks' sums added in pick order */
     if (fault == 0u && mask != 0 && P != 0u) fault = mask(model, ctx, P, laid, actr, wj_at, pairs_at + 8u * P, acc);
-    if (fault == 0u) {
+    if (fault == 0u && !r->apart) {
         if (!sys__memory__zero(ctx->family, (void*)(uintptr_t)routed, 2u * n * H)) fault = NN__PRIMITIVES__FAULT_NO_DEVICE;
         else nn->nn__expert__rows_reduce((uint16_t*)(uintptr_t)routed, (float*)(uintptr_t)acc, (const uint16_t*)(uintptr_t)routed, n, K, H, over);
     }
@@ -777,6 +843,41 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
     /* a disk's cache feeding a one-way tier: its notes for this layer taken, the chunk's picks computed (▶ NN-218) */
     if (fault == 0u && tier == 0 && r->backing.file != 0ull) nn__expert_tier__drain(ctx->family, r->layer, r->type, &r->backing);
     return fault;
+}
+
+/* ⭐ A POSITION'S SLOTS SUMMED (▶ the header): `products` — what `position` left apart — and `others`, another worker's or 0,
+ *   into `routed`, the picks in ascending expert index: the grouped sum's steps over the same products, so its bits. */
+static uint64_t nn__routed__sum(sys__engine__ctx* ctx, const nn__dispatcher* nn, const nn__routed* r, uint64_t products, uint64_t others,
+                                uint64_t picks, uint64_t routed) {
+    const uint64_t K = r->top_k, E = r->experts;
+    if (K == 0u || K > NN__ROUTED__PICKS_MAX || r->hidden == 0u || sys__node_array__length(picks) < K) return NN__ROUTED__FAULT_SHAPE;
+    uint64_t id[NN__ROUTED__PICKS_MAX], every[NN__ROUTED__PICKS_MAX];
+    for (uint64_t j = 0u; j < K; ++j) {
+        const sys__heap_node p = sys__node_array__borrow(picks, j);
+        if (p.dtype != SYS__KIND__VALUE_INT || p.args[0] >= 3u * E) return NN__ROUTED__FAULT_EXPERT;
+        id[j] = nn__routed__zzprivate_expert(p.args[0], E);
+        every[j] = j;
+    }
+    uint64_t order = 0u;                                             /* the k-th smallest's slot in four bits at 4·k */
+    for (uint64_t j = 0u; j < K; ++j) order |= j << (4u * nn__routed__zzprivate_rank(id, every, K, every, 0u, id[j]));
+    nn->nn__expert__products_sum((uint16_t*)(uintptr_t)routed, (const float*)(uintptr_t)products, (const float*)(uintptr_t)others,
+                                 order, K, (const uint16_t*)(uintptr_t)r->zero, r->hidden, ctx->fault_word);
+    return 0u;
+}
+
+/* ⭐ A CHUNK'S SLOTS SUMMED (▶ the header): `products` — what `rows` left apart, a row's picks by index — with `others` added
+ *   in where it is not 0 (each slot one worker's, the other's 0: the sum is the product), into `routed`'s `n` rows, each
+ *   row's slots added in that order — the rows' sum `rows` makes, its bits. */
+static uint64_t nn__routed__rows_sum(sys__engine__ctx* ctx, const nn__dispatcher* nn, const nn__routed* r, uint64_t products,
+                                     uint64_t others, uint64_t n, uint64_t routed) {
+    const uint64_t H = r->hidden, K = r->top_k;
+    if (n == 0u || H == 0u || K == 0u) return NN__ROUTED__FAULT_SHAPE;
+    unsigned int* over = ctx->fault_word;
+    if (others != 0u)
+        nn->nn__vector__add_fp32_fp32_fp32((float*)(uintptr_t)products, (const float*)(uintptr_t)products, (const float*)(uintptr_t)others, n * K * H);
+    if (!sys__memory__zero(ctx->family, (void*)(uintptr_t)routed, 2u * n * H)) return NN__PRIMITIVES__FAULT_NO_DEVICE;
+    nn->nn__expert__rows_reduce((uint16_t*)(uintptr_t)routed, (float*)(uintptr_t)products, (const uint16_t*)(uintptr_t)routed, n, K, H, over);
+    return 0u;
 }
 
 #endif /* SILVANN__PACKAGES_NN_CPU_ROUTED__IMPL_CUH */

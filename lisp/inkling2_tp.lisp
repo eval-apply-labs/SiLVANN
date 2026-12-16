@@ -20,19 +20,20 @@
 ;;   TP_STEP              what comes before an application: 1 the loop's start kept, 2 a pass's end handed on and the
 ;;                        loop's start again, 0 nothing
 ;;   TP_POS               a node array: the position and its place in a sliding layer's ring, set by card 0 before it hands
-;;                        the others their picture — a prompt chunk's first position, and TP_N its rows
-;;   TP_A TP_R            node arrays, a cell a card: the application a card's picture is at, and a chunk's row — a
-;;                        picture writes no binding
-;;   STREAM_OF LOOP_START_OF STATES_OF PASS_STATES_OF ONES_OF HAND_OF PICKS_OF ROUTED_OF WORK_OF LAYER_TABLES_OF
-;;   APPLICATION_TABLES_OF EXPERTS_CARD_OF STREAM_ROWS_OF LOOP_START_ROWS_OF STATES_ROWS_OF PASS_STATES_ROWS_OF HANDS_OF
+;;                        the others their closure form — a prompt chunk's first position, and TP_N its rows
+;;   TP_A TP_R            node arrays, a cell a card: the application a card's closure form is at, and a chunk's row —
+;;                        a closure form writes no binding
+;;   STREAM_OF LOOP_START_OF STATES_OF PASS_STATES_OF ONES_OF HANDED_INPUT_OF PICKS_OF ROUTED_OF WORK_OF LAYER_TABLES_OF
+;;   APPLICATION_TABLES_OF EXPERTS_CARD_OF STREAM_ROWS_OF LOOP_START_ROWS_OF STATES_ROWS_OF PASS_STATES_ROWS_OF HANDED_INPUTS_OF
 ;;   ROUTED_ROWS_OF WORK_ROWS_OF
-;;                        a card's own buffers and tables, an array indexed by its worker: a picture names them through
+;;                        a card's own buffers and tables, an array indexed by its worker: a closure form names them
+;;                        through
 ;;                        (sys__worker__id), as it cannot call a procedure
 
 
 ;; ── card 0: its share of the experts, the cards' sums added; an application with the group ─────────────────────────
 (defun (experts_group layer_number)
-  (begin (ai_thinkingmachines__inkling_2__experts hand picks (nth EXPERTS_CARD layer_number) routed)
+  (begin (ai_thinkingmachines__inkling_2__experts handed_input picks (nth EXPERTS_CARD layer_number) routed)
          (nn__vector__partials_reduce GROUP routed routed HIDDEN)))
 
 (defun (layer_group layer_number application with_messages pos ring_row)
@@ -60,7 +61,7 @@
                           (set! layer_number (+ layer_number 1)))))
          (type stream)))
 
-;; a position: every other card handed its picture first, card 0's embedding every card's, card 0's layers, the
+;; a position: every other card handed its closure form first, card 0's embedding every card's, card 0's layers, the
 ;; others' waited for last
 (defun (position tok pos)
   (let ((ring_row (ring pos)) (card 1))
@@ -81,9 +82,9 @@
     (type stream)))
 
 
-;; ── every other card: its stream from card 0's embedding, then the applications in turn — one picture, the same for
-;;    each card ───────────────────────────────────────────────────────────────────────────────────────────────────────
-(picture tp_card
+;; ── every other card: its stream from card 0's embedding, then the applications in turn — one closure form, the same
+;;    for each card ───────────────────────────────────────────────────────────────────────────────────────────────────────
+(closure_form tp_card
   (begin
     (nn__vector__zero (nth STREAM_OF (sys__worker__id)))
     (nn__vector__partials_reduce GROUP (nth STREAM_OF (sys__worker__id)) (nth STREAM_OF (sys__worker__id)) HIDDEN)
@@ -103,7 +104,7 @@
                 (nth (nth APPLICATION_TABLES_OF (sys__worker__id)) (nth TP_A (sys__worker__id))) (nth WORK_OF (sys__worker__id))
                 (nth TP_MESSAGES (nth TP_A (sys__worker__id))) (nth TP_POS 0) (nth TP_POS 1) (nth PICKS_OF (sys__worker__id)) GROUP)
               (ai_thinkingmachines__inkling_2__experts
-                (nth HAND_OF (sys__worker__id)) (nth PICKS_OF (sys__worker__id))
+                (nth HANDED_INPUT_OF (sys__worker__id)) (nth PICKS_OF (sys__worker__id))
                 (nth (nth EXPERTS_CARD_OF (sys__worker__id)) (nth TP_LAYER (nth TP_A (sys__worker__id)))) (nth ROUTED_OF (sys__worker__id)))
               (nn__vector__partials_reduce GROUP (nth ROUTED_OF (sys__worker__id)) (nth ROUTED_OF (sys__worker__id)) HIDDEN)
               (ai_thinkingmachines__inkling_2__after_experts
@@ -117,7 +118,7 @@
 ;; ── a prompt's chunk as rows: card 0 embeds them, every card's rows the group's reduce of them, then the applications
 ;;    over the chunk with the group ────────────────────────────────────────────────────────────────────────────────────
 (defun (experts_rows_group layer_number row_count)
-  (begin (ai_thinkingmachines__inkling_2__experts_rows hands row_count (nth EXPERTS_CARD layer_number) routed_rows)
+  (begin (ai_thinkingmachines__inkling_2__experts_rows handed_inputs row_count (nth EXPERTS_CARD layer_number) routed_rows)
          (nn__vector__partials_reduce GROUP routed_rows routed_rows (* row_count HIDDEN))))
 
 (defun (layer_rows_group layer_number application with_messages from_position row_count)
@@ -165,7 +166,7 @@
 
 ;; every other card: zeros where card 0 has the chunk's embeddings, the group's reduce of them its rows, then the
 ;; applications over the chunk in turn — a pass's end each row's, as `pass_end_rows`
-(picture tp_rows_card
+(closure_form tp_rows_card
   (begin
     (nn__vector__zero (nth STREAM_ROWS_OF (sys__worker__id)))
     (nn__vector__partials_reduce GROUP (nth STREAM_ROWS_OF (sys__worker__id)) (nth STREAM_ROWS_OF (sys__worker__id)) (* (nth TP_N 0) HIDDEN))
@@ -192,7 +193,7 @@
                 (nth (nth APPLICATION_TABLES_OF (sys__worker__id)) (nth TP_A (sys__worker__id))) (nth WORK_ROWS_OF (sys__worker__id))
                 (nth TP_MESSAGES (nth TP_A (sys__worker__id))) (nth TP_POS 0) (nth TP_N 0) GROUP)
               (ai_thinkingmachines__inkling_2__experts_rows
-                (nth HANDS_OF (sys__worker__id)) (nth TP_N 0)
+                (nth HANDED_INPUTS_OF (sys__worker__id)) (nth TP_N 0)
                 (nth (nth EXPERTS_CARD_OF (sys__worker__id)) (nth TP_LAYER (nth TP_A (sys__worker__id)))) (nth ROUTED_ROWS_OF (sys__worker__id)))
               (nn__vector__partials_reduce GROUP (nth ROUTED_ROWS_OF (sys__worker__id)) (nth ROUTED_ROWS_OF (sys__worker__id))
                                     (* (nth TP_N 0) HIDDEN))
@@ -204,7 +205,7 @@
     (type stream)))
 
 ;; ── a prompt read layer-major over the group (`stream`, ⚖ 2026-11-30 *"the setup is the same as the single card one as
-;;    they were already split per card"*): a slice of chunks held on every card — each card's STREAM_S, HANDS_S,
+;;    they were already split per card"*): a slice of chunks held on every card — each card's STREAM_S, HANDED_INPUTS_S,
 ;;    ROUTED_S … its own (▶ inkling2.py `_card_experts`) — and every application once over it, as one card's
 ;;    `rows_slice` (▶ inkling2.lisp): every chunk's verb before the experts, with the group; then the card's share of the
 ;;    layer's experts once over all the slice's rows — the card's own experts, no tier — the cards' sums added over the
@@ -222,7 +223,7 @@
                                                                               (nth WORK_SLICE c) with_messages (+ first (* c w)) n
                                                                               GROUP)
                          (set! c (+ c 1))))
-          (ai_thinkingmachines__inkling_2__experts_rows HANDS_S all (nth EXPERTS_SLICE layer_number) ROUTED_S)
+          (ai_thinkingmachines__inkling_2__experts_rows HANDED_INPUTS_S all (nth EXPERTS_SLICE layer_number) ROUTED_S)
           (nn__vector__partials_reduce GROUP ROUTED_S ROUTED_S (* all HIDDEN))
           (set! c 0)
           (while '(< c k)
@@ -273,7 +274,7 @@
 ;; every other card: zeros where card 0 has the slice's embeddings, the group's reduce of them its streams, then every
 ;; application over the slice in turn — TP_SLICE its chunks, its last chunk's rows, a chunk's rows and all its rows; a
 ;; pass's end each row's, as `pass_slice_group`
-(picture tp_slice_card
+(closure_form tp_slice_card
   (begin
     (nn__vector__zero (nth STREAM_S_OF (sys__worker__id)))
     (nn__vector__partials_reduce GROUP (nth STREAM_S_OF (sys__worker__id)) (nth STREAM_S_OF (sys__worker__id)) (* (nth TP_SLICE 3) HIDDEN))
@@ -308,7 +309,7 @@
                           GROUP)
                         (sys__node_array__set TP_C (sys__worker__id) (+ (nth TP_C (sys__worker__id)) 1))))
               (ai_thinkingmachines__inkling_2__experts_rows
-                (nth HANDS_S_OF (sys__worker__id)) (nth TP_SLICE 3)
+                (nth HANDED_INPUTS_S_OF (sys__worker__id)) (nth TP_SLICE 3)
                 (nth (nth EXPERTS_SLICE_OF (sys__worker__id)) (nth TP_LAYER (nth TP_A (sys__worker__id)))) (nth ROUTED_S_OF (sys__worker__id)))
               (nn__vector__partials_reduce GROUP (nth ROUTED_S_OF (sys__worker__id)) (nth ROUTED_S_OF (sys__worker__id)) (* (nth TP_SLICE 3) HIDDEN))
               (sys__node_array__set TP_C (sys__worker__id) 0)
@@ -326,5 +327,5 @@
               (sys__node_array__set TP_A (sys__worker__id) (+ (nth TP_A (sys__worker__id)) 1))))
     (type stream)))
 
-;; what a card's picture sees: the bindings as they stand
-(view tp_names)
+;; what a card's closure form sees: the closure starter bindings, the bindings as they stand
+(closure_starter_bindings tp_names)

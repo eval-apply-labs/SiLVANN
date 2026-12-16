@@ -24,10 +24,12 @@ def buffers(m):
 
 def remember(m, tokens, seen="seen"):
     """The recent tokens of a conversation `tokens` long into `seen` (a seat's own, by its name), each at its position's
-    slot — what a turn does first when its sampler's penalty reads them. Sixty-four to a program: a program is one form,
-    and a form must fit a chunk."""
+    slot, and −1 in every slot none of them fills — what a turn does first when its sampler's penalty reads them. The
+    whole ring is written: a slot another conversation filled would otherwise stay in this one's penalty. Sixty-four to
+    a program: a program is one form, and a form must fit a chunk."""
     first = max(0, len(tokens) - SEEN)
-    sets = ["(sys__node_array__set %s %d %d)" % (seen, p % SEEN, tokens[p]) for p in range(first, len(tokens))]
+    slot = {p % SEEN: tokens[p] for p in range(first, len(tokens))}
+    sets = ["(sys__node_array__set %s %d %s)" % (seen, j, slot[j] if j in slot else "(- 0 1)") for j in range(SEEN)]
     for at in range(0, len(sets), 64):
         m.must("(begin %s 0)" % " ".join(sets[at:at + 64]), "the recent tokens")
 

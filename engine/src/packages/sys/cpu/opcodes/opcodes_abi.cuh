@@ -8,12 +8,12 @@
 #include "../heap_node__header.cuh"          /* the node every value in this language is made of */
 #include "../heap__header.cuh"               /* where a verb's room comes from */
 #include "../heap_object__header.cuh"        /* holds, types, clone and create */
-#include "../bindings__header.cuh"           /* names and their scopes */
+#include "../closure_bindings__header.cuh"   /* names and their scopes */
 #include "../computing_base__header.cuh"     /* compute, completed and result */
 #include "../dictionary.cuh"                 /* put and get */
 #include "../list__header.cuh"               /* the lists a verb is handed and answers */
 #include "../../../manifest__header.cuh"     /* the packages this engine was built with, for package_has */
-#include "../node_array__header.cuh"         /* the picture a program travels as */
+#include "../node_array__header.cuh"         /* the closure form a program travels as */
 #include "../package__header.cuh"            /* package init */
 #include "../procedure.cuh"                  /* defun */
 #include "../string.cuh"                     /* a path's bytes, for file open */
@@ -86,6 +86,8 @@ static __device__ inline bool sys_abi__real__pair(const sys__heap_node* argv, in
  * ⛳ WRITTEN OUT RATHER THAN PASTED BY A MACRO, so each verb's name is in the text where a tool reading
  * the source can find it. The bodies are shared; only the six signatures repeat. */
 
+/* `(sys__int__add a:int b:int) -> int` — integer addition: both arguments INT, anything else a TYPE error — nothing is
+ * converted; the sum's low 64 bits. */
 static __device__ sys__heap_node sys_abi__int__add(const sys__heap_node* argv, unsigned argc,
                                                               sys__engine__ctx* ctx) {
     (void)ctx; SYS__OPCODES__ZZABI_ARITY2
@@ -220,8 +222,51 @@ static __device__ sys__heap_node sys_abi__multiply(const sys__heap_node* argv, u
     return out;
 }
 
+/* ── THE INTEGER DIVISION ────────────────────────────────────────────────────────
+ * An int's own: a position's row of a ring is its remainder by the ring's rows, its group its quotient by the group's
+ * size. Both read their operands signed and round toward zero, as C's `/` and `%` do and as Scheme's `quotient` and
+ * `remainder`: `(quotient -7 2)` is -3 and `(remainder -7 2)` is -1, the dividend's sign, so `a = b · quotient +
+ * remainder` always. The one quotient 64 bits do not hold, the least int by -1, wraps as a subtraction does: its
+ * quotient the least int, its remainder 0. */
+static __device__ inline uint64_t sys_abi__int__divide(const sys__heap_node* argv, sys__heap_node* quotient,
+                                                       sys__heap_node* remainder) {
+    if (argv[0].dtype != SYS__KIND__VALUE_INT || argv[1].dtype != SYS__KIND__VALUE_INT) return SYS__OPCODES__FAULT_TYPE;
+    const int64_t a = (int64_t)argv[0].args[0], b = (int64_t)argv[1].args[0];
+    if (b == 0) return SYS__OPCODES__FAULT_ZERO_DIVISOR;
+    quotient->dtype = SYS__KIND__VALUE_INT; quotient->num_args = 0u; quotient->op_code = 0ull;
+    remainder->dtype = SYS__KIND__VALUE_INT; remainder->num_args = 0u; remainder->op_code = 0ull;
+    if (b == -1) { quotient->args[0] = 0ull - argv[0].args[0]; remainder->args[0] = 0ull; return 0ull; }
+    quotient->args[0] = (uint64_t)(a / b);
+    remainder->args[0] = (uint64_t)(a % b);
+    return 0ull;
+}
+
+/* `(sys__int__quotient a:int b:int) -> int` — `a / b` rounded toward zero, both read signed: both arguments INT,
+ * anything else a TYPE error; a `b` of 0 refused (OPCZ). */
+static __device__ sys__heap_node sys_abi__int__quotient(const sys__heap_node* argv, unsigned argc,
+                                                        sys__engine__ctx* ctx) {
+    (void)ctx; SYS__OPCODES__ZZABI_ARITY2
+    sys__heap_node quotient, remainder;
+    const uint64_t fault = sys_abi__int__divide(argv, &quotient, &remainder);
+    if (fault != 0ull) return sys__engine__abi__error(fault);
+    return quotient;
+}
+
+/* `(sys__int__remainder a:int b:int) -> int` — what `sys__int__quotient` leaves, `a - b · quotient`, its sign `a`'s:
+ * both arguments INT, anything else a TYPE error; a `b` of 0 refused (OPCZ). */
+static __device__ sys__heap_node sys_abi__int__remainder(const sys__heap_node* argv, unsigned argc,
+                                                         sys__engine__ctx* ctx) {
+    (void)ctx; SYS__OPCODES__ZZABI_ARITY2
+    sys__heap_node quotient, remainder;
+    const uint64_t fault = sys_abi__int__divide(argv, &quotient, &remainder);
+    if (fault != 0ull) return sys__engine__abi__error(fault);
+    return remainder;
+}
+
 #undef SYS__OPCODES__ZZABI_ARITY2
 
+SYS__ENGINE__ABI__ENTRY(sys_abi__int__quotient)
+SYS__ENGINE__ABI__ENTRY(sys_abi__int__remainder)
 SYS__ENGINE__ABI__ENTRY(sys_abi__int__add)
 SYS__ENGINE__ABI__ENTRY(sys_abi__float__add)
 SYS__ENGINE__ABI__ENTRY(sys_abi__int__subtract)
@@ -341,23 +386,23 @@ SYS__ENGINE__ABI__ENTRY(sys_abi__system_register__set)
 /* ══ ⭐⭐ A SCOPE PLACED BY HAND, AND THE BRANCH ══════════════════════════════════════════════════════
  *
  * ⛳ `if` ANSWERS A VALUE IT DID NOT MAKE — one of its own arms — so it takes a hold on it before
- * handing it over, and the bridge gives that hold back once the form has taken its own. `sys__bindings__add`
- * answers a truth value, which holds nothing. `begin`, `prog1`, `sys__bindings__remove` and `let` are the
+ * handing it over, and the bridge gives that hold back once the form has taken its own. `sys__closure_bindings__add`
+ * answers a truth value, which holds nothing. `begin`, `prog1`, `sys__closure_bindings__remove` and `let` are the
  * evaluator's own control flow and keep the form-writing shape — the first three in `opcodes.cuh`,
- * `let` in `bindings__impl.cuh`.
+ * `let` in `closure_bindings__impl.cuh`.
  */
 
-/* `(sys__bindings__add env:env 'name:name value:any …) -> truth` — create a new binding in an environment, a scope of
- * its own until `sys__bindings__remove` leaves it.
+/* `(sys__closure_bindings__add env:env 'name:name value:any …) -> truth` — create a new binding in an environment, a scope of
+ * its own until `sys__closure_bindings__remove` leaves it.
  * ⛳ A scope lives in the LIST rather than
  * in the evaluator's control flow, which is what lets `let` leave a matching remove behind it. */
-static __device__ sys__heap_node sys_abi__bindings__add(const sys__heap_node* argv,
+static __device__ sys__heap_node sys_abi__closure_bindings__add(const sys__heap_node* argv,
                                                                    unsigned argc, sys__engine__ctx* ctx) {
     (void)ctx;
     if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    return sys__opcodes__truth(sys__bindings__add(argv[0].args[0], &argv[1], &argv[2]));
+    return sys__opcodes__truth(sys__closure_bindings__add(argv[0].args[0], &argv[1], &argv[2]));
 }
-SYS__ENGINE__ABI__ENTRY(sys_abi__bindings__add)
+SYS__ENGINE__ABI__ENTRY(sys_abi__closure_bindings__add)
 
 /* `(sys__if test:truth 'then:form 'else:form) -> any` — evaluate the test, then pick one arm or the other by its result
  * (`#t` or `#f`): the chosen arm is left where the form stood to run next, the other never evaluated; any other test is
@@ -474,7 +519,7 @@ SYS__ENGINE__ABI__ENTRY(sys_abi__funcall)
  * ⛳ EACH IS AN ARITY GUARD AND A TYPE CHECK IN FRONT OF THE CALL IT NAMES. `package_init` and `defun`
  * have more to say, and say it at their own site. */
 
-/* `(sys__bindings__viewonly env:env) -> array` — generate a QUOTED_ARRAY of what the scopes mean, for a worker to be
+/* `(sys__closure_bindings__viewonly env:env) -> array` — generate a QUOTED_ARRAY of what the scopes mean, for a worker to be
  * handed: its reads fall through to it, its writes stay its own.
  * ⭐⭐ IT IS PUBLISHED BECAUSE DISPATCHING NEEDS IT AND NOTHING ELSE CAN MAKE ONE. A computation sent to
  * another worker is sent a SNAPSHOT: the receiving worker builds its own scopes over it, so a read falls
@@ -482,59 +527,61 @@ SYS__ENGINE__ABI__ENTRY(sys_abi__funcall)
  * have two workers writing one scope stack.
  * ⛳ AND IT IS A PICTURE RATHER THAN A WINDOW, which is what makes it safe to hand to sixty readers:
  * nothing the source binds afterwards appears in it. */
-static __device__ sys__heap_node sys_abi__bindings__viewonly(const sys__heap_node* argv, unsigned argc,
+static __device__ sys__heap_node sys_abi__closure_bindings__viewonly(const sys__heap_node* argv, unsigned argc,
                                                                sys__engine__ctx* ctx) {
     (void)ctx;
     if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    if (!sys__heap_node__carries_reference(argv[0].dtype) || !sys__bindings__is(argv[0].args[0]))
+    if (!sys__heap_node__carries_reference(argv[0].dtype) || !sys__closure_bindings__is(argv[0].args[0]))
         return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t array = sys__bindings__create_viewonly_array(argv[0].args[0]);
+    const uint64_t array = sys__closure_bindings__create_viewonly_array(argv[0].args[0]);
     /* ⛔ THE WORD SAYS THE MAKING FAILED AND NOT WHY: an environment with no symbols, a carve with no
      * room and a refused placement all answer zero, and each raised its own word where it happened — so
      * the log has the cause and the program is handed only what this site can know. */
-    if (array == 0ull) return sys__engine__abi__error(SYS__BINDINGS__FAULT_NO_VIEW);
+    if (array == 0ull) return sys__engine__abi__error(SYS__CLOSURE_BINDINGS__FAULT_NO_VIEW);
     sys__heap_node said;
     said.dtype = SYS__KIND__QUOTED_ARRAY; said.num_args = 0u; said.op_code = 0ull; said.args[0] = array;
     return said;                      /* ⛳ the maker's hold IS what the verb hands over */
 }
-SYS__ENGINE__ABI__ENTRY(sys_abi__bindings__viewonly)
+SYS__ENGINE__ABI__ENTRY(sys_abi__closure_bindings__viewonly)
 
-/* `(sys__bindings__set env:env 'name:name value:any) -> truth` — change what a name already means in the specified
+/* `(sys__closure_bindings__set env:env 'name:name value:any) -> truth` — change what a name already means in the specified
  * environment — what `set!` lowers to; a name nobody bound is refused.
  * The name arrives quoted, so the scanner leaves it alone and this is handed the symbol rather than what it currently
  * means.
  * ⛳ IT ANSWERS `#t` OR THE ERROR ITSELF, AND THERE IS NO NO: every way this can fail is a refusal rather
- * than a negative result. ⛔ The error carries `SYS__BINDINGS__FAULT_NO_SCOPE` whichever refusal it met —
+ * than a negative result. ⛔ The error carries `SYS__CLOSURE_BINDINGS__FAULT_NO_SCOPE` whichever refusal it met —
  * a value that is nothing, a reference that is not a bindings, a name with no scope of its own. Which of
  * them it was goes to the fault channel, raised by the set before it answers. */
-static __device__ sys__heap_node sys_abi__bindings__set(const sys__heap_node* argv,
+static __device__ sys__heap_node sys_abi__closure_bindings__set(const sys__heap_node* argv,
                                                                    unsigned argc, sys__engine__ctx* ctx) {
     if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    /* ⛳ 0 FOR THE ENVIRONMENT IS THE ONE THIS COMPUTATION RUNS IN — ▶ `sys__bindings__zzpackage_named` */
-    if (sys__bindings__set(sys__bindings__zzpackage_named(ctx->base, argv[0].args[0]), &argv[1], &argv[2]))
+    /* ⛳ 0 FOR THE ENVIRONMENT IS THE ONE THIS COMPUTATION RUNS IN — ▶ `sys__closure_bindings__zzpackage_named` */
+    if (sys__closure_bindings__set(sys__closure_bindings__zzpackage_named(ctx->base, argv[0].args[0]), &argv[1], &argv[2]))
         return sys__opcodes__truth(true);
-    return sys__engine__abi__error(SYS__BINDINGS__FAULT_NO_SCOPE);
+    return sys__engine__abi__error(SYS__CLOSURE_BINDINGS__FAULT_NO_SCOPE);
 }
-SYS__ENGINE__ABI__ENTRY(sys_abi__bindings__set)
+SYS__ENGINE__ABI__ENTRY(sys_abi__closure_bindings__set)
 
-/* `(sys__bindings__define env:env 'name:name value:any) -> truth` — the name set where this environment holds it,
+/* `(sys__closure_bindings__define env:env 'name:name value:any) -> truth` — the name set where this environment holds it,
  * entered here where it does not — what `define` lowers to.
  * It answers `#t`, or `#f` where the cell is no name or the environment no bindings — raised by the lookup — as
- * `sys__bindings__add` answers. */
-static __device__ sys__heap_node sys_abi__bindings__define(const sys__heap_node* argv,
+ * `sys__closure_bindings__add` answers. */
+static __device__ sys__heap_node sys_abi__closure_bindings__define(const sys__heap_node* argv,
                                                                       unsigned argc, sys__engine__ctx* ctx) {
     if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    /* ⛳ 0 FOR THE ENVIRONMENT IS THE ONE THIS COMPUTATION RUNS IN — ▶ `sys__bindings__zzpackage_named` */
-    return sys__opcodes__truth(sys__bindings__define(sys__bindings__zzpackage_named(ctx->base, argv[0].args[0]),
+    /* ⛳ 0 FOR THE ENVIRONMENT IS THE ONE THIS COMPUTATION RUNS IN — ▶ `sys__closure_bindings__zzpackage_named` */
+    return sys__opcodes__truth(sys__closure_bindings__define(sys__closure_bindings__zzpackage_named(ctx->base, argv[0].args[0]),
                                                      &argv[1], &argv[2]));
 }
-SYS__ENGINE__ABI__ENTRY(sys_abi__bindings__define)
+SYS__ENGINE__ABI__ENTRY(sys_abi__closure_bindings__define)
 
 /* ── THE DISPATCH TRIO. A request addresses a worker by its number, and its value goes into an answer. ─────── */
 
 /* `(sys__scheduler__add worker:int names:array actions:form [answer:answer]) -> answer` — queue a computation on
  * another worker while this one carries on, its value going into the answer — `answer`, or a new one when it is left
- * out — read with `sys__answer__ready` and `sys__answer__wait`.
+ * out — read with `sys__answer__ready` and `sys__answer__wait`. The computation is the closure form `actions` run in
+ * the closure starter bindings `names`, the closure made where it runs: the form carries no environment, so one form
+ * runs in any bindings it is handed with.
  * ⚖ 2026-11-05 *"(sys__scheduler__add CU names expert result) repeated with as much as
  * the async results are needed"* · *"sys__scheduler__add returns an object, which we can bind with let"*.
  * ⭐⭐ IT QUEUES A REQUEST (▶ `scheduler__header.cuh`): the worker runs its queue in the order it arrived whenever its
@@ -547,11 +594,11 @@ SYS__ENGINE__ABI__ENTRY(sys_abi__bindings__define)
  * writes is anything the other can see. ⛔ An environment is refused here although the machinery beneath
  * would accept one — a program dispatching elsewhere would be handing a second worker one scope stack. The answer is
  * the one thing both see, and it is written once, by the worker that finishes, under its own lock.
- * ⛳ The actions arrive unevaluated with no marking, because a picture is a `QUOTED_ARRAY` and the scan
+ * ⛳ The actions arrive unevaluated with no marking, because a closure form is a `QUOTED_ARRAY` and the scan
  * descends only into a reference naming a list.
  * ⛳ THE SHAPES ARE CHECKED BEFORE ANYTHING IS QUEUED, so a refused compute leaves every queue as it found it.
- * What is checked is what the offset NAMES, never how the cell is tagged: a picture carried inside a picture
- * comes back from the thaw as an `OBJECT_REFERENCE`, same offset, same array.
+ * What is checked is what the offset NAMES, never how the cell is tagged: a closure form carried inside a closure
+ * form comes back from the thaw as an `OBJECT_REFERENCE`, same offset, same array.
  * ⛔ A WORKER IS NOT HANDED ITS OWN WORK: it takes from its queue only when it parks, and it is running this
  * program, so the value would never come — refused BUSY (▶ `sys__scheduler__continue` for a step that goes on there).
  * ⛔ EVERY NO IS AN ERROR SAYING WHICH — the worker it runs on, one never started, an operand of the wrong shape, an
@@ -910,10 +957,10 @@ static __device__ sys__heap_node sys_abi__list__shared_length(const sys__heap_no
 SYS__ENGINE__ABI__ENTRY(sys_abi__list__shared_length)
 
 /* `(sys__scheduler__continue worker:int names:array program:array [waits:form]) -> truth` — end this step and go on as
- * `program`, a frozen program, on the worker, reading `names` as its bindings: its value fills the same answer this
- * computation was asked for, so the caller never knows the work moved; with `waits` it is parked on that worker until
- * every answer those names hold is filled, and reads them as their values — where `sys__scheduler__continue_on` moves
- * this same program as it stands.
+ * `program`, a closure form, on the worker, reading `names` as its closure starter bindings: its value fills the same
+ * answer this computation was asked for, so the caller never knows the work moved; with `waits` it is parked on that
+ * worker until every answer those names hold is filled, and reads them as their values — where
+ * `sys__scheduler__continue_on` moves this same program as it stands.
  * With a list of names, once every answer they mean here is filled: the worker parks it
  * until then and runs what is behind it, and the step finds the names bound to what their answers came to —
  * ⚖ 2026-11-05 *"(sys__scheduler__continue card names second_half '(ra rb)) and names also contains the references to
@@ -948,8 +995,8 @@ static __device__ sys__heap_node sys_abi__scheduler__continue(const sys__heap_no
             if (name.dtype == SYS__KIND__BINDING_REFERENCE)        name.dtype = SYS__KIND__QUOTED_NAME;
             if (name.dtype == SYS__KIND__STRING_BINDING_REFERENCE) name.dtype = SYS__KIND__QUOTED_STRING_NAME;
             uint64_t fault_reason = 0ull;
-            if (!sys__bindings__numbered(name.dtype) && !sys__bindings__spelled(name.dtype)) fault_reason = SYS__BINDINGS__FAULT_NOT_NAME;
-            const sys__heap_node means = fault_reason == 0ull ? sys__bindings__get(env, &name) : sys__heap_node__nothing();
+            if (!sys__closure_bindings__numbered(name.dtype) && !sys__closure_bindings__spelled(name.dtype)) fault_reason = SYS__CLOSURE_BINDINGS__FAULT_NOT_NAME;
+            const sys__heap_node means = fault_reason == 0ull ? sys__closure_bindings__get(env, &name) : sys__heap_node__nothing();
             if (fault_reason == 0ull && (!sys__heap_node__carries_reference(means.dtype) || !sys__answer__is(means.args[0])))
                 fault_reason = SYS__ANSWER__FAULT_KIND;
             if (fault_reason == 0ull && sys__answer__state(means.args[0]) == SYS__ANSWER__EMPTY) fault_reason = SYS__SCHEDULER__FAULT_NOT_ASKED;
@@ -985,7 +1032,7 @@ static __device__ sys__heap_node sys_abi__scheduler__continue_on(const sys__heap
     if (argv[0].args[0] >= (uint64_t)sys__silicon__launch_width())
         return sys__engine__abi__error(SYS__COMPUTING_BASE__FAULT_NO_WORKER);
     if (ctx == 0 || ctx->base == 0) return sys__engine__abi__error(SYS__SCHEDULER__FAULT_NOT_QUEUED);
-    if (!sys__bindings__zzpackage_alone(ctx->base->args[SYS__COMPUTING_BASE__BINDINGS]))
+    if (!sys__closure_bindings__zzpackage_alone(ctx->base->args[SYS__COMPUTING_BASE__BINDINGS]))
         return sys__engine__abi__error(SYS__SCHEDULER__FAULT_SHARED);
     return sys__scheduler__continue_on(ctx->base, (uint32_t)argv[0].args[0])
          ? sys__opcodes__truth(true) : sys__engine__abi__error(SYS__SCHEDULER__FAULT_NOT_QUEUED);
@@ -1156,19 +1203,19 @@ static __device__ sys__heap_node sys_abi__package__has(const sys__heap_node* arg
 SYS__ENGINE__ABI__ENTRY(sys_abi__package__has)
 #undef SYS__OPCODES__ZZPRIVATE_PACKAGE_IS
 
-/* `(sys__bindings__has env:env 'name:name) -> truth` — whether the name is bound in the specified environment, in any of
+/* `(sys__closure_bindings__has env:env 'name:name) -> truth` — whether the name is bound in the specified environment, in any of
  * its scopes: a `defun`'s procedure, a `define`'s or a `let`'s value. A verb is no binding, and answers `#f` here — ▶
  * `sys__verb__has`. ⚖ 2026-12-04 *"add both"*: a program asks it before it calls what another part of it may not have
  * defined. Anything but a quoted name refused (TYPE). */
-static __device__ sys__heap_node sys_abi__bindings__has(const sys__heap_node* argv, unsigned argc,
+static __device__ sys__heap_node sys_abi__closure_bindings__has(const sys__heap_node* argv, unsigned argc,
                                                                    sys__engine__ctx* ctx) {
     if (argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     if (argv[1].dtype != SYS__KIND__QUOTED_NAME && argv[1].dtype != SYS__KIND__QUOTED_STRING_NAME)
         return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    /* ⛳ 0 FOR THE ENVIRONMENT IS THE ONE THIS COMPUTATION RUNS IN — ▶ `sys__bindings__zzpackage_named` */
-    return sys__opcodes__truth(sys__bindings__bound(sys__bindings__zzpackage_named(ctx->base, argv[0].args[0]), &argv[1]));
+    /* ⛳ 0 FOR THE ENVIRONMENT IS THE ONE THIS COMPUTATION RUNS IN — ▶ `sys__closure_bindings__zzpackage_named` */
+    return sys__opcodes__truth(sys__closure_bindings__bound(sys__closure_bindings__zzpackage_named(ctx->base, argv[0].args[0]), &argv[1]));
 }
-SYS__ENGINE__ABI__ENTRY(sys_abi__bindings__has)
+SYS__ENGINE__ABI__ENTRY(sys_abi__closure_bindings__has)
 
 /* Every package's verbs, each compared with the name asked about — the rows the engine's own table of words is gathered
  * from (`engine/abi/vocabulary.cuh`), every package's contract included before any package's code. */
@@ -1178,7 +1225,7 @@ SYS__ENGINE__ABI__ENTRY(sys_abi__bindings__has)
 
 /* `(sys__verb__has 'name:name) -> truth` — whether this engine has a verb of the name, in any of its packages: finer
  * than `sys__package__has`, for an engine built with an older version of a package that lacks a newer verb. ⚖ 2026-12-04
- * *"add both"*. A procedure a program defined is no verb, and answers `#f` here — ▶ `sys__bindings__has`. Anything but a
+ * *"add both"*. A procedure a program defined is no verb, and answers `#f` here — ▶ `sys__closure_bindings__has`. Anything but a
  * quoted name refused (TYPE). */
 static __device__ sys__heap_node sys_abi__verb__has(const sys__heap_node* argv, unsigned argc,
                                                                sys__engine__ctx* ctx) {
@@ -1193,6 +1240,19 @@ static __device__ sys__heap_node sys_abi__verb__has(const sys__heap_node* argv, 
     return sys__opcodes__truth(has);
 }
 SYS__ENGINE__ABI__ENTRY(sys_abi__verb__has)
+
+/* `(sys__error__is value:any) -> truth` — #t when the value is an error, #f for any other value — a number, a truth, a
+ * name, a reference of another kind — and it never raises. ⚖ 2026-12-10 *"add (sys__error__is value)"*: an error is a
+ * value and every verb refuses one given it with a fault of its own, which the fault channel's one word then holds instead
+ * of the first; a program asks this after a step that may have failed, and stops there with the error, its word kept —
+ * nn's generics between their conversions and their typed words (▶ nn's `init.lisp`). */
+static __device__ sys__heap_node sys_abi__error__is(const sys__heap_node* argv, unsigned argc,
+                                                               sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    return sys__opcodes__truth(sys__heap_node__carries_reference(argv[0].dtype) && sys__error__is(argv[0].args[0]));
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__error__is)
 
 /* The string a part spells: a string's own, or a quoted name's — held where it had to be fetched. 0 for anything else. */
 static __device__ inline uint64_t sys__opcodes__zzprivate_text_of(const sys__heap_node* part, bool* held) {
@@ -1240,7 +1300,7 @@ static __device__ sys__heap_node sys_abi__string__to_name(const sys__heap_node* 
     const uint64_t string = sys__opcodes__zzprivate_text_of(&argv[0], &held);
     if (string == 0ull) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
     sys__heap_node name;
-    const bool made = sys__bindings__quoted_name(ctx == 0 ? 0 : ctx->base, sys__string__bytes(string),
+    const bool made = sys__closure_bindings__quoted_name(ctx == 0 ? 0 : ctx->base, sys__string__bytes(string),
                                                  sys__string__length(string), &name);
     if (held) (void)sys__heap_object__release(string);
     if (!made) return sys__engine__abi__error(SYS__OPCODES__FAULT_TEXT_LENGTH);
@@ -1298,8 +1358,8 @@ SYS__ENGINE__ABI__ENTRY(sys_abi__list__position)
 static __device__ sys__heap_node sys_abi__defun(const sys__heap_node* argv, unsigned argc,
                                                             sys__engine__ctx* ctx) {
     if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    /* ⛳ 0 FOR THE ENVIRONMENT IS THE ONE THIS COMPUTATION RUNS IN — ▶ `sys__bindings__zzpackage_named` */
-    const uint64_t       env    = sys__bindings__zzpackage_named(ctx->base, argv[0].args[0]);
+    /* ⛳ 0 FOR THE ENVIRONMENT IS THE ONE THIS COMPUTATION RUNS IN — ▶ `sys__closure_bindings__zzpackage_named` */
+    const uint64_t       env    = sys__closure_bindings__zzpackage_named(ctx->base, argv[0].args[0]);
     const sys__heap_node name   = argv[1];
     const sys__heap_node params = argv[2];
     const sys__heap_node body   = argv[3];
@@ -1312,8 +1372,8 @@ static __device__ sys__heap_node sys_abi__defun(const sys__heap_node* argv, unsi
     const uint64_t arity = params.dtype == SYS__KIND__QUOTED_LIST
                          ? sys__sublist__length(params.args[0]) : 0ull;
     for (uint64_t i = 0ull; params_ok && i < arity; ++i)
-        params_ok = sys__bindings__quoted(sys__sublist__nth(params.args[0], i).dtype);
-    if (!params_ok || !sys__bindings__quoted(name.dtype) || body.dtype != SYS__KIND__QUOTED_LIST)
+        params_ok = sys__closure_bindings__quoted(sys__sublist__nth(params.args[0], i).dtype);
+    if (!params_ok || !sys__closure_bindings__quoted(name.dtype) || body.dtype != SYS__KIND__QUOTED_LIST)
         return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
 
     /* The procedure is the picture of `(params body)`: the pair is only the way there and goes at once. */
@@ -1329,7 +1389,7 @@ static __device__ sys__heap_node sys_abi__defun(const sys__heap_node* argv, unsi
     sys__procedure__zzpackage_adopt(proc);
     sys__heap_node value = sys__heap_object__reference_to(proc);
     value.dtype = SYS__KIND__PROCEDURE_REFERENCE;
-    const bool ok = sys__bindings__define(env, &name, &value);
+    const bool ok = sys__closure_bindings__define(env, &name, &value);
     (void)sys__heap_object__release(proc);            /* the binding holds it now */
     return sys__opcodes__truth(ok);
 }

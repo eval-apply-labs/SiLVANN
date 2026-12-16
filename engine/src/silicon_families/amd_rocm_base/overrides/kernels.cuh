@@ -64,6 +64,32 @@ static __device__ inline uint32_t amd_rocm_base__zzpackage_levels4(const uint32_
     return (low & ~top) | (high & top);
 }
 
+/* Four int8 products summed onto `c`: `v_dot4_i32_i8`, which gfx906 and gfx908 have, or RDNA's `v_dot4_i32_iu8` with both
+ *   operands signed (the Radeons `amd_rocm10` takes); any other target sums the four itself, to the same integer. */
+static __device__ inline int32_t amd_rocm_base__zzpackage_dot4(uint32_t first, uint32_t second, int32_t c) {
+#if defined(__gfx906__) || defined(__gfx908__)
+    return __builtin_amdgcn_sdot4((int)first, (int)second, c, false);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(true, (int)first, true, (int)second, c, false);
+#else
+    for (uint32_t i = 0u; i < 4u; ++i)
+        c += (int32_t)(int8_t)(uint8_t)(first >> (8u * i)) * (int32_t)(int8_t)(uint8_t)(second >> (8u * i));
+    return c;
+#endif
+}
+/* nn's sixteen 4-bit int8 levels, four a register, as `levels4` reads them. */
+static __device__ inline void amd_rocm_base__zzpackage_levels_int8(uint32_t* lev) {
+    const int8_t* table = nn_base__turboquant__levels_int8(4u);
+#pragma unroll
+    for (uint32_t w = 0u; w < 4u; ++w)
+        lev[w] = (uint32_t)(uint8_t)table[4u * w] | ((uint32_t)(uint8_t)table[4u * w + 1u] << 8)
+               | ((uint32_t)(uint8_t)table[4u * w + 2u] << 16) | ((uint32_t)(uint8_t)table[4u * w + 3u] << 24);
+}
+/* Row `r`'s scale, a half on two bytes, read from the card's memory as a global load (▶ turboquant.cuh's `global_byte`). */
+static __device__ inline float amd_rocm_base__zzpackage_row_scale(const __attribute__((address_space(1))) uint8_t* luts, uint64_t r) {
+    return nn__silicon__half_to_float((uint16_t)((uint32_t)luts[r * 2ull] | ((uint32_t)luts[r * 2ull + 1ull] << 8)));
+}
+
 /* The eight positive 4-bit levels' low and high bytes, as levels8 reads them. */
 static __device__ inline void amd_rocm_base__zzpackage_tables(uint32_t* low, uint32_t* high) {
     const uint16_t* table = nn_base__turboquant__levels(4u) + 8u;

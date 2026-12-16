@@ -88,10 +88,15 @@ SILICON = {
     'khronos_opencl1_base__zzpackage_level8': 'float khronos_opencl1_base__zzpackage_level8(const float* table, uint e);',
     'nn_khronos_opencl1_base__silicon__half_to_float': 'float nn_khronos_opencl1_base__silicon__half_to_float(ushort h);',
     'nn_khronos_opencl1_base__silicon__dot2': 'float nn_khronos_opencl1_base__silicon__dot2(uint a, uint b, float c);',
+    'khronos_opencl1_base__zzpackage_dot4': 'int khronos_opencl1_base__zzpackage_dot4(uint a, uint b, int c);',
+    'khronos_opencl1_base__zzpackage_lanes_sum_each_int': 'int khronos_opencl1_base__zzpackage_lanes_sum_each_int(int part, uint width);',
+    'khronos_opencl1_base__zzpackage_a_quantise': 'uint khronos_opencl1_base__zzpackage_a_quantise(ushort h, float inverse);',
+    'khronos_opencl1_base__zzpackage_a_value': 'float khronos_opencl1_base__zzpackage_a_value(int sum, float c, ushort scale, float third);',
 }
 FOLDS = ('nn_khronos_opencl1_base__silicon__lanes_sum', 'nn_khronos_opencl1_base__silicon__lanes_max', 'nn_khronos_opencl1_base__silicon__lanes_sums', 'khronos_opencl1_base__zzpackage_lanes_sum_each',
          'khronos_opencl1_base__zzpackage_lanes_hadamard', 'khronos_opencl1_base__zzpackage_levels_stage',
-         'khronos_opencl1_base__zzpackage_level4', 'khronos_opencl1_base__zzpackage_level8')
+         'khronos_opencl1_base__zzpackage_level4', 'khronos_opencl1_base__zzpackage_level8',
+         'khronos_opencl1_base__zzpackage_lanes_sum_each_int')
 # ⛳ THE FOLDS WAIT FOR THE WHOLE BLOCK, as `work_group_reduce_add` does in the 2.0 family: every lane of the block reaches
 #   each one, which nn's bodies already promise. The order of the sum is a tree over the lanes, the same every run.
 DEFINITIONS = r'''
@@ -175,7 +180,35 @@ static inline float khronos_opencl1_base__zzpackage_lanes_hadamard(float v, uint
     }
     return v;
 }
+/* The same over integers: exact, so any order is the sum (NN-272's A, a row's integer). */
+static inline int khronos_opencl1_base__zzpackage_lanes_sum_each_int(int part, uint width, __local float* zz_lanes) {
+    __local int* z = (__local int*)zz_lanes;
+    const uint i = (uint)get_local_id(0), first = i & ~(width - 1u), j = i - first;
+    z[i] = part;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint span = width >> 1; span > 0u; span >>= 1) {
+        if (j < span) z[i] = z[i] + z[i + span];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const int all = z[first];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return all;
+}
 static inline float nn_khronos_opencl1_base__silicon__half_to_float(ushort h) { return vload_half(0, (const half*)&h); }
+/* NN-272's A: a half quantised by `127 / m` and rounded half away from zero, as an int8's byte; and a row's value from its
+ * integer, the combined scale first (`c = m / 127`, then `(c · s_r) · (1/127)`, then the float times it). Their products
+ * are rounded each, never fused into the add after them, as nn's host body rounds them. */
+static inline uint khronos_opencl1_base__zzpackage_a_quantise(ushort h, float inverse) {
+#pragma OPENCL FP_CONTRACT OFF
+    const float t = nn_khronos_opencl1_base__silicon__half_to_float(h) * inverse;
+    const int q = t >= 0.0f ? (int)(t + 0.5f) : -(int)(-t + 0.5f);
+    return (uint)(uchar)(char)q;
+}
+static inline float khronos_opencl1_base__zzpackage_a_value(int sum, float c, ushort scale, float third) {
+#pragma OPENCL FP_CONTRACT OFF
+    const float k = (c * nn_khronos_opencl1_base__silicon__half_to_float(scale)) * third;
+    return (float)sum * k;
+}
 static inline float nn_khronos_opencl1_base__silicon__dot2(uint a, uint b, float c) {
     return (c + nn_khronos_opencl1_base__silicon__half_to_float((ushort)(a & 0xffffu)) * nn_khronos_opencl1_base__silicon__half_to_float((ushort)(b & 0xffffu)))
          + nn_khronos_opencl1_base__silicon__half_to_float((ushort)(a >> 16)) * nn_khronos_opencl1_base__silicon__half_to_float((ushort)(b >> 16));
@@ -220,6 +253,22 @@ LEVELS_DEFINITION = (
     '    return table[e];\n}\n'
     '#endif\n' % {'held': LEVELS_HELD, 'scratch': SCRATCH, 'fold': FOLD_AT, 'both': LANES_MAX + LEVELS, 'lanes': LANES_MAX,
                    'levels': LEVELS, 'eight': LEVELS - 16})
+# ⭐ NN-272's `dot4`, written after the preprocessing as the read-only arenas' are, so its `#ifdef` is the card build's
+#   (▶ khronos_opencl1_base/nn.cuh, which defines `KHRONOS_OPENCL1_BASE__DP4A` for a card with `dp4a`)
+DOT4_DEFINITION = r'''
+/* Four int8 products and `c`: `dp4a` where the card has it (an NVIDIA card from compute capability 6.1, the build defining
+ * `KHRONOS_OPENCL1_BASE__DP4A`, ▶ nn.cuh), four byte products otherwise — the same integer. */
+static inline int khronos_opencl1_base__zzpackage_dot4(uint a, uint b, int c) {
+#ifdef KHRONOS_OPENCL1_BASE__DP4A
+    int r;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+#else
+    return c + (int)(char)(a & 0xFFu) * (int)(char)(b & 0xFFu) + (int)(char)((a >> 8) & 0xFFu) * (int)(char)((b >> 8) & 0xFFu)
+             + (int)(char)((a >> 16) & 0xFFu) * (int)(char)((b >> 16) & 0xFFu) + (int)(char)(a >> 24) * (int)(char)(b >> 24);
+#endif
+}
+'''
 # an address the family handed out: its arena in the bits above the offset, as `khronos_opencl1_base/sys.cuh` writes it
 AT_DEFINITION = ('static inline __global uchar* %s(__global uchar* const* zz_arena, ulong a) {\n'
                  '    return a == 0ul ? (__global uchar*)0 : zz_arena[(a >> 40) & %dul] + (a & 0xFFFFFFFFFFul);\n}\n'
@@ -808,7 +857,7 @@ def write(prog, roots, ext_skip, raw_typedefs, definitions):
                 if e.name not in written:
                     written.add(e.name)
                     if e.name == 'nn_khronos_opencl1_base__silicon__expf':
-                        out.append(INLINE_DEFINITION + definitions + AT_DEFINITION + RO_AT_DEFINITION + LEVELS_DEFINITION)
+                        out.append(INLINE_DEFINITION + definitions + AT_DEFINITION + RO_AT_DEFINITION + LEVELS_DEFINITION + DOT4_DEFINITION)
                     if e.name == 'nn_khronos_opencl1_base__silicon__gemm_tile':
                         out.append('static inline nn__gemm_tile nn_khronos_opencl1_base__silicon__gemm_tile(void) { nn__gemm_tile t = {1u, 4u}; return t; }\n')
                 continue

@@ -904,7 +904,7 @@ static __device__ inline uint64_t sys__sublist__deep_copy_to_node_array(uint64_t
  *
  * ⛔⛔ THE TWO DOORS ARE NOT INTERCHANGEABLE AND THE HOST'S MUST STAY EAGER.
  * ```
- *   engine_abi__picture__thaw              the HOST asks for a list and must get a whole one   EAGER, always
+ *   engine_abi__closure_form__thaw              the HOST asks for a list and must get a whole one   EAGER, always
  *   sys__computing_base__begin  a worker's private running copy                    lazy
  *   engine__eval__zzprivate_expand a procedure body, copied once PER CALL            lazy
  * ```
@@ -978,7 +978,7 @@ static __device__ inline uint64_t sys__list__zzprivate_thaw(uint64_t array_base,
     return answer;
 }
 
-/* The host's door, and it is EAGER. `engine_abi__picture__thaw` answers a list somebody outside the evaluator
+/* The host's door, and it is EAGER. `engine_abi__closure_form__thaw` answers a list somebody outside the evaluator
  * will read, and nothing out there has an arm for a `FROZEN_LIST`. ⛔ Do not "optimise" this one. */
 static __device__ inline uint64_t sys__list__deep_copy_from_node_array(uint64_t array_base) {
     return sys__list__zzprivate_thaw(array_base, false);

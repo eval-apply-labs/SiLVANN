@@ -64,6 +64,15 @@ def newer(a: str, than: str) -> bool:
     return numbers(a) > numbers(than)
 
 
+def major_line(new: str, was: str) -> str:
+    """What an update across a major says — the installers' own line (install.sh's `major_notice`, ⚖ 2026-12-11 *"the
+    updater should let it roll … so yes a notice is fine"*) — or "" where the two versions share a major."""
+    if not numbers(new) or not numbers(was) or numbers(new)[0] == numbers(was)[0]:
+        return ""
+    return ("SiLVANN %s is a new major release (was %s): a model's program is fetched anew; a program you wrote yourself "
+            "may need its words renamed — docs/release_logs/v%d.md says which." % (new, was, numbers(new)[0]))
+
+
 def release_of(said: dict):
     """What a release says of itself, from GitHub's answer: its version, its page, its portable zip and the zip's
     size; None where the answer names no version."""
@@ -460,8 +469,9 @@ def update(app: App, words, latest=None) -> int:
         return 1
     fetched = app.fetched()
     if fetched and newer(fetched, mine):
-        if not words.ask("SiLVANN %s was downloaded before and is not in place yet. This folder runs %s.\n\n"
-                         "Put %s in place now?" % (fetched, mine, fetched)):
+        if not words.ask("SiLVANN %s was downloaded before and is not in place yet. This folder runs %s.\n\n%s"
+                         "Put %s in place now?" % (fetched, mine, major_line(fetched, mine) + "\n\n"
+                                                   if major_line(fetched, mine) else "", fetched)):
             return 0
     else:
         if not words.ask("This folder runs SiLVANN %s.\n\nAsk GitHub for the latest release? "
@@ -475,9 +485,10 @@ def update(app: App, words, latest=None) -> int:
         if not newer(release["version"], mine):
             words.say("SiLVANN %s is the latest release. Nothing to do." % mine)
             return 0
-        if not words.ask("SiLVANN %s is out (%d MB to download).\n\nDownload it and put it in this version's place? "
+        if not words.ask("SiLVANN %s is out (%d MB to download).\n\n%sDownload it and put it in this version's place? "
                          "The models, the conversations and the accounts are in data, which is not touched."
-                         % (release["version"], release["bytes"] >> 20)):
+                         % (release["version"], release["bytes"] >> 20, major_line(release["version"], mine) + "\n\n"
+                            if major_line(release["version"], mine) else "")):
             return 0
         try:
             words.work("Fetching SiLVANN %s" % release["version"], lambda report: app.fetch(release, report))

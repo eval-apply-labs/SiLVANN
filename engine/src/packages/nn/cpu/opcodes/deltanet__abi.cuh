@@ -135,7 +135,7 @@ static sys__heap_node nn_abi__vector__delta_update_readout_rmsnorm_gate(const sy
         uint64_t spelled = 0ull;
         while (spellings[g][spelled] != '\0') ++spelled;
         sys__heap_node name;
-        if (!sys__bindings__quoted_name(ctx->base, (const uint8_t*)spellings[g], spelled, &name))
+        if (!sys__closure_bindings__quoted_name(ctx->base, (const uint8_t*)spellings[g], spelled, &name))
             return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
         if (name.dtype == argv[7].dtype && name.args[0] == argv[7].args[0]) gate_function = g;
     }

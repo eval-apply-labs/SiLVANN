@@ -145,7 +145,7 @@
     X(PKG, 15, "sys__stack",               SYS__KIND__STACK)                                                \
     X(PKG, 16, "sys__stack_chunk",         SYS__KIND__STACK_CHUNK)                                          \
     X(PKG, 17, "sys__node_array",          SYS__KIND__NODE_ARRAY)                                           \
-    X(PKG, 18, "sys__bindings",            SYS__KIND__BINDINGS)                                             \
+    X(PKG, 18, "sys__closure_bindings",    SYS__KIND__CLOSURE_BINDINGS)                                     \
     /* ⛳ A PROCEDURE IS A NODE ARRAY OF TWO AND IS NOT ONE. The room and the teardown belong to the */ \
     /* array; the kind is what lets `type` answer for the thing itself, so a pair BUILT out of a    */ \
     /* list is not a thing to run and an array of two cannot become one by being shaped like it.    */ \

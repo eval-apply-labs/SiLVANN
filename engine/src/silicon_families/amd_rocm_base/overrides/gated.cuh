@@ -22,7 +22,7 @@
 static __device__ inline uint16_t amd_rocm_base__zzprivate_gated_act(const uint16_t* a, uint64_t i, float scale, unsigned int* overflowed) {
     const float s = nn__silicon__half_to_float(amd_rocm_base__zzpackage_to_half(nn__silicon__half_to_float(a[i]) * scale, overflowed));
     const float clamped = (s < -88.0f) ? -88.0f : ((s > 88.0f) ? 88.0f : s);
-    return amd_rocm_base__zzpackage_to_half(clamped / (1.0f + nn__silicon__expf(-clamped)) * 1.0f, overflowed);
+    return amd_rocm_base__zzpackage_to_half(clamped / (1.0f + nn_base__float__exp(-clamped)) * 1.0f, overflowed);
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_gated_rank(uint16_t* rotated, uint16_t* act, const uint16_t* a,
                                                                                                 const uint16_t* sign, uint64_t rank, float scale,

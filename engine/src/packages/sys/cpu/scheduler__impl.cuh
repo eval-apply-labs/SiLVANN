@@ -11,7 +11,7 @@
 #include "heap_object__header.cuh"       /* holds */
 #include "fault__header.cuh"             /* how a refusal is said */
 #include "error.cuh"                     /* an answer that could not be computed, as a value */
-#include "bindings__header.cuh"          /* an environment that moves is one computation's alone */
+#include "closure_bindings__header.cuh"  /* an environment that moves is one computation's alone */
 #include "garbage_collection__header.cuh" /* the collection mode, which moves with its computation */
 #include "silicon/silicon__header.cuh"    /* which worker the step runs on */
 
@@ -267,15 +267,15 @@ static __device__ inline void sys__scheduler__zzengine_bind_gate(sys__heap_node*
     sys__scheduler__zzprivate_gate_bound[me] = enter;
     const uint64_t env = base->args[SYS__COMPUTING_BASE__BINDINGS];
     /* ⛔ ONLY AN ENVIRONMENT: the bindings' own lookup would take any other offset for one and read a table not there. */
-    if (!sys__bindings__is(env)) return;
+    if (!sys__closure_bindings__is(env)) return;
     for (uint64_t i = 0ull; i < n; ++i) {
         const sys__heap_node name = sys__node_array__borrow(gate, 2ull * i);
         if (name.dtype == SYS__KIND__VALUE_NULL) continue;      /* a wait's gate: an answer waited on, no name to bind */
-        if (!enter) { (void)sys__bindings__remove(env, &name); continue; }
+        if (!enter) { (void)sys__closure_bindings__remove(env, &name); continue; }
         const sys__heap_node answer = sys__node_array__borrow(gate, 2ull * i + 1ull);
         /* the value, held for the moment; the scope takes a hold of its own and this one goes back */
         const sys__heap_node value = sys__answer__read(answer.args[0]);
-        (void)sys__bindings__add(env, &name, &value);
+        (void)sys__closure_bindings__add(env, &name, &value);
         if (sys__heap_node__carries_reference(value.dtype) && value.args[0] != 0ull)
             (void)sys__heap_object__release(value.args[0]);
     }
@@ -448,7 +448,7 @@ static __device__ inline bool sys__scheduler__continue(sys__heap_node* base, uin
     /* ⛔ ITS OWN NAMES ON ANOTHER WORKER ARE TWO PROGRAMS ON ONE ENVIRONMENT — the next step there may start while this
      *   one runs on — so the environment is no longer one computation's, and never moves (▶ `continue_on`). On its own
      *   worker the next step starts only once this one has ended. */
-    if (names == 0ull && cu != (uint32_t)sys__silicon__worker_id()) sys__bindings__zzpackage_set_alone(in, false);
+    if (names == 0ull && cu != (uint32_t)sys__silicon__worker_id()) sys__closure_bindings__zzpackage_set_alone(in, false);
     if (!sys__scheduler__zzprivate_queue(cu, in, program, answer, n != 0ull ? gate : 0ull, 0ull)) return false;
     /* ⭐ THE STEP FILLS NOTHING NOW: the queue holds the answer for the next step, and this base lets its own go. */
     sys__computing_base__zzengine_set_answer(base, SYS__SCHEDULER__CONTINUED);
@@ -490,7 +490,7 @@ static __device__ inline bool sys__scheduler__zzpackage_may_park(sys__heap_node*
     if (base == 0 || sys__scheduler__zzprivate_inline != 0u || sys__scheduler__zzprivate_park_refused) return false;
     const uint64_t answer = sys__computing_base__zzengine_answer(base);
     if (answer == 0ull || answer == SYS__SCHEDULER__CONTINUED) return false;
-    return sys__bindings__zzpackage_alone(base->args[SYS__COMPUTING_BASE__BINDINGS]);
+    return sys__closure_bindings__zzpackage_alone(base->args[SYS__COMPUTING_BASE__BINDINGS]);
 }
 
 static __device__ inline void sys__scheduler__zzpackage_park_on(uint64_t answer) {
@@ -508,7 +508,7 @@ static __device__ inline bool sys__scheduler__continue_on(sys__heap_node* base, 
     }
     /* ⛔⛔ ONLY AN ENVIRONMENT NOBODY ELSE NAMES MOVES: the host's, or one a step still running shares, would be two
      *   programs on one live environment. */
-    if (!sys__bindings__zzpackage_alone(base->args[SYS__COMPUTING_BASE__BINDINGS])) {
+    if (!sys__closure_bindings__zzpackage_alone(base->args[SYS__COMPUTING_BASE__BINDINGS])) {
         sys__fault__raise(0ull, SYS__SCHEDULER__FAULT_SHARED);
         return false;
     }
@@ -684,7 +684,7 @@ static __device__ inline bool sys__scheduler__zzengine_should_yield(sys__heap_no
     if (!sys__list__shared_waiting(queue) && !sys__scheduler__zzprivate_parked_ready(me)) return false;
     const uint64_t answer = sys__computing_base__zzengine_answer(base);
     if (answer == 0ull || answer == SYS__SCHEDULER__CONTINUED) return false;
-    return sys__bindings__zzpackage_alone(base->args[SYS__COMPUTING_BASE__BINDINGS]);
+    return sys__closure_bindings__zzpackage_alone(base->args[SYS__COMPUTING_BASE__BINDINGS]);
 }
 
 static __device__ inline uint64_t sys__scheduler__kill(uint64_t pid) {

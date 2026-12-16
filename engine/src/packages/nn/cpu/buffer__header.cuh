@@ -106,6 +106,15 @@ SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__getnew);
 /* `(nn__vector__getnew_ram length datatype)` — the same from the RAM classes. */
 static __device__ SYS__NOINLINE void nn_abi__vector__getnew_ram(sys__heap_node* base, uint64_t form);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__getnew_ram);
+/* `(nn__vector__getnew_like vector datatype)` — a vector of the vector's length in `datatype`, taken as a verb's scratch
+ * is: the smallest of the card's classes that holds it and has a buffer free. What a generic of nn's init converts an
+ * operand into, its size read in C. */
+static __device__ SYS__NOINLINE void nn_abi__vector__getnew_like(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__getnew_like);
+/* `(nn__matrix__getnew_like matrix datatype)` — a matrix of the matrix's rows and columns in `datatype`, taken as a
+ * verb's scratch is. */
+static __device__ SYS__NOINLINE void nn_abi__matrix__getnew_like(sys__heap_node* base, uint64_t form);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__matrix__getnew_like);
 /* `(nn__result__read b)` on the DEVICE evaluator — where no verb writes a stamped value, so there is never
  * one to read. ▶ `cpu/opcodes/result__abi.cuh` for the verb itself. */
 

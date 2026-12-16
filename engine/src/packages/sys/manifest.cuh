@@ -8,7 +8,7 @@
  * ══════════════════════════════════════════════════════════════════════════════════════════════════ */
 
 #include "cpu/heap_object__impl.cuh"
-#include "cpu/bindings__impl.cuh"
+#include "cpu/closure_bindings__impl.cuh"
 #include "cpu/c_fixed_stack__impl.cuh"
 #include "cpu/computing_base__impl.cuh"
 #include "cpu/fault__impl.cuh"

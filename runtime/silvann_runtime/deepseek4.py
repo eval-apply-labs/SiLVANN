@@ -125,7 +125,7 @@ class DeepSeek4(Generates):
         self.YARN = dict(theta=float(c["compress_rope_theta"]), original=int(rs.get("original_max_position_embeddings", 0)),
                          factor=float(rs.get("factor", 1.0)), beta_fast=rs.get("beta_fast", 32), beta_slow=rs.get("beta_slow", 1))
         self.max_context = max_context
-        # in integers where the CPU multiplies with AVX or AVX2, exact where it has AVX-512 and on Arm — every model's default
+        # in integers on every x86 processor, exact on Arm — every model's default
         #   (▶ `experts_file.int8`, glm5.py's): on the whole model a prompt a position at a time exact against in integers
         #   KL 4.2e-10 (MEASURED the Precision, measurements/2026-11-28_deepseek_sides_precision.md) — eight layers alone
         #   part them, 0.319 (measurements/2026-11-28_deepseek_rows_exact_node03.md), the truncation's
@@ -355,10 +355,14 @@ class DeepSeek4(Generates):
         # the rows verbs' work (▶ the package's `ai_deepseek_4__rows__zzprivate_take`): the pairs, then the attention
         #   site's rows of each step — its input and rotated input, wq_a's and wkv's, the rank normed and rotated, the
         #   query (its answer in place), the answer rotated, the groups' answer, the compressor's latents and gates, the
-        #   indexer's queries and weights — or the MoE close's: the shared expert's gate-and-up, activation, rotated, down
+        #   indexer's queries and weights, the latents normed and their counts, and a block of rows' keys and scores (64 rows
+        #   at most: a row `most` keys, its window and its latents) — or the MoE close's: the shared expert's
+        #   gate-and-up, activation, rotated, down
         R, QW, ON, I = self.CHUNK, self.QH * self.HD, self.G * self.OR, self.MINTER
+        most, block = self.W + (self.TOPK_C if any(self.RATIO) else 0), min(R, 64)
         att = [8 * R * (3 + self.G), 2 * R * self.H, 2 * R * self.H, 2 * R * (self.QR + self.HD), 2 * R * self.QR, 2 * R * self.QR,
-               2 * R * QW, 2 * R * QW, 2 * R * ON, 4 * R * self.HD, 2 * R * self.IH * self.ID, 2 * R * self.IH]
+               2 * R * QW, 2 * R * QW, 2 * R * ON, 4 * R * self.HD, 2 * R * self.IH * self.ID, 2 * R * self.IH,
+               2 * R * self.HD, 4 * (R + 2), block * 2 * most * self.HD, block * 4 * self.QH * most]
         close = [24 * R, 4 * R * I, 2 * R * I, 2 * R * I, 2 * R * self.H]
         self.AWORK = max(sum(att) + 256 * len(att), sum(close) + 256 * len(close), 2 * R * self.H) if R else 0
         self.ERWS = {}                    # each engram layer's rows for a chunk, on every card: (card, layer) -> address
@@ -1551,7 +1555,7 @@ class DeepSeek4(Generates):
         # table the CPU worker's (EMBED_CPU), decoded there (`xe`, answered as c_emb) and copied across
         if self.EMBED_CPU:
             m.act_as(self.CPU)
-            m.picture("xe", "(let ((tok (nth EMB_TOK 0))) (nn__vector__convert (nn__vector__matrix_row c_embedding tok) c_emb) c_emb)")
+            m.closure_form("xe", "(let ((tok (nth EMB_TOK 0))) (nn__vector__convert (nn__vector__matrix_row c_embedding tok) c_emb) c_emb)")
             m.act_as(CARD)
             m.defun("(defun (embed_e tok) (begin (sys__node_array__set EMB_TOK 0 tok) "
                     "(let ((emb_row (sys__scheduler__add %d names xe))) (nn__buffer__copy (sys__answer__wait emb_row) u %d)) "
@@ -1577,27 +1581,27 @@ class DeepSeek4(Generates):
             c = lambda name, s=s: self.cn(s, name)
             m.act_as(cpu["w"])
             for l in self.run_layers:
-                m.picture("xf%d_%d" % (l, s), "(begin (nn__buffer__copy hand %s %d) (ai_deepseek_4__experts %s picks ex%d_%d %s) %s)"
-                          % (c("hand"), 2 * (self.H + self.TOPK), c("hand"), l, s, c("routed"), c("routed")))
+                m.closure_form("xf%d_%d" % (l, s), "(begin (nn__buffer__copy hand %s %d) (ai_deepseek_4__experts %s picks ex%d_%d %s) %s)"
+                               % (c("hand"), 2 * (self.H + self.TOPK), c("hand"), l, s, c("routed"), c("routed")))
                 if self.CHUNK:                # a chunk's experts: its hands across, every expert they picked once
-                    m.picture("xr%d_%d" % (l, s), "(begin (nn__buffer__copy hands %s (* (nth ROWS_N 0) %d)) "
-                              "(ai_deepseek_4__experts_rows %s exr%d_%d %s (nth ROWS_N 0)) %s)"
-                              % (c("hands"), self.HANDB, c("hands"), l, s, c("rrows"), c("rrows")))
+                    m.closure_form("xr%d_%d" % (l, s), "(begin (nn__buffer__copy hands %s (* (nth ROWS_N 0) %d)) "
+                                   "(ai_deepseek_4__experts_rows %s exr%d_%d %s (nth ROWS_N 0)) %s)"
+                                   % (c("hands"), self.HANDB, c("hands"), l, s, c("rrows"), c("rrows")))
         m.act_as(self.CPU)
-        # ⭐ EVERY OTHER CARD OF THE GROUP: its layers, a picture — from card 0's embedding (`tp_first`: the group's reduce of
+        # ⭐ EVERY OTHER CARD OF THE GROUP: its layers, a closure form — from card 0's embedding (`tp_first`: the group's reduce of
         #   its zeros with card 0's embedding, into every stream) or from the streams already there (`tp_given`)
         for k in range(1, self.P):
             m.act_as(k)
             n = lambda name: self.sfx(name, k)
-            m.picture(n("tp_first"), "(begin (nn__vector__partials_reduce GROUP %s %s %d) %s %s (type %s))"
-                      % (n("zero_h"), n("e"), H, self._spread(k), self._tp_layers(k), n("streams")))
-            m.picture(n("tp_given"), "(begin %s (type %s))" % (self._tp_layers(k), n("streams")))
+            m.closure_form(n("tp_first"), "(begin (nn__vector__partials_reduce GROUP %s %s %d) %s %s (type %s))"
+                           % (n("zero_h"), n("e"), H, self._spread(k), self._tp_layers(k), n("streams")))
+            m.closure_form(n("tp_given"), "(begin %s (type %s))" % (self._tp_layers(k), n("streams")))
             if self.CHUNK:
-                m.picture(n("tp_rows"), self._tp_rows(k))
+                m.closure_form(n("tp_rows"), self._tp_rows(k))
             if self.T_SLICE is not None:
-                m.picture(n("tp_slice"), self._tp_slice(k))
+                m.closure_form(n("tp_slice"), self._tp_slice(k))
         m.act_as(CARD)
-        m.view("names")
+        m.closure_starter_bindings("names")
         for l in self.run_layers:
             m.defun("(defun (lay%d pos) (begin %s (type streams)))" % (l, self._layer(l)))
         lays = " ".join("(lay%d pos)" % l for l in self.run_layers)
@@ -1609,7 +1613,7 @@ class DeepSeek4(Generates):
             if self.SEATS > 1:
                 self._chain_procedures()
             return
-        # every other card handed its picture, its answer bound as `group_card<k>` for the let's body (`asks`), and waited
+        # every other card handed its closure form, its answer bound as `group_card<k>` for the let's body (`asks`), and waited
         #   on once card 0's own layers are done (`wait`)
         asks = lambda pic: " ".join("(group_card%d (sys__scheduler__add %d names %s))" % (k, k, self.sfx(pic, k)) for k in range(1, self.P))
         wait = " ".join("(sys__answer__wait group_card%d)" % k for k in range(1, self.P))
@@ -1647,9 +1651,9 @@ class DeepSeek4(Generates):
                        l, self.CHAIN_CARD, l, " ".join(self._answers("expert_sum"))))
             after = "(chain_ask%d)" % run[i + 1] if i + 1 < len(run) else "(chain_ends (nth HERE 1))"
             # inline, as every step of a seat's (▶ `_run`): it keeps the card's scratch between its verbs (NN-159)
-            m.picture("chain_close%d" % l, "(sys__scheduler__compute_inline '(begin %s%s%s "
-                      "(ai_deepseek_4__close streams mo%d routed) %s))"
-                      % (written, self._socket_gather("expert_sum", "routed", 2 * H, H, held=True), add, l, after))
+            m.closure_form("chain_close%d" % l, "(sys__scheduler__compute_inline '(begin %s%s%s "
+                           "(ai_deepseek_4__close streams mo%d routed) %s))"
+                           % (written, self._socket_gather("expert_sum", "routed", 2 * H, H, held=True), add, l, after))
         # the position's first step: its token in, the first layer's experts asked
         m.defun("(defun (chain_position tok pos ending) (begin (sys__node_array__set HERE 0 pos) "
                 "(sys__node_array__set HERE 1 ending) (embed tok) (chain_ask%d)))" % run[0])
@@ -1752,7 +1756,7 @@ class DeepSeek4(Generates):
                 m.defun("(defun (rows_slice first k last_n w) (let ((all (+ (* (- k 1) w) last_n))) (slice_embed all) %s%s"
                         " (type streams)))" % (layers, last))
             else:
-                # a group's: the slice's place and shape in TP_SLICE, every other card handed its picture (`tp_slice`), its
+                # a group's: the slice's place and shape in TP_SLICE, every other card handed its closure form (`tp_slice`), its
                 #   answer waited on once card 0's own layers are done
                 slice_asks = " ".join("(group_card%d (sys__scheduler__add %d names %s))" % (k, k, self.sfx("tp_slice", k))
                                       for k in range(1, self.P))
@@ -1931,9 +1935,9 @@ class DeepSeek4(Generates):
         for at in range(0, len(names), 32):
             part = names[at:at + 32]
             if enter:
-                text = " ".join("(sys__bindings__add %d '%s %s)" % (m.env, x, self.seat_name(x, seat)) for x in part)
+                text = " ".join("(sys__closure_bindings__add %d '%s %s)" % (m.env, x, self.seat_name(x, seat)) for x in part)
             else:
-                text = " ".join("(sys__bindings__remove %d '%s)" % (m.env, x) for x in part)
+                text = " ".join("(sys__closure_bindings__remove %d '%s)" % (m.env, x) for x in part)
             m.must("(begin %s (< 0 1))" % text, "seat %d's names" % seat, "sys__value_true")
 
     def _seat_views(self, card):
@@ -1944,8 +1948,8 @@ class DeepSeek4(Generates):
         for local in reversed(range(self.CARD_SEATS)):
             if local:
                 self._seat_names(local, True)
-            self.m.view("names")
-            self.m.view(self.view_of(card * self.CARD_SEATS + local))
+            self.m.closure_starter_bindings("names")
+            self.m.closure_starter_bindings(self.view_of(card * self.CARD_SEATS + local))
             if local:
                 self._seat_names(local, False)
 

@@ -37,7 +37,7 @@
 #include "language_contract.cuh"
 #include "cpu/heap_object__header.cuh"
 #include "cpu/answer.cuh"
-#include "cpu/bindings__header.cuh"
+#include "cpu/closure_bindings__header.cuh"
 #include "cpu/c_fixed_stack__header.cuh"
 #include "cpu/computing_base__header.cuh"
 #include "cpu/dictionary.cuh"

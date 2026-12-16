@@ -159,7 +159,8 @@ static __device__ inline uint64_t engine__eval__zzprivate_list(uint64_t* pool) {
  * a boot — which forgets it, the word remembering the publish it was raised under.
  * ⛳ A VERB THAT REFUSES IS NOT A STOP: it leaves an error value in its form and the program goes on, its
  * enclosing forms — an unbinding among them — still running. A head that is not a verb is refused the same way
- * (`EVAV` in an error, ⚖ 2026-12-04), where the form was before anything of it was bound. */
+ * (`EVAV` in an error, ⚖ 2026-12-04), and so is a procedure given the wrong number of arguments (`OPCA` in an error,
+ * NN-280), each where the form was before anything of it was bound. */
 static uint32_t engine__eval__zzprivate_panic_word  = 0u;   /* the first stop's word, or 0                */
 static uint32_t engine__eval__zzprivate_panic_under = 0u;   /* the publish of the heap it was raised under */
 
@@ -181,43 +182,26 @@ static __device__ SYS__NOINLINE void engine__eval__zzprivate_stop(uint64_t word)
     (void)sys__silicon__cas_u32(&engine__eval__zzprivate_panic_word, 0u, (uint32_t)word);
 }
 
-/* Resolve every name in a form to what it means now. A QUOTED name is left exactly as it is, which is the
- * whole of why `set!` needs no special treatment. */
-static __device__ inline void engine__eval__zzprivate_resolve_bindings(uint64_t bindings, uint64_t form) {
-    const uint64_t n = sys__sublist__length(form);
-    /* ⭐⭐ ONE WALK, AND IT IS WORTH TWICE WHAT IT LOOKS LIKE: finding a cell with `nth` to read it and
-     * again inside `replace` to write it back would locate each cell TWICE. A walk hands back the SLOT,
-     * so the read and the write are the same address found once. ▶ `sys__sublist__walk`. */
-    sys__list_walk w;
-    if (!sys__sublist__walk(form, 0ull, &w)) return;
-    for (uint64_t i = 0ull; i < n; ++i, sys__list__walk_step(&w)) {
-        sys__heap_node* slot = sys__list__walk_cell(&w);
-        if (slot == 0) break;
-        /* ⭐ THE TAG IS READ, NOT THE NODE: a cell whose kind names nothing is passed over on one word,
-         * and the 64 B cell is copied only when it does. ⚖ *"do the narrow read on resolve_bindings and
-         * measure it."* It stays for being free — identical semantics on every program — and it is NOT a
-         * compile lever: an `#if` arm declaring `cell` inside an internal segment would orphan its own
-         * `#endif` in the strip.
-         * ⛳ What is left in this loop is the walk itself — the open, and `walk_cell` re-reading the
-         * store's `TOTAL` on every cell as its staleness guard. */
-        if (!sys__bindings__mentioned(slot->dtype)) continue;
-        const sys__heap_node cell = *slot;
-        /* ⭐⭐ THE READ IS BORROWED AND THE CELL IS WHAT MAKES IT SAFE. `zzengine_get_noretain` hands
-         * back what the name means without locking the scope stack, without holding it, and without
-         * holding the answer; the `replace` on the next line takes the cell's own hold. Nothing happens
-         * in between — no allocation, no release, no pop — which is the contiguous path the borrow
-         * needs, and it is why this call site is the only one in the tree allowed to make it.
-         * ⛔ MOVING ANYTHING BETWEEN THESE TWO LINES BREAKS IT SILENTLY. There is no event to
-         * reconcile and no counter that would fail: the failure is a use after free.
-         * ⛳ AND THE PAIR IT REMOVES IS TWO PAIRS — the scope stack's hold and the value's — plus the
-         * two compare-and-swaps the ordinary peek takes around its read. */
-        const sys__heap_node value = sys__bindings__zzengine_get_noretain(bindings, &cell);
-        /* ⛳ THE SAME CALL `replace` MAKES, ON THE SLOT THE WALK IS ALREADY STANDING ON — what is going in
-         * takes a hold before what was there gives one up, and no adjust runs because nothing moved.
-         * There is no `locate` between the read and the write, which is the contiguous path the
-         * paragraph above requires. */
-        sys__heap_object__set(slot, &value);
-    }
+/* Resolve the name in one cell of a form to what it means now, in place. The scan calls it on each name it passes
+ * (▶ `first_form`), on the slot it is standing on, so no cell is located twice. A QUOTED name is never handed here,
+ * which is the whole of why `set!` needs no special treatment. */
+static __device__ inline void engine__eval__zzprivate_resolve_binding(uint64_t bindings, sys__heap_node* slot) {
+    const sys__heap_node cell = *slot;
+    /* ⭐⭐ THE READ IS BORROWED AND THE CELL IS WHAT MAKES IT SAFE. `zzengine_get_noretain` hands
+     * back what the name means without locking the scope stack, without holding it, and without
+     * holding the answer; the `replace` on the next line takes the cell's own hold. Nothing happens
+     * in between — no allocation, no release, no pop — which is the contiguous path the borrow
+     * needs, and it is why this call site is the only one in the tree allowed to make it.
+     * ⛔ MOVING ANYTHING BETWEEN THESE TWO LINES BREAKS IT SILENTLY. There is no event to
+     * reconcile and no counter that would fail: the failure is a use after free.
+     * ⛳ AND THE PAIR IT REMOVES IS TWO PAIRS — the scope stack's hold and the value's — plus the
+     * two compare-and-swaps the ordinary peek takes around its read. */
+    const sys__heap_node value = sys__closure_bindings__zzengine_get_noretain(bindings, &cell);
+    /* ⛳ THE SAME CALL `replace` MAKES, ON THE SLOT THE WALK IS ALREADY STANDING ON — what is going in
+     * takes a hold before what was there gives one up, and no adjust runs because nothing moved.
+     * There is no `locate` between the read and the write, which is the contiguous path the
+     * paragraph above requires. */
+    sys__heap_object__set(slot, &value);
 }
 
 /* Whether a value names a procedure — a picture of two things, the parameters and the body. The tag is the
@@ -244,8 +228,8 @@ static __device__ inline bool engine__eval__zzprivate_is_procedure(sys__heap_nod
  * exposure rather than an inelegance: any two-element list whose first element was a quoted list would
  * have been read as a procedure and silently refused entry. The tag is one word and nothing can satisfy
  * it by accident. */
-static __device__ inline uint64_t engine__eval__zzprivate_first_form(uint64_t form, uint64_t from, sys__list_walk* w,
-                                                                 bool standing) {
+static __device__ inline uint64_t engine__eval__zzprivate_first_form(uint64_t bindings, uint64_t form, uint64_t from,
+                                                                     sys__list_walk* w, bool standing) {
     const uint64_t n = sys__sublist__length(form);
     /* ⭐ `from` MADE THE SCAN RESUME AND THE WALK IS WHAT MAKES RESUMING FREE. The index said "everything
      * before here is already a value", but each `nth` then started at the head of the chunk chain again —
@@ -256,7 +240,7 @@ static __device__ inline uint64_t engine__eval__zzprivate_first_form(uint64_t fo
      * parks. ▶ `sys__list__zzengine_walk_park`. */
     if (!standing && !sys__sublist__walk(form, from, w)) return n;
     for (uint64_t i = from; i < n; ++i, sys__list__walk_step(w)) {
-        const sys__heap_node* cell = sys__list__walk_cell(w);
+        sys__heap_node* cell = sys__list__walk_cell(w);
         if (cell == 0) break;
         if (cell->dtype == SYS__KIND__OBJECT_REFERENCE && sys__sublist__is(cell->args[0])) return i;
         /* ⭐⭐ A FROZEN SUB-FORM IS SOMETHING TO DESCEND INTO, AND IT COSTS ONE COMPARE ON A TAG THIS
@@ -270,6 +254,12 @@ static __device__ inline uint64_t engine__eval__zzprivate_first_form(uint64_t fo
 #if SILVANN_LAZY_THAW
         if (cell->dtype == SYS__KIND__FROZEN_LIST) return i;
 #endif
+        /* ⭐ A NAME IS READ AS THE SCAN PASSES IT, so it reads its binding before any form to its right runs, and a
+         *   call's parts are read in the order written: `(prog1 k (set! k 2))` answers k's value before the `set!`.
+         *   The scan resumes where it stood, so each cell is passed once a pass of its form — the cost of a sweep at
+         *   the apply, without the second walk. The tag is read, not the node: a cell that names nothing costs the
+         *   compare, and only a name's cell is copied. */
+        if (sys__closure_bindings__mentioned(cell->dtype)) engine__eval__zzprivate_resolve_binding(bindings, cell);
     }
     return n;
 }
@@ -279,7 +269,7 @@ static __device__ inline uint64_t engine__eval__zzprivate_first_form(uint64_t fo
  * program that runs the body and unbinds again, and the scan meets that program the way it meets any
  * other. Nothing recurses and no frame is spent.
  * ```
- *   (<proc> a b)  ->  (prog1 <body> (sys__bindings__remove env 'p 'q))
+ *   (<proc> a b)  ->  (prog1 <body> (sys__closure_bindings__remove env 'p 'q))
  *                     with p and q bound to a and b before the rewrite lands
  * ```
  * ⭐ THE PARAMETER'S SHADOW STACK IS THE CALL STACK. An inner call pushes its own `n` and the pop puts the
@@ -290,7 +280,7 @@ static __device__ inline uint64_t engine__eval__zzprivate_first_form(uint64_t fo
  * ⭐⭐ THE ARGUMENTS ARE ALREADY VALUES WHEN THIS RUNS, SO THE BINDING IS MADE HERE RATHER THAN WRITTEN
  * DOWN TO BE PERFORMED LATER. The scan reduces every sub-form before it applies the form containing it,
  * so by the time a call is expanded its arguments are values and there is nothing left to evaluate about
- * them. Laying down a `(sys__bindings__add env 'p a)` for the scan to descend into, apply and pop would build a
+ * them. Laying down a `(sys__closure_bindings__add env 'p a)` for the scan to descend into, apply and pop would build a
  * list per parameter and spend a full cycle of the loop to call the one function this line calls.
  * ⛳ IT IS THE SAME FUNCTION THE OPCODE CALLS, WHICH IS WHY THE SEMANTICS CANNOT DRIFT: a failed push
  * raises here exactly as it would have there, and the body then meets an unbound name either way.
@@ -302,7 +292,7 @@ static __device__ inline uint64_t engine__eval__zzprivate_first_form(uint64_t fo
  * unbinding list are checked; every `append` that fills that list and lands it in the call form is
  * `(void)`-cast, and `sys__sublist__append` answers `false` when there is no room for what it was handed.
  * A call that runs out of room there goes on to bind its parameters anyway — half-entered with no
- * unbinding written down, which is the very thing this paragraph is about — and `sys__bindings__add`'s own
+ * unbinding written down, which is the very thing this paragraph is about — and `sys__closure_bindings__add`'s own
  * answer is discarded beside it, where its header says even a `true` does not mean the value went on.
  * ⛳ `let` BUILDS THE SAME UNBINDING AND CARRIES AN `ok` OVER IT, releases the drop list and fails before
  * the first name enters a scope. That is the shape this wants, and the sibling to read for it.
@@ -316,10 +306,10 @@ static __device__ inline uint64_t engine__eval__zzprivate_first_form(uint64_t fo
  * one procedure at once, and the only counts they touch are those of the objects the body names.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 
-/* Turn a call into the program that performs it, in place. Answers 0, or the stop it could not: `EVNR` where the
- * heap had no room for the body's copy or its unbinding, `EVAV` for a call it cannot make at all. `pool` is the
- * worker's list pool, or 0: both lists a call makes are taken from it where it has them — they finish inside the
- * call, so the pool has them back by the call's end. */
+/* Turn a call into the program that performs it, in place. Answers 0 — the call made, or refused as a verb refuses
+ * one — or the stop it could not: `EVNR` where the heap had no room for the body's copy or its unbinding, `EVAV` for
+ * a procedure whose halves it cannot read. `pool` is the worker's list pool, or 0: both lists a call makes are taken
+ * from it where it has them — they finish inside the call, so the pool has them back by the call's end. */
 static __device__ SYS__NOINLINE uint64_t engine__eval__zzprivate_expand(uint64_t bindings, uint64_t form, sys__heap_node proc,
                                                                     uint64_t* pool) {
     /* Both halves are read without a hold: the form holds the procedure and the procedure holds them. A
@@ -329,7 +319,13 @@ static __device__ SYS__NOINLINE uint64_t engine__eval__zzprivate_expand(uint64_t
     const uint64_t params = (names.dtype == SYS__KIND__QUOTED_LIST) ? names.args[0] : 0ull;
     const uint64_t body   = body_cell.args[0];
     const uint64_t arity  = (params == 0ull) ? 0ull : sys__node_array__length(params);
-    if (sys__sublist__length(form) != arity + 1ull) return ENGINE__EVAL__FAULT_NOT_A_VERB;
+    /* A call given more or fewer arguments than the procedure has parameters is refused as a C verb refuses one: its
+     * form becomes an error carrying `OPCA`, raised on the fault channel, and the program goes on (NN-280). Nothing of
+     * the call has been copied or bound yet, so nothing is left half-done and the machine is kept. */
+    if (sys__sublist__length(form) != arity + 1ull) {
+        sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY);
+        return 0ull;
+    }
 
     sys__heap_node verb;
     verb.dtype = SYS__KIND__STANDARD; verb.num_args = 0u; verb.args[0] = 0ull;
@@ -356,7 +352,7 @@ static __device__ SYS__NOINLINE uint64_t engine__eval__zzprivate_expand(uint64_t
     if (arity > 0ull) {
         const uint64_t drop = engine__eval__zzprivate_list(pool);
         if (drop == 0ull) { (void)sys__heap_object__release(run); return ENGINE__EVAL__FAULT_NO_ROOM; }
-        sys__heap_node v = verb; v.op_code = SYS__BINDINGS__REMOVE; (void)sys__sublist__append(drop, &v);
+        sys__heap_node v = verb; v.op_code = SYS__CLOSURE_BINDINGS__REMOVE; (void)sys__sublist__append(drop, &v);
         sys__heap_node e; e.dtype = SYS__KIND__VALUE_INT; e.num_args = 0u; e.args[0] = bindings;
         (void)sys__sublist__append(drop, &e);
         sys__node_array_walk pw;
@@ -377,7 +373,7 @@ static __device__ SYS__NOINLINE uint64_t engine__eval__zzprivate_expand(uint64_t
             const sys__heap_node* pname = sys__node_array__walk_cell(&pw);
             if (pname == 0) break;
             const sys__heap_node arg = sys__sublist__nth(form, i + 1ull);
-            (void)sys__bindings__add(bindings, pname, &arg);
+            (void)sys__closure_bindings__add(bindings, pname, &arg);
         }
     }
 
@@ -524,7 +520,7 @@ static __device__ inline sys__heap_node engine__eval(uint64_t bindings, uint64_t
             }
         }
 
-        const uint64_t at = engine__eval__zzprivate_first_form(current, resume, &scan, standing);
+        const uint64_t at = engine__eval__zzprivate_first_form(bindings, current, resume, &scan, standing);
         standing = false;
         if (at < sys__sublist__length(current)) {
             /* Descend. The place is the list and the position in it, and the push is a bare transfer:
@@ -591,12 +587,7 @@ static __device__ inline sys__heap_node engine__eval(uint64_t bindings, uint64_t
 
         if (sys__sublist__length(current) == 0ull) { answer = sys__heap_node__nothing(); break; }
 
-        /* ⭐ THE NAMES ARE RESOLVED HERE, WHERE THE FORM IS ABOUT TO BE READ AS A CALL, and not at the
-         * top of the loop. A form with something still to evaluate inside it is descended into above and
-         * never reaches this line; it resolves its own names when its turn comes. Resolving at the top
-         * meant every enclosing form was re-swept on every pass through its children — which is O(N) per
-         * step over a list of N forms, and the reason a flat program cost N². */
-        engine__eval__zzprivate_resolve_bindings(bindings, current);
+        /* ⭐ EVERY NAME IN THE FORM IS A VALUE BY NOW: the scan read each as it passed it (▶ `first_form`). */
 
         const sys__heap_node head = sys__sublist__nth(current, 0ull);
         /* ⭐ A NAME THAT MEANT A PROCEDURE IS A CALL, and a call is a rewrite rather than a step this loop
@@ -612,10 +603,9 @@ static __device__ inline sys__heap_node engine__eval(uint64_t bindings, uint64_t
                 answer = sys__heap_node__nothing();
                 break;
             }
-            /* ⛳ NO CONTROL CAN MOVE THIS ONE TODAY, AND IT STAYS ANYWAY. An expansion always leaves a
-             * form with the body at index 1, so the next step is always a descent and always writes this
-             * word before anything reads it. It is here for the day an expansion answers outright — a
-             * call that collapses to a value would then be read as the answer, which is what it is. */
+            /* ⛳ A CALL MADE LEAVES THE BODY AT INDEX 1, so the next step is a descent and writes this word
+             * before anything reads it. A call refused leaves its form one error, and this reads it as an
+             * answer coming back, as a verb's refusal is read. */
             entering = false;
             resume   = 0ull;        /* an expansion replaces the form; nothing before is known */
             continue;
@@ -625,8 +615,8 @@ static __device__ inline sys__heap_node engine__eval(uint64_t bindings, uint64_t
          *   add funcall, the _ shorthand and the error"*: a computed head that came to a value — `((if c 'f 'g) x)`, a quoted
          *   name where `funcall` calls one — or a name nobody bound, `(no_such_verb 1)`, is the program's mistake, and the
          *   program sees it. Nothing has been bound for this form and nothing is let go of half-done, so the reason a stop
-         *   is a panic (⚖ 2026-11-03, above) does not reach it; a call the evaluator cannot make — a procedure given the
-         *   wrong number of arguments (`expand`) — still stops. */
+         *   is a panic (⚖ 2026-11-03, above) does not reach it; a procedure given the wrong number of arguments is refused
+         *   the same way, with `OPCA` (`expand`, NN-280). */
         if (head.dtype != SYS__KIND__STANDARD) {
             sys__opcodes__fails(current, ENGINE__EVAL__FAULT_NOT_A_VERB);
             entering = false;

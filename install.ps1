@@ -184,7 +184,24 @@ function Find-Cards {
 }
 
 # -- the release ----------------------------------------------------------------------------------------------------
+# the release a tree declares - its runtime's version.py, a release's own folder or a development tree's - or $null
+function Release-Of($text) {
+    $m = [regex]::Match(($text -join "`n"), '(?m)^RELEASE = "([0-9.]+)"')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $null
+}
+function Release-In($tree) {
+    foreach ($p in @("runtime\silvann_runtime\version.py", "python\silvann_runtime\version.py")) {
+        $f = Join-Path $tree $p
+        if (Test-Path $f) { return (Release-Of (Get-Content $f)) }
+    }
+    return $null
+}
+
 function Fetch {
+    # the release here before the update, for the installer this one hands over to; "none" for a first install
+    $script:Was = Release-In $Dir
+    if (-not $script:Was) { $script:Was = "none" }
     if (Test-Path (Join-Path $Dir ".git")) {
         Say "updating $Dir"
         & git -C $Dir pull --ff-only --quiet
@@ -211,6 +228,26 @@ function Fetch {
     & robocopy $tmp $Dir /E /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { Fail "the fetched release could not be copied into $Dir" }
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}
+
+# A NEW MAJOR SAID, AND NOTHING ELSE CHANGED (2026-12-11, the architect: "the updater should let it roll ... so yes a
+#   notice is fine"): the release before the update and after it, from each tree's version.py; where their majors
+#   differ, one line. The installer that fetched passes the one before as SILVANN_WAS; an installer before 3.0.0 passes
+#   nothing, and the clone's last pull says it (ORIG_HEAD).
+function Major-Notice {
+    $was = $env:SILVANN_WAS
+    if (-not $was -and (Test-Path (Join-Path $Dir ".git"))) {
+        foreach ($p in @("runtime/silvann_runtime/version.py", "python/silvann_runtime/version.py")) {
+            $text = & git -C $Dir show "ORIG_HEAD:$p" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $text) { $was = Release-Of $text; if ($was) { break } }
+        }
+    }
+    $now = Release-In $Dir
+    if ($was -and $was -ne "none" -and $now -and ($was.Split(".")[0] -ne $now.Split(".")[0])) {
+        $major = $now.Split(".")[0]
+        Say ("SiLVANN $now is a new major release (was $was): a model's program is fetched anew; a program you wrote " +
+             "yourself may need its words renamed - docs\release_logs\v$major.md says which.")
+    }
 }
 
 function Make-Environment {
@@ -489,11 +526,13 @@ $env:SILVANN_DIR = $Dir
 if (-not $Build -and -not $Fetched) {
     Fetch
     # the rest by the installer just fetched, which an update makes newer than this one
+    $env:SILVANN_WAS = $script:Was
     $rest = @("-Fetched")
     if ($FromSource) { $rest += "-FromSource" }
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Dir "install.ps1") @rest
     exit $LASTEXITCODE
 }
+if (-not $Build) { Major-Notice }
 if (-not $Build) { Make-Environment }
 $prebuilt = $false
 if (-not $Build -and -not $FromSource) { $prebuilt = @(Get-Libraries)[-1] -eq $true }

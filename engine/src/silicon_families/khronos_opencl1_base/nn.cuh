@@ -76,6 +76,25 @@ static inline bool khronos_opencl1_base__zzprivate_read_only(cl_device_id d) {
     return read_only;
 }
 
+/* Whether a card has `dp4a` (NN-272's A, ▶ kernels.cuh): an NVIDIA card from compute capability 6.1 — any other card's
+ * query answers nothing. */
+static inline bool khronos_opencl1_base__zzprivate_dp4a(cl_device_id d) {
+    cl_uint major = 0u, minor = 0u;
+    return clGetDeviceInfo(d, KHRONOS_OPENCL1_BASE__NV_MAJOR, sizeof major, &major, 0) == CL_SUCCESS
+        && clGetDeviceInfo(d, KHRONOS_OPENCL1_BASE__NV_MINOR, sizeof minor, &minor, 0) == CL_SUCCESS
+        && (major > 6u || (major == 6u && minor >= 1u));
+}
+
+/* Whether a card divides (and takes a square root) correctly rounded when asked: OpenCL C 1.2 lets a float division be
+ *   2.5 ulp off, which leaves a SiLU's `x / (1 + e)` an ulp from nn's host body — nn's activations are a CPU's bits
+ *   (`MEASURED` the Precision, RTX 5060 Ti through NVIDIA's OpenCL, `BENCH_ACTIVATIONS_ONLY=1`: 3 of 5 activations 1 ulp
+ *   off without the option, 5 of 5 nn's bytes with it). A card that cannot is built as before. */
+static inline bool khronos_opencl1_base__zzprivate_divide(cl_device_id d) {
+    cl_device_fp_config config = 0;
+    return clGetDeviceInfo(d, CL_DEVICE_SINGLE_FP_CONFIG, sizeof config, &config, 0) == CL_SUCCESS
+        && (config & CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT) != 0;
+}
+
 /* Why a build of `p` failed, on stderr: the compiler's code and its log. */
 static inline void khronos_opencl1_base__zzprivate_say_build(cl_program scores, cl_device_id device, cl_int code, const char* options) {
     size_t n = 0u;
@@ -102,15 +121,17 @@ static inline bool khronos_opencl1_base__zzprivate_program_up(khronos_opencl1_ba
     cl_program p = clCreateProgramWithSource(s->context[card], 1u, &text, 0, &err);
     if (err != CL_SUCCESS) return false;
     const bool read_only = khronos_opencl1_base__zzprivate_read_only(s->device[card]);
-    const char* options = read_only
-                              ? "-cl-std=CL1.2 -D KHRONOS_OPENCL1_BASE__READ_ONLY" KHRONOS_OPENCL1_BASE__BUILD_OPTIONS KHRONOS_OPENCL1_BASE__BUILD_OPTIONS_LARGE
-                              : "-cl-std=CL1.2" KHRONOS_OPENCL1_BASE__BUILD_OPTIONS KHRONOS_OPENCL1_BASE__BUILD_OPTIONS_LARGE;
+    const char* dp4a = khronos_opencl1_base__zzprivate_dp4a(s->device[card]) ? " -D KHRONOS_OPENCL1_BASE__DP4A" : "";
+    const char* divide = khronos_opencl1_base__zzprivate_divide(s->device[card]) ? " -cl-fp32-correctly-rounded-divide-sqrt" : "";
+    char options[512], small[512];
+    snprintf(options, sizeof options, "%s%s%s%s%s", read_only ? "-cl-std=CL1.2 -D KHRONOS_OPENCL1_BASE__READ_ONLY" : "-cl-std=CL1.2", divide, dp4a,
+             KHRONOS_OPENCL1_BASE__BUILD_OPTIONS, KHRONOS_OPENCL1_BASE__BUILD_OPTIONS_LARGE);
+    snprintf(small, sizeof small, "%s%s%s%s", read_only ? "-cl-std=CL1.2 -D KHRONOS_OPENCL1_BASE__READ_ONLY" : "-cl-std=CL1.2", divide, dp4a,
+             KHRONOS_OPENCL1_BASE__BUILD_OPTIONS);
     cl_int built_code = clBuildProgram(p, 1u, &s->device[card], options, 0, 0);
     if (built_code != CL_SUCCESS) {
         khronos_opencl1_base__zzprivate_say_build(p, s->device[card], built_code, options);
         if (KHRONOS_OPENCL1_BASE__BUILD_OPTIONS_LARGE[0] == 0) { (void)clReleaseProgram(p); return false; }
-        const char* small = read_only ? "-cl-std=CL1.2 -D KHRONOS_OPENCL1_BASE__READ_ONLY" KHRONOS_OPENCL1_BASE__BUILD_OPTIONS
-                                      : "-cl-std=CL1.2" KHRONOS_OPENCL1_BASE__BUILD_OPTIONS;
         built_code = clBuildProgram(p, 1u, &s->device[card], small, 0, 0);
         if (built_code != CL_SUCCESS) {
             khronos_opencl1_base__zzprivate_say_build(p, s->device[card], built_code, small);
@@ -203,6 +224,21 @@ static __device__ inline void khronos_opencl1_base__zzpackage_levels_stage(const
 static __device__ inline float khronos_opencl1_base__zzpackage_level4(const float* table, uint32_t e) { return table[256u + e]; }
 static __device__ inline float khronos_opencl1_base__zzpackage_level8(const float* table, uint32_t e) { return table[e]; }
 static __device__ inline float khronos_opencl1_base__zzpackage_lanes_hadamard(float vector, uint32_t width) { (void)width; return vector; }
+/* NN-272's A (▶ overrides/kernels.cuh): the integer fold, four byte products, and A's two float steps, nn's expressions. */
+static __device__ inline int32_t nn_base__expert__int8_vector_quantise(uint16_t value, float inverse);   /* nn's, below */
+static __device__ inline float nn_base__silicon__half_to_float(uint16_t h);                         /* nn's, below */
+static __device__ inline int32_t khronos_opencl1_base__zzpackage_lanes_sum_each_int(int32_t part, uint32_t width) { (void)width; return part; }
+static __device__ inline int32_t khronos_opencl1_base__zzpackage_dot4(uint32_t a, uint32_t b, int32_t c) {
+    return c + (int32_t)(int8_t)(a & 0xFFu) * (int32_t)(int8_t)(b & 0xFFu) + (int32_t)(int8_t)((a >> 8) & 0xFFu) * (int32_t)(int8_t)((b >> 8) & 0xFFu)
+             + (int32_t)(int8_t)((a >> 16) & 0xFFu) * (int32_t)(int8_t)((b >> 16) & 0xFFu) + (int32_t)(int8_t)(a >> 24) * (int32_t)(int8_t)(b >> 24);
+}
+static __device__ inline uint32_t khronos_opencl1_base__zzpackage_a_quantise(uint16_t h, float inverse) {
+    return (uint32_t)(uint8_t)(int8_t)nn_base__expert__int8_vector_quantise(h, inverse);
+}
+static __device__ inline float khronos_opencl1_base__zzpackage_a_value(int32_t sum, float c, uint16_t scale, float third) {
+    const float k = (c * nn_base__silicon__half_to_float(scale)) * third;
+    return (float)sum * k;
+}
 static __device__ inline nn__gemm_tile nn_khronos_opencl1_base__silicon__gemm_tile(void) { nn__gemm_tile t = {1u, 4u}; return t; }
 #define NN__SILICON__GEMM_TILE__ANSWER nn_khronos_opencl1_base__silicon__gemm_tile
 

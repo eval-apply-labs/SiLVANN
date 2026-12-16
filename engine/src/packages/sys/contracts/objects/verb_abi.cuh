@@ -8,7 +8,7 @@
  * The census puts the widest FIXED-arity verb at 9 (`nn__vector__attention_decode`), and the ceiling is 12 so the
  * next wider verb does not meet it the day it is written; on the host it is an array of 12 nodes, 768 bytes
  * of stack. ⛔ BUT THE LANGUAGE HAS
- * VARIADIC VERBS AND THEY HAVE NO BOUND AT ALL: `begin`, `prog1`, `sys__bindings__remove` and `let` take as
+ * VARIADIC VERBS AND THEY HAVE NO BOUND AT ALL: `begin`, `prog1`, `sys__closure_bindings__remove` and `let` take as
  * many cells as a program hands them, and the composer really does emit wide ones.
  *
  * ⛔⛔ `MEASURED`, AND IT IS A DESIGN LIMIT RATHER THAN A TUNING KNOB:

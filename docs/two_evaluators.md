@@ -43,6 +43,8 @@ numbers  #t  #f  nil    + - * < > = eq?
 - **`=`** is `eq?`: the same kind and the same value, so `(= 1 1.0)` is `#f`, and a list is `eq?` only to itself.
 - **`+ - *`** take two numbers or more and work left to right: `(+ 9 16 144)` is `(+ (+ 9 16) 144)` in both, so a sum
   of floats rounds the same in both, to the last bit.
+- **A call's parts** are read left to right, each before the next runs: after `(define k 1)`, `(+ k (begin (set! k 10)
+  0))` is `1` in both — a name is read where it stands, before a form to its right changes it.
 
 ## Where they part, and what it means
 
@@ -52,27 +54,29 @@ numbers  #t  #f  nil    + - * < > = eq?
 | `(and 1 2)` · `(and #t 2)` · `(if 0 'yes 'no)` | `#<error OPCT>` each: every part of `and` and `or` is a truth, the last as well | `2` · `2` · `yes` |
 | `(=> (+ 1 2) (- 10 _))` | `7`: a step's `_` takes the answer, else its first argument does, as Racket's `~>` | no `=>` |
 | `(+ 1 2.5)` · `(- 5)` · `(< 1 2 3)` | `#<error OPCT>` · `#<error OPCA>` · `#<error OPCA>` | `3.5` · `-5` · `#t` |
-| `(define (add1 x) (+ x 1))` then `(add1 1 2)` | `#<panic EVAV>`, the machine stopped | `(error "a procedure of 1 arguments given 2")` |
+| `(define (add1 x) (+ x 1))` then `(add1 1 2)` | `#<error OPCA>`, the machine kept: a procedure refuses another number of arguments as a verb does | `(error "a procedure of 1 arguments given 2")` |
 | `(lambda (x) x)` · `((if #t 'inc 'dbl) 5)` | `#<error EVAV>` each, the machine kept: a head that is not a verb | a procedure · `6` |
 | `(funcall (if #t 'inc 'dbl) 5)` · `(=> (if #t 'inc 'dbl) (_ 5))` | `6` · `6`: the procedure chosen as a value, called | no `funcall`, no `=>` |
 | `"hello"` | `#<refused …>`, nothing ran | `"hello"` |
 | `nobody` | `#<error BNDU>`, the machine kept | `(error "nobody is not defined …")` |
 
 - **Scoping.** The engine's is dynamic: a procedure reads the names bound where it is *called*, so `g` sees the `let`'s
-  `y`. Its closures are made on purpose instead, a picture and a view (frozen code and a snapshot of the bindings),
-  which is what lets a computation move to another worker and carry everything it reads. The tool's is lexical: `g`
-  reads the names where it was *made*, and a `lambda` keeps them. ⇒ In the engine, hand a procedure what it needs as
-  arguments or bind it with `let` around the call, and do not count on it seeing the names around its `defun`.
+  `y`. Its closures are made on purpose instead, a closure form and closure starter bindings (frozen code and a
+  snapshot of the bindings), made into a closure where it runs, which is what lets a computation move to another worker
+  and carry everything it reads. The tool's is lexical: `g` reads the names where it was *made*, and a `lambda` keeps
+  them. ⇒ In the engine, hand a procedure what it needs as arguments or bind it with `let` around the call, and do not
+  count on it seeing the names around its `defun`.
 - **Truth.** The engine's tests take `#t` or `#f` and nothing else: a number in a test is a mistake, and it says so.
   The tool counts everything but `#f` and `nil` as true, as Scheme does. ⇒ Code meant for both tests with truths.
 - **Numbers.** The engine's integers and floats are two kinds, as its `=` says, and its arithmetic and comparisons
   take one kind at a time: `(+ 1 2.5)` is an error and `(+ 1.0 2.5)` is `3.5`. Its `-` takes two numbers or more and
   its `<` and `>` take two. The tool mixes the kinds as Python does, negates with `(- 5)` and chains `(< 1 2 3)`.
   ⇒ Code meant for both writes `1.0` where a float meets a whole number, and compares two numbers at a time.
-- **Failure.** A call the engine cannot make (a head that is no verb and no procedure, a procedure given the wrong
-  number of arguments) stops its machine, so a program that went wrong does not go on computing with it; `,reboot`
-  boots a new one. An unbound name or a refused verb is an error and the machine is kept. The tool turns every
-  failure into an error value the model reads and recovers from.
+- **Failure.** An unbound name, a refused verb, a head that is no verb and no procedure, and a procedure given the
+  wrong number of arguments are errors, and the machine is kept. What stops the engine's machine is its evaluator
+  running out of room — a procedure that calls itself without end fills the heap — so a program that went wrong does
+  not go on computing with it; `,reboot` boots a new one. The tool turns every failure into an error value the model
+  reads and recovers from.
 - **Text and `lambda`** are the tool's. The engine names things with quoted names (`'path`), its programs carry no
   `"…"` literal, and every procedure it has is named by a `defun`.
 - **What each knows.** The engine's words are its verbs (sys's, nn's and a model's package's, in C; `,verbs` lists

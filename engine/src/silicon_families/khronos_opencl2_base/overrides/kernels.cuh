@@ -1821,6 +1821,102 @@ __kernel void khronos_opencl2_base__window_mix_tile(ulong o__address, uint64_t o
     }
 }
 
+/* ⭐ nn'S SOFTMAXES WITH A SINK (NN-274) — `nn__vector__attention_softmax_sink_bias`, `nn__vector__attention_residual_sink_bias` and
+ *   `nn__matrix__attention_window_softmax`, a work-group a row as nn's bodies: each score given its bias as nn's, the largest a
+ *   fold of every lane's and the sink's, each term `e^(x − largest)` made by a lane a stride apart — and, a row of eight chunks
+ *   or fewer, kept in local memory too —, after a wait a lane a chunk adding its terms in order, the chunks' sums added in
+ *   order (▶ nn's `nn_base__attention__sum_in_order`), the sink's `e^(sink − largest)` after, then each term times
+ *   `1 / sum` — or, for the residual, the largest and the sum kept. nn's terms, nn's sum and nn's quotient, so nn's bodies'
+ *   bytes on this device. nn's bodies make a chunk's terms on the lane that sums it, so no lane waits for another, and a
+ *   work-group's lanes but a few are idle through the whole row (▶ amd_rocm_base's twins, where that measured 21 – 28× a
+ *   call). */
+#define KHRONOS_OPENCL2_BASE__ZZPRIVATE_CHUNK   256ul     /* nn's `NN__ATTENTION__SUM_CHUNK`, as text for the device's compiler */
+#define KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED  2048u     /* the terms a work-group keeps in local memory: eight chunks */
+#define KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED_AT(i) ((i) + (i) / 256u)   /* a chunk's row a float further: other banks */
+static inline float khronos_opencl2_base__zzprivate_sink_softmax(__global float* ph, __global const float* bh, uint64_t from, float sink,
+                                                                 uint64_t length, bool divide, float* largest, __local float* staged,
+                                                                 __local float* sums) {
+    const uint64_t t = get_local_id(0), n = get_local_size(0);
+    float top = sink;
+    for (uint64_t i = t; i < length; i += n) {
+        if (bh != 0 && i >= from) ph[i] = ph[i] + bh[i - from];
+        if (ph[i] > top) top = ph[i];
+    }
+    top = work_group_reduce_max(top);
+    const bool kept = length <= KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED;
+    for (uint64_t i = t; i < length; i += n) {
+        const float e = nn__silicon__expf(ph[i] - top);
+        ph[i] = e;
+        if (kept) staged[KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED_AT(i)] = e;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);    /* every term written */
+    const uint64_t chunks = (length + KHRONOS_OPENCL2_BASE__ZZPRIVATE_CHUNK - 1ul) / KHRONOS_OPENCL2_BASE__ZZPRIVATE_CHUNK;
+    float total = 0.0f;
+    for (uint64_t r0 = 0ul; r0 < chunks; r0 += n) {
+        const uint64_t c = r0 + t;
+        if (c < chunks) {
+            const uint64_t c0 = c * KHRONOS_OPENCL2_BASE__ZZPRIVATE_CHUNK, c1 = length - c0 < KHRONOS_OPENCL2_BASE__ZZPRIVATE_CHUNK ? length : c0 + KHRONOS_OPENCL2_BASE__ZZPRIVATE_CHUNK;
+            float part = 0.0f;
+            if (kept) for (uint64_t i = c0; i < c1; ++i) part = part + staged[KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED_AT(i)];
+            else for (uint64_t i = c0; i < c1; ++i) part = part + ph[i];
+            sums[t] = part;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);                           /* the round's sums written */
+        const uint64_t m = chunks - r0 < n ? chunks - r0 : n;
+        for (uint64_t k = 0ul; k < m; ++k) total = nn_base__attention__sum_in_order(total, r0 + k, sums[k]);
+        barrier(CLK_LOCAL_MEM_FENCE);                           /* read before the next round's, or the next row's, are written */
+    }
+    const float sum = total + nn__silicon__expf(sink - top);
+    if (divide) {
+        const float inv = 1.0f / sum;
+        for (uint64_t i = t; i < length; i += n) ph[i] *= inv;
+    }
+    *largest = top;
+    return sum;
+}
+__kernel void khronos_opencl2_base__softmax_sink_bias(ulong p__address, ulong bias__address, ulong sink__address, uint64_t rows, uint64_t length) {
+    __local float staged[KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED + KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED / 256u];
+    __local float sums[256];
+    __global float* p = (__global float*)p__address;
+    __global const float* bias = (__global const float*)bias__address;
+    __global const uint16_t* sink = (__global const uint16_t*)sink__address;
+    float top;
+    for (uint64_t r = get_group_id(0); r < rows; r += get_num_groups(0))
+        (void)khronos_opencl2_base__zzprivate_sink_softmax(p + r * length, bias + r * length, 0ul, nn__silicon__half_to_float(sink[r]), length, true,
+                                                          &top, staged, sums);
+}
+__kernel void khronos_opencl2_base__window_softmax(ulong p__address, uint64_t p_row, ulong sink__address, uint64_t sink_row, uint64_t len0,
+                                                  uint64_t step, uint64_t heads, uint64_t rows) {
+    __local float staged[KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED + KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED / 256u];
+    __local float sums[256];
+    __global float* p = (__global float*)p__address;
+    __global const uint16_t* sink = (__global const uint16_t*)sink__address;
+    float top;
+    for (uint64_t b = get_group_id(0); b < rows * heads; b += get_num_groups(0)) {
+        const uint32_t u = (uint32_t)b / (uint32_t)heads, h = (uint32_t)b - u * (uint32_t)heads;
+        const uint64_t length = len0 + (uint64_t)u * step;
+        (void)khronos_opencl2_base__zzprivate_sink_softmax(p + u * p_row + h * length, 0, 0ul, nn__silicon__half_to_float(sink[u * sink_row + h]),
+                                                          length, true, &top, staged, sums);
+    }
+}
+__kernel void khronos_opencl2_base__residual_sink_bias(ulong p__address, ulong res__address, ulong bias__address, ulong sink__address,
+                                                      uint64_t q_heads, uint64_t D, uint64_t first, uint64_t length) {
+    __local float staged[KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED + KHRONOS_OPENCL2_BASE__ZZPRIVATE_STAGED / 256u];
+    __local float sums[256];
+    __global float* p = (__global float*)p__address;
+    __global float* residual = (__global float*)res__address;
+    __global const float* bias = (__global const float*)bias__address;
+    __global const uint16_t* sink = (__global const uint16_t*)sink__address;
+    for (uint64_t h = get_group_id(0); h < q_heads; h += get_num_groups(0)) {
+        float top;
+        const float sum = khronos_opencl2_base__zzprivate_sink_softmax(p + h * length, bias + h * (length - first), first,
+                                                                      nn__silicon__half_to_float(sink[h]), length, false, &top, staged, sums);
+        if (get_local_id(0) == 0u) {
+            residual[h * (D + 2ul)] = top;
+            residual[h * (D + 2ul) + 1ul] = sum;
+        }
+    }
+}
 #endif /* __OPENCL_C_VERSION__ */
 
 #endif /* SILVANN__SILICON_FAMILIES_KHRONOS_OPENCL2_BASE_OVERRIDES_KERNELS_CUH */

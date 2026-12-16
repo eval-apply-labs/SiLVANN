@@ -1,6 +1,6 @@
 {
  "removed": {
-  "engine/eval.cuh": 145,
+  "engine/eval.cuh": 143,
   "packages/ai_z__glm_5_3/cpu/opcodes/layer__abi.cuh": 4,
   "packages/nn/cpu/loader__impl.cuh": 43,
   "packages/sys/cpu/dictionary.cuh": 17,
@@ -18,6 +18,6 @@
   "silicon_families/x86_avx2/primitives/pool.cuh": 71,
   "silicon_families/x86_avx2/primitives/sys.cuh": 37
  },
- "total_lines": 592,
+ "total_lines": 590,
  "waived": []
 }

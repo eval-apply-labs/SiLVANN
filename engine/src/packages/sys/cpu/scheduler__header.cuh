@@ -16,7 +16,10 @@
  * ANSWER the request carries (▶ `answer.cuh`) — made before the work is asked for, so nothing has to find the value
  * afterwards, and whoever holds the answer reads it:
  *
- *     (sys__scheduler__add cu names program)         queue it on worker `cu`: a new answer, handed back
+ *     (sys__scheduler__add cu names program)         queue it on worker `cu`: a new answer, handed back — `program` a
+ *                                                    closure form (a frozen form with no environment), `names` the
+ *                                                    closure starter bindings its names are read in when the worker
+ *                                                    takes it
  *     (sys__scheduler__add cu names program answer)  the same, into `answer`, which is handed back
  *     (sys__answer__ready answer)                           #t once the value is there, #f while it is on its way
  *     (sys__answer__wait answer)                  the value, once it is there — the computation parked on the
@@ -99,9 +102,9 @@ static __device__ inline bool sys__scheduler__decommission_on(uint32_t cu, uint6
 static __device__ inline uint32_t sys__scheduler__zzengine_decommissions(uint32_t me);
 
 /* Queue a request on worker `cu`, its value for `answer`, armed here (▶ `sys__answer__zzpackage_arm`). The request takes
- * its own holds on the bindings, the picture and the answer; the caller keeps its. Answers whether it was queued,
- * false having raised — the answer left as it was found where it was refused busy, and EMPTY where it was armed and
- * could not be queued. */
+ * its own holds on the closure starter bindings, the closure form and the answer; the caller keeps its. Answers whether
+ * it was queued, false having raised — the answer left as it was found where it was refused busy, and EMPTY where it
+ * was armed and could not be queued. */
 static __device__ inline bool sys__scheduler__add(uint32_t cu, uint64_t bindings, uint64_t program, uint64_t answer);
 
 /* The computation on `base` goes on as `program` on worker `cu` in `names` — 0 for the names it runs in — into the

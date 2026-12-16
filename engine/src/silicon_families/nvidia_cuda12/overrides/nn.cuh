@@ -16,6 +16,7 @@
 #include "kda.cuh"          /* KDA's steps over a prompt's rows, and a decoded position's step */
 #include "hyper.cuh"        /* the hyper-connections' logits and their `pre`, over halves and floats */
 #include "gated.cuh"        /* Flash-Next's gated residual: the rank's activation and rotation, the streams' gated mean */
+#include "integer.cuh"      /* the routed experts in integers, A at 4 bits: the GEMVs and the prompt's GEMM */
 #include "doors.cuh"        /* into nn's table */
 
 /* ══ ⭐⭐ OVERRIDES — THE DOORS THIS FAMILY RUNS FASTER THAN THE GENERIC BODY ══════════════════════════

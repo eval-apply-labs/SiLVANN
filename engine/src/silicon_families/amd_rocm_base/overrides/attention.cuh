@@ -10,16 +10,128 @@
 #include <stdint.h>
 #include "kernels.cuh"      /* what the overrides share */
 
+/* ══ ⭐⭐ THE SUMS OVER POSITIONS IN nn's CHUNKS (NN-274, ▶ nn's `NN__ATTENTION__SUM_CHUNK`) ════════════════════════════
+ * nn sums a door's positions in chunks of 256 from the door's first (⚖ 2026-12-15 *"doing fma on blocks of 256 and then
+ *   having instead of a tree sum a linear one"*): a chunk's terms in order from nought — a mix's `fmaf(w, value, part)`, a
+ *   softmax's its exponentials added — and the chunks' sums in order, chunk 0's the sum itself. Every mix here walks a
+ *   chunk's positions in order on the lane that holds its element, so no lane waits for another and nothing is exchanged:
+ *   a decoded position's a wave a (head, chunk) or a tile a (key head, chunk), its chunks' sums added by a lane an element
+ *   (▶ `amd_rocm_base__zzprivate_sum_in_order`); a prompt's rows a lane two elements of a wave's 128, adding its chunks'
+ *   sums as it walks them (▶ `amd_rocm_base__zzprivate_chunk_walk`). So every mix is nn's body's on the same card to the bit,
+ *   and each softmax's sum is nn's over the chunks of the weights the door wrote. */
+#define AMD_ROCM_BASE__ZZPRIVATE_CHUNK NN__ATTENTION__SUM_CHUNK
+/* `count` chunks' sums `stride` floats apart from `at`, added in order as nn's (▶ nn's `nn_base__attention__sum_in_order`) —
+ *   eight loads in flight. */
+static __device__ inline float amd_rocm_base__zzprivate_sum_in_order(const float* at, uint64_t stride, uint64_t count) {
+    float sum = 0.0f;
+    for (uint64_t c0 = 0u; c0 < count; c0 += 8u) {
+        float part[8];
+#pragma unroll
+        for (uint32_t u = 0u; u < 8u; ++u) part[u] = c0 + u < count ? at[(c0 + u) * stride] : 0.0f;
+#pragma unroll
+        for (uint32_t u = 0u; u < 8u; ++u)
+            if (c0 + u < count) sum = nn_base__attention__sum_in_order(sum, c0 + u, part[u]);
+    }
+    return sum;
+}
+/* A softmax's sum in chunks, every lane of the block calling it once the weights `ph[0 … length)` are written — a round of
+ *   the block's lanes' chunks at a time: a wait, then a lane a chunk adding its terms in order into shared memory, sixteen
+ *   read at once; a wait, and every lane adding the round's chunks' sums in order onto the sum of the rounds before, as nn's
+ *   (▶ `nn_base__attention__sum_in_order`). Every lane returns the same sum. */
+/* A few chunks — a decoded position's, a short row's — staged first: the block's lanes copy the weights into shared memory a
+ *   stride apart, and after a wait a lane a chunk adds its terms from there in order, the same additions as from card memory;
+ *   a chunk's row padded by a float so the lanes' reads fall in different banks. A lane a chunk walking its terms in card
+ *   memory waits for each of its sixteen-load batches in turn, which with a few chunks is the block's time (`MEASURED`
+ *   rocprof --stats, node03 card 0, Inkling 2 Mini at 2k, 128 tokens: the sink-bias softmax 0.022 ms a call, 3.0.0's 0.010 —
+ *   probe7_c, ▶ the commit). */
+#define AMD_ROCM_BASE__ZZPRIVATE_STAGED_CHUNKS 8u
+static __device__ inline float amd_rocm_base__zzprivate_chunks_sum_staged(const float* ph, uint64_t length, uint64_t chunks) {
+    __shared__ float staged[AMD_ROCM_BASE__ZZPRIVATE_STAGED_CHUNKS][AMD_ROCM_BASE__ZZPRIVATE_CHUNK + 1u];
+    __shared__ float sums[AMD_ROCM_BASE__ZZPRIVATE_STAGED_CHUNKS];
+    const uint32_t t = (uint32_t)nn__silicon__lane(), n = (uint32_t)nn__silicon__lanes();
+    __syncthreads();                                       /* the weights written */
+    for (uint64_t i = t; i < length; i += n) staged[i / AMD_ROCM_BASE__ZZPRIVATE_CHUNK][i % AMD_ROCM_BASE__ZZPRIVATE_CHUNK] = ph[i];
+    __syncthreads();                                       /* the weights staged */
+    if (t < chunks) {
+        const uint64_t c0 = t * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        const uint32_t m = (uint32_t)(length - c0 < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length - c0 : AMD_ROCM_BASE__ZZPRIVATE_CHUNK);
+        float part = 0.0f;
+        if (m == AMD_ROCM_BASE__ZZPRIVATE_CHUNK) {
+#pragma unroll 32
+            for (uint32_t i = 0u; i < AMD_ROCM_BASE__ZZPRIVATE_CHUNK; ++i) part = part + staged[t][i];
+        } else {
+            for (uint32_t i = 0u; i < m; ++i) part = part + staged[t][i];
+        }
+        sums[t] = part;
+    }
+    __syncthreads();                                       /* the chunks' sums written */
+    float total = 0.0f;
+    for (uint64_t k = 0u; k < chunks; ++k) total = nn_base__attention__sum_in_order(total, k, sums[k]);
+    __syncthreads();                                       /* read before a next call stages its own */
+    return total;
+}
+static __device__ inline float amd_rocm_base__zzprivate_chunks_sum(const float* ph, uint64_t length) {
+    __shared__ float parts[AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE];
+    const uint32_t t = (uint32_t)nn__silicon__lane(), n = (uint32_t)nn__silicon__lanes();
+    const uint64_t chunks = (length + AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u) / AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+    float total = 0.0f;
+    for (uint64_t r0 = 0u; r0 < chunks; r0 += n) {
+        __syncthreads();                                   /* the weights written, and the last round's sums read */
+        const uint64_t c = r0 + t;
+        if (c < chunks) {
+            const uint64_t c0 = c * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+            const uint64_t c1 = length - c0 < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : c0 + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+            float part = 0.0f;
+            for (uint64_t i0 = c0; i0 < c1; i0 += 16u) {        /* sixteen terms in flight, added in order */
+                float term[16];
+#pragma unroll
+                for (uint32_t u = 0u; u < 16u; ++u) term[u] = i0 + u < c1 ? ph[i0 + u] : 0.0f;
+#pragma unroll
+                for (uint32_t u = 0u; u < 16u; ++u)
+                    if (i0 + u < c1) part = part + term[u];
+            }
+            parts[t] = part;
+        }
+        __syncthreads();                                   /* the round's sums written */
+        const uint64_t m = chunks - r0 < n ? chunks - r0 : n;
+        for (uint64_t k = 0u; k < m; ++k) total = nn_base__attention__sum_in_order(total, r0 + k, parts[k]);
+    }
+    return total;
+}
+/* A softmax's sum with a sink (Inkling 2's, at a decoded position and its window's rows): eight chunks or fewer staged
+ *   (▶ `amd_rocm_base__zzprivate_chunks_sum_staged`), more as any softmax's. Only these kernels take the staging: its shared
+ *   memory and registers would cost the others that sum in chunks — the weights, the row softmaxes — a wave a SIMD or more. */
+static __device__ inline float amd_rocm_base__zzprivate_sink_chunks_sum(const float* ph, uint64_t length) {
+    const uint64_t chunks = (length + AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u) / AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+    if (chunks <= AMD_ROCM_BASE__ZZPRIVATE_STAGED_CHUNKS) return amd_rocm_base__zzprivate_chunks_sum_staged(ph, length, chunks);
+    return amd_rocm_base__zzprivate_chunks_sum(ph, length);
+}
+/* The card memory a decoded position's chunks keep their sums in between a door's launches, a card's: grown as a call
+ *   needs more, never shrunk, the card waited for before an old one is released, since a launch still queued may read it.
+ *   Null where it cannot be had, and the door is nn's. */
+static float* amd_rocm_base__zzprivate_chunk_room(uint64_t floats) {
+    static void* at[64];
+    static uint64_t held[64];
+    int d = 0;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) return 0;
+    if (held[d] < floats) {
+        if (at[d]) { (void)sys_amd_rocm_base__device__completed(); sys_amd_rocm_base__memory__free(at[d]); at[d] = 0; held[d] = 0u; }
+        void* made = 0;
+        if (sys_amd_rocm_base__memory__allocate(&made, (size_t)floats * sizeof(float))) { at[d] = made; held[d] = floats; }
+    }
+    return (float*)at[d];
+}
+
 /* ⭐ ATTENTION'S TWO RESIDUAL PASSES, SPREAD OVER THE BLOCK — nn's `nn__vector__attention_weights` gives a lane a position and sums
  *   its whole dot product alone, reading a key row with lanes two kilobytes apart; `nn__vector__attention_residual_mix` gives a lane
  *   an element of the head and walks every position in turn. `MEASURED` on the 27B at 1000 positions: 0.41 and 0.21 ms
  *   a layer, 20 ms of a 76 ms token, for 4 MB of keys and values a layer. Here, still a block a query head:
  *   · the scores: sixteen lanes a position, each holding `D / 16` of the head's query, so a wave reads four key rows
- *     whole a step, four steps in flight; the sixteen parts summed by shuffles. The softmax's largest score and sum
- *     are the family's fold, as nn's are, and each score is exponentiated by the lane that wrote it.
- *   · the mix: the block's four waves take every fourth position, each lane `D / 64` elements of the head, so a wave
- *     reads a value row whole; the four waves' sums added in shared memory once.
- *   The products and their fp32 sums are nn's; only the order they are added in differs. Heads of 128 or 256.
+ *     whole a step, four steps in flight; the sixteen parts summed by shuffles — the products nn's, the order they are
+ *     added in the family's. The softmax's largest score is the family's fold, as nn's is, each score is exponentiated
+ *     by the lane that wrote it, and their sum is nn's chunks' (▶ `amd_rocm_base__zzprivate_chunks_sum`).
+ *   · the mix: in nn's chunks, a wave a (head, chunk) (▶ `amd_rocm_base__zzprivate_attention_chunk_mix`).
+ *   Heads of 128 or 256.
  * ⭐ AND THE ONE-CALL PAIR IS THE SAME TWO PASSES: `nn__vector__attention_scores` is the weights divided by their sum, by the lane
  *   that wrote each (`NORM`), and `nn__vector__attention_mix` the mix written as halves rather than into a residual (`HALVES`) —
  *   the 27B's fp16 cache ran nn's bodies, a block a head with a lane a position, and decoded 30 ms a token slower than
@@ -63,14 +175,9 @@ static __device__ inline void amd_rocm_base__zzprivate_attention_weights(float* 
             }
         }
         top = nn__silicon__lanes_max(top);
-        float part = 0.0f;                     /* each score exponentiated by the lane that wrote it */
-        if (sub == 0u)
-            for (uint64_t pos = slot; pos < length; pos += 16u) {
-                const float e = nn__silicon__expf(ph[pos] - top);
-                ph[pos] = e;
-                part += e;
-            }
-        const float sum = nn__silicon__lanes_sum(part);
+        if (sub == 0u)                         /* each score exponentiated by the lane that wrote it */
+            for (uint64_t pos = slot; pos < length; pos += 16u) ph[pos] = nn__silicon__expf(ph[pos] - top);
+        const float sum = amd_rocm_base__zzprivate_chunks_sum(ph, length);
         if (NORM) {
             const float inv = 1.0f / sum;
             if (sub == 0u)
@@ -81,123 +188,250 @@ static __device__ inline void amd_rocm_base__zzprivate_attention_weights(float* 
         }
     }
 }
-#ifndef AMD_ROCM_BASE__ZZPRIVATE_MIX_FLIGHT
-#define AMD_ROCM_BASE__ZZPRIVATE_MIX_FLIGHT 32u
-#endif
-template <bool HALVES>
-static __device__ inline void amd_rocm_base__zzprivate_attention_mix_slice(float* res_e, uint16_t* o_e, const float* ph,
-                                                                          const uint16_t* ve, uint64_t row, uint64_t length,
-                                                                          unsigned int* overflowed) {
-    const uint32_t FLIGHT = AMD_ROCM_BASE__ZZPRIVATE_MIX_FLIGHT;          /* positions a wave has in flight */
-    __shared__ float waves[AMD_ROCM_BASE__ZZPRIVATE_ROWS][AMD_ROCM_BASE__ZZPRIVATE_WAVE];
-    const uint32_t t = (uint32_t)nn__silicon__lane();
-    const uint32_t lane = t % AMD_ROCM_BASE__ZZPRIVATE_WAVE, wave = t / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    const uint16_t* vl = ve + lane;
-    float acc = 0.0f;
-    for (uint64_t base = wave; base < length; base += FLIGHT * AMD_ROCM_BASE__ZZPRIVATE_ROWS) {
-        uint16_t vv[FLIGHT];
-        float wv[FLIGHT];
+/* ⭐ A PROMPT'S MIX, A LANE TWO ELEMENTS OF A HEAD (NN-274, ⚖ 2026-12-14 *"ok go with
+ *   256"*) — a wave a (row, head, 128 elements), lane `l` elements `2l, 2l + 1` of the wave's, walking a chunk's positions in
+ *   order as nn's body does: `fmaf(w, value, part)` from nought, a position past the door's left out; sixteen positions a
+ *   block, their loads in flight together and their weights handed out by readlane. No lane waits for another and nothing
+ *   is exchanged. `fetch(pos)` reads the lane's two elements of position `pos` as they are kept — a value row's two halves,
+ *   or a coded row's codes — and `expand(raw, pos, v)` makes them floats: the halves, or each `scale · level`. */
+#define AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE 128u      /* a wave's elements of a head in the prompt's mixes, two a lane */
+template <typename FETCH, typename EXPAND>
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_fold16(float (&part)[2], const float* ph, uint64_t p0, FETCH fetch, EXPAND expand) {
+    uint32_t raw[16];
+    /* lane `i` reads weight `i`, each handed to the wave by readlane */
+    const int weights = __builtin_bit_cast(int, ph[p0 + (uint32_t)nn__silicon__lane() % 16u]);
 #pragma unroll
-        for (uint32_t u = 0u; u < FLIGHT; ++u) {
-            const uint64_t at = base + AMD_ROCM_BASE__ZZPRIVATE_ROWS * u;
-            const bool real = at < length;
-            const uint64_t pos = real ? at : base;
-            vv[u] = vl[pos * row];
-            wv[u] = real ? ph[pos] : 0.0f;
-        }
+    for (uint32_t i = 0u; i < 16u; ++i) raw[i] = fetch(p0 + i);      /* the block's loads first, in flight together */
 #pragma unroll
-        for (uint32_t u = 0u; u < FLIGHT; ++u) acc = __builtin_fmaf(wv[u], nn__silicon__half_to_float(vv[u]), acc);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        float v[2];
+        expand(raw[i], p0 + i, v);
+        const float w = __builtin_bit_cast(float, __builtin_amdgcn_readlane(weights, (int)i));
+        part[0] = __builtin_fmaf(w, v[0], part[0]);
+        part[1] = __builtin_fmaf(w, v[1], part[1]);
     }
-    waves[wave][lane] = acc;
-    __syncthreads();
-    if (t < AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
-        float sum = 0.0f;
-#pragma unroll
-        for (uint32_t w = 0u; w < AMD_ROCM_BASE__ZZPRIVATE_ROWS; ++w) sum += waves[w][t];
-        if (HALVES) o_e[t] = nn_base__half__from_float(sum, overflowed);
-        else res_e[t] = sum;
-    }
-    __syncthreads();
 }
-/* ⭐ A WHOLE HEAD A BLOCK — the prompt's causal mix, rows mix and rows residual mix, where the rows' heads fill the card many times over. Lane
- *   `l` holds the head's elements `l·PER` to `l·PER + PER − 1` and reads them a 32-bit word at a time, eight positions in
- *   flight: a wave covers the head in one load a position, where the slice function's lane reads one half. Each element's
- *   chain is the slice function's — wave `w` its positions `w`, `w + 4`, …, in order, the four waves' parts added in wave
- *   order — and every multiply-add of both is written fused, so a compiler that pairs a lane's two elements into packed
- *   fp32 (gfx90a, gfx950) cannot split one form's into a multiply and an add (▶ primitives.cuh's squares): a prompt's
- *   rows and its positions a token at a time are the same bits. `MEASURED` node03 2026-12-02 (measurements/2026-12-02_
- *   prompt_mix_heads_node03.md): the 14B's causal mix 2,126 ms a 2k prompt as slices, 1,091 as this kernel. */
-template <uint32_t D, bool HALVES>
-static __device__ inline void amd_rocm_base__zzprivate_attention_mix_head(float* res_h, uint16_t* o_h, const float* ph, const uint16_t* vh,
-                                                                              uint64_t row, uint64_t length, unsigned int* overflowed) {
-    const uint32_t PER = D / 64u;                                         /* a lane's elements of a head: 2, 4 or 8 */
-    __shared__ float waves[AMD_ROCM_BASE__ZZPRIVATE_ROWS][D];
-    const uint32_t t = (uint32_t)nn__silicon__lane();
-    const uint32_t lane = t % AMD_ROCM_BASE__ZZPRIVATE_WAVE, wave = t / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    const uint16_t* vl = vh + lane * PER;
-    float acc[PER];
+template <typename FETCH, typename EXPAND>
+static __device__ inline void amd_rocm_base__zzprivate_chunk_pair(float (&part)[2], const float* ph, uint64_t t0, uint64_t t1, FETCH fetch, EXPAND expand) {
+    part[0] = 0.0f;
+    part[1] = 0.0f;
+    uint64_t p0 = t0;
+    for (; p0 + 16u <= t1; p0 += 16u) amd_rocm_base__zzprivate_fold16(part, ph, p0, fetch, expand);
+    for (; p0 < t1; ++p0) {                                 /* the last positions, one at a time */
+        float v[2];
+        expand(fetch(p0), p0, v);
+        const float w = ph[p0];
+        part[0] = __builtin_fmaf(w, v[0], part[0]);
+        part[1] = __builtin_fmaf(w, v[1], part[1]);
+    }
+}
+/* ⭐ THE MIX IN nn's CHUNKS, A WAVE AN ITEM (NN-274) — a lane holds `D / 64` elements of a head and reads them a 32-bit
+ *   word at a time, so a wave reads a value row whole, sixteen positions in flight (eight at heads of 512); each element is
+ *   one chain over a chunk's positions in turn, `fmaf(w, value, part)` from nought. A wave is an item — no lane waits for
+ *   another:
+ *   · a decoded position's mix: a wave a (head, chunk), the chunk's sums into card memory the family keeps (▶
+ *     `amd_rocm_base__zzprivate_chunk_room`), then a lane an element adding its head's chunks' sums in order — or, one chunk,
+ *     the answer itself;
+ *   · a prompt's rows, whose (row, head)s fill the card: a wave a (row, head), adding its chunks' sums in order itself.
+ *   The two make each chunk's sum with the one function, so a prompt's rows and its positions a token at a time are the
+ *   same bits, and both are nn's body's on this card. */
+template <uint32_t D>
+static __device__ inline void amd_rocm_base__zzprivate_chunk_part(float* part, const float* ph, const uint16_t* vl, uint64_t row,
+                                                                     uint64_t t0, uint64_t t1) {
+    constexpr uint32_t PER = D / 64u, WORDS = PER / 2u, F = D >= 512u ? 8u : 16u;
 #pragma unroll
-    for (uint32_t e = 0u; e < PER; ++e) acc[e] = 0.0f;
-    for (uint64_t base = wave; base < length; base += 8u * AMD_ROCM_BASE__ZZPRIVATE_ROWS) {   /* eight positions in flight */
-        uint32_t vv[8][PER / 2u];
-        float wv[8];
+    for (uint32_t e = 0u; e < PER; ++e) part[e] = 0.0f;
+    for (uint64_t base = t0; base < t1; base += F) {
+        uint32_t vv[F][WORDS];
+        float wv[F];
 #pragma unroll
-        for (uint32_t u = 0u; u < 8u; ++u) {
-            const uint64_t at = base + AMD_ROCM_BASE__ZZPRIVATE_ROWS * u;
-            const bool real = at < length;
-            const uint64_t pos = real ? at : base;
+        for (uint32_t u = 0u; u < F; ++u) {
+            const uint64_t pos = base + u < t1 ? base + u : base;
             const uint32_t* vw = (const uint32_t*)(vl + pos * row);
 #pragma unroll
-            for (uint32_t i = 0u; i < PER / 2u; ++i) vv[u][i] = vw[i];
-            wv[u] = real ? ph[pos] : 0.0f;
+            for (uint32_t i = 0u; i < WORDS; ++i) vv[u][i] = vw[i];
+            wv[u] = ph[pos];
         }
 #pragma unroll
-        for (uint32_t u = 0u; u < 8u; ++u)
+        for (uint32_t u = 0u; u < F; ++u) {
+            if (base + u >= t1) break;                      /* the same for every lane of the wave */
 #pragma unroll
-            for (uint32_t i = 0u; i < PER / 2u; ++i) {
-                acc[2u * i] = __builtin_fmaf(wv[u], nn__silicon__half_to_float((uint16_t)(vv[u][i] & 0xFFFFu)), acc[2u * i]);
-                acc[2u * i + 1u] = __builtin_fmaf(wv[u], nn__silicon__half_to_float((uint16_t)(vv[u][i] >> 16)), acc[2u * i + 1u]);
+            for (uint32_t i = 0u; i < WORDS; ++i) {
+                part[2u * i] = __builtin_fmaf(wv[u], nn__silicon__half_to_float((uint16_t)(vv[u][i] & 0xFFFFu)), part[2u * i]);
+                part[2u * i + 1u] = __builtin_fmaf(wv[u], nn__silicon__half_to_float((uint16_t)(vv[u][i] >> 16)), part[2u * i + 1u]);
             }
+        }
     }
-#pragma unroll
-    for (uint32_t e = 0u; e < PER; ++e) waves[wave][lane * PER + e] = acc[e];
-    __syncthreads();
-    for (uint32_t e = t; e < D; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
-        float sum = 0.0f;
-#pragma unroll
-        for (uint32_t w = 0u; w < AMD_ROCM_BASE__ZZPRIVATE_ROWS; ++w) sum += waves[w][e];
-        if (HALVES) o_h[e] = nn_base__half__from_float(sum, overflowed);
-        else res_h[2ull + e] = sum;
-    }
-    __syncthreads();
 }
+/* A lane's elements of a head's answer: as halves into `o_h`, or as floats into the residual `res_h`'s sums. */
+/* A lane's elements of a head's answer: as halves into `o_h`, or as floats into the residual `res_h`'s sums. */
 template <uint32_t D, bool HALVES>
-static __device__ inline void amd_rocm_base__zzprivate_attention_mix(float* residual, uint16_t* out, const float* scores, const uint16_t* values,
-                                                                         uint64_t query_heads, uint64_t key_value_heads, uint64_t length,
-                                                                         unsigned int* overflowed) {
-    const uint64_t group = query_heads / key_value_heads, row = key_value_heads * D, slices = D / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    for (uint64_t b = nn__silicon__block(); b < query_heads * slices; b += nn__silicon__blocks()) {
-        const uint64_t h = b / slices, at = (b - h * slices) * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-        amd_rocm_base__zzprivate_attention_mix_slice<HALVES>(HALVES ? 0 : residual + h * NN__ATTENTION__RESIDUAL_FLOATS(D) + 2ull + at,
-                                                             HALVES ? out + h * D + at : 0, scores + h * length,
-                                                             values + (h / group) * D + at, row, length, overflowed);
+static __device__ inline void amd_rocm_base__zzprivate_chunk_answer(float* res_h, uint16_t* o_h, const float* value, uint32_t lane,
+                                                                       unsigned int* overflowed) {
+    constexpr uint32_t PER = D / 64u;
+#pragma unroll
+    for (uint32_t e = 0u; e < PER; ++e) {
+        if (HALVES) o_h[lane * PER + e] = nn_base__half__from_float(value[e], overflowed);
+        else res_h[2ull + lane * PER + e] = value[e];
+    }
+}
+/* The waves of a launch as items: the block's waves in turn, the grid's blocks. */
+#define AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEM ((uint64_t)nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS \
+                                            + (uint64_t)__builtin_amdgcn_readfirstlane((uint32_t)nn__silicon__lane() / AMD_ROCM_BASE__ZZPRIVATE_WAVE))
+#define AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEMS ((uint64_t)nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS)
+/* A decoded position's mix: a wave a (head, chunk) of `heads` heads — `rows · query_heads`, a row's heads together —
+ *   each a query head's `length` weights apart in `scores`, its residual `NN__ATTENTION__RESIDUAL_FLOATS(D)` apart and its
+ *   halves `D`; the heads of a chunk side by side, so a key head's group reads its rows while they are in the cache. */
+template <uint32_t D, bool HALVES>
+static __device__ inline void amd_rocm_base__zzprivate_attention_chunk_mix(float* residual, uint16_t* out, float* room, const float* scores,
+                                                                              const uint16_t* values, uint64_t query_heads, uint64_t key_value_heads,
+                                                                              uint64_t heads, uint64_t length, uint64_t chunks,
+                                                                              unsigned int* overflowed) {
+    constexpr uint32_t PER = D / 64u;
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    const uint64_t group = query_heads / key_value_heads, row = key_value_heads * D;
+    for (uint64_t i = AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEM; i < heads * chunks; i += AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEMS) {
+        const uint64_t H = i % heads, c = i / heads, h = H % query_heads, t0 = c * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        const uint64_t t1 = length - t0 < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : t0 + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        float part[PER];
+        amd_rocm_base__zzprivate_chunk_part<D>(part, scores + H * length, values + (h / group) * D + lane * PER, row, t0, t1);
+        if (chunks == 1u) {
+            amd_rocm_base__zzprivate_chunk_answer<D, HALVES>(HALVES ? 0 : residual + H * NN__ATTENTION__RESIDUAL_FLOATS(D), HALVES ? out + H * D : 0,
+                                                             part, lane, overflowed);
+        } else {
+#pragma unroll
+            for (uint32_t e = 0u; e < PER; ++e) room[(H * chunks + c) * D + lane * PER + e] = part[e];
+        }
+    }
+}
+/* ⭐ A DECODED POSITION'S MIX AS A TILE, A BLOCK A (KEY HEAD, CHUNK) — the wave a (head, chunk) above walks its chunk's 256
+ *   positions sixteen loads at a time, which a short context leaves latency-bound: `MEASURED` (rocprof over the bench's
+ *   BENCH_DECODE_MIX_ONLY, node03) 121 us a launch at Inkling 2's 1,024 positions where the slices took 24.5. Here a block
+ *   stages 32 positions of its key head's values at once — every thread's loads in flight together — and the weights of the
+ *   head's group beside them, waits, and each thread walks its chains over the 32 from shared memory in turn: the same
+ *   chains, `fmaf(w, value, part)` from nought over the chunk's positions in turn, so the same bits; the values read once
+ *   for the group. A group of heads by the head's width of at most 2,048 chains, eight a thread; else the waves above.
+ *   Where the (key head, chunk)s are fewer than the card's units twice over — a short context — each block takes a slice of
+ *   the head's elements, `D / SLICES` of them, and stages only their values: the same chains, more blocks at once. */
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_SPAN 32u          /* positions a stage */
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_CHAINS 8u         /* the most chains a thread */
+template <uint32_t D, bool HALVES, uint32_t SLICES>
+static __device__ inline void amd_rocm_base__zzprivate_chunk_tile(float* residual, uint16_t* out, float* room, const float* scores,
+                                                                     const uint16_t* values, uint64_t query_heads, uint64_t key_value_heads,
+                                                                     uint64_t length, uint64_t chunks, unsigned int* overflowed) {
+    constexpr uint32_t S = AMD_ROCM_BASE__ZZPRIVATE_TILE_SPAN, CH = AMD_ROCM_BASE__ZZPRIVATE_TILE_CHAINS;
+    constexpr uint32_t N = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    __shared__ uint32_t vs[S][D / 2u];                  /* a stage's values, two halves a word */
+    __shared__ float ws[N / S][S];                      /* the group's weights for the stage, a head a row (at most N / S) */
+    const uint32_t t = (uint32_t)nn__silicon__lane();
+    constexpr uint32_t W = D / SLICES, HW = W / 2u;                /* a block's elements of the head, and their words */
+    const uint64_t group = query_heads / key_value_heads, row = key_value_heads * D, chains = group * W;
+    for (uint64_t b = nn__silicon__block(); b < key_value_heads * chunks * SLICES; b += nn__silicon__blocks()) {
+        const uint64_t slice = b % SLICES, item = b / SLICES;
+        const uint64_t g = item % key_value_heads, c = item / key_value_heads, t0 = c * AMD_ROCM_BASE__ZZPRIVATE_CHUNK, e0 = slice * W;
+        const uint64_t t1 = length - t0 < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : t0 + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        const uint16_t* vg = values + g * D + e0;
+        float part[CH];
+#pragma unroll
+        for (uint32_t i = 0u; i < CH; ++i) part[i] = 0.0f;
+        for (uint64_t s0 = t0; s0 < t1; s0 += S) {
+            const uint32_t n = (uint32_t)(t1 - s0 < S ? t1 - s0 : S);
+            constexpr uint32_t WORDS = S * HW / N;                  /* a thread's words of the stage: 1 to 16 */
+            uint32_t staged[WORDS];
+#pragma unroll
+            for (uint32_t i = 0u; i < WORDS; ++i) {             /* every load first, then the stores */
+                const uint32_t w = t + N * i, p = w / HW, q = w % HW;
+                staged[i] = p < n ? ((const uint32_t*)(vg + (s0 + p) * row))[q] : 0u;
+            }
+            const uint32_t k = t / S, p = t % S;
+            const float weight = k < group && p < n ? scores[(g * group + k) * length + s0 + p] : 0.0f;
+#pragma unroll
+            for (uint32_t i = 0u; i < WORDS; ++i) {
+                const uint32_t w = t + N * i;
+                vs[w / HW][w % HW] = staged[i];
+            }
+            if (k < N / S) ws[k][p] = weight;
+            __syncthreads();                                              /* the stage in */
+            for (uint32_t p2 = 0u; p2 < n; ++p2) {
+#pragma unroll
+                for (uint32_t i = 0u; i < CH; ++i) {
+                    const uint64_t j = t + (uint64_t)N * i;
+                    if (j >= chains) break;
+                    const uint32_t kk = (uint32_t)(j / W), e = (uint32_t)(j % W), word = vs[p2][e / 2u];
+                    const float v = nn__silicon__half_to_float((uint16_t)(e & 1u ? word >> 16 : word & 0xFFFFu));
+                    part[i] = __builtin_fmaf(ws[kk][p2], v, part[i]);
+                }
+            }
+            __syncthreads();                                              /* the stage read, before the next is written */
+        }
+#pragma unroll
+        for (uint32_t i = 0u; i < CH; ++i) {
+            const uint64_t j = t + (uint64_t)N * i;
+            if (j >= chains) break;
+            const uint64_t h = g * group + j / W, e = e0 + j % W;
+            if (chunks == 1u) {
+                if (HALVES) out[h * D + e] = nn_base__half__from_float(part[i], overflowed);
+                else residual[h * NN__ATTENTION__RESIDUAL_FLOATS(D) + 2ull + e] = part[i];
+            } else room[(h * chunks + c) * D + e] = part[i];
+        }
+    }
+}
+/* A wave's (row, head, 128 elements): its chunks in turn, their sums added in order (▶ nn's `nn_base__attention__sum_in_order`),
+ *   then lane `l`'s two elements `e0, e0 + 1` of the answer — as halves into `o_h`, or as floats into the residual `res_h`'s
+ *   sums. */
+template <bool HALVES, typename FETCH, typename EXPAND>
+static __device__ inline void amd_rocm_base__zzprivate_chunk_walk(float* res_h, uint16_t* o_h, const float* ph, uint64_t length, uint32_t e0,
+                                                                     FETCH fetch, EXPAND expand, unsigned int* overflowed) {
+    float part[2], sum[2] = { 0.0f, 0.0f };
+    uint64_t c = 0u;
+    for (uint64_t t0 = 0u; t0 < length; t0 += AMD_ROCM_BASE__ZZPRIVATE_CHUNK, ++c) {
+        const uint64_t t1 = length - t0 < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : t0 + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        amd_rocm_base__zzprivate_chunk_pair(part, ph, t0, t1, fetch, expand);
+#pragma unroll
+        for (uint32_t e = 0u; e < 2u; ++e) sum[e] = nn_base__attention__sum_in_order(sum[e], c, part[e]);
+    }
+#pragma unroll
+    for (uint32_t e = 0u; e < 2u; ++e) {
+        if (HALVES) o_h[e0 + e] = nn_base__half__from_float(sum[e], overflowed);
+        else res_h[2ull + e0 + e] = sum[e];
+    }
+}
+/* The fp16 values' fetch and expand for a lane's two elements `e0, e0 + 1` of a head whose value rows are `row` halves
+ *   apart: a position's two halves as one word. */
+#define AMD_ROCM_BASE__ZZPRIVATE_PAIR_VALUES(vh, row, e0) \
+    [&](uint64_t pos) { return *(const uint32_t*)((vh) + pos * (row) + (e0)); }, \
+    [&](uint32_t raw, uint64_t pos, float* v) { (void)pos; v[0] = nn__silicon__half_to_float((uint16_t)(raw & 0xFFFFu)); \
+                                                v[1] = nn__silicon__half_to_float((uint16_t)(raw >> 16)); }
+/* ...then a lane a head's element, its chunks' sums added in order. */
+template <uint32_t D, bool HALVES>
+static __device__ inline void amd_rocm_base__zzprivate_attention_chunk_add(float* residual, uint16_t* out, const float* room, uint64_t heads,
+                                                                              uint64_t chunks, unsigned int* overflowed) {
+    for (uint64_t i = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); i < heads * D;
+         i += nn__silicon__blocks() * nn__silicon__lanes()) {
+        const uint64_t H = i / D, e = i % D;
+        const float sum = amd_rocm_base__zzprivate_sum_in_order(room + H * chunks * D + e, D, chunks);
+        if (HALVES) out[H * D + e] = nn_base__half__from_float(sum, overflowed);
+        else residual[H * NN__ATTENTION__RESIDUAL_FLOATS(D) + 2ull + e] = sum;
     }
 }
 /* ⭐ THE CAUSAL MIX, A ROW AT A TIME AS THE ONE-QUERY MIX — `nn__matrix__attention_causal_mix`, row `r` position `first + r` over the
- *   cache's first `first + r + 1` positions, its weights `p + (r·q_heads + h)·(first + rows)`: a block a (row, query head),
- *   each the same head's mix as `nn__vector__attention_mix` above, so a prompt's rows and its positions a token at a time add in one
- *   order — nn's causal mix sums a lane's element over every position in turn, which parted from this family's one-query
- *   mix in 5,119 of the 27B's chunk's 1,572,864 halves (`MEASURED` node03 2026-10-12, measurements/2026-10-12_nn66_node03.md
- *   ④, NN-72); as this, 0 halves apart and the 27B's causal mix 2.1x faster (`MEASURED` node03 2026-10-23,
- *   measurements/2026-10-23_nn72_causal_mix_node03.md). Heads of 128, 256 or 512. */
+ *   cache's first `first + r + 1` positions, its weights `p + (r·q_heads + h)·(first + rows)`: a wave a (row, query head, 128
+ *   elements), its chunks in turn, their sums added in order (▶ `amd_rocm_base__zzprivate_chunk_walk`), so a prompt's rows and its
+ *   positions a token at a time add in one order.
+ *   Heads of 128, 256 or 512. */
 template <uint32_t D>
 static __device__ inline void amd_rocm_base__zzprivate_attention_causal_mix(uint16_t* out, const float* scores, const uint16_t* values,
                                                                                 uint64_t query_heads, uint64_t key_value_heads, uint64_t first,
                                                                                 uint64_t rows, unsigned int* overflowed) {
+    constexpr uint32_t S = D / AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE;
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint64_t group = query_heads / key_value_heads, row = key_value_heads * D, span = first + rows;
-    for (uint64_t i = nn__silicon__block(); i < rows * query_heads; i += nn__silicon__blocks()) {
-        const uint64_t r = i / query_heads, h = i - r * query_heads;
-        amd_rocm_base__zzprivate_attention_mix_head<D, true>(0, out + i * D, scores + i * span, values + (h / group) * D, row, first + r + 1ull, overflowed);
+    for (uint64_t j = AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEM; j < rows * query_heads * S; j += AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEMS) {
+        const uint64_t i = j / S, r = i / query_heads, h = i - r * query_heads;
+        const uint32_t e0 = (uint32_t)(j % S) * AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE + 2u * lane;
+        const uint16_t* vh = values + (h / group) * D;
+        amd_rocm_base__zzprivate_chunk_walk<true>(0, out + i * D, scores + i * span, first + r + 1ull, e0,
+                                                  AMD_ROCM_BASE__ZZPRIVATE_PAIR_VALUES(vh, row, e0), overflowed);
     }
 }
 /* ⭐ A KV HEAD'S QUERY HEADS' SCORES AND NOTHING AFTER — `nn__vector__attention_score`, the softmax left to the caller. nn's
@@ -276,12 +510,97 @@ static __device__ inline void amd_rocm_base__zzprivate_attention_mix_rows(uint16
                                                                               const uint16_t* values, uint64_t v_row, const uint32_t* lens,
                                                                               uint64_t query_heads, uint64_t key_value_heads, uint64_t rows,
                                                                               unsigned int* overflowed) {
+    constexpr uint32_t S = D / AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE;
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint64_t group = query_heads / key_value_heads, row = key_value_heads * D;
-    for (uint64_t b = nn__silicon__block(); b < rows * query_heads; b += nn__silicon__blocks()) {
-        const uint64_t u = b / query_heads, h = b - u * query_heads, length = (uint64_t)lens[u];
-        amd_rocm_base__zzprivate_attention_mix_head<D, true>(0, out + u * o_row + h * D, scores + u * p_row + h * length,
-                                                                values + u * v_row + (h / group) * D, row, length, overflowed);
+    for (uint64_t j = AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEM; j < rows * query_heads * S; j += AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEMS) {
+        const uint64_t i = j / S, u = i / query_heads, h = i - u * query_heads, length = (uint64_t)lens[u];
+        const uint32_t e0 = (uint32_t)(j % S) * AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE + 2u * lane;
+        const uint16_t* vh = values + u * v_row + (h / group) * D;
+        amd_rocm_base__zzprivate_chunk_walk<true>(0, out + u * o_row + h * D, scores + u * p_row + h * length, length, e0,
+                                                  AMD_ROCM_BASE__ZZPRIVATE_PAIR_VALUES(vh, row, e0), overflowed);
     }
+}
+/* ⭐ ROWS OF THEIR OWN VALUES IN TWO LAUNCHES — `nn__matrix__attention_mix` over rows each with values of its own (an
+ *   indexed attention's gathered positions, a few rows a call): a wave a (row, head, chunk, 128 elements) making the chunk's
+ *   sums with `amd_rocm_base__zzprivate_chunk_pair` into card memory the family keeps, then a lane a row's head's element joining its
+ *   row's chunks' sums in order — nn's body's bytes, the chunks of every row at once. A wave a (row, head) walking its
+ *   own chunks leaves a call of a few rows a few hundred waves, each the whole row in turn (`MEASURED` rocprof, node03, Qwen
+ *   4's 4,044-position prompt: 1,079 ms over 1,250 calls, 296 before the chunks). The rows' chunks are counted from the
+ *   longest a head's weights have room for, `p_row / query_heads`; a wave past its row's length does nothing. */
+template <uint32_t D>
+static __device__ inline void amd_rocm_base__zzprivate_rows_chunk_mix(float* room, const float* scores, uint64_t p_row, const uint16_t* values,
+                                                                         uint64_t v_row, const uint32_t* lens, uint64_t len0, uint64_t step,
+                                                                         uint64_t query_heads, uint64_t key_value_heads, uint64_t rows, uint64_t chunks) {
+    constexpr uint32_t S = D / AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE;
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    const uint64_t group = query_heads / key_value_heads, row = key_value_heads * D;
+    for (uint64_t j = AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEM; j < rows * query_heads * chunks * S; j += AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEMS) {
+        const uint64_t i = j / S, c = i % chunks, uh = i / chunks, u = uh / query_heads, h = uh - u * query_heads;
+        const uint32_t e0 = (uint32_t)(j % S) * AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE + 2u * lane;
+        const uint64_t length = lens ? (uint64_t)lens[u] : len0 + u * step;
+        const uint64_t t0 = c * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        if (t0 >= length) continue;                         /* the same for every lane of the wave */
+        const uint64_t t1 = length - t0 < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : t0 + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        float part[2];
+        const uint16_t* vh = values + u * v_row + (h / group) * D;
+        amd_rocm_base__zzprivate_chunk_pair(part, scores + u * p_row + h * length, t0, t1, AMD_ROCM_BASE__ZZPRIVATE_PAIR_VALUES(vh, row, e0));
+        room[(uh * chunks + c) * D + e0] = part[0];
+        room[(uh * chunks + c) * D + e0 + 1u] = part[1];
+    }
+}
+template <uint32_t D>
+static __device__ inline void amd_rocm_base__zzprivate_rows_chunk_add(uint16_t* out, uint64_t o_row, const float* room, const uint32_t* lens,
+                                                                         uint64_t len0, uint64_t step, uint64_t query_heads, uint64_t rows,
+                                                                         uint64_t chunks, unsigned int* overflowed) {
+    for (uint64_t i = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); i < rows * query_heads * D;
+         i += nn__silicon__blocks() * nn__silicon__lanes()) {
+        const uint64_t uh = i / D, e = i % D, u = uh / query_heads, h = uh - u * query_heads;
+        const uint64_t mine = ((lens ? (uint64_t)lens[u] : len0 + u * step) + AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u) / AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        const float sum = amd_rocm_base__zzprivate_sum_in_order(room + uh * chunks * D + e, D, mine);
+        out[u * o_row + h * D + e] = nn_base__half__from_float(sum, overflowed);
+    }
+}
+template <uint32_t D>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_rows_chunk_mix_launch(float* room, const float* scores, uint64_t p_row,
+    const uint16_t* values, uint64_t v_row, const uint32_t* lens, uint64_t len0, uint64_t step, uint64_t query_heads, uint64_t key_value_heads,
+    uint64_t rows, uint64_t chunks) {
+    amd_rocm_base__zzprivate_rows_chunk_mix<D>(room, scores, p_row, values, v_row, lens, len0, step, query_heads, key_value_heads, rows, chunks);
+}
+template <uint32_t D>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_rows_chunk_add_launch(uint16_t* out, uint64_t o_row, const float* room,
+    const uint32_t* lens, uint64_t len0, uint64_t step, uint64_t query_heads, uint64_t rows, uint64_t chunks, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_rows_chunk_add<D>(out, o_row, room, lens, len0, step, query_heads, rows, chunks, overflowed);
+}
+/* Rows of their own values in the two launches above: row `u` `lens[u]` positions long — or, `lens` null, `len0 + u · step`
+ *   (a window's rows) — over `chunks` chunks at most. False, and nothing launched, where the card memory cannot be had. */
+static bool amd_rocm_base__zzprivate_rows_chunk_launch(uint16_t* out, uint64_t o_row, const float* scores, uint64_t p_row, const uint16_t* values,
+                                                        uint64_t v_row, const uint32_t* lens, uint64_t len0, uint64_t step, uint64_t query_heads,
+                                                        uint64_t key_value_heads, uint64_t head_dimension, uint64_t rows, uint64_t chunks,
+                                                        unsigned int* overflowed) {
+    const uint32_t lanes = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    float* room = chunks != 0u ? amd_rocm_base__zzprivate_chunk_room(rows * query_heads * chunks * head_dimension) : 0;
+    if (!room) return false;
+    const void* mix = head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_rows_chunk_mix_launch<128u>
+                    : head_dimension == 256u ? (const void*)amd_rocm_base__zzprivate_rows_chunk_mix_launch<256u>
+                                             : (const void*)amd_rocm_base__zzprivate_rows_chunk_mix_launch<512u>;
+    const void* add = head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_rows_chunk_add_launch<128u>
+                    : head_dimension == 256u ? (const void*)amd_rocm_base__zzprivate_rows_chunk_add_launch<256u>
+                                             : (const void*)amd_rocm_base__zzprivate_rows_chunk_add_launch<512u>;
+    const uint64_t waves = rows * query_heads * chunks * (head_dimension / AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE);
+    const uint64_t want = (waves + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_ROWS;
+    const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+    void* args[] = { &room, &scores, &p_row, &values, &v_row, &lens, &len0, &step, &query_heads, &key_value_heads, &rows, &chunks };
+    const size_t sizes[] = { sizeof room, sizeof scores, sizeof p_row, sizeof values, sizeof v_row, sizeof lens, sizeof len0, sizeof step,
+                             sizeof query_heads, sizeof key_value_heads, sizeof rows, sizeof chunks };
+    nn__silicon__launch(mix, "amd_rocm_base__zzprivate_rows_chunk_mix", blocks, lanes, args, sizes, 12u);
+    const uint64_t elements = rows * query_heads * head_dimension, more = (elements + lanes - 1u) / lanes;
+    const uint32_t adds = more < NN__KERNELS__BLOCKS_MAX ? (uint32_t)more : NN__KERNELS__BLOCKS_MAX;
+    void* aargs[] = { &out, &o_row, &room, &lens, &len0, &step, &query_heads, &rows, &chunks, &overflowed };
+    const size_t asizes[] = { sizeof out, sizeof o_row, sizeof room, sizeof lens, sizeof len0, sizeof step, sizeof query_heads, sizeof rows,
+                              sizeof chunks, sizeof overflowed };
+    nn__silicon__launch(add, "amd_rocm_base__zzprivate_rows_chunk_add", adds, lanes, aargs, asizes, 10u);
+    return true;
 }
 /* The entry points, written out — a head of 128 and of 256 for each, and of 512 for the grouped scores, the mix as
  * halves and the causal mix — so every kernel name has a definition a reader (and the C-subset gate) can find. */
@@ -339,10 +658,6 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     uint64_t query_heads, uint64_t key_value_heads, uint64_t first, uint64_t rows, unsigned int* overflowed) {
     amd_rocm_base__zzprivate_attention_causal_mix<512u>(out, scores, values, query_heads, key_value_heads, first, rows, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_halves_512(uint16_t* out, const float* scores, const uint16_t* values, uint64_t query_heads,
-    uint64_t key_value_heads, uint64_t length, unsigned int* overflowed) {
-    amd_rocm_base__zzprivate_attention_mix<512u, true>(0, out, scores, values, query_heads, key_value_heads, length, overflowed);
-}
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_weights_128(float* scores, float* residual, const uint16_t* query, const uint16_t* keys,
     uint64_t query_heads, uint64_t key_value_heads, uint64_t length) {
     amd_rocm_base__zzprivate_attention_weights<128u, false>(scores, residual, query, keys, query_heads, key_value_heads, length);
@@ -350,14 +665,6 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_scores_128(float* scores, const uint16_t* query, const uint16_t* keys, uint64_t query_heads,
     uint64_t key_value_heads, uint64_t length) {
     amd_rocm_base__zzprivate_attention_weights<128u, true>(scores, 0, query, keys, query_heads, key_value_heads, length);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_128(float* residual, const float* scores, const uint16_t* values, uint64_t query_heads,
-    uint64_t key_value_heads, uint64_t length) {
-    amd_rocm_base__zzprivate_attention_mix<128u, false>(residual, 0, scores, values, query_heads, key_value_heads, length, 0);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_halves_128(uint16_t* out, const float* scores, const uint16_t* values, uint64_t query_heads,
-    uint64_t key_value_heads, uint64_t length, unsigned int* overflowed) {
-    amd_rocm_base__zzprivate_attention_mix<128u, true>(0, out, scores, values, query_heads, key_value_heads, length, overflowed);
 }
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_weights_256(float* scores, float* residual, const uint16_t* query, const uint16_t* keys,
     uint64_t query_heads, uint64_t key_value_heads, uint64_t length) {
@@ -367,13 +674,79 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     uint64_t key_value_heads, uint64_t length) {
     amd_rocm_base__zzprivate_attention_weights<256u, true>(scores, 0, query, keys, query_heads, key_value_heads, length);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_256(float* residual, const float* scores, const uint16_t* values, uint64_t query_heads,
-    uint64_t key_value_heads, uint64_t length) {
-    amd_rocm_base__zzprivate_attention_mix<256u, false>(residual, 0, scores, values, query_heads, key_value_heads, length, 0);
+template <uint32_t D, bool HALVES>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_chunk_mix(float* residual, uint16_t* out, float* room, const float* scores,
+    const uint16_t* values, uint64_t query_heads, uint64_t key_value_heads, uint64_t heads, uint64_t length, uint64_t chunks, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_attention_chunk_mix<D, HALVES>(residual, out, room, scores, values, query_heads, key_value_heads, heads, length, chunks, overflowed);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_halves_256(uint16_t* out, const float* scores, const uint16_t* values, uint64_t query_heads,
-    uint64_t key_value_heads, uint64_t length, unsigned int* overflowed) {
-    amd_rocm_base__zzprivate_attention_mix<256u, true>(0, out, scores, values, query_heads, key_value_heads, length, overflowed);
+template <uint32_t D, bool HALVES>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_chunk_add(float* residual, uint16_t* out, const float* room, uint64_t heads,
+    uint64_t chunks, unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_attention_chunk_add<D, HALVES>(residual, out, room, heads, chunks, overflowed);
+}
+template <uint32_t D, bool HALVES, uint32_t SLICES>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_chunk_tile_mix(float* residual, uint16_t* out, float* room,
+    const float* scores, const uint16_t* values, uint64_t query_heads, uint64_t key_value_heads, uint64_t length, uint64_t chunks,
+    unsigned int* overflowed) {
+    amd_rocm_base__zzprivate_chunk_tile<D, HALVES, SLICES>(residual, out, room, scores, values, query_heads, key_value_heads, length, chunks,
+                                                           overflowed);
+}
+/* A decoded position's mix over `heads` heads (a row's `query_heads`, or rows' side by side): a wave a (head, chunk), then
+ * — more than one chunk — a lane an element adding them in order. False, and nothing launched, where the card memory
+ * for the chunks' sums cannot be had. */
+static bool amd_rocm_base__zzprivate_chunk_launch(bool halves, float* residual, uint16_t* out, const float* scores, const uint16_t* values,
+                                                    uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension, uint64_t heads, uint64_t length,
+                                                    unsigned int* overflowed) {
+    uint64_t chunks = (length + AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u) / AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+    if (chunks == 0u || heads == 0u) return false;
+    float* room = 0;
+    if (chunks > 1u && !(room = amd_rocm_base__zzprivate_chunk_room(heads * chunks * head_dimension))) return false;
+    const void* mix = head_dimension == 128u ? (halves ? (const void*)amd_rocm_base__zzprivate_chunk_mix<128u, true> : (const void*)amd_rocm_base__zzprivate_chunk_mix<128u, false>)
+                    : head_dimension == 256u ? (halves ? (const void*)amd_rocm_base__zzprivate_chunk_mix<256u, true> : (const void*)amd_rocm_base__zzprivate_chunk_mix<256u, false>)
+                                             : (const void*)amd_rocm_base__zzprivate_chunk_mix<512u, true>;
+    const void* add = head_dimension == 128u ? (halves ? (const void*)amd_rocm_base__zzprivate_chunk_add<128u, true> : (const void*)amd_rocm_base__zzprivate_chunk_add<128u, false>)
+                    : head_dimension == 256u ? (halves ? (const void*)amd_rocm_base__zzprivate_chunk_add<256u, true> : (const void*)amd_rocm_base__zzprivate_chunk_add<256u, false>)
+                                             : (const void*)amd_rocm_base__zzprivate_chunk_add<512u, true>;
+    const uint32_t lanes = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    const uint64_t group = query_heads / key_value_heads;
+    if (heads == query_heads && head_dimension <= 256u && group * head_dimension <= (uint64_t)lanes * AMD_ROCM_BASE__ZZPRIVATE_TILE_CHAINS
+        && group <= lanes / AMD_ROCM_BASE__ZZPRIVATE_TILE_SPAN) {
+        /* a slice of the head's elements a block, down to 32 of them, until the blocks are the card's units twice over */
+        static const void* const tiles[2][2][4] = {
+            { { (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<128u, false, 1u>, (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<128u, false, 2u>,
+                (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<128u, false, 4u>, (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<128u, false, 4u> },
+              { (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<128u, true, 1u>, (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<128u, true, 2u>,
+                (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<128u, true, 4u>, (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<128u, true, 4u> } },
+            { { (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<256u, false, 1u>, (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<256u, false, 2u>,
+                (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<256u, false, 4u>, (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<256u, false, 8u> },
+              { (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<256u, true, 1u>, (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<256u, true, 2u>,
+                (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<256u, true, 4u>, (const void*)amd_rocm_base__zzprivate_chunk_tile_mix<256u, true, 8u> } } };
+        const uint64_t units = 2u * amd_rocm_base__zzpackage_compute_units();
+        uint32_t level = 0u;                                /* slices 1, 2, 4, 8: a head of 128 at most 4 */
+        while (level < (head_dimension == 128u ? 2u : 3u) && key_value_heads * chunks * (1ull << level) < units) ++level;
+        const void* tile = tiles[head_dimension == 256u][halves ? 1 : 0][level];
+        const uint64_t want = key_value_heads * chunks * (1ull << level);
+        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+        void* args[] = { &residual, &out, &room, &scores, &values, &query_heads, &key_value_heads, &length, &chunks, &overflowed };
+        const size_t sizes[] = { sizeof residual, sizeof out, sizeof room, sizeof scores, sizeof values, sizeof query_heads, sizeof key_value_heads,
+                                 sizeof length, sizeof chunks, sizeof overflowed };
+        nn__silicon__launch(tile, "amd_rocm_base__zzprivate_chunk_tile_mix", blocks, lanes, args, sizes, 10u);
+    } else {
+        const uint64_t waves = heads * chunks, want = (waves + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_ROWS;
+        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+        void* args[] = { &residual, &out, &room, &scores, &values, &query_heads, &key_value_heads, &heads, &length, &chunks, &overflowed };
+        const size_t sizes[] = { sizeof residual, sizeof out, sizeof room, sizeof scores, sizeof values, sizeof query_heads, sizeof key_value_heads,
+                                 sizeof heads, sizeof length, sizeof chunks, sizeof overflowed };
+        nn__silicon__launch(mix, "amd_rocm_base__zzprivate_chunk_mix", blocks, lanes, args, sizes, 11u);
+    }
+    if (chunks > 1u) {
+        const uint64_t elements = heads * head_dimension, more = (elements + lanes - 1u) / lanes;
+        const uint32_t adds = more < NN__KERNELS__BLOCKS_MAX ? (uint32_t)more : NN__KERNELS__BLOCKS_MAX;
+        void* aargs[] = { &residual, &out, &room, &heads, &chunks, &overflowed };
+        const size_t asizes[] = { sizeof residual, sizeof out, sizeof room, sizeof heads, sizeof chunks, sizeof overflowed };
+        nn__silicon__launch(add, "amd_rocm_base__zzprivate_chunk_add", adds, lanes, aargs, asizes, 6u);
+    }
+    return true;
 }
 /* Heads of 128 or 256, a whole group of query heads a key head, `q` and `k` / `v` on 4 bytes; anything else is nn's. */
 static inline bool amd_rocm_base__zzprivate_attention_fit(const void* first, const void* second, uint64_t query_heads, uint64_t key_value_heads,
@@ -404,101 +777,196 @@ static void nn_amd_rocm_base__vector__attention_weights(float* scores, float* re
 }
 static void nn_amd_rocm_base__vector__attention_residual_mix(float* residual, const float* scores, const uint16_t* values, uint64_t query_heads,
                                                               uint64_t key_value_heads, uint64_t head_dimension, uint64_t length) {
-    if (!amd_rocm_base__zzprivate_attention_fit(values, values, query_heads, key_value_heads, head_dimension)) {
+    if (!amd_rocm_base__zzprivate_attention_fit(values, values, query_heads, key_value_heads, head_dimension)
+        || !amd_rocm_base__zzprivate_chunk_launch(false, residual, 0, scores, values, query_heads, key_value_heads, head_dimension, query_heads, length, 0))
         nn_base__vector__attention_residual_mix(residual, scores, values, query_heads, key_value_heads, head_dimension, length);
-        return;
-    }
-    const void* kernel = head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_attention_mix_128
-                                          : (const void*)amd_rocm_base__zzprivate_attention_mix_256;
-    const uint64_t slices = query_heads * (head_dimension / AMD_ROCM_BASE__ZZPRIVATE_WAVE);                 /* a block a slice of a head */
-    const uint32_t blocks = slices < NN__KERNELS__BLOCKS_MAX ? (uint32_t)slices : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &residual, &scores, &values, &query_heads, &key_value_heads, &length };
-    const size_t sizes[] = { sizeof residual, sizeof scores, sizeof values, sizeof query_heads, sizeof key_value_heads, sizeof length };
-    nn__silicon__launch(kernel, "amd_rocm_base__zzprivate_attention_mix", blocks,
-                        AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 6u);
 }
 
-/* ⭐ A LATENT'S MIX OVER ROWS IN TILES (NN-115 ③) — `nn__matrix__attention_mix` for a kv head of 512 read by 32 or more query
- *   heads (GLM's latent, DeepSeek's): a row's answer the GEMM it is, the heads' weights against its value rows. Each
- *   element is the one-row mix's above to the bit — four chains, a wave's positions `w`, `w + 4` … in order, added as that
- *   kernel adds its four waves' — and the values are read once for every head, where a block a head read them 64 times.
- *   A block 64 heads by 64 elements, the positions 32 at a time staged in shared memory, a lane 4 heads by 4 elements 16
- *   apart. (A query alone keeps the one-row kernel: one row's 8 tiles leave the card idle.) */
-#define AMD_ROCM_BASE__ZZPRIVATE_MX_KT 32u
-static __device__ inline void amd_rocm_base__zzprivate_mix_tile(uint16_t* o, const float* p, const uint16_t* v, uint64_t q_heads,
-                                                                   uint64_t kv_heads, uint64_t length, uint64_t g, uint64_t mi, uint64_t ei,
-                                                                   float (*ps)[AMD_ROCM_BASE__ZZPRIVATE_MX_KT + 1u], float (*vs)[65],
-                                                                   unsigned int* over) {
-    const uint32_t D = 512u, KT = AMD_ROCM_BASE__ZZPRIVATE_MX_KT, W = 64u, J = 4u, R = AMD_ROCM_BASE__ZZPRIVATE_ROWS;
-    const uint32_t t = (uint32_t)nn__silicon__lane(), n = (uint32_t)nn__silicon__lanes();
-    const uint32_t tr = (t / 16u) * 4u, tp = t % 16u;
-    const uint64_t group = q_heads / kv_heads, row = kv_heads * D, m0 = mi * 64u, e0 = ei * W;
-    float acc[4][4][AMD_ROCM_BASE__ZZPRIVATE_ROWS];      /* a chain a wave of the one-row kernel: positions ≡ w mod 4 */
-#pragma unroll
-    for (uint32_t a = 0u; a < 4u; ++a)
-#pragma unroll
-        for (uint32_t j = 0u; j < 4u; ++j)
-#pragma unroll
-            for (uint32_t w = 0u; w < R; ++w) acc[a][j][w] = 0.0f;
-    for (uint64_t pos0 = 0u; pos0 < length; pos0 += KT) {
-        for (uint32_t i = t; i < 64u * KT; i += n) {               /* the heads' weights: 64 heads by KT positions */
-            const uint32_t r = i / KT, c = i % KT;
-            const uint64_t m = m0 + r, pos = pos0 + c;
-            ps[r][c] = (m < group && pos < length) ? p[(g * group + m) * length + pos] : 0.0f;
-        }
-        for (uint32_t i = t; i < KT * W; i += n) {                 /* the values: KT positions by 64 elements */
-            const uint32_t r = i / W, c = i % W;
-            const uint64_t pos = pos0 + r;
-            vs[r][c] = pos < length ? nn__silicon__half_to_float(v[pos * row + g * D + e0 + c]) : 0.0f;
-        }
-        __syncthreads();
-        const uint64_t span = length - pos0 < KT ? length - pos0 : KT;
-        for (uint32_t c0 = 0u; c0 < (uint32_t)span; c0 += R) {   /* KT a multiple of 4: position pos0 + c is chain c % 4's */
-#pragma unroll
-            for (uint32_t w = 0u; w < R; ++w) {
-                const uint32_t c = c0 + w;
-                if (c >= (uint32_t)span) break;
-                float pv[4], vv[4];
-#pragma unroll
-                for (uint32_t a = 0u; a < 4u; ++a) pv[a] = ps[tr + a][c];
-#pragma unroll
-                for (uint32_t j = 0u; j < J; ++j) vv[j] = vs[c][tp + 16u * j];
-#pragma unroll
-                for (uint32_t a = 0u; a < 4u; ++a)
-#pragma unroll
-                    for (uint32_t j = 0u; j < J; ++j) acc[a][j][w] += pv[a] * vv[j];
-            }
-        }
-        __syncthreads();
+/* ⭐ nn'S ROW SOFTMAXES (NN-274) — `nn__matrix__attention_softmax`, `…_causal_softmax` and `…_softmax_lengths`, a block a row: its
+ *   largest a fold of every lane's, each term `e^(x − largest)` made by a lane a stride apart, their sum nn's chunks and tree
+ *   (▶ `amd_rocm_base__zzprivate_chunks_sum`), then each term times `1 / sum` — nn's terms, nn's sum and nn's quotient, so nn's
+ *   body's bytes on this card. nn's body makes a chunk's terms on the lane that sums it, so no lane waits for another; at
+ *   a prompt's lengths that leaves a block's 256 lanes a few chunks between them (`MEASURED` rocprof, node03, the 35B's
+ *   4,044-position prompt: nn's causal softmax 587.5 ms over 160 calls, 42.6 before the chunks). */
+static __device__ inline void amd_rocm_base__zzprivate_row_softmax(float* ph, uint64_t length) {
+    const uint64_t t = nn__silicon__lane(), n = nn__silicon__lanes();
+    float top = -NN__KERNELS__INFINITY;
+    for (uint64_t i = t; i < length; i += n) if (ph[i] > top) top = ph[i];
+    top = nn__silicon__lanes_max(top);
+    for (uint64_t i = t; i < length; i += n) ph[i] = nn__silicon__expf(ph[i] - top);
+    const float inv = 1.0f / amd_rocm_base__zzprivate_chunks_sum(ph, length);
+    for (uint64_t i = t; i < length; i += n) ph[i] *= inv;
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_softmax_rows(float* scores, uint64_t rows, uint64_t length) {
+    for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) amd_rocm_base__zzprivate_row_softmax(scores + r * length, length);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_causal_softmax_rows(float* scores, uint64_t query_heads, uint64_t first,
+                                                                                                    uint64_t rows) {
+    for (uint64_t i = nn__silicon__block(); i < rows * query_heads; i += nn__silicon__blocks())
+        amd_rocm_base__zzprivate_row_softmax(scores + i * (first + rows), first + i / query_heads + 1ull);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_softmax_lengths_rows(float* scores, uint64_t p_row, const uint32_t* lens,
+                                                                                                     uint64_t heads, uint64_t rows) {
+    for (uint64_t b = nn__silicon__block(); b < rows * heads; b += nn__silicon__blocks()) {
+        const uint64_t u = b / heads, h = b - u * heads, length = (uint64_t)lens[u];
+        amd_rocm_base__zzprivate_row_softmax(scores + u * p_row + h * length, length);
     }
-#pragma unroll
-    for (uint32_t a = 0u; a < 4u; ++a) {
-        const uint64_t m = m0 + tr + a;
-        if (m >= group) continue;
-#pragma unroll
-        for (uint32_t j = 0u; j < J; ++j) {
-            float sum = 0.0f;
-#pragma unroll
-            for (uint32_t w = 0u; w < R; ++w) sum += acc[a][j][w];
-            o[(g * group + m) * D + e0 + tp + 16u * j] = nn_base__half__from_float(sum, over);
+}
+static inline uint32_t amd_rocm_base__zzprivate_row_blocks(uint64_t rows) {
+    return rows < NN__KERNELS__BLOCKS_MAX ? (uint32_t)rows : NN__KERNELS__BLOCKS_MAX;
+}
+static void nn_amd_rocm_base__matrix__attention_softmax(float* scores, uint64_t rows, uint64_t length) {
+    if (rows == 0u) return;
+    void* args[] = { &scores, &rows, &length };
+    const size_t sizes[] = { sizeof scores, sizeof rows, sizeof length };
+    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_softmax_rows, "amd_rocm_base__zzprivate_softmax_rows", amd_rocm_base__zzprivate_row_blocks(rows),
+                        AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 3u);
+}
+static void nn_amd_rocm_base__matrix__attention_causal_softmax(float* scores, uint64_t query_heads, uint64_t first, uint64_t rows) {
+    if (rows == 0u || query_heads == 0u) return;
+    void* args[] = { &scores, &query_heads, &first, &rows };
+    const size_t sizes[] = { sizeof scores, sizeof query_heads, sizeof first, sizeof rows };
+    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_causal_softmax_rows, "amd_rocm_base__zzprivate_causal_softmax_rows",
+                        amd_rocm_base__zzprivate_row_blocks(rows * query_heads), AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 4u);
+}
+static void nn_amd_rocm_base__matrix__attention_softmax_lengths(float* scores, uint64_t p_row, const uint32_t* lens, uint64_t heads, uint64_t rows) {
+    if (rows == 0u || heads == 0u) return;
+    void* args[] = { &scores, &p_row, &lens, &heads, &rows };
+    const size_t sizes[] = { sizeof scores, sizeof p_row, sizeof lens, sizeof heads, sizeof rows };
+    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_softmax_lengths_rows, "amd_rocm_base__zzprivate_softmax_lengths_rows",
+                        amd_rocm_base__zzprivate_row_blocks(rows * heads), AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 5u);
+}
+/* ⭐ nn'S SOFTMAXES WITH A SINK (NN-274) — `nn__vector__attention_softmax_sink_bias`, `nn__vector__attention_residual_sink_bias` and
+ *   `nn__matrix__attention_window_softmax`, a block a row as nn's bodies: each score given its bias as nn's (`x + b`), the
+ *   largest a fold of every lane's and the sink's, each term `e^(x − largest)` made by a lane a stride apart, their sum nn's
+ *   chunks in order (▶ `amd_rocm_base__zzprivate_sink_chunks_sum`) with the sink's `e^(sink − largest)` added after, then each term
+ *   times `1 / sum` — or, for the residual, the largest and the sum kept. nn's terms, nn's sum and nn's quotient, so nn's
+ *   bodies' bytes on this card. nn's bodies make a chunk's terms on the lane that sums it, so no lane waits for another; at
+ *   a decoded position's lengths that leaves a block's 256 lanes a few chunks between them (`MEASURED` rocprof --stats,
+ *   node03 card 0, Inkling 2 Mini's 2k prompt and 128 tokens with the README's setup: nn's sink-bias softmax 0.216 ms a
+ *   call against 0.010 before the chunks, the window softmax 4.61 against 0.16 — measurements/2026-12-15_v300_rows_v6_node03.md). */
+static __device__ inline float amd_rocm_base__zzprivate_sink_softmax(float* ph, const float* bh, uint64_t from, float sink, uint64_t length,
+                                                                       bool divide) {
+    const uint64_t t = nn__silicon__lane(), n = nn__silicon__lanes();
+    float top = sink;
+    for (uint64_t i = t; i < length; i += n) {
+        if (bh && i >= from) ph[i] = ph[i] + bh[i - from];
+        if (ph[i] > top) top = ph[i];
+    }
+    top = nn__silicon__lanes_max(top);
+    for (uint64_t i = t; i < length; i += n) ph[i] = nn__silicon__expf(ph[i] - top);
+    const float sum = amd_rocm_base__zzprivate_sink_chunks_sum(ph, length) + nn__silicon__expf(sink - top);
+    if (divide) {
+        const float inv = 1.0f / sum;
+        for (uint64_t i = t; i < length; i += n) ph[i] *= inv;
+    }
+    return divide ? 0.0f : top;
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_softmax_sink_bias_rows(float* scores, const float* bias, const uint16_t* sink,
+                                                                                                       uint64_t rows, uint64_t length) {
+    for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks())
+        amd_rocm_base__zzprivate_sink_softmax(scores + r * length, bias + r * length, 0u, nn__silicon__half_to_float(sink[r]), length, true);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_window_softmax_rows(float* scores, uint64_t p_row, const uint16_t* sink,
+                                                                                                    uint64_t sink_row, uint64_t len0, uint64_t step,
+                                                                                                    uint64_t heads, uint64_t rows) {
+    for (uint64_t b = nn__silicon__block(); b < rows * heads; b += nn__silicon__blocks()) {
+        const uint32_t u = (uint32_t)b / (uint32_t)heads, h = (uint32_t)b - u * (uint32_t)heads;
+        const uint64_t length = len0 + (uint64_t)u * step;
+        amd_rocm_base__zzprivate_sink_softmax(scores + u * p_row + h * length, 0, 0u, nn__silicon__half_to_float(sink[u * sink_row + h]), length, true);
+    }
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_residual_sink_bias_rows(float* scores, float* residual, const float* bias,
+                                                                                                        const uint16_t* sink, uint64_t query_heads,
+                                                                                                        uint64_t head_dimension, uint64_t first,
+                                                                                                        uint64_t length) {
+    for (uint64_t h = nn__silicon__block(); h < query_heads; h += nn__silicon__blocks()) {
+        float* ph = scores + h * length;
+        const float sk = nn__silicon__half_to_float(sink[h]);
+        const uint64_t t = nn__silicon__lane(), n = nn__silicon__lanes();
+        float top = sk;
+        for (uint64_t i = t; i < length; i += n) {
+            if (i >= first) ph[i] += bias[h * (length - first) + i - first];
+            if (ph[i] > top) top = ph[i];
+        }
+        top = nn__silicon__lanes_max(top);
+        for (uint64_t i = t; i < length; i += n) ph[i] = nn__silicon__expf(ph[i] - top);
+        const float sum = amd_rocm_base__zzprivate_sink_chunks_sum(ph, length) + nn__silicon__expf(sk - top);
+        if (t == 0u) {
+            residual[h * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension)] = top;
+            residual[h * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension) + 1ull] = sum;
         }
     }
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_mix_tile_rows(
-        uint16_t* out, uint64_t o_row, const float* scores, uint64_t p_row, const uint16_t* vector, uint64_t v_row, const uint32_t* lens,
-        uint64_t query_heads, uint64_t key_value_heads, uint64_t rows, unsigned int* overflowed) {
-    __shared__ float ps[64][AMD_ROCM_BASE__ZZPRIVATE_MX_KT + 1u];
-    __shared__ float vs[AMD_ROCM_BASE__ZZPRIVATE_MX_KT][65];
-    const uint64_t mt = (query_heads / key_value_heads + 63u) / 64u, per = key_value_heads * mt * 8u;
-    for (uint64_t b = nn__silicon__block(); b < rows * per; b += nn__silicon__blocks()) {
-        const uint64_t u = b / per, rest = b - u * per, g = rest / (mt * 8u), tile = rest % (mt * 8u);
-        amd_rocm_base__zzprivate_mix_tile(out + u * o_row, scores + u * p_row, vector + u * v_row, query_heads, key_value_heads, (uint64_t)lens[u], g,
-                                             tile / 8u, tile % 8u, ps, vs, overflowed);
+/* …and the two without a bias (DeepSeek-V4's and ERNIE 5.5's sparse and compressed layers): `nn__vector__attention_softmax_sink`,
+ *   row `r` with `sink[r]`, and `nn__matrix__attention_softmax_sink`, row `u`'s `heads` rows `lens[u]` long at `p + u·p_row`, head
+ *   `h` with `sink[h]` — a block a row, the same softmax as the three above. */
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_softmax_sink_rows(float* scores, const uint16_t* sink, uint64_t rows,
+                                                                                                  uint64_t length) {
+    for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks())
+        amd_rocm_base__zzprivate_sink_softmax(scores + r * length, 0, 0u, nn__silicon__half_to_float(sink[r]), length, true);
+}
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_softmax_sink_lengths_rows(float* scores, uint64_t p_row, const uint32_t* lens,
+                                                                                                          const uint16_t* sink, uint64_t heads,
+                                                                                                          uint64_t rows) {
+    for (uint64_t b = nn__silicon__block(); b < rows * heads; b += nn__silicon__blocks()) {
+        const uint64_t u = b / heads, h = b - u * heads, length = (uint64_t)lens[u];
+        amd_rocm_base__zzprivate_sink_softmax(scores + u * p_row + h * length, 0, 0u, nn__silicon__half_to_float(sink[h]), length, true);
     }
 }
-/* Whether the mix's tile takes the call: a kv head of 512 read by at least 32 query heads, the values on 4 bytes. */
-static inline bool amd_rocm_base__zzprivate_mix_tile_fit(const uint16_t* vector, uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension) {
-    return head_dimension == 512u && key_value_heads != 0u && query_heads % key_value_heads == 0u && query_heads / key_value_heads >= 32u && ((uint64_t)(uintptr_t)vector) % 4u == 0u;
+static void nn_amd_rocm_base__vector__attention_softmax_sink(float* scores, const uint16_t* sink, uint64_t rows, uint64_t length) {
+    if (rows == 0u || length == 0u) {
+        nn_base__vector__attention_softmax_sink(scores, sink, rows, length);
+        return;
+    }
+    void* args[] = { &scores, &sink, &rows, &length };
+    const size_t sizes[] = { sizeof scores, sizeof sink, sizeof rows, sizeof length };
+    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_softmax_sink_rows, "amd_rocm_base__zzprivate_softmax_sink_rows",
+                        amd_rocm_base__zzprivate_row_blocks(rows), AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 4u);
+}
+static void nn_amd_rocm_base__matrix__attention_softmax_sink(float* scores, uint64_t p_row, const uint32_t* lens, const uint16_t* sink, uint64_t heads,
+                                                              uint64_t rows) {
+    if (rows == 0u || heads == 0u) {
+        nn_base__matrix__attention_softmax_sink(scores, p_row, lens, sink, heads, rows);
+        return;
+    }
+    void* args[] = { &scores, &p_row, &lens, &sink, &heads, &rows };
+    const size_t sizes[] = { sizeof scores, sizeof p_row, sizeof lens, sizeof sink, sizeof heads, sizeof rows };
+    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_softmax_sink_lengths_rows, "amd_rocm_base__zzprivate_softmax_sink_lengths_rows",
+                        amd_rocm_base__zzprivate_row_blocks(rows * heads), AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 6u);
+}
+static void nn_amd_rocm_base__vector__attention_softmax_sink_bias(float* scores, const float* bias, const uint16_t* sink, uint64_t rows, uint64_t length) {
+    if (rows == 0u || length == 0u) {
+        nn_base__vector__attention_softmax_sink_bias(scores, bias, sink, rows, length);
+        return;
+    }
+    void* args[] = { &scores, &bias, &sink, &rows, &length };
+    const size_t sizes[] = { sizeof scores, sizeof bias, sizeof sink, sizeof rows, sizeof length };
+    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_softmax_sink_bias_rows, "amd_rocm_base__zzprivate_softmax_sink_bias_rows",
+                        amd_rocm_base__zzprivate_row_blocks(rows), AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 5u);
+}
+static void nn_amd_rocm_base__matrix__attention_window_softmax(float* scores, uint64_t p_row, const uint16_t* sink, uint64_t sink_row, uint64_t len0,
+                                                                uint64_t step, uint64_t heads, uint64_t rows) {
+    if (rows == 0u || heads == 0u) {
+        nn_base__matrix__attention_window_softmax(scores, p_row, sink, sink_row, len0, step, heads, rows);
+        return;
+    }
+    void* args[] = { &scores, &p_row, &sink, &sink_row, &len0, &step, &heads, &rows };
+    const size_t sizes[] = { sizeof scores, sizeof p_row, sizeof sink, sizeof sink_row, sizeof len0, sizeof step, sizeof heads, sizeof rows };
+    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_window_softmax_rows, "amd_rocm_base__zzprivate_window_softmax_rows",
+                        amd_rocm_base__zzprivate_row_blocks(rows * heads), AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 8u);
+}
+static void nn_amd_rocm_base__vector__attention_residual_sink_bias(float* scores, float* residual, const float* bias, const uint16_t* sink,
+                                                                     uint64_t query_heads, uint64_t head_dimension, uint64_t first, uint64_t length) {
+    if (query_heads == 0u || length == 0u || first > length) {
+        nn_base__vector__attention_residual_sink_bias(scores, residual, bias, sink, query_heads, head_dimension, first, length);
+        return;
+    }
+    void* args[] = { &scores, &residual, &bias, &sink, &query_heads, &head_dimension, &first, &length };
+    const size_t sizes[] = { sizeof scores, sizeof residual, sizeof bias, sizeof sink, sizeof query_heads, sizeof head_dimension, sizeof first,
+                             sizeof length };
+    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_residual_sink_bias_rows, "amd_rocm_base__zzprivate_residual_sink_bias_rows",
+                        amd_rocm_base__zzprivate_row_blocks(query_heads), AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 8u);
 }
 
 static void nn_amd_rocm_base__vector__attention_scores(float* scores, const uint16_t* query, const uint16_t* keys, uint64_t query_heads,
@@ -515,21 +983,81 @@ static void nn_amd_rocm_base__vector__attention_scores(float* scores, const uint
     nn__silicon__launch(kernel, "amd_rocm_base__zzprivate_attention_scores", blocks,
                         AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 6u);
 }
+/* ⭐ A DECODED POSITION'S MIX AS HALVES, A BLOCK A (HEAD, 64 ELEMENTS) — `nn__vector__attention_mix` in one launch: a lane an
+ *   element, the block's eight waves a chunk each in turn, each chunk's chain `fmaf(w, value, part)` from nought over its positions in
+ *   order, 32 of them in flight; a round of the waves' chunks staged in shared memory and, after a wait, added in order by
+ *   the first wave onto the sum of the rounds before (▶ nn's `nn_base__attention__sum_in_order`). nn's terms and nn's
+ *   order, so nn's body's bytes; the chunks' sums never leave the block, where a launch a (key head, chunk) kept them in
+ *   card memory for a second launch to add (`MEASURED` rocprof --stats, node03 card 0, Inkling 2 Mini at 2k, 128 tokens:
+ *   the two launches 244 ms against 196 for 3.0.0's one-launch slices, measurements/2026-12-15_v300_rows_v6_node03.md). */
+#define AMD_ROCM_BASE__ZZPRIVATE_SLICE_FLIGHT 32u
+#define AMD_ROCM_BASE__ZZPRIVATE_SLICE_WAVES 8u           /* a block's waves: a round of eight chunks, 2,048 positions */
+#define AMD_ROCM_BASE__ZZPRIVATE_SLICE_BOUNDS __launch_bounds__(512)   /* the block's eight waves */
+template <uint32_t D>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_SLICE_BOUNDS void amd_rocm_base__zzprivate_chunk_slices(uint16_t* out, const float* scores, const uint16_t* values,
+                                                                                             uint64_t query_heads, uint64_t key_value_heads, uint64_t length,
+                                                                                             unsigned int* overflowed) {
+    constexpr uint32_t F = AMD_ROCM_BASE__ZZPRIVATE_SLICE_FLIGHT, W = AMD_ROCM_BASE__ZZPRIVATE_WAVE, R = AMD_ROCM_BASE__ZZPRIVATE_SLICE_WAVES;
+    __shared__ float parts[AMD_ROCM_BASE__ZZPRIVATE_SLICE_WAVES][AMD_ROCM_BASE__ZZPRIVATE_WAVE];
+    const uint32_t t = (uint32_t)nn__silicon__lane(), l = t % W, w = __builtin_amdgcn_readfirstlane(t / W);
+    const uint64_t group = query_heads / key_value_heads, row = key_value_heads * D, slices = D / W;
+    const uint64_t chunks = (length + AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u) / AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+    for (uint64_t b = nn__silicon__block(); b < query_heads * slices; b += nn__silicon__blocks()) {
+        const uint64_t h = b / slices, e0 = (b - h * slices) * W;
+        const float* ph = scores + h * length;
+        const uint16_t* vl = values + (h / group) * D + e0 + l;
+        float total = 0.0f;
+        for (uint64_t r0 = 0u; r0 < chunks; r0 += R) {
+            const uint64_t c = r0 + w;
+            float part = 0.0f;
+            if (c < chunks) {                                    /* the same for every lane of the wave */
+                const uint64_t t0 = c * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+                const uint64_t t1 = length - t0 < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : t0 + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+                for (uint64_t base = t0; base < t1; base += F) {
+                    uint16_t vv[F];
+                    float wv[F];
+#pragma unroll
+                    for (uint32_t u = 0u; u < F; ++u) {
+                        const uint64_t pos = base + u < t1 ? base + u : base;
+                        vv[u] = vl[pos * row];
+                        wv[u] = ph[pos];
+                    }
+                    if (base + F <= t1) {
+#pragma unroll
+                        for (uint32_t u = 0u; u < F; ++u) part = __builtin_fmaf(wv[u], nn__silicon__half_to_float(vv[u]), part);
+                    } else {
+#pragma unroll
+                        for (uint32_t u = 0u; u < F; ++u)
+                            if (base + u < t1) part = __builtin_fmaf(wv[u], nn__silicon__half_to_float(vv[u]), part);
+                    }
+                }
+            }
+            parts[w][l] = part;
+            __syncthreads();                                     /* the round's chunks' sums staged */
+            if (w == 0u) {
+                const uint64_t m = chunks - r0 < R ? chunks - r0 : R;
+                for (uint64_t k = 0u; k < m; ++k) total = nn_base__attention__sum_in_order(total, r0 + k, parts[k][l]);
+            }
+            __syncthreads();                                     /* read before the next round's are written */
+        }
+        if (w == 0u) out[h * D + e0 + l] = nn_base__half__from_float(total, overflowed);
+    }
+}
 static void nn_amd_rocm_base__vector__attention_mix(uint16_t* out, const float* scores, const uint16_t* values, uint64_t query_heads,
                                                      uint64_t key_value_heads, uint64_t head_dimension, uint64_t length, unsigned int* overflowed) {
-    if (!amd_rocm_base__zzprivate_attention_fit_wide(values, values, query_heads, key_value_heads, head_dimension)) {
+    if (length == 0u || !amd_rocm_base__zzprivate_attention_fit_wide(values, values, query_heads, key_value_heads, head_dimension)) {
         nn_base__vector__attention_mix(out, scores, values, query_heads, key_value_heads, head_dimension, length, overflowed);
         return;
     }
-    const void* kernel = head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_attention_mix_halves_128
-                       : head_dimension == 256u ? (const void*)amd_rocm_base__zzprivate_attention_mix_halves_256
-                                          : (const void*)amd_rocm_base__zzprivate_attention_mix_halves_512;
+    const void* kernel = head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_chunk_slices<128u>
+                       : head_dimension == 256u ? (const void*)amd_rocm_base__zzprivate_chunk_slices<256u>
+                                                : (const void*)amd_rocm_base__zzprivate_chunk_slices<512u>;
     const uint64_t slices = query_heads * (head_dimension / AMD_ROCM_BASE__ZZPRIVATE_WAVE);                 /* a block a slice of a head */
     const uint32_t blocks = slices < NN__KERNELS__BLOCKS_MAX ? (uint32_t)slices : NN__KERNELS__BLOCKS_MAX;
     void* args[] = { &out, &scores, &values, &query_heads, &key_value_heads, &length, &overflowed };
     const size_t sizes[] = { sizeof out, sizeof scores, sizeof values, sizeof query_heads, sizeof key_value_heads, sizeof length, sizeof overflowed };
-    nn__silicon__launch(kernel, "amd_rocm_base__zzprivate_attention_mix", blocks,
-                        AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 7u);
+    nn__silicon__launch(kernel, "amd_rocm_base__zzprivate_chunk_slices", blocks, AMD_ROCM_BASE__ZZPRIVATE_SLICE_WAVES * AMD_ROCM_BASE__ZZPRIVATE_WAVE,
+                        args, sizes, 7u);
 }
 static void nn_amd_rocm_base__matrix__attention_causal_mix(uint16_t* out, const float* scores, const uint16_t* values, uint64_t query_heads,
                                                             uint64_t key_value_heads, uint64_t head_dimension, uint64_t first, uint64_t rows,
@@ -541,7 +1069,8 @@ static void nn_amd_rocm_base__matrix__attention_causal_mix(uint16_t* out, const 
     const void* kernel = head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_attention_causal_mix_128
                        : head_dimension == 256u ? (const void*)amd_rocm_base__zzprivate_attention_causal_mix_256
                                           : (const void*)amd_rocm_base__zzprivate_attention_causal_mix_512;
-    const uint64_t n = rows * query_heads;                                               /* a block a row's head */
+    const uint64_t n = (rows * query_heads * (head_dimension / AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE) + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u)
+                       / AMD_ROCM_BASE__ZZPRIVATE_ROWS;                                  /* a wave a row's head's 128 elements */
     const uint32_t blocks = n < NN__KERNELS__BLOCKS_MAX ? (uint32_t)n : NN__KERNELS__BLOCKS_MAX;
     void* args[] = { &out, &scores, &values, &query_heads, &key_value_heads, &first, &rows, &overflowed };
     const size_t sizes[] = { sizeof out, sizeof scores, sizeof values, sizeof query_heads, sizeof key_value_heads, sizeof first, sizeof rows, sizeof overflowed };
@@ -773,24 +1302,19 @@ static void nn_amd_rocm_base__matrix__attention_score(float* scores, uint64_t p_
 static void nn_amd_rocm_base__matrix__attention_mix(uint16_t* out, uint64_t o_row, const float* scores, uint64_t p_row, const uint16_t* values,
                                                           uint64_t v_row, const uint32_t* lens, uint64_t query_heads, uint64_t key_value_heads,
                                                           uint64_t head_dimension, uint64_t rows, unsigned int* overflowed) {
-    if (rows != 0u && v_row % 2u == 0u && amd_rocm_base__zzprivate_mix_tile_fit(values, query_heads, key_value_heads, head_dimension)) {
-        const uint64_t tiles = rows * key_value_heads * ((query_heads / key_value_heads + 63u) / 64u) * 8u;
-        const uint32_t blocks = tiles < NN__KERNELS__BLOCKS_MAX ? (uint32_t)tiles : NN__KERNELS__BLOCKS_MAX;
-        void* args[] = { &out, &o_row, &scores, &p_row, &values, &v_row, &lens, &query_heads, &key_value_heads, &rows, &overflowed };
-        const size_t sizes[] = { sizeof out, sizeof o_row, sizeof scores, sizeof p_row, sizeof values, sizeof v_row, sizeof lens, sizeof query_heads,
-                                 sizeof key_value_heads, sizeof rows, sizeof overflowed };
-        nn__silicon__launch((const void*)amd_rocm_base__zzprivate_mix_tile_rows, "amd_rocm_base__zzprivate_mix_tile_rows", blocks,
-                            AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 11u);
-        return;
-    }
     if (rows == 0u || v_row % 2u != 0u || !amd_rocm_base__zzprivate_attention_fit_wide(values, values, query_heads, key_value_heads, head_dimension)) {
         nn_base__matrix__attention_mix(out, o_row, scores, p_row, values, v_row, lens, query_heads, key_value_heads, head_dimension, rows, overflowed);
         return;
     }
+    const uint64_t chunks = (p_row / query_heads + AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u) / AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+    if (amd_rocm_base__zzprivate_rows_chunk_launch(out, o_row, scores, p_row, values, v_row, lens, 0u, 0u, query_heads, key_value_heads, head_dimension,
+                                                   rows, chunks, overflowed))
+        return;
     const void* kernel = head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_attention_mix_rows_128
                        : head_dimension == 256u ? (const void*)amd_rocm_base__zzprivate_attention_mix_rows_256
                                           : (const void*)amd_rocm_base__zzprivate_attention_mix_rows_512;
-    const uint64_t n = rows * query_heads;                                               /* a block a row's head */
+    const uint64_t n = (rows * query_heads * (head_dimension / AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE) + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u)
+                       / AMD_ROCM_BASE__ZZPRIVATE_ROWS;                                  /* a wave a row's head's 128 elements */
     const uint32_t blocks = n < NN__KERNELS__BLOCKS_MAX ? (uint32_t)n : NN__KERNELS__BLOCKS_MAX;
     void* args[] = { &out, &o_row, &scores, &p_row, &values, &v_row, &lens, &query_heads, &key_value_heads, &rows, &overflowed };
     const size_t sizes[] = { sizeof out, sizeof o_row, sizeof scores, sizeof p_row, sizeof values, sizeof v_row, sizeof lens, sizeof query_heads,
@@ -845,13 +1369,13 @@ static void nn_amd_rocm_base__vector__attention_merge(float* into, const float* 
  *   above, the codes' levels read from the width's table copied into shared memory once a block:
  *   · the weights: sixteen lanes a position, each holding `D / 16` of the query as floats and reading its `D / 16`
  *     codes of a key row as whole words, so a wave reads four key rows whole a step; the row's scale multiplies the
- *     sixteen lanes' sum once.
- *   · the mix: the block's four waves take every fourth position, each lane `D / 64` elements of the head, so a wave
- *     reads a value row whole; a position's weight is multiplied by its row's scale once, and the four waves' sums are
- *     added in shared memory once.
- *   nn multiplies each level by the scale before the query or the weight; here the scale is taken out of the sum, so the
- *   products are added in another order and rounded once less — within the bench's tolerance of nn's host body. Heads
- *   of 128 or 256, codes of 4 or 8 bits. */
+ *     sixteen lanes' sum once — nn multiplies each level by the scale before the query, so the products are added in
+ *     another order and rounded once less, within the bench's tolerance of nn's host body. The softmax's sum is nn's
+ *     chunks' (▶ `amd_rocm_base__zzprivate_chunks_sum`).
+ *   · the mix: nn's, in nn's chunks — a wave a (head, chunk), a lane `D / 64` elements of the head reading its codes of a
+ *     value row as one word, so a wave reads the row whole; each term nn's `w · (scale · level)` (▶
+ *     `amd_rocm_base__zzprivate_attention_chunk_mix`).
+ *   Heads of 128 or 256, codes of 4 or 8 bits. */
 template <uint32_t D, uint32_t BITS>
 static __device__ inline void amd_rocm_base__zzprivate_attention_weights_tq(float* scores, float* residual, const uint16_t* query,
                                                                                 const uint8_t* codes, const uint16_t* scales,
@@ -908,93 +1432,29 @@ static __device__ inline void amd_rocm_base__zzprivate_attention_weights_tq(floa
             }
         }
         top = nn__silicon__lanes_max(top);
-        float part = 0.0f;                     /* each score exponentiated by the lane that wrote it */
-        if (sub == 0u)
-            for (uint64_t pos = slot; pos < length; pos += 16u) {
-                const float e = nn__silicon__expf(ph[pos] - top);
-                ph[pos] = e;
-                part += e;
-            }
-        const float sum = nn__silicon__lanes_sum(part);
+        if (sub == 0u)                         /* each score exponentiated by the lane that wrote it */
+            for (uint64_t pos = slot; pos < length; pos += 16u) ph[pos] = nn__silicon__expf(ph[pos] - top);
+        const float sum = amd_rocm_base__zzprivate_chunks_sum(ph, length);
         if (t == 0u) {
             residual[h * NN__ATTENTION__RESIDUAL_FLOATS(D)] = top;
             residual[h * NN__ATTENTION__RESIDUAL_FLOATS(D) + 1ull] = sum;
         }
     }
 }
-template <uint32_t D, uint32_t BITS>
-static __device__ inline void amd_rocm_base__zzprivate_attention_mix_tq(float* residual, const float* scores, const uint8_t* codes,
-                                                                            const uint16_t* scales, uint64_t query_heads,
-                                                                            uint64_t key_value_heads, uint64_t length) {
-    constexpr uint32_t PER = D / 64u;                                     /* a lane's elements of a head: 2 or 4 */
-    constexpr uint32_t BYTES = PER * BITS / 8u;                           /* its codes of a row: 1, 2 or 4 bytes */
-    constexpr uint32_t LEVELS = 1u << BITS, ROW = D * BITS / 8u;
-    __shared__ float levels[LEVELS];
-    __shared__ float waves[AMD_ROCM_BASE__ZZPRIVATE_ROWS][D];
-    const uint32_t t = (uint32_t)nn__silicon__lane();
-    const uint32_t lane = t % AMD_ROCM_BASE__ZZPRIVATE_WAVE, wave = t / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    const uint16_t* table = nn_base__turboquant__levels(BITS);
-    for (uint32_t i = t; i < LEVELS; i += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE)
-        levels[i] = nn__silicon__half_to_float(table[i]);
-    __syncthreads();                                                      /* the table, before any lane reads it */
-    const uint64_t group = query_heads / key_value_heads;
-    for (uint64_t h = nn__silicon__block(); h < query_heads; h += nn__silicon__blocks()) {
-        const float* ph = scores + h * length;
-        const uint64_t g = h / group;
-        float acc[PER];
-#pragma unroll
-        for (uint32_t e = 0u; e < PER; ++e) acc[e] = 0.0f;
-        for (uint64_t base = wave; base < length; base += 8u * AMD_ROCM_BASE__ZZPRIVATE_ROWS) {   /* eight positions in flight */
-            uint32_t cw[8];
-            float wv[8];
-#pragma unroll
-            for (uint32_t u = 0u; u < 8u; ++u) {
-                const uint64_t at = base + AMD_ROCM_BASE__ZZPRIVATE_ROWS * u;
-                const bool real = at < length;
-                const uint64_t pos = real ? at : base;
-                const uint64_t row = pos * key_value_heads + g;
-                const uint8_t* vr = codes + row * ROW + lane * BYTES;
-                cw[u] = BYTES == 4u ? *(const uint32_t*)vr : BYTES == 2u ? (uint32_t)*(const uint16_t*)vr : (uint32_t)*vr;
-                wv[u] = real ? ph[pos] * nn__silicon__half_to_float(scales[row]) : 0.0f;
-            }
-#pragma unroll
-            for (uint32_t u = 0u; u < 8u; ++u)
-#pragma unroll
-                for (uint32_t e = 0u; e < PER; ++e)
-                    acc[e] += wv[u] * levels[(cw[u] >> (BITS * e)) & (LEVELS - 1u)];
-        }
-#pragma unroll
-        for (uint32_t e = 0u; e < PER; ++e) waves[wave][lane * PER + e] = acc[e];
-        __syncthreads();
-        for (uint32_t e = t; e < D; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
-            float sum = 0.0f;
-#pragma unroll
-            for (uint32_t w = 0u; w < AMD_ROCM_BASE__ZZPRIVATE_ROWS; ++w) sum += waves[w][e];
-            residual[h * NN__ATTENTION__RESIDUAL_FLOATS(D) + 2ull + e] = sum;
-        }
-        __syncthreads();
-    }
-}
-/* ⭐ THE SAME TWO PASSES OVER A LONG TIER, ITS POSITIONS IN SLICES (NN-118) — a block a query head walks every position
+/* ⭐ THE SAME WEIGHTS OVER A LONG TIER, A BLOCK A (HEAD, CHUNK) (NN-118, NN-274) — a block a query head walks every position
  *   of it, so a tier of 28,000 positions on the 27B's 24 heads keeps 24 of the MI50's 60 units busy: `MEASURED` (node03,
- *   rocprof over the 27B's answer after 32,098 positions) 1.42 ms for the weights and 2.84 ms for the mix of a layer's
- *   7 MB a head, ~10 GB/s. Here a head's positions are cut into `slices` of `length / slices` (the last takes the rest),
- *   a block a head and a slice — the heads of a slice next to each other, so a key head's group reads its rows while
- *   they are in the cache — as many as the card holds at once:
- *   · the weights in three launches: a slice's scores, as the one-block pass computes each, and their largest, kept in
- *     the residual's sums (a head's two numbers a slice there before the mix writes them); then each score exponentiated
- *     against the head's largest — the same bits the one-block pass leaves — and the slice's total kept beside; then the
- *     head's largest and its total, the slices' in their order.
- *   · the mix in two: a slice's sums of its weighted values, as the one-block pass adds a head's, left in the first
- *     `D` weights of the slice once the block has read them all (a slice is `D` positions or more); then each element's
- *     slices added in their order. The weights are the door's after the mix (▶ nn's `nn__vector__attention_residual_mix_tq`).
- *   A tier shorter than two slices of `D` takes the one-block passes. The sums are added in another order than theirs —
- *   within the bench's tolerance of nn's host body — and in the same order every run. */
+ *   rocprof over the 27B's answer after 32,098 positions) 1.42 ms for the weights of a layer's 7 MB a head, ~10 GB/s.
+ *   Here a head's positions are nn's chunks, a block a (head, chunk) — the heads of a chunk next to each other, so a key
+ *   head's group reads its rows while they are in the cache — over `heads` heads (a row's `query_heads`, or rows' side by
+ *   side), in three launches: a chunk's scores, as the one-block pass computes each, and their largest, kept in card
+ *   memory the family keeps (▶ `amd_rocm_base__zzprivate_chunk_room`); then each score exponentiated against the head's
+ *   largest — the same bits the one-block pass leaves — and each chunk's sum, its terms in order, kept beside; then the
+ *   head's largest and its chunks' sums added in order into its residual. So the sum is the one-block pass's to the bit. */
 template <uint32_t D, uint32_t BITS>
-static __device__ inline void amd_rocm_base__zzprivate_attention_weights_tq_slice(float* scores, float* residual, const uint16_t* query,
+static __device__ inline void amd_rocm_base__zzprivate_attention_weights_tq_chunk(float* scores, float* room, const uint16_t* query,
                                                                                       const uint8_t* codes, const uint16_t* scales,
                                                                                       uint64_t query_heads, uint64_t key_value_heads,
-                                                                                      uint64_t length, uint64_t slices) {
+                                                                                      uint64_t heads, uint64_t length, uint64_t chunks) {
     constexpr uint32_t PER = D / 16u;
     constexpr uint32_t WORDS = PER * BITS / 32u;
     constexpr uint32_t CODES = 32u / BITS, LEVELS = 1u << BITS, ROW = D * BITS / 8u;
@@ -1004,15 +1464,16 @@ static __device__ inline void amd_rocm_base__zzprivate_attention_weights_tq_slic
     for (uint32_t i = t; i < LEVELS; i += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE)
         levels[i] = nn__silicon__half_to_float(table[i]);
     __syncthreads();                                                      /* the table, before any lane reads it */
-    const uint64_t group = query_heads / key_value_heads, per = length / slices;
+    const uint64_t group = query_heads / key_value_heads;
     const float inv = 1.0f / nn__silicon__sqrtf((float)D);
-    for (uint64_t b = nn__silicon__block(); b < query_heads * slices; b += nn__silicon__blocks()) {
-        const uint64_t h = b % query_heads, s = b / query_heads, g = h / group;
-        const uint64_t lo = s * per, hi = s + 1u == slices ? length : lo + per;
+    for (uint64_t b = nn__silicon__block(); b < heads * chunks; b += nn__silicon__blocks()) {
+        const uint64_t H = b % heads, c = b / heads, g = (H % query_heads) / group;
+        const uint64_t lo = c * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        const uint64_t hi = length - lo < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : lo + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
         float qf[PER];
 #pragma unroll
-        for (uint32_t i = 0u; i < PER; ++i) qf[i] = nn__silicon__half_to_float(query[h * D + sub * PER + i]);
-        float* ph = scores + h * length;
+        for (uint32_t i = 0u; i < PER; ++i) qf[i] = nn__silicon__half_to_float(query[H * D + sub * PER + i]);
+        float* ph = scores + H * length;
         float top = -NN__KERNELS__INFINITY;
         for (uint64_t base = lo + slot; base < hi; base += 64u) {
             uint32_t kw[4][WORDS];
@@ -1032,8 +1493,8 @@ static __device__ inline void amd_rocm_base__zzprivate_attention_weights_tq_slic
 #pragma unroll
                 for (uint32_t i = 0u; i < WORDS; ++i)
 #pragma unroll
-                    for (uint32_t c = 0u; c < CODES; ++c)
-                        dot += qf[i * CODES + c] * levels[(kw[u][i] >> (BITS * c)) & (LEVELS - 1u)];
+                    for (uint32_t k = 0u; k < CODES; ++k)
+                        dot += qf[i * CODES + k] * levels[(kw[u][i] >> (BITS * k)) & (LEVELS - 1u)];
                 dot += amd_rocm_base__zzpackage_xor(dot, 8u);
                 dot += amd_rocm_base__zzpackage_xor(dot, 4u);
                 dot += amd_rocm_base__zzpackage_xor(dot, 2u);
@@ -1047,117 +1508,292 @@ static __device__ inline void amd_rocm_base__zzprivate_attention_weights_tq_slic
             }
         }
         top = nn__silicon__lanes_max(top);
-        if (t == 0u) residual[h * NN__ATTENTION__RESIDUAL_FLOATS(D) + 2ull + s] = top;
+        if (t == 0u) room[H * chunks + c] = top;
     }
 }
-/* The second launch: a slice's scores against its head's largest, and the slice's total beside its largest. */
+/* The second launch: a block a (head, run of 64 chunks) — the head's largest, the chunks' largests folded by the block's
+ *   lanes; each score of the run exponentiated against it, a lane a position; after a wait a lane a chunk adding its terms
+ *   in order, sixteen read at once, its sum beside the largests. The largest is the same float whichever lane folds which
+ *   chunk's, so the terms and their sums are the same bits as a block a chunk with one lane walking the largests and one
+ *   adding the terms, which made the long tier's weights quadratic in its chunks (`MEASURED` rocprof, roctracer on only
+ *   through the last 4,096 positions of Inkling 2 Mini's 100k prompt, node03 card 0: 44.1 s of the window's 96.4 s of
+ *   kernels, 10.8 ms a call, against 36.4 s for 3.0.0's whole coded mix — measurements/2026-12-14_nn274_tree_node03.md,
+ *   v7.1). */
+#define AMD_ROCM_BASE__ZZPRIVATE_EXP_CHUNKS 64u
 template <uint32_t D>
-static __device__ inline void amd_rocm_base__zzprivate_attention_exp_tq_slice(float* scores, float* residual, uint64_t query_heads,
-                                                                                  uint64_t length, uint64_t slices) {
-    const uint32_t t = (uint32_t)nn__silicon__lane();
-    const uint64_t per = length / slices;
-    for (uint64_t b = nn__silicon__block(); b < query_heads * slices; b += nn__silicon__blocks()) {
-        const uint64_t h = b % query_heads, s = b / query_heads;
-        const uint64_t lo = s * per, hi = s + 1u == slices ? length : lo + per;
-        const float* kept = residual + h * NN__ATTENTION__RESIDUAL_FLOATS(D) + 2ull;
-        float top = kept[0];
-        for (uint64_t i = 1u; i < slices; ++i) top = kept[i] > top ? kept[i] : top;
-        float* ph = scores + h * length;
-        float part = 0.0f;
-        for (uint64_t pos = lo + t; pos < hi; pos += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
-            const float e = nn__silicon__expf(ph[pos] - top);
-            ph[pos] = e;
-            part += e;
+static __device__ inline void amd_rocm_base__zzprivate_attention_exp_tq_chunk(float* scores, float* room, uint64_t heads, uint64_t length,
+                                                                                  uint64_t chunks) {
+    const uint32_t t = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
+    const uint64_t runs = (chunks + AMD_ROCM_BASE__ZZPRIVATE_EXP_CHUNKS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_EXP_CHUNKS;
+    for (uint64_t b = nn__silicon__block(); b < heads * runs; b += nn__silicon__blocks()) {
+        const uint64_t H = b % heads, c0 = b / heads * AMD_ROCM_BASE__ZZPRIVATE_EXP_CHUNKS;
+        const uint64_t c1 = chunks - c0 < AMD_ROCM_BASE__ZZPRIVATE_EXP_CHUNKS ? chunks : c0 + AMD_ROCM_BASE__ZZPRIVATE_EXP_CHUNKS;
+        const float* kept = room + H * chunks;
+        float top = -NN__KERNELS__INFINITY;
+        for (uint64_t i = t; i < chunks; i += lanes) top = kept[i] > top ? kept[i] : top;
+        top = nn__silicon__lanes_max(top);
+        float* ph = scores + H * length;
+        const uint64_t lo = c0 * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        const uint64_t hi = length - lo < (c1 - c0) * AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : c1 * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        for (uint64_t i = lo + t; i < hi; i += lanes) ph[i] = nn__silicon__expf(ph[i] - top);
+        __syncthreads();                                                  /* the run's terms written */
+        if (t < c1 - c0) {
+            const uint64_t a = (c0 + t) * AMD_ROCM_BASE__ZZPRIVATE_CHUNK, e = length - a < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : a + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+            float part = 0.0f;
+            for (uint64_t i0 = a; i0 < e; i0 += 16u) {                    /* sixteen terms in flight, added in order */
+                float term[16];
+#pragma unroll
+                for (uint32_t u = 0u; u < 16u; ++u) term[u] = i0 + u < e ? ph[i0 + u] : 0.0f;
+#pragma unroll
+                for (uint32_t u = 0u; u < 16u; ++u)
+                    if (i0 + u < e) part = part + term[u];
+            }
+            room[heads * chunks + H * chunks + c0 + t] = part;
         }
-        const float sum = nn__silicon__lanes_sum(part);
-        if (t == 0u) residual[h * NN__ATTENTION__RESIDUAL_FLOATS(D) + 2ull + slices + s] = sum;
+        __syncthreads();                                                  /* the run read, before the next run's are written */
     }
 }
-/* The third: each head's largest and its total, the slices' added in their order — a lane a head. */
+/* The third: a block a head, its largest folded by the block's lanes as the second launch folds it, and its chunks' sums
+ *   added in order by its first lane. */
 template <uint32_t D>
-static __device__ inline void amd_rocm_base__zzprivate_attention_total_tq_slice(float* residual, uint64_t query_heads, uint64_t slices) {
-    const uint64_t h = (uint64_t)nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE
-                     + nn__silicon__lane();
-    if (h >= query_heads) return;
-    float* r = residual + h * NN__ATTENTION__RESIDUAL_FLOATS(D);
-    float top = r[2], sum = 0.0f;
-    for (uint64_t s = 1u; s < slices; ++s) top = r[2ull + s] > top ? r[2ull + s] : top;
-    for (uint64_t s = 0u; s < slices; ++s) sum += r[2ull + slices + s];
-    r[0] = top;
-    r[1] = sum;
+static __device__ inline void amd_rocm_base__zzprivate_attention_total_tq_chunk(float* residual, const float* room, uint64_t heads, uint64_t chunks) {
+    const uint32_t t = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
+    for (uint64_t H = nn__silicon__block(); H < heads; H += nn__silicon__blocks()) {
+        const float* kept = room + H * chunks;
+        float top = -NN__KERNELS__INFINITY;
+        for (uint64_t c = t; c < chunks; c += lanes) top = kept[c] > top ? kept[c] : top;
+        top = nn__silicon__lanes_max(top);
+        if (t == 0u) {
+            residual[H * NN__ATTENTION__RESIDUAL_FLOATS(D)] = top;
+            residual[H * NN__ATTENTION__RESIDUAL_FLOATS(D) + 1ull] = amd_rocm_base__zzprivate_sum_in_order(room + heads * chunks + H * chunks, 1u, chunks);
+        }
+    }
 }
+/* nn's level table for codes of `BITS` bits into shared memory, as floats, the block's lanes a stride each. */
+template <uint32_t BITS>
+static __device__ inline void amd_rocm_base__zzprivate_levels_in(float* levels) {
+    const uint16_t* table = nn_base__turboquant__levels(BITS);
+    for (uint32_t i = (uint32_t)nn__silicon__lane(); i < (1u << BITS); i += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE)
+        levels[i] = nn__silicon__half_to_float(table[i]);
+}
+/* ⭐ THE CODED MIX IN nn's CHUNKS — as the fp16 mix (▶ `amd_rocm_base__zzprivate_chunk_part`): a lane `D / 64` elements of a
+ *   head, its codes of a value row one word (or half-word, or byte), sixteen positions in flight, each element one chain
+ *   over a chunk's positions in turn, each term nn's `fmaf(w, scale · level, part)`. */
 template <uint32_t D, uint32_t BITS>
-static __device__ inline void amd_rocm_base__zzprivate_attention_mix_tq_slice(float* scores, const uint8_t* codes,
-                                                                                  const uint16_t* scales, uint64_t query_heads,
-                                                                                  uint64_t key_value_heads, uint64_t length,
-                                                                                  uint64_t slices) {
-    constexpr uint32_t PER = D / 64u;
-    constexpr uint32_t BYTES = PER * BITS / 8u;
-    constexpr uint32_t LEVELS = 1u << BITS, ROW = D * BITS / 8u;
+static __device__ inline void amd_rocm_base__zzprivate_chunk_part_tq(float* part, const float* ph, const uint8_t* codes, const uint16_t* scales,
+                                                                        const float* levels, uint64_t key_value_heads, uint64_t g, uint32_t lane,
+                                                                        uint64_t t0, uint64_t t1) {
+    constexpr uint32_t PER = D / 64u, BYTES = PER * BITS / 8u, LEVELS = 1u << BITS, ROW = D * BITS / 8u, F = 16u;
+#pragma unroll
+    for (uint32_t e = 0u; e < PER; ++e) part[e] = 0.0f;
+    for (uint64_t base = t0; base < t1; base += F) {
+        uint32_t cw[F];
+        float wv[F], sv[F];
+#pragma unroll
+        for (uint32_t u = 0u; u < F; ++u) {
+            const uint64_t pos = base + u < t1 ? base + u : base;
+            const uint64_t row = pos * key_value_heads + g;
+            const uint8_t* vr = codes + row * ROW + lane * BYTES;
+            cw[u] = BYTES == 4u ? *(const uint32_t*)vr : BYTES == 2u ? (uint32_t)*(const uint16_t*)vr : (uint32_t)*vr;
+            wv[u] = ph[pos];
+            sv[u] = nn__silicon__half_to_float(scales[row]);
+        }
+#pragma unroll
+        for (uint32_t u = 0u; u < F; ++u) {
+            if (base + u >= t1) break;                      /* the same for every lane of the wave */
+#pragma unroll
+            for (uint32_t e = 0u; e < PER; ++e)
+                part[e] = __builtin_fmaf(wv[u], sv[u] * levels[(cw[u] >> (BITS * e)) & (LEVELS - 1u)], part[e]);
+        }
+    }
+}
+/* A decoded position's coded mix, a wave a (head, chunk) of `heads` heads — a row's `query_heads`, or rows' side by side —
+ *   each a query head's `length` weights apart, its chunks' sums into card memory, or, one chunk, its residual's sums. */
+template <uint32_t D, uint32_t BITS>
+static __device__ inline void amd_rocm_base__zzprivate_attention_chunk_mix_tq(float* residual, float* room, const float* scores, const uint8_t* codes,
+                                                                                 const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads,
+                                                                                 uint64_t heads, uint64_t length, uint64_t chunks) {
+    constexpr uint32_t PER = D / 64u, LEVELS = 1u << BITS;
     __shared__ float levels[LEVELS];
-    __shared__ float waves[AMD_ROCM_BASE__ZZPRIVATE_ROWS][D];
-    const uint32_t t = (uint32_t)nn__silicon__lane();
-    const uint32_t lane = t % AMD_ROCM_BASE__ZZPRIVATE_WAVE, wave = t / AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    const uint32_t t = (uint32_t)nn__silicon__lane(), lane = t % AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint16_t* table = nn_base__turboquant__levels(BITS);
     for (uint32_t i = t; i < LEVELS; i += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE)
         levels[i] = nn__silicon__half_to_float(table[i]);
     __syncthreads();                                                      /* the table, before any lane reads it */
-    const uint64_t group = query_heads / key_value_heads, per = length / slices;
-    for (uint64_t b = nn__silicon__block(); b < query_heads * slices; b += nn__silicon__blocks()) {
-        const uint64_t h = b % query_heads, s = b / query_heads, g = h / group;
-        const uint64_t lo = s * per, hi = s + 1u == slices ? length : lo + per;
-        float* ph = scores + h * length;
-        float acc[PER];
+    const uint64_t group = query_heads / key_value_heads;
+    for (uint64_t i = AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEM; i < heads * chunks; i += AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEMS) {
+        const uint64_t H = i % heads, c = i / heads, t0 = c * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        const uint64_t t1 = length - t0 < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : t0 + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        float part[PER];
+        amd_rocm_base__zzprivate_chunk_part_tq<D, BITS>(part, scores + H * length, codes, scales, levels, key_value_heads, (H % query_heads) / group,
+                                                        lane, t0, t1);
+        if (chunks == 1u) amd_rocm_base__zzprivate_chunk_answer<D, false>(residual + H * NN__ATTENTION__RESIDUAL_FLOATS(D), 0, part, lane, 0);
+        else {
 #pragma unroll
-        for (uint32_t e = 0u; e < PER; ++e) acc[e] = 0.0f;
-        for (uint64_t base = lo + wave; base < hi; base += 8u * AMD_ROCM_BASE__ZZPRIVATE_ROWS) {
-            uint32_t cw[8];
-            float wv[8];
-#pragma unroll
-            for (uint32_t u = 0u; u < 8u; ++u) {
-                const uint64_t at = base + AMD_ROCM_BASE__ZZPRIVATE_ROWS * u;
-                const bool real = at < hi;
-                const uint64_t pos = real ? at : base;
-                const uint64_t row = pos * key_value_heads + g;
-                const uint8_t* vr = codes + row * ROW + lane * BYTES;
-                cw[u] = BYTES == 4u ? *(const uint32_t*)vr : BYTES == 2u ? (uint32_t)*(const uint16_t*)vr : (uint32_t)*vr;
-                wv[u] = real ? ph[pos] * nn__silicon__half_to_float(scales[row]) : 0.0f;
-            }
-#pragma unroll
-            for (uint32_t u = 0u; u < 8u; ++u)
-#pragma unroll
-                for (uint32_t e = 0u; e < PER; ++e)
-                    acc[e] += wv[u] * levels[(cw[u] >> (BITS * e)) & (LEVELS - 1u)];
+            for (uint32_t e = 0u; e < PER; ++e) room[(H * chunks + c) * D + lane * PER + e] = part[e];
         }
-#pragma unroll
-        for (uint32_t e = 0u; e < PER; ++e) waves[wave][lane * PER + e] = acc[e];
-        __syncthreads();                                                  /* every weight of the slice read, its sums in */
-        for (uint32_t e = t; e < D; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
-            float sum = 0.0f;
-#pragma unroll
-            for (uint32_t w = 0u; w < AMD_ROCM_BASE__ZZPRIVATE_ROWS; ++w) sum += waves[w][e];
-            ph[lo + e] = sum;
-        }
-        __syncthreads();
     }
 }
-/* The mix's second launch: an element a lane, its slices' sums added in their order into the head's residual. */
-template <uint32_t D>
-static __device__ inline void amd_rocm_base__zzprivate_attention_add_tq_slice(float* residual, const float* scores, uint64_t query_heads,
-                                                                                  uint64_t length, uint64_t slices) {
+/* ⭐ …AND AS A TILE, A BLOCK A (KEY HEAD, CHUNK) — the coded tiers of a decoded position are a few chunks each, where the wave's
+ *   walk above is latency-bound (▶ `amd_rocm_base__zzprivate_chunk_tile`): a block stages 32 positions' codes of its key head,
+ *   their scales and the group's weights at once, waits, and each thread walks its chains over them in turn — each term
+ *   nn's `fmaf(w, scale · level, part)`, so the same bits as the walk; the codes read once for the group. */
+template <uint32_t D, uint32_t BITS>
+static __device__ inline void amd_rocm_base__zzprivate_chunk_tile_tq(float* residual, float* room, const float* scores, const uint8_t* codes,
+                                                                        const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads,
+                                                                        uint64_t length, uint64_t chunks) {
+    constexpr uint32_t S = AMD_ROCM_BASE__ZZPRIVATE_TILE_SPAN, CH = AMD_ROCM_BASE__ZZPRIVATE_TILE_CHAINS;
+    constexpr uint32_t N = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    constexpr uint32_t LEVELS = 1u << BITS, ROW = D * BITS / 8u, RW = ROW / 4u;        /* a row's codes, in words */
+    __shared__ float levels[LEVELS];
+    __shared__ uint32_t cs[S][RW];                      /* a stage's codes */
+    __shared__ float ss[S];                             /* their rows' scales */
+    __shared__ float ws[N / S][S];                      /* the group's weights for the stage, a head a row */
     const uint32_t t = (uint32_t)nn__silicon__lane();
-    const uint64_t per = length / slices;
-    for (uint64_t h = nn__silicon__block(); h < query_heads; h += nn__silicon__blocks()) {
-        const float* ph = scores + h * length;
-        for (uint32_t e = t; e < D; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
-            float sum = 0.0f;
-            for (uint64_t s = 0u; s < slices; ++s) sum += ph[s * per + e];
-            residual[h * NN__ATTENTION__RESIDUAL_FLOATS(D) + 2ull + e] = sum;
+    const uint16_t* table = nn_base__turboquant__levels(BITS);
+    for (uint32_t i = t; i < LEVELS; i += N) levels[i] = nn__silicon__half_to_float(table[i]);
+    __syncthreads();                                                      /* the table, before any lane reads it */
+    const uint64_t group = query_heads / key_value_heads, chains = group * D;
+    for (uint64_t b = nn__silicon__block(); b < key_value_heads * chunks; b += nn__silicon__blocks()) {
+        const uint64_t g = b % key_value_heads, c = b / key_value_heads, t0 = c * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        const uint64_t t1 = length - t0 < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : t0 + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        float part[CH];
+#pragma unroll
+        for (uint32_t i = 0u; i < CH; ++i) part[i] = 0.0f;
+        for (uint64_t s0 = t0; s0 < t1; s0 += S) {
+            const uint32_t n = (uint32_t)(t1 - s0 < S ? t1 - s0 : S);
+            constexpr uint32_t WORDS = (S * RW + N - 1u) / N;           /* a thread's words of the stage: 2 to 8 */
+            uint32_t staged[WORDS];
+#pragma unroll
+            for (uint32_t i = 0u; i < WORDS; ++i) {             /* every load first, then the stores */
+                const uint32_t w = t + N * i, p = w / RW, q = w % RW;
+                staged[i] = w < S * RW && p < n ? ((const uint32_t*)(codes + ((s0 + p) * key_value_heads + g) * ROW))[q] : 0u;
+            }
+            const uint32_t k = t / S, p = t % S;
+            const float weight = k < group && p < n ? scores[(g * group + k) * length + s0 + p] : 0.0f;
+            const float scale = t < S && t < n ? nn__silicon__half_to_float(scales[(s0 + t) * key_value_heads + g]) : 0.0f;
+#pragma unroll
+            for (uint32_t i = 0u; i < WORDS; ++i) {
+                const uint32_t w = t + N * i;
+                if (w < S * RW) cs[w / RW][w % RW] = staged[i];
+            }
+            ws[k][p] = weight;
+            if (t < S) ss[t] = scale;
+            __syncthreads();                                              /* the stage in */
+            for (uint32_t p2 = 0u; p2 < n; ++p2) {
+#pragma unroll
+                for (uint32_t i = 0u; i < CH; ++i) {
+                    const uint64_t j = t + (uint64_t)N * i;
+                    if (j >= chains) break;
+                    const uint32_t kk = (uint32_t)(j / D), e = (uint32_t)(j % D), bit = e * BITS;
+                    const uint32_t code = (cs[p2][bit / 32u] >> (bit % 32u)) & (LEVELS - 1u);
+                    part[i] = __builtin_fmaf(ws[kk][p2], ss[p2] * levels[code], part[i]);
+                }
+            }
+            __syncthreads();                                              /* the stage read, before the next is written */
         }
+#pragma unroll
+        for (uint32_t i = 0u; i < CH; ++i) {
+            const uint64_t j = t + (uint64_t)N * i;
+            if (j >= chains) break;
+            const uint64_t h = g * group + j / D, e = j % D;
+            if (chunks == 1u) residual[h * NN__ATTENTION__RESIDUAL_FLOATS(D) + 2ull + e] = part[i];
+            else room[(h * chunks + c) * D + e] = part[i];
+        }
+    }
+}
+/* A prompt's rows, whose (row, head)s fill the card: a wave a (head of the `heads`, 128 elements), its chunks in turn, their
+ *   sums added in order (▶ `amd_rocm_base__zzprivate_chunk_walk`). */
+template <uint32_t D, uint32_t BITS>
+static __device__ inline void amd_rocm_base__zzprivate_attention_chunk_walk_tq(float* residual, const float* scores, const uint8_t* codes,
+                                                                                  const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads,
+                                                                                  uint64_t heads, uint64_t length) {
+    constexpr uint32_t S = D / AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE;
+    __shared__ float levels[1u << BITS];
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    amd_rocm_base__zzprivate_levels_in<BITS>(levels);
+    __syncthreads();                                                      /* the table, before any lane reads it */
+    const uint64_t group = query_heads / key_value_heads;
+    for (uint64_t j = AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEM; j < heads * S; j += AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEMS) {
+        const uint64_t H = j / S, g = (H % query_heads) / group;
+        const uint32_t e0 = (uint32_t)(j % S) * AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE + 2u * lane;
+        constexpr uint32_t ROW = D * BITS / 8u;
+        amd_rocm_base__zzprivate_chunk_walk<false>(residual + H * NN__ATTENTION__RESIDUAL_FLOATS(D), 0, scores + H * length, length, e0,
+            [&](uint64_t pos) {                                /* the two elements' codes: a byte of 4-bit codes, two of 8-bit */
+                const uint8_t* cr = codes + (pos * key_value_heads + g) * ROW + e0 * BITS / 8u;
+                return BITS == 4u ? (uint32_t)cr[0] : (uint32_t)*(const uint16_t*)cr;
+            },
+            [&](uint32_t raw, uint64_t pos, float* v) {         /* each `scale · level`, the product rounded as nn's element is */
+                const float scale = nn__silicon__half_to_float(scales[pos * key_value_heads + g]);
+                v[0] = nn_base__float__multiply(scale, levels[raw & ((1u << BITS) - 1u)]);
+                v[1] = nn_base__float__multiply(scale, levels[(raw >> BITS) & ((1u << BITS) - 1u)]);
+            },
+            0);
     }
 }
 
-/* The eight entry points, written out — heads of 128 and of 256, codes of 4 and of 8 bits, for each pass. */
+/* ⭐ THE CODED MIX OVER A PROMPT'S ROWS, A RUN OF THEM A BLOCK — every row of a call reads the whole tier, so a block a (run of
+ *   eight rows, key head, `CB` elements, chunk) stages 32 positions' codes of its elements and their scales once for the
+ *   run's rows and its group's heads, with the rows' weights, waits, and each thread a (head of the group, element) carries
+ *   its eight rows' chains over the stage in turn: each term nn's `fmaf(w, scale · level, part)` from nought over the
+ *   chunk's positions in order, as the wave's chunk and the walk make it, so the same bits. The walk reads a position's
+ *   codes again for every row and head; here once for a run's eight rows and the group's heads. The chunks' sums into card
+ *   memory, added in order after (▶ `amd_rocm_base__zzprivate_attention_chunk_add`). As nvidia_cuda12's `chunk_mix_rows`
+ *   over a tier. */
+#define AMD_ROCM_BASE__ZZPRIVATE_RUN_ROWS 8u            /* rows a block */
+#define AMD_ROCM_BASE__ZZPRIVATE_RUN_ROOM (1ull << 25)  /* the chunks' sums a call of rows keeps in card memory at most, in floats: 128 MB */
+template <uint32_t D, uint32_t BITS, uint32_t CB>
+static __device__ inline void amd_rocm_base__zzprivate_chunk_rows_tq(float* room, const float* scores, const uint8_t* codes, const uint16_t* scales,
+                                                                        uint64_t query_heads, uint64_t key_value_heads, uint64_t rows, uint64_t length,
+                                                                        uint64_t chunks) {
+    constexpr uint32_t S = AMD_ROCM_BASE__ZZPRIVATE_TILE_SPAN, RR = AMD_ROCM_BASE__ZZPRIVATE_RUN_ROWS;
+    constexpr uint32_t N = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, GM = N / CB;
+    constexpr uint32_t LEVELS = 1u << BITS, ROW = D * BITS / 8u, CW = CB * BITS / 32u;   /* a position's codes of the block's elements, in words */
+    __shared__ float levels[LEVELS];
+    __shared__ uint32_t cs[S][CW];                      /* a stage's codes */
+    __shared__ float ss[S];                             /* their rows' scales */
+    __shared__ float ws[RR][GM][S];                     /* the run's rows' weights for the stage, a head a row */
+    const uint32_t t = (uint32_t)nn__silicon__lane();
+    amd_rocm_base__zzprivate_levels_in<BITS>(levels);
+    __syncthreads();                                                      /* the table, before any lane reads it */
+    const uint64_t group = query_heads / key_value_heads, tiles = D / CB, runs = (rows + RR - 1u) / RR;
+    const uint32_t k = t / CB, col = t % CB, bit = col * BITS;
+    for (uint64_t b = nn__silicon__block(); b < runs * key_value_heads * tiles * chunks; b += nn__silicon__blocks()) {
+        const uint64_t c = b % chunks, ct = (b / chunks) % tiles, g = (b / chunks / tiles) % key_value_heads;
+        const uint64_t u0 = b / chunks / tiles / key_value_heads * RR, t0 = c * AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        const uint64_t t1 = length - t0 < AMD_ROCM_BASE__ZZPRIVATE_CHUNK ? length : t0 + AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+        const uint32_t nr = (uint32_t)(rows - u0 < RR ? rows - u0 : RR);
+        float part[RR];
+#pragma unroll
+        for (uint32_t r = 0u; r < RR; ++r) part[r] = 0.0f;
+        for (uint64_t s0 = t0; s0 < t1; s0 += S) {
+            const uint32_t n = (uint32_t)(t1 - s0 < S ? t1 - s0 : S);
+            for (uint32_t i = t; i < S * CW; i += N) {
+                const uint32_t p = i / CW, q = i % CW;
+                cs[p][q] = p < n ? ((const uint32_t*)(codes + ((s0 + p) * key_value_heads + g) * ROW + ct * CB * BITS / 8u))[q] : 0u;
+            }
+            if (t < S) ss[t] = t < n ? nn__silicon__half_to_float(scales[(s0 + t) * key_value_heads + g]) : 0.0f;
+            for (uint32_t i = t; i < RR * GM * S; i += N) {
+                const uint32_t r = i / (GM * S), kk = (i / S) % GM, p = i % S;
+                ws[r][kk][p] = r < nr && kk < group && p < n ? scores[((u0 + r) * query_heads + g * group + kk) * length + s0 + p] : 0.0f;
+            }
+            __syncthreads();                                              /* the stage in */
+            if (k < group) {
+                for (uint32_t p = 0u; p < n; ++p) {
+                    const float x = ss[p] * levels[(cs[p][bit / 32u] >> (bit % 32u)) & (LEVELS - 1u)];
+#pragma unroll
+                    for (uint32_t r = 0u; r < RR; ++r) part[r] = __builtin_fmaf(ws[r][k][p], x, part[r]);
+                }
+            }
+            __syncthreads();                                              /* the stage read, before the next is written */
+        }
+        if (k < group)
+            for (uint32_t r = 0u; r < nr; ++r)
+                room[(((u0 + r) * query_heads + g * group + k) * chunks + c) * D + ct * CB + col] = part[r];
+    }
+}
+
+/* The one-block weights' entry points, written out — heads of 128 and of 256, codes of 4 and of 8 bits. */
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_weights_tq_128_4(float* scores, float* residual, const uint16_t* query,
     const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length) {
     amd_rocm_base__zzprivate_attention_weights_tq<128u, 4u>(scores, residual, query, codes, scales, query_heads, key_value_heads, length);
@@ -1174,95 +1810,41 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length) {
     amd_rocm_base__zzprivate_attention_weights_tq<256u, 8u>(scores, residual, query, codes, scales, query_heads, key_value_heads, length);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_tq_128_4(float* residual, const float* scores, const uint8_t* codes,
-    const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length) {
-    amd_rocm_base__zzprivate_attention_mix_tq<128u, 4u>(residual, scores, codes, scales, query_heads, key_value_heads, length);
+/* The long tier's and the coded mix's launches, a head of 128 or 256 and codes of 4 or 8 bits. */
+template <uint32_t D, uint32_t BITS>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_weights_tq_chunk(float* scores, float* room, const uint16_t* query,
+    const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t heads, uint64_t length, uint64_t chunks) {
+    amd_rocm_base__zzprivate_attention_weights_tq_chunk<D, BITS>(scores, room, query, codes, scales, query_heads, key_value_heads, heads, length, chunks);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_tq_128_8(float* residual, const float* scores, const uint8_t* codes,
-    const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length) {
-    amd_rocm_base__zzprivate_attention_mix_tq<128u, 8u>(residual, scores, codes, scales, query_heads, key_value_heads, length);
+template <uint32_t D>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_exp_tq_chunk(float* scores, float* room, uint64_t heads, uint64_t length,
+    uint64_t chunks) {
+    amd_rocm_base__zzprivate_attention_exp_tq_chunk<D>(scores, room, heads, length, chunks);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_tq_256_4(float* residual, const float* scores, const uint8_t* codes,
-    const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length) {
-    amd_rocm_base__zzprivate_attention_mix_tq<256u, 4u>(residual, scores, codes, scales, query_heads, key_value_heads, length);
+template <uint32_t D>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_total_tq_chunk(float* residual, const float* room, uint64_t heads,
+    uint64_t chunks) {
+    amd_rocm_base__zzprivate_attention_total_tq_chunk<D>(residual, room, heads, chunks);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_tq_256_8(float* residual, const float* scores, const uint8_t* codes,
-    const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length) {
-    amd_rocm_base__zzprivate_attention_mix_tq<256u, 8u>(residual, scores, codes, scales, query_heads, key_value_heads, length);
+template <uint32_t D, uint32_t BITS>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_chunk_mix_tq(float* residual, float* room, const float* scores,
+    const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t heads, uint64_t length, uint64_t chunks) {
+    amd_rocm_base__zzprivate_attention_chunk_mix_tq<D, BITS>(residual, room, scores, codes, scales, query_heads, key_value_heads, heads, length, chunks);
 }
-/* The sliced passes' entry points, written out: the scores and the mix for each width and bits, then the exponentials,
- * the totals and the mix's sums for each width. */
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_weights_tq_slice_128_4(float* scores, float* residual,
-    const uint16_t* query, const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length,
-    uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_weights_tq_slice<128u, 4u>(scores, residual, query, codes, scales, query_heads, key_value_heads, length, slices);
+template <uint32_t D, uint32_t BITS>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_chunk_tile_mix_tq(float* residual, float* room, const float* scores,
+    const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length, uint64_t chunks) {
+    amd_rocm_base__zzprivate_chunk_tile_tq<D, BITS>(residual, room, scores, codes, scales, query_heads, key_value_heads, length, chunks);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_weights_tq_slice_128_8(float* scores, float* residual,
-    const uint16_t* query, const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length,
-    uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_weights_tq_slice<128u, 8u>(scores, residual, query, codes, scales, query_heads, key_value_heads, length, slices);
+template <uint32_t D, uint32_t BITS>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_chunk_walk_tq(float* residual, const float* scores, const uint8_t* codes,
+    const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t heads, uint64_t length) {
+    amd_rocm_base__zzprivate_attention_chunk_walk_tq<D, BITS>(residual, scores, codes, scales, query_heads, key_value_heads, heads, length);
 }
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_weights_tq_slice_256_4(float* scores, float* residual,
-    const uint16_t* query, const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length,
-    uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_weights_tq_slice<256u, 4u>(scores, residual, query, codes, scales, query_heads, key_value_heads, length, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_weights_tq_slice_256_8(float* scores, float* residual,
-    const uint16_t* query, const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length,
-    uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_weights_tq_slice<256u, 8u>(scores, residual, query, codes, scales, query_heads, key_value_heads, length, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_tq_slice_128_4(float* scores,
-    const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length, uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_mix_tq_slice<128u, 4u>(scores, codes, scales, query_heads, key_value_heads, length, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_tq_slice_128_8(float* scores,
-    const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length, uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_mix_tq_slice<128u, 8u>(scores, codes, scales, query_heads, key_value_heads, length, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_tq_slice_256_4(float* scores,
-    const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length, uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_mix_tq_slice<256u, 4u>(scores, codes, scales, query_heads, key_value_heads, length, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_tq_slice_256_8(float* scores,
-    const uint8_t* codes, const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t length, uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_mix_tq_slice<256u, 8u>(scores, codes, scales, query_heads, key_value_heads, length, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_exp_tq_slice_128(float* scores, float* residual,
-    uint64_t query_heads, uint64_t length, uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_exp_tq_slice<128u>(scores, residual, query_heads, length, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_total_tq_slice_128(float* residual, uint64_t query_heads,
-    uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_total_tq_slice<128u>(residual, query_heads, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_add_tq_slice_128(float* residual, const float* scores,
-    uint64_t query_heads, uint64_t length, uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_add_tq_slice<128u>(residual, scores, query_heads, length, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_exp_tq_slice_256(float* scores, float* residual,
-    uint64_t query_heads, uint64_t length, uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_exp_tq_slice<256u>(scores, residual, query_heads, length, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_total_tq_slice_256(float* residual, uint64_t query_heads,
-    uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_total_tq_slice<256u>(residual, query_heads, slices);
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_add_tq_slice_256(float* residual, const float* scores,
-    uint64_t query_heads, uint64_t length, uint64_t slices) {
-    amd_rocm_base__zzprivate_attention_add_tq_slice<256u>(residual, scores, query_heads, length, slices);
-}
-/* A tier's slices a head: as many blocks as the card holds of the sliced scores at once, at most a slice `D` positions
- * long — the mix leaves a slice's `D` sums in it — and at most `D / 2` of them, whose two numbers each the weights keep in
- * the residual's sums; fewer than two, and the one-block passes run. */
-static inline uint64_t amd_rocm_base__zzprivate_tq_slices(const void* kernel, uint64_t query_heads, uint64_t head_dimension,
-                                                             uint64_t length) {
-    const uint64_t held = amd_rocm_base__zzpackage_resident(kernel, AMD_ROCM_BASE__ZZPRIVATE_ROWS
-                                                                       * AMD_ROCM_BASE__ZZPRIVATE_WAVE, 0u);
-    uint64_t slices = (held + query_heads - 1u) / query_heads;
-    if (slices > length / head_dimension) slices = length / head_dimension;
-    if (slices > head_dimension / 2u) slices = head_dimension / 2u;
-    return slices < 2u ? 1u : slices;
+template <uint32_t D, uint32_t BITS, uint32_t CB>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_chunk_rows_mix_tq(float* room, const float* scores, const uint8_t* codes,
+    const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads, uint64_t rows, uint64_t length, uint64_t chunks) {
+    amd_rocm_base__zzprivate_chunk_rows_tq<D, BITS, CB>(room, scores, codes, scales, query_heads, key_value_heads, rows, length, chunks);
 }
 
 /* Heads of 128 or 256, codes of 4 or 8 bits, a whole group of query heads a key head, the codes on 4 bytes; anything
@@ -1272,6 +1854,147 @@ static inline bool amd_rocm_base__zzprivate_attention_tq_fit(const uint8_t* code
     return (head_dimension == 128u || head_dimension == 256u) && (d == 4u || d == 8u) && key_value_heads != 0u && query_heads != 0u
         && query_heads % key_value_heads == 0u && ((uint64_t)(uintptr_t)codes) % 4u == 0u;
 }
+/* The long tier's weights over `heads` heads (▶ `amd_rocm_base__zzprivate_attention_weights_tq_chunk`), where a block a head
+ * leaves the card idle — fewer heads than the blocks it holds at once — and the tier is two chunks or more. False, and
+ * nothing launched, where it does not take the call. */
+static bool amd_rocm_base__zzprivate_chunk_weights_tq_launch(float* scores, float* residual, const uint16_t* query, const uint8_t* codes,
+                                                               const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads,
+                                                               uint64_t head_dimension, uint64_t d, uint64_t heads, uint64_t length) {
+    uint64_t chunks = (length + AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u) / AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+    const bool wide = head_dimension == 256u, four = d == 4u;
+    const void* weigh = !wide ? (four ? (const void*)amd_rocm_base__zzprivate_weights_tq_chunk<128u, 4u> : (const void*)amd_rocm_base__zzprivate_weights_tq_chunk<128u, 8u>)
+                              : (four ? (const void*)amd_rocm_base__zzprivate_weights_tq_chunk<256u, 4u> : (const void*)amd_rocm_base__zzprivate_weights_tq_chunk<256u, 8u>);
+    const uint32_t lanes = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    if (chunks < 2u || heads >= (uint64_t)amd_rocm_base__zzpackage_resident(weigh, lanes, 0u)) return false;
+    float* room = amd_rocm_base__zzprivate_chunk_room(2u * heads * chunks);
+    if (!room) return false;
+    const uint64_t want = heads * chunks;
+    const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+    void* args[] = { &scores, &room, &query, &codes, &scales, &query_heads, &key_value_heads, &heads, &length, &chunks };
+    const size_t sizes[] = { sizeof scores, sizeof room, sizeof query, sizeof codes, sizeof scales, sizeof query_heads, sizeof key_value_heads,
+                             sizeof heads, sizeof length, sizeof chunks };
+    nn__silicon__launch(weigh, "amd_rocm_base__zzprivate_weights_tq_chunk", blocks, lanes, args, sizes, 10u);
+    void* eargs[] = { &scores, &room, &heads, &length, &chunks };
+    const size_t esizes[] = { sizeof scores, sizeof room, sizeof heads, sizeof length, sizeof chunks };
+    const uint64_t runs = heads * ((chunks + AMD_ROCM_BASE__ZZPRIVATE_EXP_CHUNKS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_EXP_CHUNKS);
+    nn__silicon__launch(!wide ? (const void*)amd_rocm_base__zzprivate_exp_tq_chunk<128u> : (const void*)amd_rocm_base__zzprivate_exp_tq_chunk<256u>,
+                        "amd_rocm_base__zzprivate_exp_tq_chunk", (uint32_t)(runs < NN__KERNELS__BLOCKS_MAX ? runs : NN__KERNELS__BLOCKS_MAX), lanes,
+                        eargs, esizes, 5u);
+    void* targs[] = { &residual, &room, &heads, &chunks };
+    const size_t tsizes[] = { sizeof residual, sizeof room, sizeof heads, sizeof chunks };
+    nn__silicon__launch(!wide ? (const void*)amd_rocm_base__zzprivate_total_tq_chunk<128u> : (const void*)amd_rocm_base__zzprivate_total_tq_chunk<256u>,
+                        "amd_rocm_base__zzprivate_total_tq_chunk", (uint32_t)(heads < NN__KERNELS__BLOCKS_MAX ? heads : NN__KERNELS__BLOCKS_MAX), lanes,
+                        targs, tsizes, 4u);
+    return true;
+}
+/* The (head, element) chains from which a wave walks a head's chunks itself rather than a wave a chunk: enough to fill the
+ * card — a prompt's rows. */
+#define AMD_ROCM_BASE__ZZPRIVATE_CHUNK_SERIAL 32768u
+/* The coded mix over `heads` heads: a wave a head walking its chunks where the heads' chains fill the card, else a wave a
+ * (key head, chunk, 4 elements) and — more than one chunk — a lane an element adding them in order. False, and nothing launched, where
+ * the card memory for the chunks' sums cannot be had. */
+static bool amd_rocm_base__zzprivate_chunk_mix_tq_launch(float* residual, const float* scores, const uint8_t* codes, const uint16_t* scales,
+                                                           uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension, uint64_t d,
+                                                           uint64_t heads, uint64_t length) {
+    uint64_t chunks = (length + AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u) / AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+    if (chunks == 0u || heads == 0u) return false;
+    const bool wide = head_dimension == 256u, four = d == 4u;
+    const uint32_t lanes = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
+    const uint64_t per_row = query_heads * chunks * head_dimension;           /* a row's chunks' sums, in floats */
+    const uint64_t heads_a_key = query_heads / key_value_heads;
+    if (heads > query_heads && heads % query_heads == 0u && chunks > 1u && heads_a_key <= lanes / 32u
+        && per_row * AMD_ROCM_BASE__ZZPRIVATE_RUN_ROWS <= AMD_ROCM_BASE__ZZPRIVATE_RUN_ROOM) {
+        /* a prompt's rows over the tier: a run of them a block (▶ `amd_rocm_base__zzprivate_chunk_rows_tq`), as many rows at a
+         * time as their chunks' sums fit the card memory kept for them */
+        const uint64_t rows = heads / query_heads;
+        uint64_t batch = AMD_ROCM_BASE__ZZPRIVATE_RUN_ROOM / per_row / AMD_ROCM_BASE__ZZPRIVATE_RUN_ROWS * AMD_ROCM_BASE__ZZPRIVATE_RUN_ROWS;
+        if (batch > rows) batch = rows;
+        float* room = amd_rocm_base__zzprivate_chunk_room(batch * per_row);
+        if (room) {
+            const uint32_t cb = heads_a_key * 128u <= lanes && head_dimension >= 128u ? 128u : heads_a_key * 64u <= lanes ? 64u : 32u;
+            const void* mix = !wide ? (four ? (cb == 128u ? (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<128u, 4u, 128u>
+                                                          : cb == 64u ? (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<128u, 4u, 64u>
+                                                                      : (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<128u, 4u, 32u>)
+                                            : (cb == 128u ? (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<128u, 8u, 128u>
+                                                          : cb == 64u ? (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<128u, 8u, 64u>
+                                                                      : (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<128u, 8u, 32u>))
+                                    : (four ? (cb == 128u ? (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<256u, 4u, 128u>
+                                                          : cb == 64u ? (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<256u, 4u, 64u>
+                                                                      : (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<256u, 4u, 32u>)
+                                            : (cb == 128u ? (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<256u, 8u, 128u>
+                                                          : cb == 64u ? (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<256u, 8u, 64u>
+                                                                      : (const void*)amd_rocm_base__zzprivate_chunk_rows_mix_tq<256u, 8u, 32u>));
+            for (uint64_t u = 0u; u < rows; u += batch) {
+                uint64_t n = rows - u < batch ? rows - u : batch;
+                const float* sc = scores + u * query_heads * length;
+                float* res = residual + u * query_heads * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension);
+                const uint64_t want = (n + AMD_ROCM_BASE__ZZPRIVATE_RUN_ROWS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_RUN_ROWS * key_value_heads
+                                    * (head_dimension / cb) * chunks;
+                const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+                void* args[] = { &room, &sc, &codes, &scales, &query_heads, &key_value_heads, &n, &length, &chunks };
+                const size_t sizes[] = { sizeof room, sizeof sc, sizeof codes, sizeof scales, sizeof query_heads, sizeof key_value_heads, sizeof n,
+                                         sizeof length, sizeof chunks };
+                nn__silicon__launch(mix, "amd_rocm_base__zzprivate_chunk_rows_mix_tq", blocks, lanes, args, sizes, 9u);
+                uint16_t* none = 0;
+                unsigned int* unused = 0;
+                uint64_t sums = n * query_heads;
+                const uint64_t more = (sums * head_dimension + lanes - 1u) / lanes;
+                const uint32_t adds = more < NN__KERNELS__BLOCKS_MAX ? (uint32_t)more : NN__KERNELS__BLOCKS_MAX;
+                void* aargs[] = { &res, &none, &room, &sums, &chunks, &unused };
+                const size_t asizes[] = { sizeof res, sizeof none, sizeof room, sizeof sums, sizeof chunks, sizeof unused };
+                nn__silicon__launch(!wide ? (const void*)amd_rocm_base__zzprivate_chunk_add<128u, false> : (const void*)amd_rocm_base__zzprivate_chunk_add<256u, false>,
+                                    "amd_rocm_base__zzprivate_chunk_add", adds, lanes, aargs, asizes, 6u);
+            }
+            return true;
+        }
+    }
+    if (heads * head_dimension >= AMD_ROCM_BASE__ZZPRIVATE_CHUNK_SERIAL) {
+        const void* walk = !wide ? (four ? (const void*)amd_rocm_base__zzprivate_chunk_walk_tq<128u, 4u> : (const void*)amd_rocm_base__zzprivate_chunk_walk_tq<128u, 8u>)
+                                 : (four ? (const void*)amd_rocm_base__zzprivate_chunk_walk_tq<256u, 4u> : (const void*)amd_rocm_base__zzprivate_chunk_walk_tq<256u, 8u>);
+        const uint64_t want = (heads * (head_dimension / AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE) + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u)
+                              / AMD_ROCM_BASE__ZZPRIVATE_ROWS;                         /* a wave a head's 128 elements */
+        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+        void* args[] = { &residual, &scores, &codes, &scales, &query_heads, &key_value_heads, &heads, &length };
+        const size_t sizes[] = { sizeof residual, sizeof scores, sizeof codes, sizeof scales, sizeof query_heads, sizeof key_value_heads, sizeof heads,
+                                 sizeof length };
+        nn__silicon__launch(walk, "amd_rocm_base__zzprivate_chunk_walk_tq", blocks, lanes, args, sizes, 8u);
+        return true;
+    }
+    float* room = 0;
+    if (chunks > 1u && !(room = amd_rocm_base__zzprivate_chunk_room(heads * chunks * head_dimension))) return false;
+    const uint64_t group = query_heads / key_value_heads;
+    if (heads == query_heads && group * head_dimension <= (uint64_t)lanes * AMD_ROCM_BASE__ZZPRIVATE_TILE_CHAINS
+        && group <= lanes / AMD_ROCM_BASE__ZZPRIVATE_TILE_SPAN) {             /* a decoded position: the tile */
+        const void* tile = !wide ? (four ? (const void*)amd_rocm_base__zzprivate_chunk_tile_mix_tq<128u, 4u> : (const void*)amd_rocm_base__zzprivate_chunk_tile_mix_tq<128u, 8u>)
+                                 : (four ? (const void*)amd_rocm_base__zzprivate_chunk_tile_mix_tq<256u, 4u> : (const void*)amd_rocm_base__zzprivate_chunk_tile_mix_tq<256u, 8u>);
+        const uint64_t want = key_value_heads * chunks;
+        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+        void* args[] = { &residual, &room, &scores, &codes, &scales, &query_heads, &key_value_heads, &length, &chunks };
+        const size_t sizes[] = { sizeof residual, sizeof room, sizeof scores, sizeof codes, sizeof scales, sizeof query_heads, sizeof key_value_heads,
+                                 sizeof length, sizeof chunks };
+        nn__silicon__launch(tile, "amd_rocm_base__zzprivate_chunk_tile_mix_tq", blocks, lanes, args, sizes, 9u);
+    } else {
+        const void* mix = !wide ? (four ? (const void*)amd_rocm_base__zzprivate_chunk_mix_tq<128u, 4u> : (const void*)amd_rocm_base__zzprivate_chunk_mix_tq<128u, 8u>)
+                                : (four ? (const void*)amd_rocm_base__zzprivate_chunk_mix_tq<256u, 4u> : (const void*)amd_rocm_base__zzprivate_chunk_mix_tq<256u, 8u>);
+        const uint64_t want = (heads * chunks + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u) / AMD_ROCM_BASE__ZZPRIVATE_ROWS;
+        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+        void* args[] = { &residual, &room, &scores, &codes, &scales, &query_heads, &key_value_heads, &heads, &length, &chunks };
+        const size_t sizes[] = { sizeof residual, sizeof room, sizeof scores, sizeof codes, sizeof scales, sizeof query_heads, sizeof key_value_heads,
+                                 sizeof heads, sizeof length, sizeof chunks };
+        nn__silicon__launch(mix, "amd_rocm_base__zzprivate_chunk_mix_tq", blocks, lanes, args, sizes, 10u);
+    }
+    if (chunks > 1u) {
+        uint16_t* none = 0;
+        unsigned int* unused = 0;
+        const uint64_t elements = heads * head_dimension, more = (elements + lanes - 1u) / lanes;
+        const uint32_t adds = more < NN__KERNELS__BLOCKS_MAX ? (uint32_t)more : NN__KERNELS__BLOCKS_MAX;
+        void* aargs[] = { &residual, &none, &room, &heads, &chunks, &unused };
+        const size_t asizes[] = { sizeof residual, sizeof none, sizeof room, sizeof heads, sizeof chunks, sizeof unused };
+        nn__silicon__launch(!wide ? (const void*)amd_rocm_base__zzprivate_chunk_add<128u, false> : (const void*)amd_rocm_base__zzprivate_chunk_add<256u, false>,
+                            "amd_rocm_base__zzprivate_chunk_add", adds, lanes, aargs, asizes, 6u);
+    }
+    return true;
+}
 static void nn_amd_rocm_base__vector__attention_weights_tq(float* scores, float* residual, const uint16_t* query, const uint8_t* codes,
                                                             const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads,
                                                             uint64_t head_dimension, uint64_t length, uint64_t d) {
@@ -1279,38 +2002,15 @@ static void nn_amd_rocm_base__vector__attention_weights_tq(float* scores, float*
         nn_base__vector__attention_weights_tq(scores, residual, query, codes, scales, query_heads, key_value_heads, head_dimension, length, d);
         return;
     }
+    if (amd_rocm_base__zzprivate_chunk_weights_tq_launch(scores, residual, query, codes, scales, query_heads, key_value_heads, head_dimension, d,
+                                                         query_heads, length))
+        return;
     const void* kernel = head_dimension == 128u
         ? (d == 4u ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_128_4
                    : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_128_8)
         : (d == 4u ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_256_4
                    : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_256_8);
     const uint32_t lanes = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    const void* sliced = head_dimension == 128u
-        ? (d == 4u ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_128_4
-                   : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_128_8)
-        : (d == 4u ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_256_4
-                   : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_256_8);
-    uint64_t slices = amd_rocm_base__zzprivate_tq_slices(sliced, query_heads, head_dimension, length);
-    if (slices > 1u) {
-        const uint64_t want = query_heads * slices;
-        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
-        void* args[] = { &scores, &residual, &query, &codes, &scales, &query_heads, &key_value_heads, &length, &slices };
-        const size_t sizes[] = { sizeof scores, sizeof residual, sizeof query, sizeof codes, sizeof scales, sizeof query_heads, sizeof key_value_heads,
-                                 sizeof length, sizeof slices };
-        nn__silicon__launch(sliced, "amd_rocm_base__zzprivate_attention_weights_tq_slice", blocks, lanes, args, sizes, 9u);
-        void* eargs[] = { &scores, &residual, &query_heads, &length, &slices };
-        const size_t esizes[] = { sizeof scores, sizeof residual, sizeof query_heads, sizeof length, sizeof slices };
-        nn__silicon__launch(head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_attention_exp_tq_slice_128
-                                             : (const void*)amd_rocm_base__zzprivate_attention_exp_tq_slice_256,
-                            "amd_rocm_base__zzprivate_attention_exp_tq_slice", blocks, lanes, eargs, esizes, 5u);
-        void* targs[] = { &residual, &query_heads, &slices };
-        const size_t tsizes[] = { sizeof residual, sizeof query_heads, sizeof slices };
-        nn__silicon__launch(head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_attention_total_tq_slice_128
-                                             : (const void*)amd_rocm_base__zzprivate_attention_total_tq_slice_256,
-                            "amd_rocm_base__zzprivate_attention_total_tq_slice", (uint32_t)((query_heads + lanes - 1u) / lanes),
-                            lanes, targs, tsizes, 3u);
-        return;
-    }
     const uint32_t blocks = query_heads < NN__KERNELS__BLOCKS_MAX ? (uint32_t)query_heads : NN__KERNELS__BLOCKS_MAX;
     void* args[] = { &scores, &residual, &query, &codes, &scales, &query_heads, &key_value_heads, &length };
     const size_t sizes[] = { sizeof scores, sizeof residual, sizeof query, sizeof codes, sizeof scales, sizeof query_heads, sizeof key_value_heads,
@@ -1320,48 +2020,10 @@ static void nn_amd_rocm_base__vector__attention_weights_tq(float* scores, float*
 static void nn_amd_rocm_base__vector__attention_residual_mix_tq(float* residual, const float* scores, const uint8_t* codes,
                                                                  const uint16_t* scales, uint64_t query_heads, uint64_t key_value_heads,
                                                                  uint64_t head_dimension, uint64_t length, uint64_t d) {
-    if (!amd_rocm_base__zzprivate_attention_tq_fit(codes, query_heads, key_value_heads, head_dimension, d)) {
+    if (!amd_rocm_base__zzprivate_attention_tq_fit(codes, query_heads, key_value_heads, head_dimension, d)
+        || !amd_rocm_base__zzprivate_chunk_mix_tq_launch(residual, scores, codes, scales, query_heads, key_value_heads, head_dimension, d, query_heads,
+                                                         length))
         nn_base__vector__attention_residual_mix_tq(residual, scores, codes, scales, query_heads, key_value_heads, head_dimension, length, d);
-        return;
-    }
-    const void* kernel = head_dimension == 128u
-        ? (d == 4u ? (const void*)amd_rocm_base__zzprivate_attention_mix_tq_128_4
-                   : (const void*)amd_rocm_base__zzprivate_attention_mix_tq_128_8)
-        : (d == 4u ? (const void*)amd_rocm_base__zzprivate_attention_mix_tq_256_4
-                   : (const void*)amd_rocm_base__zzprivate_attention_mix_tq_256_8);
-    const uint32_t lanes = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    /* the weights' slices — the same count from the same shapes, so the slices the weights kept their numbers by */
-    const void* weighed = head_dimension == 128u
-        ? (d == 4u ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_128_4
-                   : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_128_8)
-        : (d == 4u ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_256_4
-                   : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_256_8);
-    uint64_t slices = amd_rocm_base__zzprivate_tq_slices(weighed, query_heads, head_dimension, length);
-    if (slices > 1u) {
-        float* scratch = (float*)scores;                   /* the weights, the door's after it reads them (▶ nn's contract) */
-        const void* sliced = head_dimension == 128u
-            ? (d == 4u ? (const void*)amd_rocm_base__zzprivate_attention_mix_tq_slice_128_4
-                       : (const void*)amd_rocm_base__zzprivate_attention_mix_tq_slice_128_8)
-            : (d == 4u ? (const void*)amd_rocm_base__zzprivate_attention_mix_tq_slice_256_4
-                       : (const void*)amd_rocm_base__zzprivate_attention_mix_tq_slice_256_8);
-        const uint64_t want = query_heads * slices;
-        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
-        void* args[] = { &scratch, &codes, &scales, &query_heads, &key_value_heads, &length, &slices };
-        const size_t sizes[] = { sizeof scratch, sizeof codes, sizeof scales, sizeof query_heads, sizeof key_value_heads, sizeof length,
-                                 sizeof slices };
-        nn__silicon__launch(sliced, "amd_rocm_base__zzprivate_attention_mix_tq_slice", blocks, lanes, args, sizes, 7u);
-        const uint32_t heads = query_heads < NN__KERNELS__BLOCKS_MAX ? (uint32_t)query_heads : NN__KERNELS__BLOCKS_MAX;
-        void* aargs[] = { &residual, &scores, &query_heads, &length, &slices };
-        const size_t asizes[] = { sizeof residual, sizeof scores, sizeof query_heads, sizeof length, sizeof slices };
-        nn__silicon__launch(head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_attention_add_tq_slice_128
-                                             : (const void*)amd_rocm_base__zzprivate_attention_add_tq_slice_256,
-                            "amd_rocm_base__zzprivate_attention_add_tq_slice", heads, lanes, aargs, asizes, 5u);
-        return;
-    }
-    const uint32_t blocks = query_heads < NN__KERNELS__BLOCKS_MAX ? (uint32_t)query_heads : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &residual, &scores, &codes, &scales, &query_heads, &key_value_heads, &length };
-    const size_t sizes[] = { sizeof residual, sizeof scores, sizeof codes, sizeof scales, sizeof query_heads, sizeof key_value_heads, sizeof length };
-    nn__silicon__launch(kernel, "amd_rocm_base__zzprivate_attention_mix_tq", blocks, lanes, args, sizes, 7u);
 }
 
 /* ⭐ ATTENTION OVER A SET — a picture's patches, every row to every row. nn's `nn__matrix__attention_set` gives a block a (row, head)
@@ -2009,8 +2671,9 @@ static void nn_amd_rocm_base__vector__attention_states(uint16_t* out, const uint
  *   keys reach at most 64 + 63 of them where `k_row` and `step` move a row's window at most one row a row). The mix gives a
  *   wave `A` rows' answers at a head of 128, a lane two elements, and the block's four waves four runs of rows over one
  *   staging of the run's values, 32 keys at a time: a row's weights are the same for the whole wave, so they come through
- *   the scalar unit, and a key outside a row's window is a branch the wave takes together — each element nn's one chain over
- *   its row's window in order from its first key, a key outside it skipped rather than added as nought. So both are nn's
+ *   the scalar unit, and a key outside a row's window is a branch the wave takes together — each element nn's chains over
+ *   its row's window in chunks from its first key (▶ `AMD_ROCM_BASE__ZZPRIVATE_CHUNK`), a key outside it skipped rather than
+ *   added as nought. So both are nn's
  *   generic bodies' to the bit on the same card (the bench's BENCH_DUMP, every case) — but for the scores on a card with
  *   matrix cores, whose dots are the matrix cores' (▶ kernels.cuh's `ZZPACKAGE_MATRIX`). The softmax between them stays nn's:
  *   0.76 s of the same prompt. */
@@ -2141,6 +2804,36 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
         __syncthreads();                                         /* the states and the table read before the next tile's */
     }
 }
+/* Through the tiles where a row's window moves at most one key row a row (`k_row` nought or a key row, `step` nought or one,
+ * not both one), the width is whole slices of 64, the queries and keys start on sixteen bytes, the bias's rank is even and
+ * at most 32 on four, and the table reaches the longest row's furthest key; else nn's. */
+static void nn_amd_rocm_base__matrix__attention_window_scores(float* scores, uint64_t p_row, const uint16_t* query, const uint16_t* k, uint64_t k_row,
+                                                               const uint16_t* bq, const uint16_t* table, uint64_t last, uint64_t len0,
+                                                               uint64_t step, uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension,
+                                                               uint64_t rank, uint64_t rows) {
+    const uint64_t row = key_value_heads * head_dimension, kr = row != 0u && k_row == row ? 1u : 0u;
+    if (rows == 0u || len0 == 0u || key_value_heads == 0u || query_heads % key_value_heads != 0u || head_dimension % AMD_ROCM_BASE__ZZPRIVATE_CS_KT != 0u
+        || (k_row != 0u && k_row != row) || kr + step > 1u || rank == 0u || rank % 2u != 0u
+        || rank / 2u > AMD_ROCM_BASE__ZZPRIVATE_WS_PAIRS || last + 1u < len0 + (rows - 1u) * step
+        || ((uint64_t)(uintptr_t)query) % 16u != 0u || ((uint64_t)(uintptr_t)k) % 16u != 0u
+        || ((uint64_t)(uintptr_t)bq) % 4u != 0u || ((uint64_t)(uintptr_t)table) % 4u != 0u) {
+        nn_base__matrix__attention_window_scores(scores, p_row, query, k, k_row, bq, table, last, len0, step, query_heads, key_value_heads, head_dimension, rank, rows);
+        return;
+    }
+    const uint64_t keys = (rows - 1u) * kr + len0 + (rows - 1u) * step;
+    const uint64_t tiles = key_value_heads * ((rows * (query_heads / key_value_heads) + 63u) / 64u) * ((keys + 63u) / 64u);
+    const uint32_t blocks = tiles < NN__KERNELS__BLOCKS_MAX ? (uint32_t)tiles : NN__KERNELS__BLOCKS_MAX;
+    void* args[] = { &scores, &p_row, &query, &k, (void*)&kr, &bq, &table, &last, &len0, &step, &query_heads, &key_value_heads, &head_dimension, &rank, &rows };
+    const size_t sizes[] = { sizeof scores, sizeof p_row, sizeof query, sizeof k, sizeof kr, sizeof bq, sizeof table, sizeof last, sizeof len0,
+                             sizeof step, sizeof query_heads, sizeof key_value_heads, sizeof head_dimension, sizeof rank, sizeof rows };
+    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_window_scores_tile, "amd_rocm_base__zzprivate_window_scores_tile", blocks,
+                        AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 15u);
+}
+/* ⭐ A WINDOW'S ROWS MIXED BY WAVES (NN-236, NN-274) — `nn__matrix__attention_window_mix` over a block of (row, query head)s of a key
+ *   head, `A` a wave, row `u` `len0 + u · step` positions from key row `u · kr`: the block's values staged in shared memory
+ *   `KT` keys at a time and read by every row of the block, a lane two elements; each row's sums nn's — a chunk of 256 of its
+ *   own positions a chain of `fmaf(w, value, part)` from nought in order, the chunks' sums added in order (▶ nn's
+ *   `nn_base__attention__sum_in_order`), the next chunk's chain from nought. */
 #define AMD_ROCM_BASE__ZZPRIVATE_WV_KT    32u      /* the mix's keys a stage */
 template <uint32_t A>
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_window_mix_waves(
@@ -2174,9 +2867,9 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
                 vn[h] = key < end ? *(const uint4*)(const void*)(vg + key * row + 2u * c) : make_uint4(0u, 0u, 0u, 0u);
             }
         };
-        float acc[A][2];
+        float part[A][2], sum[A][2];       /* a chunk's chain from the row's first key (▶ AMD_ROCM_BASE__ZZPRIVATE_CHUNK), the chunks' sums */
 #pragma unroll
-        for (uint32_t a = 0u; a < A; ++a) { acc[a][0] = 0.0f; acc[a][1] = 0.0f; }
+        for (uint32_t a = 0u; a < A; ++a) { part[a][0] = 0.0f; part[a][1] = 0.0f; sum[a][0] = 0.0f; sum[a][1] = 0.0f; }
         fetch(start);
         for (uint64_t pos0 = start; pos0 < end; pos0 += KT) {
 #pragma unroll
@@ -2187,7 +2880,13 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
             __syncthreads();
             if (pos0 + KT < end) fetch(pos0 + KT);
             const uint64_t span = end - pos0 < KT ? end - pos0 : KT;
-            if (span == KT && pos0 >= most_first && pos0 + KT <= least_past) {     /* every row of the wave overflowed every key */
+            bool whole = true;                                    /* no row of the wave starts a chunk inside the stage */
+#pragma unroll
+            for (uint32_t a = 0u; a < A; ++a) {
+                const uint64_t off = (pos0 - first[a]) % AMD_ROCM_BASE__ZZPRIVATE_CHUNK;
+                if ((off == 0u && pos0 != first[a]) || off + KT > AMD_ROCM_BASE__ZZPRIVATE_CHUNK) whole = false;
+            }
+            if (span == KT && pos0 >= most_first && pos0 + KT <= least_past && whole) {   /* every row every key, inside its chunks */
 #pragma unroll
                 for (uint32_t c = 0u; c < KT; ++c) {
                     const uint32_t x = vs[c][l];
@@ -2195,8 +2894,26 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
 #pragma unroll
                     for (uint32_t a = 0u; a < A; ++a) {
                         const float wgt = pr[a][pos0 + c - first[a]];
-                        acc[a][0] += wgt * v0;
-                        acc[a][1] += wgt * v1;
+                        part[a][0] = __builtin_fmaf(wgt, v0, part[a][0]);
+                        part[a][1] = __builtin_fmaf(wgt, v1, part[a][1]);
+                    }
+                }
+            } else if (span == KT && pos0 >= most_first && pos0 + KT <= least_past) {     /* every row of the wave overflowed every key */
+#pragma unroll
+                for (uint32_t c = 0u; c < KT; ++c) {
+                    const uint32_t x = vs[c][l];
+                    const float v0 = nn__silicon__half_to_float((uint16_t)(x & 0xFFFFu)), v1 = nn__silicon__half_to_float((uint16_t)(x >> 16));
+#pragma unroll
+                    for (uint32_t a = 0u; a < A; ++a) {
+                        const uint64_t at = pos0 + c - first[a];
+                        if (at != 0u && at % AMD_ROCM_BASE__ZZPRIVATE_CHUNK == 0u) {
+                            sum[a][0] = nn_base__attention__sum_in_order(sum[a][0], at / AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u, part[a][0]);
+                            sum[a][1] = nn_base__attention__sum_in_order(sum[a][1], at / AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u, part[a][1]);
+                            part[a][0] = 0.0f; part[a][1] = 0.0f;
+                        }
+                        const float wgt = pr[a][at];
+                        part[a][0] = __builtin_fmaf(wgt, v0, part[a][0]);
+                        part[a][1] = __builtin_fmaf(wgt, v1, part[a][1]);
                     }
                 }
             } else {
@@ -2207,9 +2924,15 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
 #pragma unroll
                     for (uint32_t a = 0u; a < A; ++a) {
                         if (key < first[a] || key >= past[a]) continue;
-                        const float wgt = pr[a][key - first[a]];
-                        acc[a][0] += wgt * v0;
-                        acc[a][1] += wgt * v1;
+                        const uint64_t at = key - first[a];
+                        if (at != 0u && at % AMD_ROCM_BASE__ZZPRIVATE_CHUNK == 0u) {
+                            sum[a][0] = nn_base__attention__sum_in_order(sum[a][0], at / AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u, part[a][0]);
+                            sum[a][1] = nn_base__attention__sum_in_order(sum[a][1], at / AMD_ROCM_BASE__ZZPRIVATE_CHUNK - 1u, part[a][1]);
+                            part[a][0] = 0.0f; part[a][1] = 0.0f;
+                        }
+                        const float wgt = pr[a][at];
+                        part[a][0] = __builtin_fmaf(wgt, v0, part[a][0]);
+                        part[a][1] = __builtin_fmaf(wgt, v1, part[a][1]);
                     }
                 }
             }
@@ -2220,35 +2943,11 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
             const uint64_t m = m0 + w * A + a;
             if (m >= M) continue;
             const uint64_t u = m / group, h = g * group + m % group;
-            out[u * o_row + h * D + 2u * l] = nn_base__half__from_float(acc[a][0], overflowed);
-            out[u * o_row + h * D + 2u * l + 1u] = nn_base__half__from_float(acc[a][1], overflowed);
+            const uint64_t last = (len0 + u * step - 1u) / AMD_ROCM_BASE__ZZPRIVATE_CHUNK;   /* the row's last chunk */
+            out[u * o_row + h * D + 2u * l] = nn_base__half__from_float(nn_base__attention__sum_in_order(sum[a][0], last, part[a][0]), overflowed);
+            out[u * o_row + h * D + 2u * l + 1u] = nn_base__half__from_float(nn_base__attention__sum_in_order(sum[a][1], last, part[a][1]), overflowed);
         }
     }
-}
-/* Through the tiles where a row's window moves at most one key row a row (`k_row` nought or a key row, `step` nought or one,
- * not both one), the width is whole slices of 64, the queries and keys start on sixteen bytes, the bias's rank is even and
- * at most 32 on four, and the table reaches the longest row's furthest key; else nn's. */
-static void nn_amd_rocm_base__matrix__attention_window_scores(float* scores, uint64_t p_row, const uint16_t* query, const uint16_t* k, uint64_t k_row,
-                                                               const uint16_t* bq, const uint16_t* table, uint64_t last, uint64_t len0,
-                                                               uint64_t step, uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension,
-                                                               uint64_t rank, uint64_t rows) {
-    const uint64_t row = key_value_heads * head_dimension, kr = row != 0u && k_row == row ? 1u : 0u;
-    if (rows == 0u || len0 == 0u || key_value_heads == 0u || query_heads % key_value_heads != 0u || head_dimension % AMD_ROCM_BASE__ZZPRIVATE_CS_KT != 0u
-        || (k_row != 0u && k_row != row) || kr + step > 1u || rank == 0u || rank % 2u != 0u
-        || rank / 2u > AMD_ROCM_BASE__ZZPRIVATE_WS_PAIRS || last + 1u < len0 + (rows - 1u) * step
-        || ((uint64_t)(uintptr_t)query) % 16u != 0u || ((uint64_t)(uintptr_t)k) % 16u != 0u
-        || ((uint64_t)(uintptr_t)bq) % 4u != 0u || ((uint64_t)(uintptr_t)table) % 4u != 0u) {
-        nn_base__matrix__attention_window_scores(scores, p_row, query, k, k_row, bq, table, last, len0, step, query_heads, key_value_heads, head_dimension, rank, rows);
-        return;
-    }
-    const uint64_t keys = (rows - 1u) * kr + len0 + (rows - 1u) * step;
-    const uint64_t tiles = key_value_heads * ((rows * (query_heads / key_value_heads) + 63u) / 64u) * ((keys + 63u) / 64u);
-    const uint32_t blocks = tiles < NN__KERNELS__BLOCKS_MAX ? (uint32_t)tiles : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &scores, &p_row, &query, &k, (void*)&kr, &bq, &table, &last, &len0, &step, &query_heads, &key_value_heads, &head_dimension, &rank, &rows };
-    const size_t sizes[] = { sizeof scores, sizeof p_row, sizeof query, sizeof k, sizeof kr, sizeof bq, sizeof table, sizeof last, sizeof len0,
-                             sizeof step, sizeof query_heads, sizeof key_value_heads, sizeof head_dimension, sizeof rank, sizeof rows };
-    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_window_scores_tile, "amd_rocm_base__zzprivate_window_scores_tile", blocks,
-                        AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 15u);
 }
 /* Through the waves where `v_row` is nought or a value row, the head 128 and the values on sixteen bytes; else nn's. The most
  * rows a wave whose blocks still fill the blocks the card holds at once: `MEASURED` (the door bench, node03's MI50, the mix
@@ -2286,9 +2985,9 @@ static void nn_amd_rocm_base__matrix__attention_window_mix(uint16_t* out, uint64
  *   `MEASURED` (rocprof, node03's MI50) the 35B's 16k prompt 55.2 s of the card's 83.7 (measurements/2026-11-30_a3b_prompt_
  *   node03.md ②), Inkling 2's 20k its tiers' ~16.5 s (measurements/2026-12-01_inkling_trace_node03.md) — 24 or 32 heads a
  *   launch, a fraction of the MI50's 60 units. Here every row of the call is one launch: the grid's second dimension a row
- *   (▶ kernels.cuh's `launch_rows`), each row's blocks the one-row launch's — the same kernels' bodies, the same blocks,
- *   the same tier's slices (their count the one-row door's, from the same heads and length) — so each row's weights and
- *   residual are the one-row door's to the bit, which is nn's contract for these doors. */
+ *   (▶ kernels.cuh's `launch_rows`), each row's blocks the one-row launch's — the same kernels' bodies — or the rows' heads
+ *   side by side through the chunk launches above; every sum over positions is nn's chunks' in each, so each row's weights
+ *   and residual are the one-row door's to the bit, which is nn's contract for these doors. */
 template <uint32_t D>
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_weights_rows(float* scores, float* residual, const uint16_t* query,
                                                                                                     const uint16_t* keys, uint64_t query_heads,
@@ -2303,14 +3002,20 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
                                                                                                          const uint16_t* values, uint64_t query_heads,
                                                                                                          uint64_t key_value_heads, uint64_t first,
                                                                                                          uint64_t rows) {
-    /* a head a block, the head kernel as the prompt's other mixes (▶ amd_rocm_base__zzprivate_attention_mix_head): the
-     *   one-row door's residual to the bit — each element's chain the slice function's — read a word at a time */
+    /* a wave a (head, 128 elements), walking its chunks as the prompt's other mixes (▶ amd_rocm_base__zzprivate_chunk_walk):
+     *   each element's sum nn's, so the one-row door's residual to the bit */
+    constexpr uint32_t S = D / AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE;
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint64_t r = blockIdx.y, group = query_heads / key_value_heads, row = key_value_heads * D, length = first + r + 1u;
     float* rr = res + r * query_heads * NN__ATTENTION__RESIDUAL_FLOATS(D);
     const float* pr = scores + r * query_heads * (first + rows);
-    for (uint64_t h = nn__silicon__block(); h < query_heads; h += nn__silicon__blocks())
-        amd_rocm_base__zzprivate_attention_mix_head<D, false>(rr + h * NN__ATTENTION__RESIDUAL_FLOATS(D), 0, pr + h * length,
-                                                              values + (h / group) * D, row, length, 0);
+    for (uint64_t j = AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEM; j < query_heads * S; j += AMD_ROCM_BASE__ZZPRIVATE_WAVE_ITEMS) {
+        const uint64_t h = j / S;
+        const uint32_t e0 = (uint32_t)(j % S) * AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE + 2u * lane;
+        const uint16_t* vh = values + (h / group) * D;
+        amd_rocm_base__zzprivate_chunk_walk<false>(rr + h * NN__ATTENTION__RESIDUAL_FLOATS(D), 0, pr + h * length, length, e0,
+                                                   AMD_ROCM_BASE__ZZPRIVATE_PAIR_VALUES(vh, row, e0), 0);
+    }
 }
 template <uint32_t D, uint32_t BITS>
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_weights_tq_rows(float* scores, float* residual, const uint16_t* query,
@@ -2320,53 +3025,6 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     const uint64_t r = blockIdx.y;
     amd_rocm_base__zzprivate_attention_weights_tq<D, BITS>(scores + r * query_heads * length, residual + r * query_heads * NN__ATTENTION__RESIDUAL_FLOATS(D),
                                                            query + r * query_heads * D, codes, scales, query_heads, key_value_heads, length);
-}
-template <uint32_t D, uint32_t BITS>
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_tq_rows(float* residual, const float* scores, const uint8_t* codes,
-                                                                                                   const uint16_t* scales, uint64_t query_heads,
-                                                                                                   uint64_t key_value_heads, uint64_t length) {
-    const uint64_t r = blockIdx.y;
-    amd_rocm_base__zzprivate_attention_mix_tq<D, BITS>(residual + r * query_heads * NN__ATTENTION__RESIDUAL_FLOATS(D), scores + r * query_heads * length, codes,
-                                                       scales, query_heads, key_value_heads, length);
-}
-template <uint32_t D, uint32_t BITS>
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_weights_tq_slice_rows(float* scores, float* residual, const uint16_t* query,
-                                                                                                             const uint8_t* codes,
-                                                                                                             const uint16_t* scales, uint64_t query_heads,
-                                                                                                             uint64_t key_value_heads, uint64_t length,
-                                                                                                             uint64_t slices) {
-    const uint64_t r = blockIdx.y;
-    amd_rocm_base__zzprivate_attention_weights_tq_slice<D, BITS>(scores + r * query_heads * length, residual + r * query_heads * NN__ATTENTION__RESIDUAL_FLOATS(D),
-                                                                 query + r * query_heads * D, codes, scales, query_heads, key_value_heads, length, slices);
-}
-template <uint32_t D>
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_exp_tq_slice_rows(float* scores, float* residual, uint64_t query_heads,
-                                                                                                         uint64_t length, uint64_t slices) {
-    const uint64_t r = blockIdx.y;
-    amd_rocm_base__zzprivate_attention_exp_tq_slice<D>(scores + r * query_heads * length, residual + r * query_heads * NN__ATTENTION__RESIDUAL_FLOATS(D), query_heads,
-                                                       length, slices);
-}
-template <uint32_t D>
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_total_tq_slice_rows(float* residual, uint64_t query_heads,
-                                                                                                           uint64_t slices) {
-    const uint64_t r = blockIdx.y;
-    amd_rocm_base__zzprivate_attention_total_tq_slice<D>(residual + r * query_heads * NN__ATTENTION__RESIDUAL_FLOATS(D), query_heads, slices);
-}
-template <uint32_t D, uint32_t BITS>
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_mix_tq_slice_rows(float* scores, const uint8_t* codes,
-                                                                                                         const uint16_t* scales, uint64_t query_heads,
-                                                                                                         uint64_t key_value_heads, uint64_t length,
-                                                                                                         uint64_t slices) {
-    const uint64_t r = blockIdx.y;
-    amd_rocm_base__zzprivate_attention_mix_tq_slice<D, BITS>(scores + r * query_heads * length, codes, scales, query_heads, key_value_heads, length, slices);
-}
-template <uint32_t D>
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_add_tq_slice_rows(float* residual, const float* scores,
-                                                                                                         uint64_t query_heads, uint64_t length,
-                                                                                                         uint64_t slices) {
-    const uint64_t r = blockIdx.y;
-    amd_rocm_base__zzprivate_attention_add_tq_slice<D>(residual + r * query_heads * NN__ATTENTION__RESIDUAL_FLOATS(D), scores + r * query_heads * length, query_heads,
-                                                       length, slices);
 }
 /* Where the one-row door's kernel takes the call, every row in one launch of it; else nn's, a row at a time. The rows'
  * queries are a row of heads apart, so each row's is on 4 bytes where the first's is. */
@@ -2392,7 +3050,9 @@ static void nn_amd_rocm_base__matrix__attention_residual_mix(float* residual, co
     }
     const void* kernel = head_dimension == 128u ? (const void*)amd_rocm_base__zzprivate_attention_mix_rows_residual<128u>
                                           : (const void*)amd_rocm_base__zzprivate_attention_mix_rows_residual<256u>;
-    const uint32_t blocks = query_heads < NN__KERNELS__BLOCKS_MAX ? (uint32_t)query_heads : NN__KERNELS__BLOCKS_MAX;   /* a block a head */
+    const uint64_t n = (query_heads * (head_dimension / AMD_ROCM_BASE__ZZPRIVATE_PAIR_SLICE) + AMD_ROCM_BASE__ZZPRIVATE_ROWS - 1u)
+                       / AMD_ROCM_BASE__ZZPRIVATE_ROWS;                                  /* a wave a head's 128 elements */
+    const uint32_t blocks = n < NN__KERNELS__BLOCKS_MAX ? (uint32_t)n : NN__KERNELS__BLOCKS_MAX;
     void* args[] = { &residual, &scores, &values, &query_heads, &key_value_heads, &first, &rows };
     amd_rocm_base__zzpackage_launch_rows(kernel, "amd_rocm_base__zzprivate_attention_mix_rows_residual", blocks, (uint32_t)rows,
                                          AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args);
@@ -2404,34 +3064,12 @@ static void nn_amd_rocm_base__matrix__attention_weights_tq(float* scores, float*
         nn_base__matrix__attention_weights_tq(scores, residual, query, codes, scales, query_heads, key_value_heads, head_dimension, length, d, rows);
         return;
     }
+    /* the rows' heads side by side: a row's queries, weights and residual a row of heads apart */
+    if (amd_rocm_base__zzprivate_chunk_weights_tq_launch(scores, residual, query, codes, scales, query_heads, key_value_heads, head_dimension, d,
+                                                         rows * query_heads, length))
+        return;
     const uint32_t lanes = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, n = (uint32_t)rows;
     const bool wide = head_dimension == 256u, four = d == 4u;
-    /* the one-row door's slices: the same count from the same shapes */
-    const void* one_row_sliced = !wide ? (four ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_128_4
-                                               : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_128_8)
-                                       : (four ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_256_4
-                                               : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_256_8);
-    uint64_t slices = amd_rocm_base__zzprivate_tq_slices(one_row_sliced, query_heads, head_dimension, length);
-    if (slices > 1u) {
-        const void* sliced = !wide ? (four ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_rows<128u, 4u>
-                                           : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_rows<128u, 8u>)
-                                   : (four ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_rows<256u, 4u>
-                                           : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_rows<256u, 8u>);
-        const uint64_t want = query_heads * slices;
-        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
-        void* args[] = { &scores, &residual, &query, &codes, &scales, &query_heads, &key_value_heads, &length, &slices };
-        amd_rocm_base__zzpackage_launch_rows(sliced, "amd_rocm_base__zzprivate_attention_weights_tq_slice_rows", blocks, n, lanes, args);
-        void* eargs[] = { &scores, &residual, &query_heads, &length, &slices };
-        amd_rocm_base__zzpackage_launch_rows(!wide ? (const void*)amd_rocm_base__zzprivate_attention_exp_tq_slice_rows<128u>
-                                                   : (const void*)amd_rocm_base__zzprivate_attention_exp_tq_slice_rows<256u>,
-                                             "amd_rocm_base__zzprivate_attention_exp_tq_slice_rows", blocks, n, lanes, eargs);
-        void* targs[] = { &residual, &query_heads, &slices };
-        amd_rocm_base__zzpackage_launch_rows(!wide ? (const void*)amd_rocm_base__zzprivate_attention_total_tq_slice_rows<128u>
-                                                   : (const void*)amd_rocm_base__zzprivate_attention_total_tq_slice_rows<256u>,
-                                             "amd_rocm_base__zzprivate_attention_total_tq_slice_rows", (uint32_t)((query_heads + lanes - 1u) / lanes), n,
-                                             lanes, targs);
-        return;
-    }
     const void* kernel = !wide ? (four ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_rows<128u, 4u>
                                        : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_rows<128u, 8u>)
                                : (four ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_rows<256u, 4u>
@@ -2443,41 +3081,9 @@ static void nn_amd_rocm_base__matrix__attention_weights_tq(float* scores, float*
 static void nn_amd_rocm_base__matrix__attention_residual_mix_tq(float* residual, const float* scores, const uint8_t* codes, const uint16_t* scales,
                                                                       uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension, uint64_t length,
                                                                       uint64_t d, uint64_t rows) {
-    if (rows == 0u || rows > AMD_ROCM_BASE__ZZPRIVATE_ROWS_MOST || !amd_rocm_base__zzprivate_attention_tq_fit(codes, query_heads, key_value_heads, head_dimension, d)) {
+    if (rows == 0u || !amd_rocm_base__zzprivate_attention_tq_fit(codes, query_heads, key_value_heads, head_dimension, d)
+        || !amd_rocm_base__zzprivate_chunk_mix_tq_launch(residual, scores, codes, scales, query_heads, key_value_heads, head_dimension, d,
+                                                         rows * query_heads, length))
         nn_base__matrix__attention_residual_mix_tq(residual, scores, codes, scales, query_heads, key_value_heads, head_dimension, length, d, rows);
-        return;
-    }
-    const uint32_t lanes = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, n = (uint32_t)rows;
-    const bool wide = head_dimension == 256u, four = d == 4u;
-    /* the weights' slices — the same count from the same shapes, so the slices the weights kept their numbers by */
-    const void* weighed = !wide ? (four ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_128_4
-                                        : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_128_8)
-                                : (four ? (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_256_4
-                                        : (const void*)amd_rocm_base__zzprivate_attention_weights_tq_slice_256_8);
-    uint64_t slices = amd_rocm_base__zzprivate_tq_slices(weighed, query_heads, head_dimension, length);
-    if (slices > 1u) {
-        float* scratch = (float*)scores;                   /* the weights, the door's after it reads them (▶ nn's contract) */
-        const void* sliced = !wide ? (four ? (const void*)amd_rocm_base__zzprivate_attention_mix_tq_slice_rows<128u, 4u>
-                                           : (const void*)amd_rocm_base__zzprivate_attention_mix_tq_slice_rows<128u, 8u>)
-                                   : (four ? (const void*)amd_rocm_base__zzprivate_attention_mix_tq_slice_rows<256u, 4u>
-                                           : (const void*)amd_rocm_base__zzprivate_attention_mix_tq_slice_rows<256u, 8u>);
-        const uint64_t want = query_heads * slices;
-        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
-        void* args[] = { &scratch, &codes, &scales, &query_heads, &key_value_heads, &length, &slices };
-        amd_rocm_base__zzpackage_launch_rows(sliced, "amd_rocm_base__zzprivate_attention_mix_tq_slice_rows", blocks, n, lanes, args);
-        const uint32_t heads = query_heads < NN__KERNELS__BLOCKS_MAX ? (uint32_t)query_heads : NN__KERNELS__BLOCKS_MAX;
-        void* aargs[] = { &residual, &scores, &query_heads, &length, &slices };
-        amd_rocm_base__zzpackage_launch_rows(!wide ? (const void*)amd_rocm_base__zzprivate_attention_add_tq_slice_rows<128u>
-                                                   : (const void*)amd_rocm_base__zzprivate_attention_add_tq_slice_rows<256u>,
-                                             "amd_rocm_base__zzprivate_attention_add_tq_slice_rows", heads, n, lanes, aargs);
-        return;
-    }
-    const void* kernel = !wide ? (four ? (const void*)amd_rocm_base__zzprivate_attention_mix_tq_rows<128u, 4u>
-                                       : (const void*)amd_rocm_base__zzprivate_attention_mix_tq_rows<128u, 8u>)
-                               : (four ? (const void*)amd_rocm_base__zzprivate_attention_mix_tq_rows<256u, 4u>
-                                       : (const void*)amd_rocm_base__zzprivate_attention_mix_tq_rows<256u, 8u>);
-    const uint32_t blocks = query_heads < NN__KERNELS__BLOCKS_MAX ? (uint32_t)query_heads : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &residual, &scores, &codes, &scales, &query_heads, &key_value_heads, &length };
-    amd_rocm_base__zzpackage_launch_rows(kernel, "amd_rocm_base__zzprivate_attention_mix_tq_rows", blocks, n, lanes, args);
 }
 #endif /* SILVANN__SILICON_FAMILIES_AMD_ROCM_BASE_OVERRIDES_ATTENTION_CUH */

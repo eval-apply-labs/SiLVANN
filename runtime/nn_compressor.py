@@ -273,6 +273,10 @@ POLICY = [
     (r"\.(q_l2_clip|rel_l2_clip)\.scale$",                   RAW),
     (r"\.rel_logits_proj\.proj$",                           RAW),
     (r"(^|\.)(attn_query|mlp_query|output_query|cross_pass_queries|cross_pass_kv_queries)$", RAW),
+    # ERNIE 5.5: the second router (the first is `mlp.gate.weight`), kept exact as every router; the compressor's
+    # position embedding, 128 x 512 added to what it compresses
+    (r"\.mlp\.gate_1\.weight$",                              RAW),
+    (r"\.compressor\.ape$",                                  RAW),
 ]
 
 

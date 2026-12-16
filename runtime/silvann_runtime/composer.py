@@ -25,12 +25,12 @@ goes back at the moment that form is placed. What comes back holds everything un
 ── WHAT IS LOWERED HERE, AND WHY IT HAS TO BE ──────────────────────────────────────────────────────
     (if c a b)              the arms are QUOTED, because the scan must not reduce both of them
     (let ((n v) ...) b ...) becomes `(sys__let env 'n v ... '(begin b ...))`
-    (set! n v)              becomes `(sys__bindings__set env 'n v)` — the name quoted, the value not
+    (set! n v)              becomes `(sys__closure_bindings__set env 'n v)` — the name quoted, the value not
     (defun (f a) b ...)     becomes `(sys__defun env 'f '(a) '(begin b ...))`
     (=> s1 s2 ... sn)       becomes nesting, each step's answer the next step's first argument — or where the step
                             writes `_`, there: `(=> (f a) (g b _))` becomes `(g b (f a))`, as Racket's `~>` threads;
                             `(=> (f a) (_ b))` becomes `(funcall (f a) b)`, the answer the procedure called
-    (define n v)            becomes `(if (sys__bindings__define env 'n v) 'n #f)` — set where the name has a binding,
+    (define n v)            becomes `(if (sys__closure_bindings__define env 'n v) 'n #f)` — set where the name has a binding,
                             made where it has none (NN-193), answering the name as the tool's REPL does
     (define (f a) b ...)    becomes the `defun` of it, answering `f`
     a let or a procedure    whose body defines a name binds it first, to nil — `(let ((x 1)) (define y 2) …)` becomes
@@ -56,18 +56,21 @@ SURFACE = {
     "+": "sys__add",
     "-": "sys__subtract",
     "*": "sys__multiply",
+    "quotient": "sys__int__quotient",
+    "remainder": "sys__int__remainder",
     "<": "sys__less_than",
     "eq?": "sys__eq",
     "if": "sys__if",
     "begin": "sys__begin",
     "prog1": "sys__prog1",
+    "begin0": "sys__prog1",              # Racket's spelling of prog1, beside Scheme's `begin`
     "clone": "sys__list__clone",
     "type": "sys__object__type",
     "create": "sys__object__create",
     "register-get": "sys__system_register__get",
     "register-set": "sys__system_register__set",
-    "add-bindings": "sys__bindings__add",
-    "remove-bindings": "sys__bindings__remove",
+    "add-bindings": "sys__closure_bindings__add",
+    "remove-bindings": "sys__closure_bindings__remove",
     "unquote": "sys__unquote", "while": "sys__while", "funcall": "sys__funcall",
     "nth": "sys__node_array__get",
 }
@@ -87,8 +90,8 @@ LOWERED = {"let": "let", "set!": "set", "defun": "defun", "if": "if", "=>": "thr
 #   runtime's composer refuses nothing (`Composer.refused` empty); silvann_base_repl sets this one.
 #   The verbs `define` and `defun` lower to are refused by name too: written by hand they skip the composer's frame rule
 #   (▶ `_defined_here`), so a definition inside a `let` would outlive it.
-REFUSED_AT_A_PROMPT = frozenset({"add-bindings", "sys__bindings__add", "remove-bindings", "sys__bindings__remove",
-                                 "unquote", "sys__unquote", "sys__bindings__define", "sys__defun"})
+REFUSED_AT_A_PROMPT = frozenset({"add-bindings", "sys__closure_bindings__add", "remove-bindings", "sys__closure_bindings__remove",
+                                 "unquote", "sys__unquote", "sys__closure_bindings__define", "sys__defun"})
 
 
 # The two truths, written as a value rather than a name: `#t` and `#f` are what a program hands a switch —
@@ -283,7 +286,11 @@ class Composer:
                                         "sys__procedure_reference", "sys__quoted_array")}
 
     def _cell_int(self, n):
-        return (self.kinds["sys__value_int"], 0, n)
+        """An int as the engine holds one: 64 bits, a negative number its two's complement — what `(- 0 n)` leaves,
+        and what the int verbs read signed."""
+        if not -(1 << 63) <= n < (1 << 64):
+            raise ValueError("the integer %d does not fit 64 bits" % n)
+        return (self.kinds["sys__value_int"], 0, n & 0xFFFFFFFFFFFFFFFF)
 
     def _cell_float(self, x):
         """A real as the engine holds one: its float64 bits in the value word."""
@@ -380,7 +387,7 @@ class Composer:
     # ── the five the composer lowers ────────────────────────────────────────────────────────────────
     def _env_cell(self):
         """⭐ 0: THE ENVIRONMENT OF WHATEVER COMPUTATION RUNS THE FORM — `let`, `set!` and `defun` resolve it from their
-        computing base. Not this composer's own environment: a picture composed here and handed to another worker would
+        computing base. Not this composer's own environment: a closure form composed here and handed to another worker would
         bind into the HOST's names there, and read its own, where nothing was bound. On the host it is the same one."""
         if self.env is None:
             raise ComposerError("this form needs an environment and the composer was given none")
@@ -482,7 +489,7 @@ class Composer:
     def _lower_set(self, node):
         if len(node) != 3 or not isinstance(node[1], str):
             raise ComposerError("a set! is (set! name value)")
-        return self._emit([self._cell_verb("sys__bindings__set"), self._env_cell(),
+        return self._emit([self._cell_verb("sys__closure_bindings__set"), self._env_cell(),
                            self._cell_quoted_name(node[1]), self._form(node[2])])
 
     def _lower_defun(self, node):
@@ -546,14 +553,14 @@ class Composer:
             Composer._defined_here(part, out)
 
     def _lower_define(self, node):
-        """`(define (f a …) body …)` — a `defun`, answering `f`; `(define n v)` — `sys__bindings__define`, which sets a
+        """`(define (f a …) body …)` — a `defun`, answering `f`; `(define n v)` — `sys__closure_bindings__define`, which sets a
         name that has a binding here and makes the binding of one that has none, answering `n` (the tool's REPL answers
         a definition with its name). ⛳ THE NAME AND NOT `#t`, AND `#f` WHERE THE VERB REFUSED: the `if` costs a test."""
         if len(node) >= 3 and isinstance(node[1], list) and node[1] and isinstance(node[1][0], str):
             made = self._lower_defun(["defun"] + node[1:])
             name = node[1][0]
         elif len(node) == 3 and isinstance(node[1], str):
-            made = self._emit([self._cell_verb("sys__bindings__define"), self._env_cell(),
+            made = self._emit([self._cell_verb("sys__closure_bindings__define"), self._env_cell(),
                                self._cell_quoted_name(node[1]), self._form(node[2])])
             name = node[1]
         else:
@@ -614,7 +621,7 @@ class Composer:
         not a program any more: to run one twice, compose it twice, or make it a `defun` and call it."""
         cell = self.compose(text)
         try:
-            pic = self.e.freeze(cell)          # a program travels as a picture, and survives its own run
+            pic = self.e.freeze(cell)          # a program travels as a closure form, and survives its own run
             kind, value = self.e.execute((self.kinds["sys__object_reference"], 0, self.env), pic)
             self.e.release(pic[2])
         finally:

@@ -17,6 +17,8 @@
     X(PKG, 2, "ai_thinkingmachines__inkling_2__after_experts", ai_thinkingmachines__inkling_2__after_experts__zzabi_adapter, AI_THINKINGMACHINES__INKLING_2__AFTER_EXPERTS) \
     X(PKG, 3, "ai_thinkingmachines__inkling_2__experts_rows", ai_thinkingmachines__inkling_2__experts_rows__zzabi_adapter, AI_THINKINGMACHINES__INKLING_2__EXPERTS_ROWS) \
     X(PKG, 4, "ai_thinkingmachines__inkling_2__before_experts_rows", ai_thinkingmachines__inkling_2__before_experts_rows__zzabi_adapter, AI_THINKINGMACHINES__INKLING_2__BEFORE_EXPERTS_ROWS) \
-    X(PKG, 5, "ai_thinkingmachines__inkling_2__after_experts_rows", ai_thinkingmachines__inkling_2__after_experts_rows__zzabi_adapter, AI_THINKINGMACHINES__INKLING_2__AFTER_EXPERTS_ROWS)
+    X(PKG, 5, "ai_thinkingmachines__inkling_2__after_experts_rows", ai_thinkingmachines__inkling_2__after_experts_rows__zzabi_adapter, AI_THINKINGMACHINES__INKLING_2__AFTER_EXPERTS_ROWS) \
+    X(PKG, 6, "ai_thinkingmachines__inkling_2__experts_sum", ai_thinkingmachines__inkling_2__experts_sum__zzabi_adapter, AI_THINKINGMACHINES__INKLING_2__EXPERTS_SUM) \
+    X(PKG, 7, "ai_thinkingmachines__inkling_2__experts_rows_sum", ai_thinkingmachines__inkling_2__experts_rows_sum__zzabi_adapter, AI_THINKINGMACHINES__INKLING_2__EXPERTS_ROWS_SUM)
 
 #endif /* SILVANN__PACKAGES_AI_THINKINGMACHINES__INKLING_2_CONTRACTS_MACROS_LANGUAGE_CONTRACT__VERBS_CUH */

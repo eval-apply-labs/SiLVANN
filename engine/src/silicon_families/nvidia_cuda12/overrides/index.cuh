@@ -9,11 +9,11 @@
 #include "kernels.cuh"      /* what the overrides share */
 
 /* ⭐ THE POOLS' SCORES, A WARP A POOL — nn's `nn__vector__attention_index_scores` and `nn__matrix__attention_index_scores` (DeepSeek's indexer, pooled as GLM 5.3
- *   Flash pools it): nn's body gives a pool a block of 64 lanes, lane `h` a head's 128-long chain of products and the 32
- *   lanes past the heads zeros, then the fold. Here a warp takes a pool, lane `h` the same chain over the same products in
- *   the same order, its head's query held in registers for 16 pools of one row; the warp's parts are exchanged 1, 2 … 16
- *   apart, as the fold's first steps add them, and its last adds the other 32 lanes' zeros — so every score is nn's to the
- *   bit, and a row's pools a few dozen warps rather than a block each. */
+ *   Flash pools it): nn's body gives a pool a block of 64 lanes, lane `h` a head's 128-long chain of products and the lanes
+ *   past the heads zeros, then the fold — lanes 1, 2 … 32 apart. Here a warp takes a pool, lane `h` the same chain over the
+ *   same products in the same order, its head's query held in registers for 16 pools of one row; the warp's parts are
+ *   exchanged 1, 2 … 16 apart, as the fold's first steps add them, and its last adds the other 32 lanes' zeros — so every
+ *   score is nn's to the bit, and a row's pools a few dozen warps rather than a block each. */
 #define NVIDIA_CUDA12__ZZPRIVATE_INDEX_POOLS 16u      /* pools a warp walks with one query */
 #define NVIDIA_CUDA12__ZZPRIVATE_INDEX_WARPS 8u
 #define NVIDIA_CUDA12__ZZPRIVATE_INDEX_BOUNDS __launch_bounds__(256)
@@ -56,9 +56,73 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_INDEX_BOUNDS void nvidia_cuda12__zzpr
         }
     }
 }
-/* Heads of 128, at most 32 of them, queries and pools on 4 bytes; anything else is nn's. */
+/* ⭐ …PAST 32 HEADS, TO 64 (ERNIE 5.5's indexer, a pool a position): lane `h` the chains of heads `h` and `h + 32`. nn's
+ *   fold adds lanes 1, 2 … 32 apart, so its last step adds the first 32 lanes' sum to the second 32's: here each half's
+ *   parts are exchanged 1, 2 … 16 apart and the halves' sums added last — nn's bits. The columns are the outer loop: a
+ *   column pair of both heads' queries is read once and made floats once for the warp's 16 pools, each pool's key the same
+ *   address in every lane, each (head, pool) chain a running sum in a register — the same products added in the same
+ *   order as nn's. Two heads' queries held whole would take 128 registers a lane: past the card's 255 with the rest. */
+static __device__ __forceinline__ float nvidia_cuda12__zzprivate_index_fold(float dot, bool head, float wh, float per_head, float scale) {
+    float part = 0.0f;
+    if (head) {
+        dot *= scale;
+        part += (dot > 0.0f ? dot : 0.0f) * wh * per_head;
+    }
+#pragma unroll
+    for (uint32_t m = 1u; m < NVIDIA_CUDA12__ZZPACKAGE_WARP; m <<= 1) part = part + __shfl_xor_sync(0xFFFFFFFFu, part, (int)m);
+    return part;
+}
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_INDEX_BOUNDS void nvidia_cuda12__zzprivate_index_scores_wide(float* scores, uint64_t scores_row, const uint16_t* query,
+                                                                                         const uint16_t* weight, const uint16_t* pooled, uint64_t heads,
+                                                                                         uint64_t len0, uint64_t kpool, uint64_t rows, float scale) {
+    const uint32_t D = 128u, G = NVIDIA_CUDA12__ZZPRIVATE_INDEX_POOLS, WARP = NVIDIA_CUDA12__ZZPACKAGE_WARP;
+    const uint32_t h = (uint32_t)nn__silicon__lane() % WARP, warp = (uint32_t)nn__silicon__lane() / WARP;
+    const uint64_t warps = nn__silicon__lanes() / WARP;
+    const uint64_t groups = ((len0 + rows - 1u) / kpool + G - 1u) / G, items = rows * groups;
+    const float per_head = 1.0f / nn__silicon__sqrtf((float)heads);
+    for (uint64_t x = (uint64_t)nn__silicon__block() * warps + warp; x < items; x += (uint64_t)nn__silicon__blocks() * warps) {
+        const uint64_t u = x / groups, base = (x - u * groups) * G, pools = (len0 + u) / kpool;
+        if (base >= pools) continue;                                         /* the same for every lane of the warp */
+        const uint32_t n = pools - base < G ? (uint32_t)(pools - base) : G;
+        const bool head = h < heads, head2 = h + WARP < heads;
+        const uint32_t* qa = (const uint32_t*)(const void*)(query + u * heads * D + (head ? h : 0u) * D);
+        const uint32_t* qb = (const uint32_t*)(const void*)(query + u * heads * D + (head2 ? h + WARP : 0u) * D);
+        const uint32_t* kw = (const uint32_t*)(const void*)(pooled + base * D);
+        float da[NVIDIA_CUDA12__ZZPRIVATE_INDEX_POOLS], db[NVIDIA_CUDA12__ZZPRIVATE_INDEX_POOLS];
+#pragma unroll
+        for (uint32_t i = 0u; i < G; ++i) { da[i] = 0.0f; db[i] = 0.0f; }
+        for (uint32_t c = 0u; c < 64u; ++c) {
+            const uint32_t a2 = qa[c], b2 = qb[c];
+            const float a0 = nn__silicon__half_to_float((uint16_t)(a2 & 0xFFFFu)), a1 = nn__silicon__half_to_float((uint16_t)(a2 >> 16));
+            const float b0 = nn__silicon__half_to_float((uint16_t)(b2 & 0xFFFFu)), b1 = nn__silicon__half_to_float((uint16_t)(b2 >> 16));
+#pragma unroll
+            for (uint32_t i = 0u; i < G; ++i) {
+                if (i < n) {
+                    const uint32_t k2 = kw[i * 64u + c];
+                    const float k0 = nn__silicon__half_to_float((uint16_t)(k2 & 0xFFFFu)), k1 = nn__silicon__half_to_float((uint16_t)(k2 >> 16));
+                    da[i] += a0 * k0;
+                    da[i] += a1 * k1;
+                    db[i] += b0 * k0;
+                    db[i] += b1 * k1;
+                }
+            }
+        }
+        const float wh = head ? nn__silicon__half_to_float(weight[u * heads + h]) : 0.0f;
+        const float wh2 = head2 ? nn__silicon__half_to_float(weight[u * heads + h + WARP]) : 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < G; ++i) {
+            if (i < n) {
+                const float first = nvidia_cuda12__zzprivate_index_fold(da[i], head, wh, per_head, scale);
+                const float part = first + nvidia_cuda12__zzprivate_index_fold(db[i], head2, wh2, per_head, scale);
+                if (h == 0u) scores[u * scores_row + base + i] = part;
+            }
+        }
+    }
+}
+/* Heads of 128, at most 64 of them — nn's block's lanes, two a lane past a warp's — queries and pools on 4 bytes; anything
+ * else is nn's. */
 static bool nvidia_cuda12__zzprivate_index_scores_fit(const uint16_t* query, const uint16_t* pooled, uint64_t heads, uint64_t dim) {
-    return dim == 128u && heads != 0u && heads <= NVIDIA_CUDA12__ZZPACKAGE_WARP && ((uint64_t)(uintptr_t)query) % 4u == 0u
+    return dim == 128u && heads != 0u && heads <= 2u * NVIDIA_CUDA12__ZZPACKAGE_WARP && ((uint64_t)(uintptr_t)query) % 4u == 0u
         && ((uint64_t)(uintptr_t)pooled) % 4u == 0u;
 }
 static void nvidia_cuda12__zzprivate_index_scores_launch(float* scores, uint64_t scores_row, const uint16_t* query, const uint16_t* weight,
@@ -71,8 +135,12 @@ static void nvidia_cuda12__zzprivate_index_scores_launch(float* scores, uint64_t
     void* args[] = { &scores, &scores_row, &query, &weight, &pooled, &heads, &len0, &kpool, &rows, &scale };
     const size_t sizes[] = { sizeof scores, sizeof scores_row, sizeof query, sizeof weight, sizeof pooled, sizeof heads, sizeof len0, sizeof kpool,
                              sizeof rows, sizeof scale };
-    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_index_scores, "nvidia_cuda12__zzprivate_index_scores", blocks,
-                        (uint32_t)(W * NVIDIA_CUDA12__ZZPACKAGE_WARP), args, sizes, 10u);
+    if (heads <= NVIDIA_CUDA12__ZZPACKAGE_WARP)
+        nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_index_scores, "nvidia_cuda12__zzprivate_index_scores", blocks,
+                            (uint32_t)(W * NVIDIA_CUDA12__ZZPACKAGE_WARP), args, sizes, 10u);
+    else
+        nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_index_scores_wide, "nvidia_cuda12__zzprivate_index_scores_wide", blocks,
+                            (uint32_t)(W * NVIDIA_CUDA12__ZZPACKAGE_WARP), args, sizes, 10u);
 }
 static void nn_nvidia_cuda12__vector__attention_index_scores(float* scores, const uint16_t* query, const uint16_t* weight, const uint16_t* pooled,
                                                  uint64_t heads, uint64_t dim, uint64_t pools, float scale) {

@@ -189,7 +189,25 @@ find_cards() {
 }
 
 # ── the release ───────────────────────────────────────────────────────────────────────────────────────────────────────
+# the release a tree declares — its runtime's version.py, a release's own folder or a development tree's — or nothing
+release_of() { sed -n 's/^RELEASE = "\([0-9.]*\)".*/\1/p'; }
+release_in() {
+    local f
+    for f in "$1/runtime/silvann_runtime/version.py" "$1/python/silvann_runtime/version.py"; do
+        if [ -f "$f" ]; then release_of < "$f"; return 0; fi
+    done
+}
+# the release the clone held before its last pull — git leaves the commit it moved from as ORIG_HEAD — or nothing
+release_before() {
+    local p got
+    for p in runtime/silvann_runtime/version.py python/silvann_runtime/version.py; do
+        got=$(git -C "$DIR" show "ORIG_HEAD:$p" 2>/dev/null | release_of || true)
+        if [ -n "$got" ]; then echo "$got"; return 0; fi
+    done
+}
+
 fetch() {
+    WAS=$(release_in "$DIR" || true)                # the release here before the update; nothing for a first install
     if [ -d "$DIR/.git" ]; then
         say "updating $DIR"
         git -C "$DIR" pull --ff-only --quiet
@@ -210,6 +228,20 @@ fetch() {
     fi
     (cd "$src" && tar -cf - .) | (cd "$DIR" && tar -xf -)
     rm -rf "$tmp"
+}
+
+# ⭐ A NEW MAJOR SAID, AND NOTHING ELSE CHANGED (⚖ 2026-12-11 *"the updater should let it roll … so yes a notice is
+#   fine"*): the release before the update and after it, from each tree's version.py; where their majors differ, one
+#   line. The installer that fetched passes the one before as SILVANN_WAS; an installer before 3.0.0 passes nothing, and
+#   the clone's last pull says it (ORIG_HEAD).
+major_notice() {
+    local was now
+    if [ -n "${SILVANN_WAS+set}" ]; then was=$SILVANN_WAS; else was=$(release_before || true); fi
+    now=$(release_in "$DIR" || true)
+    if [ -n "$was" ] && [ -n "$now" ] && [ "${was%%.*}" != "${now%%.*}" ]; then
+        say "SiLVANN $now is a new major release (was $was): a model's program is fetched anew; a program you wrote" \
+            "yourself may need its words renamed — docs/release_logs/v${now%%.*}.md says which."
+    fi
 }
 
 environment() {
@@ -409,8 +441,9 @@ main() {
     if [ $only_build -eq 0 ] && [ -z "${SILVANN_FETCHED:-}" ]; then
         fetch
         # the rest by the installer just fetched, which an update makes newer than this one
-        exec env SILVANN_FETCHED=1 SILVANN_DIR="$DIR" SILVANN_BIN="$BIN" bash "$DIR/install.sh" "$@"
+        exec env SILVANN_FETCHED=1 SILVANN_WAS="$WAS" SILVANN_DIR="$DIR" SILVANN_BIN="$BIN" bash "$DIR/install.sh" "$@"
     fi
+    [ $only_build -eq 1 ] || major_notice
     [ $only_build -eq 1 ] || timed environment
     timed build
     command_file

@@ -13,8 +13,8 @@
 
 /* A request on a worker's queue: these six cells, one after another. */
 #define SYS__SCHEDULER__REQUEST_ANSWER   0u   /* where its value goes: an answer (▶ `cpu/answer.cuh`)  */
-#define SYS__SCHEDULER__REQUEST_BINDINGS 1u   /* the read-only names, as `sys__scheduler__add` takes them   */
-#define SYS__SCHEDULER__REQUEST_PROGRAM  2u   /* the program's picture                               */
+#define SYS__SCHEDULER__REQUEST_BINDINGS 1u   /* the closure starter bindings, as `sys__scheduler__add` takes them */
+#define SYS__SCHEDULER__REQUEST_PROGRAM  2u   /* the program's closure form                          */
 #define SYS__SCHEDULER__REQUEST_GATE     3u   /* what it waits for before it may run: an array of pairs, a
                                                  name and the answer it names — or nothing                  */
 #define SYS__SCHEDULER__REQUEST_CARRIED  4u   /* a computation that moved here: what it brings from its last
@@ -50,7 +50,7 @@
 #define SYS__SCHEDULER__FAULT_NOT_ASKED  0x53434E41ull   /* "SCNA" — read for an answer Nobody Asked for: no
                                                             request was made into it, or of that worker       */
 #define SYS__SCHEDULER__FAULT_SHARED     0x53435348ull   /* "SCSH" — an environment SHared with another program:
-                                                            it does not move (▶ `SYS__BINDINGS__ALONE`)       */
+                                                            it does not move (▶ `SYS__CLOSURE_BINDINGS__ALONE`)       */
 #define SYS__SCHEDULER__FAULT_KILLED     0x53434B4Cull   /* "SCKL" — a request of a process KiLled: taken off its
                                                             queue, refused, or its step ended at a move         */
 #define SYS__SCHEDULER__FAULT_LOST       0x53434C53ull   /* "SCLS" — a computation's value that could not be

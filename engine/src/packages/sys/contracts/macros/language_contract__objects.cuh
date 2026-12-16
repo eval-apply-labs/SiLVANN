@@ -141,7 +141,7 @@
     X(PKG, SYS__KIND__DICTIONARY_LEAF,  sys__dictionary_leaf__zzpackage_release_internal,                    \
       SYS__COMPUTING_BASE__ARRAYS,       sys__heap_object__clone__default,                               \
       sys__heap_object__create_refusal,   SYS__DICTIONARY_LEAF__NODES)                                       \
-    /* ⛳ AN ANSWER HOLDS ONE VALUE, AND A PROGRAM MAY MAKE AN EMPTY ONE to hand `sys__scheduler__add`. It  */ \
+      /* ⛳ AN ANSWER HOLDS ONE VALUE, AND A PROGRAM MAY MAKE AN EMPTY ONE to hand `sys__scheduler__add`. It  */ \
     /*   lasts as long as its holders, so it is carved where things that last are.                          */ \
     X(PKG, SYS__KIND__ANSWER,           sys__answer__zzpackage_release_internal,                             \
       SYS__COMPUTING_BASE__OBJECTS,      sys__heap_object__clone__default,                               \
@@ -170,9 +170,9 @@
     /*   what it names is somebody else's row. ⛔ AND IT CANNOT BE COPIED YET: a copy would have to       */ \
     /*   decide whether the new environment shares the base or gets its own, and that is a question only  */ \
     /*   a caller can answer — `create` already takes the base, so the caller says it there instead.      */ \
-    X(PKG, SYS__KIND__BINDINGS,         sys__bindings__zzpackage_release_internal,                          \
+    X(PKG, SYS__KIND__CLOSURE_BINDINGS,         sys__closure_bindings__zzpackage_release_internal,          \
       SYS__COMPUTING_BASE__OBJECTS,      sys__heap_object__clone__default,                                    \
-      sys__bindings__zzpackage_construct, SYS__BINDINGS__NODES)                                              \
+      sys__closure_bindings__zzpackage_construct, SYS__CLOSURE_BINDINGS__NODES)                              \
     X(PKG, SYS__KIND__LIST,             sys__list__zzpackage_release_internal,                               \
       SYS__COMPUTING_BASE__OBJECTS,      sys__heap_object__clone__default,                                    \
       sys__list__zzpackage_construct,    SYS__LIST__NODES)                                                   \

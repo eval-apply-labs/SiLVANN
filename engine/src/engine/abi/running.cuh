@@ -5,7 +5,7 @@
  * ⚖ 2026-11-04 the resident machine: every door that runs a program queues it on a worker — the worker of the
  * worker the caller acts as (`execute`, `eval`), worker 0 (`run_grid`), or the one named (`dispatch`) — into an answer
  * the host makes for it, and reads the value out of that answer. The worker runs it as it runs any request: it takes it
- * off its queue, claims its own base, thaws its own copy of the picture, evaluates it and files the value
+ * off its queue, claims its own base, thaws its own copy of the closure form, evaluates it and files the value
  * (▶ `engine/opcodes.cuh`, `sys`'s `scheduler__header.cuh` and `answer.cuh`). */
 
 /* ── WAITING FOR AN ANSWER ───────────────────────────────────────────────────────────────────────────
@@ -159,8 +159,8 @@ extern "C" {
  * that panicked. One means a worker ran the program, and the answer's KIND is where a refusal and a program
  * that came to nothing part company: `VALUE_ERROR` carries the fault word, `VALUE_NULL` is a value a program is
  * allowed to have.
- * ⭐ THE PROGRAM ARRIVES AS A PICTURE, AND THE CALLER GOES ON HOLDING IT. Running one makes a private copy
- * and reduces THAT, so the picture is untouched and the same one may be run again.
+ * ⭐ THE PROGRAM ARRIVES AS A CLOSURE FORM, AND THE CALLER GOES ON HOLDING IT. Running one makes a private copy
+ * and reduces THAT, so the closure form is untouched and the same one may be run again.
  * ⛳ WHAT COMES BACK IS A VALUE. If it names something, that something is the caller's to release; if it
  * is a number or a boolean it names nothing and there is nothing to give back.
  * ⛳ IT RUNS ON THE CALLER'S WORKER — the worker its thread acts as, worker 0 for nobody — which may hand work to

@@ -4,7 +4,7 @@
  * The checks are its body's in `expert__impl.cuh`, refusing a bad shape with the expert's own word; the
  * arithmetic is the door's. ▶ `vector__abi.cuh` for the shape and the refusals. */
 
-#include "../../../sys/cpu/bindings__header.cuh"   /* a counter's name made as the composer makes it */
+#include "../../../sys/cpu/closure_bindings__header.cuh"   /* a counter's name made as the composer makes it */
 #include "../doors.cuh"
 #include <stdlib.h>                                /* a note's rows read across: malloc, free */
 #include <string.h>                                /* ...and their picks taken from them and put back: memcpy */
@@ -78,7 +78,7 @@ static sys__heap_node nn_abi__element_cache__counter(const sys__heap_node* argv,
         uint64_t length = 0ull;
         while (entry.spelled[length] != '\0') ++length;
         sys__heap_node name;
-        if (!sys__bindings__quoted_name(ctx->base, (const uint8_t*)entry.spelled, length, &name))
+        if (!sys__closure_bindings__quoted_name(ctx->base, (const uint8_t*)entry.spelled, length, &name))
             return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
         if (name.dtype != argv[0].dtype || name.args[0] != argv[0].args[0]) continue;
         const bool ranked = entry.count == NN__EXPERT__COUNT_CARD_HITS;

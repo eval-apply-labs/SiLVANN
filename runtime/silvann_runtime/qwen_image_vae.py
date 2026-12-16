@@ -15,7 +15,7 @@ import struct
 
 import numpy as np
 
-from .model_folder import Refused, program_dir
+from .model_folder import Refused, program_file
 
 CHUNK_FLOATS = 1 << 25        # the unfolded rows a convolution multiplies at a time: 128 MB of float32
 
@@ -192,7 +192,7 @@ class CardVae:
         self.cpu = Vae(path)                   # the weights as the pack ships them, and the config
         self.m, self.MAX_H, self.MAX_W, self.CHUNK = machine, int(max_h), int(max_w), int(chunk)
         # the program's file: the pack's own, or the one given — a development box's
-        self.PROGRAM_FILE = program or os.path.join(program_dir(os.path.join(path, "lisp")), self.PROGRAM + ".lisp")
+        self.PROGRAM_FILE = program or program_file(path, self.PROGRAM)
         c = self.cpu.config
         self.dims = [c["decoder_base_dim"] * u for u in [c["dim_mult"][-1]] + c["dim_mult"][::-1]]
         self.up_t = self.cpu.down_t[::-1]

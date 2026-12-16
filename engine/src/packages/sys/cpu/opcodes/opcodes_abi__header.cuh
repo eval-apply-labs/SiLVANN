@@ -20,6 +20,8 @@ SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__less_than);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__int__multiply);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__float__multiply);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__multiply);
+SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__int__quotient);
+SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__int__remainder);
 
 /* The object verbs and the register's two doors. */
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__list__clone);
@@ -29,13 +31,13 @@ SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__system_register__get);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__system_register__set);
 
 /* A scope placed by hand, and the branch. */
-SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__bindings__add);
+SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__closure_bindings__add);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__if);
 
 /* The last nine. */
-SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__bindings__viewonly);
-SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__bindings__set);
-SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__bindings__define);
+SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__closure_bindings__viewonly);
+SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__closure_bindings__set);
+SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__closure_bindings__define);
 static __device__ SYS__NOINLINE void sys_abi__worker__wait_idle(sys__heap_node* base, uint64_t form);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__worker__wait_idle);
 static __device__ SYS__NOINLINE void sys_abi__answer__wait(sys__heap_node* base, uint64_t form);
@@ -68,8 +70,9 @@ SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__pinned_ram_pad__close);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__unquote);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__funcall);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__package__has);
-SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__bindings__has);
+SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__closure_bindings__has);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__verb__has);
+SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__error__is);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__string__concatenate);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__string__to_name);
 SYS__ENGINE__ABI__ENTRY_DECLARE(sys_abi__list__position);

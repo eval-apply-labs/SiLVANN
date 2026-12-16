@@ -9,9 +9,9 @@
 #include "heap_object__header.cuh"
 #include "computing_base__header.cuh"
 #include "silicon/silicon__header.cuh"
-#include "list__header.cuh"      /* a program arrives as a picture, and `begin` thaws one */
-#include "bindings__header.cuh"  /* an environment is built over a snapshot, and the reach is armed */
-#include "bindings__impl.cuh"    /* the bindings reach, and an environment over a snapshot */
+#include "list__header.cuh"      /* a program arrives as a closure form, and `begin` thaws one */
+#include "closure_bindings__header.cuh"  /* an environment is built over a snapshot, and the reach is armed */
+#include "closure_bindings__impl.cuh"    /* the bindings reach, and an environment over a snapshot */
 #include "node_array__header.cuh" /* a snapshot of an environment is one, and is told apart by kind */
 
 /* ⛔ THE ONE THING `init` PRODUCES THAT IT IS NOT HANDED IS A WORD, AND NOT AN OBJECT. A base that cannot
@@ -247,7 +247,7 @@ static __device__ inline sys__heap_node* sys__computing_base__begin(sys__heap_no
         return (sys__heap_node*)0;
     }
 
-    /* ⭐⭐ AND HERE IS WHERE THE PROGRAM BECOMES THIS WORKER'S OWN. What was scheduled is a PICTURE — plain
+    /* ⭐⭐ AND HERE IS WHERE THE PROGRAM BECOMES THIS WORKER'S OWN. What was scheduled is a CLOSURE FORM — plain
      * arrays that nobody may write, which is what let one of them be handed to every worker at once. Running
      * it means rewriting it, so each worker needs a list of its own, and this is the moment it gets one.
      *
@@ -259,24 +259,24 @@ static __device__ inline sys__heap_node* sys__computing_base__begin(sys__heap_no
      * chunks at once. Same fix either way. ⚠ UNMEASURED: every program so far runs on worker 0 with the
      * others parked, so nothing has contended here yet.
      *
-     * ⛔ THE PICTURE'S HOLD GOES BACK EITHER WAY, and it goes back AFTER the thaw rather than before: the
-     * thaw reads it. This base took that hold in `init` so the picture could not go between being scheduled
+     * ⛔ THE CLOSURE FORM'S HOLD GOES BACK EITHER WAY, and it goes back AFTER the thaw rather than before: the
+     * thaw reads it. This base took that hold in `init` so the closure form could not go between being scheduled
      * and being started; once there is a copy, the base has no further use for it. Whoever dispatched still
-     * holds their own, so letting this one go does not take the picture out from under the other workers
+     * holds their own, so letting this one go does not take the closure form out from under the other workers
      * that have not started yet. */
-    const uint64_t picture = computing_base->args[SYS__COMPUTING_BASE__PROGRAM];
+    const uint64_t closure_form = computing_base->args[SYS__COMPUTING_BASE__PROGRAM];
     /* ⭐ A PROGRAM ALREADY UNDER WAY IS RUN AS IT STANDS: a computation that moved here brings the copy it was rewriting
      *   (▶ `sys__scheduler__continue_on`), and a thaw would start it over. It is this base's hold that `init` took. */
     const bool under_way = sys__computing_base__zzprivate_under_way;
     sys__computing_base__zzprivate_under_way = false;
-    if (under_way && picture != 0ull && sys__sublist__is(picture)) {
-        sys__bindings__zzpackage_reach_arm(computing_base->args[SYS__COMPUTING_BASE__BINDINGS]);
+    if (under_way && closure_form != 0ull && sys__sublist__is(closure_form)) {
+        sys__closure_bindings__zzpackage_reach_arm(computing_base->args[SYS__COMPUTING_BASE__BINDINGS]);
         return computing_base;
     }
     /* ⭐ THE EVALUATOR'S DOOR — this copy is read by `engine__eval` and by nothing else. ▶ the two
      * doors in `list__impl.cuh`: the host's stays eager because nothing out there knows the tag. */
-    const uint64_t run     = sys__list__thaw_running(picture);
-    (void)sys__heap_object__release(picture);
+    const uint64_t run     = sys__list__thaw_running(closure_form);
+    (void)sys__heap_object__release(closure_form);
 
     /* ⛔⛔ SO BEGINNING CAN FAIL — a state swap and a back-off cannot come up short, and an allocation can.
      * The answer is the one `init` gives when it refuses: the FAULT CODE goes in the PROGRAM row and the
@@ -319,7 +319,7 @@ static __device__ inline sys__heap_node* sys__computing_base__begin(sys__heap_no
     const uint64_t given = computing_base->args[SYS__COMPUTING_BASE__BINDINGS];
     if (given != 0ull && sys__node_array__is(given)) {
         /* A snapshot is as wide as the environment it was taken of, plus the hatch at its position 1. */
-        const uint64_t mine = sys__bindings__create(sys__node_array__length(given) - SYS__BINDINGS__FIRST_NAME,
+        const uint64_t mine = sys__closure_bindings__create(sys__node_array__length(given) - SYS__CLOSURE_BINDINGS__FIRST_NAME,
                                                     given);
         if (mine == 0ull) {
             (void)sys__heap_object__release(run);
@@ -329,20 +329,20 @@ static __device__ inline sys__heap_node* sys__computing_base__begin(sys__heap_no
             return (sys__heap_node*)0;
         }
         /* The snapshot is held by the environment now; what `init` took for the base is given back here
-         * for the same reason the picture's is above — this base has no further use for it once there is
+         * for the same reason the closure form's is above — this base has no further use for it once there is
          * something built over it, and the other workers that have not started yet hold their own. */
         (void)sys__heap_object__release(given);
         computing_base->args[SYS__COMPUTING_BASE__BINDINGS] = mine;
         /* ⭐ AND IT IS THIS COMPUTATION'S ALONE: nobody else was handed it, so it may move with the computation to
          *   another worker (▶ `sys__scheduler__continue_on`). An environment handed over as itself is never marked. */
-        sys__bindings__zzpackage_set_alone(mine, true);
+        sys__closure_bindings__zzpackage_set_alone(mine, true);
     }
 
     /* And the reach, on the environment this worker will actually read names out of — which is only known
      * here, because it is either what was scheduled or the one just built over a snapshot. It is an
      * optimisation and it heals itself when it does not match, so being armed late costs a lookup and
      * never an answer; being armed on somebody else's environment would cost the answer. */
-    sys__bindings__zzpackage_reach_arm(computing_base->args[SYS__COMPUTING_BASE__BINDINGS]);
+    sys__closure_bindings__zzpackage_reach_arm(computing_base->args[SYS__COMPUTING_BASE__BINDINGS]);
     return computing_base;
 }
 
@@ -402,7 +402,7 @@ static __device__ inline bool sys__computing_base__finish(sys__heap_node* comput
                                                                  SYS__COMPUTING_BASE__COMPUTING + worker_id, outcome);
     if (ran != 0ull) (void)sys__heap_object__release(ran);
     if (used != 0ull) {
-        sys__bindings__zzpackage_reach_forget();   /* this worker's cache of the environment going away */
+        sys__closure_bindings__zzpackage_reach_forget();   /* this worker's cache of the environment going away */
         (void)sys__heap_object__release(used);
     }
     return advanced;
@@ -451,7 +451,7 @@ static __device__ inline uint64_t sys__computing_base__fault(const sys__heap_nod
  * and nothing is carved. There is no copy here to succeed or fail, and no kind is asked what it is.
  * The BINDINGS are an environment's base — the tier underneath every scope, shared by everyone who can see
  * those names.
- * The PROGRAM is a PICTURE of one: plain arrays that nobody may write, produced ONCE by whoever dispatches.
+ * The PROGRAM is a CLOSURE FORM of one: plain arrays that nobody may write, produced ONCE by whoever dispatches.
  *
  * ⭐ AND THE COPY BELONGS TO `begin` RATHER THAN TO THIS VERB, WHICH IS A QUESTION OF OWNER AND NOT OF
  * ORDER. A copy made here would be carved from the SCHEDULER's arena; made in `begin` it is carved from
@@ -468,7 +468,7 @@ static __device__ inline uint64_t sys__computing_base__fault(const sys__heap_nod
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
 static __device__ inline bool sys__computing_base__init(sys__heap_node* computing_base, uint32_t worker_id,
                                                         uint64_t bindings_viewonly,
-                                                        uint64_t program_picture) {
+                                                        uint64_t program_closure_form) {
     if (!sys__computing_base__is(computing_base)) return false;
 
     /* ⛔⛔ YOU MAY ONLY FILL A BASE YOU HAVE CLAIMED, AND THIS IS WHERE THAT STOPS BEING A CONVENTION. The
@@ -505,7 +505,7 @@ static __device__ inline bool sys__computing_base__init(sys__heap_node* computin
      * FREE is the only value that swap accepts. Writing FREE at this point would hand the lock back in
      * the middle of the fill — and the fill is not atomic, so a second worker's `claim` would succeed on
      * a base already being filled, its `init` would pass the check below on its own name, and two fills
-     * would interleave: one caller's retained picture and bindings overwritten and leaked, and the base
+     * would interleave: one caller's retained closure form and bindings overwritten and leaked, and the base
      * left SCHEDULED for a worker that was told its claim failed. Nothing afterwards could tell, because
      * the state word would read exactly as it should.
      * ⇒ ★ THE STATE SAYS WHO HOLDS THIS BASE, SO EVERY WRITE TO IT IS A HAND-OVER. There is no such
@@ -519,9 +519,9 @@ static __device__ inline bool sys__computing_base__init(sys__heap_node* computin
      * is a plain array until `begin` builds one over it, and asking it for scopes raises.
      * ⇒ ★ WORKER-LOCAL STATE BELONGS TO THE VERB THAT RUNS ON THE WORKER IT DESCRIBES. What this one owes
      *   the next computation is only that nothing stale is left behind. */
-    sys__bindings__zzpackage_reach_forget();
+    sys__closure_bindings__zzpackage_reach_forget();
 
-    if ((program_picture == 0ull) != (bindings_viewonly == 0ull)) {
+    if ((program_closure_form == 0ull) != (bindings_viewonly == 0ull)) {
         computing_base->args[SYS__COMPUTING_BASE__PROGRAM] = SYS__COMPUTING_BASE__FAULT_HALF;
         sys__fault__raise(0ull, SYS__COMPUTING_BASE__FAULT_HALF);
         sys__computing_base__zzprivate_set_status(computing_base, SYS__COMPUTING_BASE__ERROR);
@@ -531,14 +531,14 @@ static __device__ inline bool sys__computing_base__init(sys__heap_node* computin
      * `init(base, me, 0, 0)` — is the one caller that wants the state given up rather than passed on, so
      * FREE is written on this path and only on it. The publish is the same argument as the one at the
      * bottom: the two blanked slots must be visible before the word that invites somebody else in. */
-    if (program_picture == 0ull) {
+    if (program_closure_form == 0ull) {
         sys__silicon__publish();
         sys__computing_base__zzprivate_set_status(computing_base, SYS__COMPUTING_BASE__FREE);
         return true;
     }
 
     /* ⭐⭐ A HOLD OF ITS OWN ON EACH, AND NOT A COPY OF EITHER. Both operands are things MANY bases are
-     * given at once — one environment's base underneath every scope, one picture of a program handed to
+     * given at once — one environment's base underneath every scope, one closure form of a program handed to
      * every worker that will run it — so what a base needs of them is to say "this may not go while I have
      * it". That is a count, not a chunk.
      * ⛔ AND IT IS A RETAIN RATHER THAN A TRANSFER FOR THE SAME REASON: a hold that MOVED could only ever
@@ -546,7 +546,7 @@ static __device__ inline bool sys__computing_base__init(sys__heap_node* computin
      * ⛳ THE WHOLE OF WHAT A CONSUMER WRITES ON THIS PATH IS THESE TWO INCREMENTS — one word each, from
      * however many workers are being scheduled. It is the only contention left on the way in, which is why
      * it is worth naming: everything else here is a read or a store nobody else can see. */
-    (void)sys__heap_object__retain(program_picture);
+    (void)sys__heap_object__retain(program_closure_form);
     (void)sys__heap_object__retain(bindings_viewonly);
 
     /* ⛳ AND THERE IS NO ROLLBACK BETWEEN THEM, BECAUSE A RETAIN CANNOT FAIL. Both-or-neither is promised
@@ -555,7 +555,7 @@ static __device__ inline bool sys__computing_base__init(sys__heap_node* computin
 
     /* Written directly, because the generic setter refuses these two — and this is the one verb that is
      * allowed to fill them, which is exactly what that refusal is protecting. */
-    computing_base->args[SYS__COMPUTING_BASE__PROGRAM]  = program_picture;
+    computing_base->args[SYS__COMPUTING_BASE__PROGRAM]  = program_closure_form;
     computing_base->args[SYS__COMPUTING_BASE__BINDINGS] = bindings_viewonly;
 
     /* ⛔⛔ AND THE FILL IS PUBLISHED BEFORE THE STATUS SAYS SO, WHICH IS THE ONE ORDERING IN THIS VERB
@@ -694,7 +694,7 @@ static __device__ inline sys__heap_node sys__computing_base__zzprivate_drain(sys
     /* ⛔ AND THE REACH GOES BEFORE ANYTHING IS LET GO OF. What it remembers belongs to the computation
      * being closed, and the bindings it points into are released a few lines down — so leaving it would
      * leave a base into an object that is being taken apart, for the next computation to match on. */
-    sys__bindings__zzpackage_reach_forget();
+    sys__closure_bindings__zzpackage_reach_forget();
 
     sys__heap_node result = sys__heap_node__nothing();
     if (!threw) {

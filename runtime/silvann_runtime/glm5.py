@@ -78,8 +78,8 @@ class Glm5(Generates):
             raise Refused("this MLA has a rotary part (%d) — the latent cache here carries none" % c["qk_rope_head_dim"])
         self.INTER, self.MINTER = c["intermediate_size"], c["moe_intermediate_size"]
         self.EXPERTS, self.TOPK = c["n_routed_experts"], c["num_experts_per_tok"]
-        # a hand row, as ai_z__glm_5_3 lays it out: the input, the weights, the picks as words — AI_Z__GLM_5_3__HAND
-        self.HAND = ((2 * self.H + 2 * self.TOPK + 7) & ~7) + 8 * self.TOPK
+        # a handed input row, as ai_z__glm_5_3 lays it out: the input, the weights, the picks as words — AI_Z__GLM_5_3__HAND
+        self.HANDED_INPUT = ((2 * self.H + 2 * self.TOPK + 7) & ~7) + 8 * self.TOPK
         self.RSCALE, self.LIMIT = float(c["routed_scaling_factor"]), float(c["swiglu_limit"])
         self.max_context = max_context
         # the DSA indexer: past `topk` positions a query attends the top pools of `kpool` and the pool still filling
@@ -236,8 +236,8 @@ class Glm5(Generates):
         # a card's share of each width: all of it on one card
         self.KHC, self.QHC = self.KH // self.P, self.QH // self.P
         self.KWC, self.IC, self.MC = self.KHC * self.KD, self.INTER // self.P, self.MINTER // self.P
-        # the routed experts' products in integers on the CPU (nn's int8 gemvs) where it multiplies with AVX or AVX2, exact
-        #   where it has AVX-512 and on Arm — every model's default (▶ `experts_file.int8`): `MEASURED` node03's AVX2, the
+        # the routed experts' products in integers on the CPU (nn's int8 gemvs) on every x86 processor, exact on Arm —
+        #   every model's default (▶ `experts_file.int8`): `MEASURED` node03's AVX2, the
         #   35B's decode 8-12% faster in integers (measurements/2026-11-27_experts_int8_avx2_node03.md)
         self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, tier=float(card_experts_gb or 0) > 0)
         # ⭐ THE CARD'S TIER OF ROUTED EXPERTS (NN-48): `card_experts_gb` of whole experts on the card, which computes the
@@ -536,7 +536,7 @@ class Glm5(Generates):
             self.collections.append((self.T_CEXP, self.CPLAN, self.CARD_SLOTS))
             # ⭐ THE RING AND THE SLICE A PROMPT IS STREAMED AND READ LAYER-MAJOR THROUGH (NN-115 ② ③, ▶ qwen3_5.py's): the
             #   ring two of the largest batch of whole experts; the slice SLICE_CHUNKS chunks held on the card from one layer to
-            #   the next — its rows' streams, hands, carries and routed rows, and the experts' scratch over all its rows
+            #   the next — its rows' streams, handed inputs, carries and routed rows, and the experts' scratch over all its rows
             #   — on every card of a group, each streaming its share of a layer's experts over its own link (NN-115 ④)
             if self.STREAM_ON:
                 if not self.STREAM_CH:
@@ -545,7 +545,7 @@ class Glm5(Generates):
                 self.collections.append((self.T_STREAM, self.CPLAN, 2 * expert_tier.STREAM_BATCH_MAX))
                 S = self.SLICE_CHUNKS * self.STREAM_CH
                 P, H, I = S * self.TOPK, self.H, self.MINTER
-                parts = [("srows", S * self.MULT * H * 2), ("hands", S * self.HAND), ("carries", S * (256 + 2 * H)),
+                parts = [("srows", S * self.MULT * H * 2), ("handed_inputs", S * self.HANDED_INPUT), ("carries", S * (256 + 2 * H)),
                          ("rrows", S * H * 2),
                          ("scratch", 2 * S * H + 16 * P + 2 * P + 4 * P * I + 2 * P * I + 2 * P * I + 4 * P * H + 4096)]
                 self.SLICE, at = dict(rows=S), 0
@@ -599,8 +599,8 @@ class Glm5(Generates):
         big = max(8 << 20, 2 * self.QH * min(self.max_context, self.ITOPK + self.KP) * 4, self.VOCAB * 2)
         bigs = 3
         if self.CH:
-            # a chunk's rows: streams, hands, carries, the routed rows (a socket each) and the tokens' rows
-            big = max(big, self.CH * self.MULT * self.H * 2, self.CH * self.HAND, self.CH * (256 + 2 * self.H))
+            # a chunk's rows: streams, handed inputs, carries, the routed rows (a socket each) and the tokens' rows
+            big = max(big, self.CH * self.MULT * self.H * 2, self.CH * self.HANDED_INPUT, self.CH * (256 + 2 * self.H))
             bigs += 5 + len(self.CPUS)
         # a mask's buffer, one of the big ones: asked for past the 4 MiB class so it lands in theirs (▶ `_mask_layout`)
         ask = max(self.MASK_ASK.get(k, 0) for k in range(self.P))
@@ -642,7 +642,7 @@ class Glm5(Generates):
             if self.CH and self.EPLAN:
                 P = self.CH * self.TOPK
                 cbig = max(cbig, 2 * self.CH * self.H + 16 * P + 2 * P + 8 * P * self.PI + 4 * P * self.H + 64,
-                           self.CH * self.HAND)
+                           self.CH * self.HANDED_INPUT)
                 cbigs += 3
             if self.MASK_ASK.get(c["w"]):
                 cbig, cbigs = max(cbig, self.MASK_ASK[c["w"]]), cbigs + 1
@@ -766,7 +766,7 @@ class Glm5(Generates):
         if self.CPLAN is not None and self.CH and self.EPLAN is not None and self.P > 1:
             # the other cards' workers read the bindings through `names`, taken when the programs were defined: again, so
             #   their tiers' notes see the threshold just bound
-            m.view("names")
+            m.closure_starter_bindings("names")
         self.global_ = None                         # what was left of global.pkl, read by the buffers
         self.b.release()                            # every layer's file let go, now on the card or in RAM (▶ `Bundle.release`)
 
@@ -775,7 +775,7 @@ class Glm5(Generates):
         its seat's state into its own collections, its buffers and tables, and its values bound under the program's names
         — its CARD among them — the programs defined over the first card loaded and each card's views frozen over its own
         (▶ `view_of`); the sockets the experts once, with the first card loaded, and a hand-off for each card made beside
-        its buffers — its hand, routed sum, rows and scratch on every socket and the experts tables over them (▶
+        its buffers — its handed input, routed sum, rows and scratch on every socket and the experts tables over them (▶
         `_cpu_buffers`, `_tables`). Card 0's come last, so the bindings as they stand are card 0's."""
         m, b = self.m, self.b
         self.state_of, self.state_seats, self.LOGITS_OF, self.MASK_CELLS, self.LEND_OF = {}, {}, {}, {}, {}
@@ -829,8 +829,8 @@ class Glm5(Generates):
                     self._from_speeds()
             m.act_as(k)
             for local in reversed(range(self.CARD_SEATS)):
-                m.view("names")                    # what a socket's worker sees of this card's step
-                m.view(self.view_of(k * self.CARD_SEATS + local))
+                m.closure_starter_bindings("names")        # what a socket's worker sees of this card's step
+                m.closure_starter_bindings(self.view_of(k * self.CARD_SEATS + local))
         self.state_at = self.state_of[0]
         self._card_k = 0
         m.act_as(CARD)
@@ -871,9 +871,9 @@ class Glm5(Generates):
         H, K = self.H, self.TOPK
         first = next(l for l in self.run_layers if self.moe[l])
         self.CALIBRATION = expert_tier.calibrate(
-            self.m, self._card_k, self.CPUS[0]["w"], self.KRS_AT, self.CPLAN.slot_bytes, self.at[self.cn(0, "hands")], self.HAND,
+            self.m, self._card_k, self.CPUS[0]["w"], self.KRS_AT, self.CPLAN.slot_bytes, self.at[self.cn(0, "handed_inputs")], self.HANDED_INPUT,
             2 * H, (2 * H + 2 * K + 7) & ~7, K, self.EXPERTS,
-            lambda n: "(ai_z__glm_5_3__experts_rows %s exr%d_0 %s %d)" % (self.cn(0, "hands"), next(l for l in self.run_layers if self.moe[l]),
+            lambda n: "(ai_z__glm_5_3__experts_rows %s exr%d_0 %s %d)" % (self.cn(0, "handed_inputs"), next(l for l in self.run_layers if self.moe[l]),
                                                                        self.cn(0, "rrows"), n),
             self.CH, fixed=self.CARD_LINE, pool=list(range(self.EXPERTS)))
         self.EXPERT_LINE = self.CALIBRATION["line"]
@@ -1097,12 +1097,12 @@ class Glm5(Generates):
             # the MTP layer's: its input's two halves and their rotation, its one residual, its head's norm and rotation
             for nm, n in (("mcat", 2 * H), ("mcatr", 2 * H), ("mres", H), ("mhn", H), ("mhnr", H)):
                 self.at[nm] = m.vector(n, "fp16", nm)
-            # ⭐ A DRAFT'S CHECK, TWO POSITIONS A LAYER (▶ `_check_procedures`): the second position's streams, hand and
+            # ⭐ A DRAFT'S CHECK, TWO POSITIONS A LAYER (▶ `_check_procedures`): the second position's streams, handed input and
             #   routed sum, its MoE sites' own scratch (a site's carry lives in it from the router to the close), the head's
             #   state at each of the two positions — and each KDA layer's state and window as they were after the first
             #   position, given back when the draft is refused
             self.STREAMS2_AT = m.vector(self.MULT * H, "fp16", "streams2")
-            for nm, n in (("hand2", H + self.TOPK), ("routed2", H), ("hnA", H), ("hnB", H)):
+            for nm, n in (("handed_input2", H + self.TOPK), ("routed2", H), ("hnA", H), ("hnB", H)):
                 self.at[nm] = m.vector(n, "fp16", nm)
             m.buffer(1 << 19, "gscratch2")
             m.node_array("picks2", self.TOPK)
@@ -1129,7 +1129,7 @@ class Glm5(Generates):
                 self.KRS_AT = m.buffer(self.KRSCRATCH, "krscratch")
         self._answer_buffers()                      # what `generate` made, the end tokens it watches for
         m.buffer(1 << 19, "gscratch")                          # ai_z__glm_5_3's scratch, its first bytes the MLP site's carry
-        self.at["hand"] = m.buffer(2 * (H + self.TOPK), "hand")
+        self.at["handed_input"] = m.buffer(2 * (H + self.TOPK), "handed_input")
         # ⛳ a query attends at most `topk` positions and the filling pool's, so the scores need no more than that
         self.ATTEND = min(self.max_context, self.ITOPK + self.KP)
         m.buffer(2 * self.QHC * self.ATTEND * 4, "scores")
@@ -1148,19 +1148,19 @@ class Glm5(Generates):
         m.node_array("picks", self.TOPK)
         if self.AHEAD is not None:
             m.node_array("guess", self.GUESS)
-        # a seat's own past the first (▶ `seat_name`): its streams, its hand and picks, its sites' scratch
+        # a seat's own past the first (▶ `seat_name`): its streams, its handed input and picks, its sites' scratch
         for seat in range(1, self.CARD_SEATS):
             sn = lambda name: self.seat_name(name, seat)
             self.at[sn("streams")] = m.vector(self.MULT * H, "fp16", sn("streams"))
-            self.at[sn("hand")] = m.buffer(2 * (H + self.TOPK), sn("hand"))
+            self.at[sn("handed_input")] = m.buffer(2 * (H + self.TOPK), sn("handed_input"))
             m.buffer(1 << 19, sn("gscratch"))
             m.node_array(sn("picks"), self.TOPK)
             m.node_array(sn("seen"), sampling.SEEN)
         if self.CH:
-            # a chunk's rows: its streams, the hands and carries of its MoE sites, the routed sums back, its tokens
+            # a chunk's rows: its streams, the handed inputs and carries of its MoE sites, the routed sums back, its tokens
             CH = self.CH
             self.SROWS_AT = m.vector(CH * self.MULT * H, "fp16", "srows")
-            m.buffer(CH * self.HAND, "hands")
+            m.buffer(CH * self.HANDED_INPUT, "handed_inputs")
             m.buffer(CH * (256 + 2 * H), "carries")
             m.vector(CH * H, "fp16", "rrows")
             for i in range(1, len(self.CPUS)):
@@ -1171,7 +1171,7 @@ class Glm5(Generates):
 
     def _group_buffers(self, k):
         """Card `k`'s buffers in a group, by its own names (▶ `sfx`): the streams (and zeros, its part of the embedding's
-        sum), the group's sum, the sites' scratch, the attention's scores and the indexer's, the hand, the picks and its
+        sum), the group's sum, the sites' scratch, the attention's scores and the indexer's, the handed input, the picks and its
         tier's share — what its tables and its layers' program name. ⛳ The indexer's place biases are every card's: each
         card chooses the positions an MLA query attends, the same ones."""
         m, H, n = self.m, self.H, lambda name: self.sfx(name, k)
@@ -1181,7 +1181,7 @@ class Glm5(Generates):
         m.vector(self.MULT * H, "fp16", n("zstreams"), _half(np.zeros(self.MULT * H)))
         m.vector(self.MULT * H, "fp16", n("tsum"))
         m.buffer(1 << 19, n("gscratch"))
-        m.buffer(2 * (H + self.TOPK), n("hand"))
+        m.buffer(2 * (H + self.TOPK), n("handed_input"))
         m.node_array(n("picks"), self.TOPK)
         m.buffer(2 * self.QHC * self.ATTEND * 4, n("scores"))
         m.buffer((self.max_context // self.KP + 1) * 4, n("iscores"))
@@ -1197,12 +1197,12 @@ class Glm5(Generates):
             m.vector(H, "fp16", n("routed_k"))
             m.buffer(2 * 4 * self.TOPK * self.MINTER, n("kscratch"))
         if self.CH:
-            # a chunk's rows, as card 0's: the streams and their zeros (its part of the chunk's embedding's sum), the hands
-            #   and carries its route writes, the zeros its close adds in place of a routed sum, the sums, the work
+            # a chunk's rows, as card 0's: the streams and their zeros (its part of the chunk's embedding's sum), the handed
+            #   inputs and carries its route writes, the zeros its close adds in place of a routed sum, the sums, the work
             CH, MH = self.CH, self.MULT * H
             m.vector(CH * MH, "fp16", n("srows"))
             m.vector(CH * MH, "fp16", n("zsrows"), _half(np.zeros(CH * MH)))
-            m.buffer(CH * self.HAND, n("hands"))
+            m.buffer(CH * self.HANDED_INPUT, n("handed_inputs"))
             m.buffer(CH * (256 + 2 * H), n("carries"))
             m.vector(CH * H, "fp16", n("zrows"), _half(np.zeros(CH * H)))
             m.vector(CH * H, "fp16", n("tsums"))
@@ -1216,20 +1216,20 @@ class Glm5(Generates):
         m.vector(32, "fp16", c("w"))   # an expert's weight read by its element
         if self.EMBED_CPU and i == 0:                 # a token's decoded row of the embedding (▶ `__init__`)
             m.vector(H, "tqfp16", c("emb"))   # decoded and still turned, as the card's u
-        m.buffer(2 * (H + self.TOPK), c("hand"))
+        m.buffer(2 * (H + self.TOPK), c("handed_input"))
         m.vector(H, "fp16", c("zero"), _half(np.zeros(H)))
-        for seat in range(1, self.CARD_SEATS):        # a seat's hand and share of the routed sum past the first
-            m.buffer(2 * (H + self.TOPK), c(self.seat_name("hand", seat)))
+        for seat in range(1, self.CARD_SEATS):        # a seat's handed input and share of the routed sum past the first
+            m.buffer(2 * (H + self.TOPK), c(self.seat_name("handed_input", seat)))
             m.vector(H, "fp16", c(self.seat_name("routed", seat)))
-        if self.MTP is not None:                      # a draft's check: the second position's hand and routed sum
-            m.buffer(2 * (H + self.TOPK), c("hand2"))
+        if self.MTP is not None:                      # a draft's check: the second position's handed input and routed sum
+            m.buffer(2 * (H + self.TOPK), c("handed_input2"))
             m.buffer(2 * H, c("routed2"))
         m.buffer(8 * self.TOPK * self.MINTER, c("scratch"))
         if self.CH:
-            # a chunk's hands, its routed rows, and `experts_rows`' scratch: the inputs, the pairs and weights, the gate-and-up,
+            # a chunk's handed inputs, its routed rows, and `experts_rows`' scratch: the inputs, the pairs and weights, the gate-and-up,
             # activation and rotated rows of every pick, and a fp32 sum for every pick — ▶ ai_z__glm_5_3__experts_rows
             CH, P, I = self.CH, self.CH * self.TOPK, self.PI
-            self.at[c("hands")] = m.buffer(CH * self.HAND, c("hands"))
+            self.at[c("handed_inputs")] = m.buffer(CH * self.HANDED_INPUT, c("handed_inputs"))
             m.buffer(CH * H * 2, c("rrows"))
             m.buffer(2 * CH * H + 16 * P + 2 * P + 8 * P * I + 4 * P * H + 64, c("rscratch"))
 
@@ -1369,7 +1369,7 @@ class Glm5(Generates):
 
     # what a section on a seat binds (▶ glm5.lisp's two seats): the names its programs read a conversation's state by —
     #   and the sampler's recent tokens, so a seat's draw reads its own conversation's
-    SEAT_NAMES = ("streams", "hand", "picks", "AT", "MO", "seen")
+    SEAT_NAMES = ("streams", "handed_input", "picks", "AT", "MO", "seen")
     SEATS_MOST = 8
     SEATS_ON_A_CARD = True              # multi_user "yes" on one card seats two (▶ `with_cards`)
     CONVERSATION_A_CARD = True          # multi_user "yes" over several cards a conversation a card (`cards`); "no" a group
@@ -1570,7 +1570,7 @@ class Glm5(Generates):
     def _slice_vector(self, name):
         """A part of the slice the program reads whole, as a vector of its halves over the slot: `part_rows` and
         `embed_slice` take views of it, and nn's typed verbs refuse a buffer nobody typed (NPDT). Every part the program
-        names — the rows' streams, the hands, the carries, the routed rows — holds halves."""
+        names — the rows' streams, the handed inputs, the carries, the routed rows — holds halves."""
         return "(nn__vector__view %s 0 %d nn__vector__datatype__fp16)" % (self._slice_plane(name), self.SLICE[name][1] // 2)
 
     def _from_speeds(self):
@@ -1581,7 +1581,7 @@ class Glm5(Generates):
         m, l, c, card = self.m, next(l for l in self.run_layers if self.moe[l]), self.CPUS[0], self._card_k
         cpu_s, card_s = expert_tier.speeds(
             m, card, c["w"], "picks", list(range(self.TOPK)),
-            "(ai_z__glm_5_3__experts %s picks ex%d_%d %s)" % (self.cn(0, "hand"), l, 0, self.cn(0, "routed")),
+            "(ai_z__glm_5_3__experts %s picks ex%d_%d %s)" % (self.cn(0, "handed_input"), l, 0, self.cn(0, "routed")),
             self.CPLAN.slot_bytes / expert_tier.head_bytes(self.HPLAN))
         calibrated = (getattr(self, "CALIBRATION", None) or {}).get("copy_ms")
         copy_s = calibrated / 1e3 if calibrated else expert_tier.copy_seconds(m, card, self.HEAD_AT + self.HPLAN.at_up_data,
@@ -1709,7 +1709,7 @@ class Glm5(Generates):
         return later[0] if later else None
 
     def _fused_body(self):
-        """The fused token's pictures — what each CPU runs of a layer, answered as the buffer it computed into — and its
+        """The fused token's closure forms — what each CPU runs of a layer, answered as the buffer it computed into — and its
         body, a layer after another."""
         m, H = self.m, self.H
         if self.EPLAN is not None:
@@ -1718,8 +1718,8 @@ class Glm5(Generates):
                 c = lambda name: self.cn(i, name)
                 for l in self.run_layers:
                     if self.moe[l]:
-                        m.picture("xf%d_%d" % (l, i), "(begin (nn__buffer__copy hand %s %d) (ai_z__glm_5_3__experts %s picks ex%d_%d %s) %s)"
-                                  % (c("hand"), 2 * (H + self.TOPK), c("hand"), l, i, c("routed"), c("routed")))
+                        m.closure_form("xf%d_%d" % (l, i), "(begin (nn__buffer__copy handed_input %s %d) (ai_z__glm_5_3__experts %s picks ex%d_%d %s) %s)"
+                                       % (c("handed_input"), 2 * (H + self.TOPK), c("handed_input"), l, i, c("routed"), c("routed")))
             m.act_as(CARD)
         layers = []
         for l in self.run_layers:
@@ -1729,10 +1729,10 @@ class Glm5(Generates):
                 #   waited on and the shares — the buffers they came to — summed
                 ws = [(i, c["w"]) for i, c in enumerate(self.CPUS)]
                 before, after = "", ""
-                layers.append(before + "(ai_z__glm_5_3__route streams mo%d hand picks) " % l + after
-                              + ("(ai_z__glm_5_3__experts hand picks exk%d routed_k %s) " % (l, expert_tier.BINDING) if self.CPLAN is not None else "")
+                layers.append(before + "(ai_z__glm_5_3__route streams mo%d handed_input picks) " % l + after
+                              + ("(ai_z__glm_5_3__experts handed_input picks exk%d routed_k %s) " % (l, expert_tier.BINDING) if self.CPLAN is not None else "")
                               + "(let (" + " ".join("(expert_sum%d (sys__scheduler__add %d names xf%d_%d))" % (i, w, l, i) for i, w in ws) + ") "
-                              + "(ai_z__glm_5_3__shared hand mo%d) " % l
+                              + "(ai_z__glm_5_3__shared handed_input mo%d) " % l
                               + " ".join("(sys__answer__wait expert_sum%d)" % i for i, _ in ws) + " "
                               # the CPUs done: an exclusive tier's writes back to RAM, held on half duplex, go now
                               + ("(nn__expert_tier__written %s) " % expert_tier.BINDING if self.CPLAN is not None else "")
@@ -1758,18 +1758,18 @@ class Glm5(Generates):
                            EMB_BITS=self.EMB_BITS, STOPS=STOPS_MOST, SEEN=sampling.SEEN,
                            HEAD_CODES=head(self.HPLAN.at_up_data, self.HPLAN.up_data),
                            HEAD_SCALES=head(self.HPLAN.at_down_lut, self.HPLAN.down_lut), HEAD_BITS=self.HEAD_BITS,
-                           HAND=self.HAND, HAND_PICKS_AT=self.HAND - 8 * K, HAND_BYTES=2 * (H + K),
-                           ROWS_HANDS_BYTES=self.CH * self.HAND, ROWS_BYTES=2 * H * self.CH, ROWS_HALVES=H * self.CH,
+                           HANDED_INPUT=self.HANDED_INPUT, HANDED_INPUT_PICKS_AT=self.HANDED_INPUT - 8 * K, HANDED_INPUT_BYTES=2 * (H + K),
+                           ROWS_HANDED_INPUTS_BYTES=self.CH * self.HANDED_INPUT, ROWS_BYTES=2 * H * self.CH, ROWS_HALVES=H * self.CH,
                            CARD_TIER=tier, EXPERTS_ON_CARD=self.ON_CARD, CARD=self._card_k, SOCKETS=len(self.CPUS), FIRST_SOCKET=self.NC, CARDS=self.P, GROUP=self.GROUP,
                            VISIT_FIRST=self.VISIT_FIRST, STREAM=self.T_SLICE is not None, CH=self.CH,
                            EMBED_ON_CPU=bool(self.EMBED_CPU), AHEAD=self.AHEAD or 0, SEATS=self.CARD_SEATS, SEAT=0,
                            NOTE_STREAM=expert_tier.NOTE_STREAM))
         if self.T_SLICE is not None:
-            m.bind_values(dict({name.upper() + "_S": self._slice_vector(name) for name in ("srows", "hands", "carries", "rrows")},
-                               SROW_HALVES=self.MULT * H, HAND_HALVES=self.HAND // 2, CARRY_HALVES=(256 + 2 * H) // 2))
+            m.bind_values(dict({name.upper() + "_S": self._slice_vector(name) for name in ("srows", "handed_inputs", "carries", "rrows")},
+                               SROW_HALVES=self.MULT * H, HANDED_INPUT_HALVES=self.HANDED_INPUT // 2, CARRY_HALVES=(256 + 2 * H) // 2))
             for k in range(1, self.P):          # every other card's slice, by its own names, made on its own worker
                 m.act_as(k)
-                m.bind_values({self.sfx(name.upper() + "_S", k): self._slice_vector(name) for name in ("srows", "hands", "carries", "rrows")})
+                m.bind_values({self.sfx(name.upper() + "_S", k): self._slice_vector(name) for name in ("srows", "handed_inputs", "carries", "rrows")})
             m.act_as(CARD)
         if self.P > 1:
             m.node_array("TP_POS", 1)           # the position the group's other cards run (▶ `_group_procedures`)
@@ -1810,31 +1810,31 @@ class Glm5(Generates):
             m.node_array(sn("ASKED", seat), len(self.CPUS))
         m.array("ASKED_OF", [sn("ASKED", seat) for seat in seats])
         m.array("ROUTED_INTO", ["routed" if i == 0 else "routed%d" % i for i in socket])
-        m.array("C_HAND", [self.cn(i, "hand") for i in socket])
+        m.array("C_HANDED_INPUT", [self.cn(i, "handed_input") for i in socket])
         m.array("C_ROUTED", [self.cn(i, "routed") for i in socket])
         for seat in seats[1:]:
-            m.array(sn("C_HAND", seat), [self.cn(i, sn("hand", seat)) for i in socket])
+            m.array(sn("C_HANDED_INPUT", seat), [self.cn(i, sn("handed_input", seat)) for i in socket])
             m.array(sn("C_ROUTED", seat), [self.cn(i, sn("routed", seat)) for i in socket])
-        m.array("C_HAND_OF", [sn("C_HAND", seat) for seat in seats])
+        m.array("C_HANDED_INPUT_OF", [sn("C_HANDED_INPUT", seat) for seat in seats])
         m.array("C_ROUTED_OF", [sn("C_ROUTED", seat) for seat in seats])
         for i in socket:
             m.array("EX_%d" % i, [("ex%d_" + str(i)) % l if self.moe[l] else 0 for l in run])
         m.array("EX", ["EX_%d" % i for i in socket])
-        if self.MTP is not None:                     # a draft's check: each socket's second hand and routed sum
-            m.array("C_HAND2", [self.cn(i, "hand2") for i in socket])
+        if self.MTP is not None:                     # a draft's check: each socket's second handed input and routed sum
+            m.array("C_HANDED_INPUT2", [self.cn(i, "handed_input2") for i in socket])
             m.array("C_ROUTED2", [self.cn(i, "routed2") for i in socket])
         if self.CH:
             m.array("RROWS_INTO", ["rrows" if i == 0 else "rrows%d" % i for i in socket])
-            m.array("C_HANDS", [self.cn(i, "hands") for i in socket])
+            m.array("C_HANDED_INPUTS", [self.cn(i, "handed_inputs") for i in socket])
             m.array("C_RROWS", [self.cn(i, "rrows") for i in socket])
             for i in socket:
                 m.array("EXR_%d" % i, [("exr%d_" + str(i)) % l if self.moe[l] else 0 for l in run])
             m.array("EXR", ["EXR_%d" % i for i in socket])
-        m.node_array("HERE", 2)             # the layer a socket's picture runs, and the seat (▶ lisp/glm5_cpu.lisp)
+        m.node_array("HERE", 2)             # the layer a socket's closure form runs, and the seat (▶ lisp/glm5_cpu.lisp)
         m.node_array("EMB_TOK", 1)          # the token the first socket decodes the row of (EMBED_ON_CPU)
 
     def _procedures(self):
-        """The program: `lisp/glm5.lisp`, the sampler's and the sockets' pictures — or, unfused, `_composed_procedures`.
+        """The program: `lisp/glm5.lisp`, the sampler's and the sockets' closure forms — or, unfused, `_composed_procedures`.
         Read from `programs.lisp` instead by the boots that have the same key (▶ `Machine.define_programs`)."""
         if not self.SOURCE:
             return self._composed_procedures()
@@ -1863,19 +1863,19 @@ class Glm5(Generates):
             if not self.moe[l]:
                 out.append("(ai_z__glm_5_3__mlp %s %s GROUP %s)" % (n("streams"), n("ml%d" % l), n("tsum")))
                 continue
-            mine = ("(ai_z__glm_5_3__experts %s %s %s %s %s) " % (n("hand"), n("picks"), n("exk%d" % l), n("routed_k"),
+            mine = ("(ai_z__glm_5_3__experts %s %s %s %s %s) " % (n("handed_input"), n("picks"), n("exk%d" % l), n("routed_k"),
                                                                  expert_tier.BINDING) if tier else "")
             # its close waits for the group's sum, card 0's after the sockets: the CPUs are done — a held promotion goes
             out.append("(ai_z__glm_5_3__route %s %s %s %s) %s(ai_z__glm_5_3__shared %s %s) "
                        "(ai_z__glm_5_3__close %s %s %s GROUP %s)%s"
-                       % (n("streams"), n("mo%d" % l), n("hand"), n("picks"), mine, n("hand"), n("mo%d" % l),
+                       % (n("streams"), n("mo%d" % l), n("handed_input"), n("picks"), mine, n("handed_input"), n("mo%d" % l),
                           n("streams"), n("mo%d" % l), n("routed_k") if tier else n("zero_h"), n("tsum"),
                           " (nn__expert_tier__written %s)" % expert_tier.BINDING if tier else ""))
         return " ".join(out)
 
     def _group_procedures(self):
         """A tensor-parallel group's program (NN-99 ④): card 0's sites redefined to take the group's sums — the rest of
-        lisp/glm5.lisp as it is — and every other card's layers, a picture each it starts on them for a position: from card
+        lisp/glm5.lisp as it is — and every other card's layers, a closure form each it starts on them for a position: from card
         0's embedding (`tp_first`, its streams zeros, the group's sum of them the embedding on every card); and for a
         prompt's chunk the same as rows (`tp_rows`, the chunk's place and length in TP_ROWS). Card 0 binds each card's
         answer as `group_card<k>` and waits on it once its own layers are done."""
@@ -1883,31 +1883,31 @@ class Glm5(Generates):
         for k in range(1, self.P):
             m.act_as(k)
             n = lambda name: self.sfx(name, k)
-            m.picture(n("tp_first"), "(begin (nn__vector__partials_reduce GROUP %s %s %d) %s (type %s))"
-                      % (n("zstreams"), n("streams"), MH, self._group_layers(k), n("streams")))
+            m.closure_form(n("tp_first"), "(begin (nn__vector__partials_reduce GROUP %s %s %d) %s (type %s))"
+                           % (n("zstreams"), n("streams"), MH, self._group_layers(k), n("streams")))
             if self.T_SLICE is not None:
                 srows = self.sfx("SROWS_S", k)
-                m.picture(n("tp_slice"), "(let ((first (nth TP_SLICE 0)) (k (nth TP_SLICE 1)) (last_n (nth TP_SLICE 2)) (w (nth TP_SLICE 3)) "
-                          "(c 0) (n 0) (all 0)) (set! all (+ (* (- k 1) w) last_n)) (nn__vector__zero %s) "
-                          "(nn__vector__partials_reduce GROUP %s %s (* all SROW_HALVES)) %s (type %s))"
-                          % (srows, srows, srows, self._group_slice(k), srows))
+                m.closure_form(n("tp_slice"), "(let ((first (nth TP_SLICE 0)) (k (nth TP_SLICE 1)) (last_n (nth TP_SLICE 2)) (w (nth TP_SLICE 3)) "
+                               "(c 0) (n 0) (all 0)) (set! all (+ (* (- k 1) w) last_n)) (nn__vector__zero %s) "
+                               "(nn__vector__partials_reduce GROUP %s %s (* all SROW_HALVES)) %s (type %s))"
+                               % (srows, srows, srows, self._group_slice(k), srows))
             if self.CH:
-                m.picture(n("tp_rows"), "(begin (nn__vector__partials_reduce GROUP %s %s (* (nth TP_ROWS 1) %d)) %s (type %s))"
-                          % (n("zsrows"), n("srows"), MH, self._group_rows(k), n("srows")))
+                m.closure_form(n("tp_rows"), "(begin (nn__vector__partials_reduce GROUP %s %s (* (nth TP_ROWS 1) %d)) %s (type %s))"
+                               % (n("zsrows"), n("srows"), MH, self._group_rows(k), n("srows")))
         m.act_as(CARD)
-        m.view("names")
+        m.closure_starter_bindings("names")
         m.defun("(defun (mixer i pos) (if (nth KDA i) (ai_z__glm_5_3__kda streams (nth AT i) GROUP tsum) "
                 "(ai_z__glm_5_3__mla streams (nth AT i) pos GROUP tsum)))")
-        m.defun("(defun (moe i) (let ((s 0)) (ai_z__glm_5_3__route streams (nth MO i) hand picks) "
+        m.defun("(defun (moe i) (let ((s 0)) (ai_z__glm_5_3__route streams (nth MO i) handed_input picks) "
                 "(tier_and_sockets i) "
-                "(ai_z__glm_5_3__shared hand (nth MO i)) "
+                "(ai_z__glm_5_3__shared handed_input (nth MO i)) "
                 "(while '(< s SOCKETS) '(begin (sys__answer__wait (nth ASKED s)) (set! s (+ s 1)))) "
                 "(if CARD_TIER (nn__expert_tier__written nn__expert_tier) 0) "
                 "(sockets_sum) (if CARD_TIER (nn__vector__add routed routed_k routed) 0) "
                 "(ai_z__glm_5_3__close streams (nth MO i) routed GROUP tsum)))")
         m.defun("(defun (layer i pos) (begin (mixer i pos) (if (nth MOE i) (moe i) (ai_z__glm_5_3__mlp streams (nth ML i) GROUP tsum)) "
                 "(type streams)))")
-        # every other card handed its picture, its answer bound for the let's body (`asks`), and waited on (`wait`)
+        # every other card handed its closure form, its answer bound for the let's body (`asks`), and waited on (`wait`)
         asks = lambda pic: " ".join("(group_card%d (sys__scheduler__add %d names %s))" % (k, k, self.sfx(pic, k)) for k in range(1, self.P))
         wait = " ".join("(sys__answer__wait group_card%d)" % k for k in range(1, self.P))
         m.defun("(defun (position tok pos) (begin (sys__node_array__set TP_POS 0 pos) (let (%s) (embed tok) "
@@ -1918,11 +1918,11 @@ class Glm5(Generates):
             m.defun("(defun (rows_layer i first n) (begin (if (nth KDA i) (ai_z__glm_5_3__kda_rows srows (nth AT i) n rwork GROUP tsums) "
                     "(ai_z__glm_5_3__mla_rows srows (nth AT i) first n rwork GROUP tsums)) "
                     "(if (nth MOE i) (moe_rows i n) (ai_z__glm_5_3__mlp_rows srows (nth ML i) n rwork GROUP tsums)) (type srows)))")
-            m.defun("(defun (moe_rows i n) (begin (ai_z__glm_5_3__route_rows srows (nth MO i) hands carries n rwork) "
-                    "(if CARD_TIER (nn__expert_tier__note hands nn__expert_tier (nth LAYER i) n HAND HAND_PICKS_AT "
+            m.defun("(defun (moe_rows i n) (begin (ai_z__glm_5_3__route_rows srows (nth MO i) handed_inputs carries n rwork) "
+                    "(if CARD_TIER (nn__expert_tier__note handed_inputs nn__expert_tier (nth LAYER i) n HANDED_INPUT HANDED_INPUT_PICKS_AT "
                     "nn__expert_major__vram_promotion_threshold_picks) 0) "
                     "(sockets_start i xr) "
-                    "(if CARD_TIER (ai_z__glm_5_3__experts_rows hands (nth EXKR i) rrows_k n nn__expert_tier) 0) "
+                    "(if CARD_TIER (ai_z__glm_5_3__experts_rows handed_inputs (nth EXKR i) rrows_k n nn__expert_tier) 0) "
                     "(sockets_sum_rows) (if CARD_TIER (let ((k (* n HIDDEN))) (nn__vector__add (nn__vector__view rrows 0 k) (nn__vector__view rrows_k 0 k) (nn__vector__view rrows 0 k))) 0) "
                     "(ai_z__glm_5_3__close_rows srows (nth MO i) rrows carries n rwork GROUP tsums)))")
             m.defun("(defun (rows first n) (let ((i 0)) (sys__node_array__set TP_ROWS 0 first) (sys__node_array__set TP_ROWS 1 n) "
@@ -1941,14 +1941,14 @@ class Glm5(Generates):
                     "(ai_z__glm_5_3__mla_rows %s (nth AT i) (+ first (* c w)) n rwork%s)) "
                     "(if (nth MOE i) (ai_z__glm_5_3__route_rows %s (nth MO i) %s %s n rwork) "
                     "(ai_z__glm_5_3__mlp_rows %s (nth ML i) n rwork%s)) (set! c (+ c 1)))) "
-                    "(if (nth MOE i) (begin (nn__expert_tier__note HANDS_S nn__expert_tier (nth LAYER i) all HAND HAND_PICKS_AT "
+                    "(if (nth MOE i) (begin (nn__expert_tier__note HANDED_INPUTS_S nn__expert_tier (nth LAYER i) all HANDED_INPUT HANDED_INPUT_PICKS_AT "
                     "(+ nn__expert_major__vram_promotion_threshold_picks NOTE_STREAM)) "
-                    "(ai_z__glm_5_3__experts_rows HANDS_S (nth EXKS i) RROWS_S all nn__expert_tier) (set! c 0) "
+                    "(ai_z__glm_5_3__experts_rows HANDED_INPUTS_S (nth EXKS i) RROWS_S all nn__expert_tier) (set! c 0) "
                     "(while '(< c k) '(begin (set! n (if (eq? c (- k 1)) last_n w)) "
                     "(ai_z__glm_5_3__close_rows %s (nth MO i) %s %s n rwork%s) (set! c (+ c 1)))) (type SROWS_S)) "
                     "(type SROWS_S)) (type SROWS_S)))"
                     % (part("SROWS_S", "SROW_HALVES"), g, part("SROWS_S", "SROW_HALVES"), g, part("SROWS_S", "SROW_HALVES"),
-                       part("HANDS_S", "HAND_HALVES"), part("CARRIES_S", "CARRY_HALVES"), part("SROWS_S", "SROW_HALVES"), g,
+                       part("HANDED_INPUTS_S", "HANDED_INPUT_HALVES"), part("CARRIES_S", "CARRY_HALVES"), part("SROWS_S", "SROW_HALVES"), g,
                        part("SROWS_S", "SROW_HALVES"), part("RROWS_S", "HIDDEN"), part("CARRIES_S", "CARRY_HALVES"), g))
             m.defun("(defun (rows_slice first k last_n w) (let ((i 0) (all (+ (* (- k 1) w) last_n))) "
                     "(sys__node_array__set TP_SLICE 0 first) (sys__node_array__set TP_SLICE 1 k) (sys__node_array__set TP_SLICE 2 last_n) "
@@ -1976,10 +1976,10 @@ class Glm5(Generates):
                 out.append(chunks % (mixer + " (ai_z__glm_5_3__mlp_rows %s %s n %s%s)" % (rows, n("ml%d" % l), n("rwork"), g)))
                 continue
             out.append(chunks % (mixer + " (ai_z__glm_5_3__route_rows %s %s %s %s n %s)"
-                                 % (rows, n("mo%d" % l), part(S("hands"), "HAND_HALVES"), part(S("carries"), "CARRY_HALVES"), n("rwork"))))
-            out.append("(nn__expert_tier__note %s %s %d all HAND HAND_PICKS_AT (+ nn__expert_major__vram_promotion_threshold_picks "
+                                 % (rows, n("mo%d" % l), part(S("handed_inputs"), "HANDED_INPUT_HALVES"), part(S("carries"), "CARRY_HALVES"), n("rwork"))))
+            out.append("(nn__expert_tier__note %s %s %d all HANDED_INPUT HANDED_INPUT_PICKS_AT (+ nn__expert_major__vram_promotion_threshold_picks "
                        "NOTE_STREAM)) (ai_z__glm_5_3__experts_rows %s %s %s all %s)"
-                       % (S("hands"), expert_tier.BINDING, l, S("hands"), n("exks%d" % l), S("rrows"), expert_tier.BINDING))
+                       % (S("handed_inputs"), expert_tier.BINDING, l, S("handed_inputs"), n("exks%d" % l), S("rrows"), expert_tier.BINDING))
             out.append(chunks % ("(ai_z__glm_5_3__close_rows %s %s %s %s n %s%s)"
                                  % (rows, n("mo%d" % l), part(S("rrows"), "HIDDEN"), part(S("carries"), "CARRY_HALVES"), n("rwork"), g)))
         return " ".join(out)
@@ -2001,7 +2001,7 @@ class Glm5(Generates):
                 out.append("(ai_z__glm_5_3__mlp_rows %s %s %s %s%s)" % (n("srows"), n("ml%d" % l), rows, n("rwork"), tp))
                 continue
             routed = n("zrows")
-            out.append("(ai_z__glm_5_3__route_rows %s %s %s %s %s %s)" % (n("srows"), n("mo%d" % l), n("hands"), n("carries"), rows, n("rwork")))
+            out.append("(ai_z__glm_5_3__route_rows %s %s %s %s %s %s)" % (n("srows"), n("mo%d" % l), n("handed_inputs"), n("carries"), rows, n("rwork")))
             # its close waits for the group's sum, card 0's after the sockets: the CPUs are done — a held write goes
             out.append("(ai_z__glm_5_3__close_rows %s %s %s %s %s %s%s)"
                        % (n("srows"), n("mo%d" % l), routed, n("carries"), rows, n("rwork"), tp))
@@ -2018,9 +2018,9 @@ class Glm5(Generates):
                 "(nn__hadamard__rotate mcat signs mcatr %d) %s (type mres)))"
                 % (self.gain(l, "enorm.weight", H), self.EPSILON, self.rng("mcat", 0, H), self.gain(l, "hnorm.weight", H),
                    self.EPSILON, self.rng("mcat", H, H), 2 * H, self.gemv(l, "eh_proj.weight", "mcatr", "mres")))
-        moe = ("(ai_z__glm_5_3__route mres (nth MO i) hand picks) "
-               "(if CARD_TIER (ai_z__glm_5_3__experts hand picks (nth EXK i) routed_k nn__expert_tier) 0) "
-               "(sockets_start i xf) (ai_z__glm_5_3__shared hand (nth MO i)) "
+        moe = ("(ai_z__glm_5_3__route mres (nth MO i) handed_input picks) "
+               "(if CARD_TIER (ai_z__glm_5_3__experts handed_input picks (nth EXK i) routed_k nn__expert_tier) 0) "
+               "(sockets_start i xf) (ai_z__glm_5_3__shared handed_input (nth MO i)) "
                "(while '(< s SOCKETS) '(begin (sys__answer__wait (nth ASKED s)) (set! s (+ s 1)))) "
                "(if CARD_TIER (nn__expert_tier__written nn__expert_tier) 0) (sockets_sum) "
                "(if CARD_TIER (nn__vector__add routed routed_k routed) 0) (ai_z__glm_5_3__close mres (nth MO i) routed)")
@@ -2058,15 +2058,16 @@ class Glm5(Generates):
             raise Refused("a draft's check runs without a card tier of experts, for now")
         # ⛔ NO BUFFER OR BINDING HERE — this composes programs, and a boot that reads them from programs.lisp never runs it:
         #   the second position's buffers are `_card_buffers`', its arrays `_bindings`'. MEASURED 2026-10-19: made here, a
-        #   boot whose programs were read had no `routed2_1` and no C_HAND2, and its checks faulted OPCT at the sockets' picture
+        #   boot whose programs were read had no `routed2_1` and no C_HANDED_INPUT2, and its checks faulted OPCT at the sockets' closure
+        #   form
         for cpu in self.CPUS:
             m.act_as(cpu["w"])
-            m.picture("xfp", "(let ((s (- (sys__worker__id) 1))) (nn__buffer__copy hand (nth C_HAND s) HAND_BYTES) "
-                      "(ai_z__glm_5_3__experts (nth C_HAND s) picks (nth (nth EX s) (nth HERE 0)) (nth C_ROUTED s)) (nth C_ROUTED s))")
-            m.picture("xfq", "(let ((s (- (sys__worker__id) 1))) (nn__buffer__copy hand2 (nth C_HAND2 s) HAND_BYTES) "
-                      "(ai_z__glm_5_3__experts (nth C_HAND2 s) picks2 (nth (nth EX s) (nth HERE 0)) (nth C_ROUTED2 s)) (nth C_ROUTED2 s))")
+            m.closure_form("xfp", "(let ((s (- (sys__worker__id) 1))) (nn__buffer__copy handed_input (nth C_HANDED_INPUT s) HANDED_INPUT_BYTES) "
+                           "(ai_z__glm_5_3__experts (nth C_HANDED_INPUT s) picks (nth (nth EX s) (nth HERE 0)) (nth C_ROUTED s)) (nth C_ROUTED s))")
+            m.closure_form("xfq", "(let ((s (- (sys__worker__id) 1))) (nn__buffer__copy handed_input2 (nth C_HANDED_INPUT2 s) HANDED_INPUT_BYTES) "
+                           "(ai_z__glm_5_3__experts (nth C_HANDED_INPUT2 s) picks2 (nth (nth EX s) (nth HERE 0)) (nth C_ROUTED2 s)) (nth C_ROUTED2 s))")
         m.act_as(CARD)
-        m.view("names")
+        m.closure_starter_bindings("names")
         rng = self.rng
         m.defun("(defun (embed2 tok) (begin (embed_e tok) %s (type e)))"
                 % " ".join("(nn__vector__add e zero_h %s)" % rng("streams2", j * H, H) for j in range(M)))
@@ -2089,8 +2090,8 @@ class Glm5(Generates):
                         sums.append("(nn__vector__add routed %s routed) (nn__vector__add routed2 %s routed2)" % (into, into2))
                 asks = (" ".join("(expert_sum%d (sys__scheduler__add %d names xfp))" % (k, c["w"]) for k, c in enumerate(self.CPUS)) + " "
                         + " ".join("(draft_sum%d (sys__scheduler__add %d names xfq))" % (k, c["w"]) for k, c in enumerate(self.CPUS)))
-                ffn = ("(ai_z__glm_5_3__route streams mo%d hand picks) (ai_z__glm_5_3__route streams2 mo%db hand2 picks2) "
-                       "(sys__node_array__set HERE 0 %d) (let (%s) (ai_z__glm_5_3__shared hand mo%d) (ai_z__glm_5_3__shared hand2 mo%db) %s) "
+                ffn = ("(ai_z__glm_5_3__route streams mo%d handed_input picks) (ai_z__glm_5_3__route streams2 mo%db handed_input2 picks2) "
+                       "(sys__node_array__set HERE 0 %d) (let (%s) (ai_z__glm_5_3__shared handed_input mo%d) (ai_z__glm_5_3__shared handed_input2 mo%db) %s) "
                        "(ai_z__glm_5_3__close streams mo%d routed) (ai_z__glm_5_3__close streams2 mo%db routed2)"
                        % (l, l, i, asks, l, l, " ".join(sums), l, l))
             else:
@@ -2173,7 +2174,7 @@ class Glm5(Generates):
         # the token's row of the embedding table, un-rotated (Rᵀu = S ⊙ H·u), into e — and into every stream
         if self.EMBED_CPU:                          # the first socket decodes the row (▶ lisp/glm5_cpu.lisp `xe`)
             m.act_as(self.CPUS[0]["w"])
-            m.picture("xe", "(let ((tok (nth EMB_TOK 0))) (nn__vector__convert (nn__vector__matrix_row c_embedding tok) c_emb) c_emb)")
+            m.closure_form("xe", "(let ((tok (nth EMB_TOK 0))) (nn__vector__convert (nn__vector__matrix_row c_embedding tok) c_emb) c_emb)")
             m.act_as(CARD)
             m.defun("(defun (embed_e tok) (begin (sys__node_array__set EMB_TOK 0 tok) "
                     "(let ((emb_row (sys__scheduler__add %d names xe))) (nn__buffer__copy (sys__answer__wait emb_row) u %d)) "
@@ -2235,17 +2236,17 @@ class Glm5(Generates):
                 # the layer's experts over the card's input and weights, answered as c_routed
                 m.defun("(defun (x%d) (begin (nn__buffer__copy hr c_hr %d) (nn__buffer__copy weights c_w %d) "
                         "(nn__vector__zero c_routed) %s c_routed))" % (l, H * 2, 2 * self.TOPK, experts))
-                m.picture("xw%d" % l, "(x%d)" % l)
+                m.closure_form("xw%d" % l, "(x%d)" % l)
             m.act_as(CARD)
         # ⭐ A TOKEN AS ONE PROGRAM: the card runs every layer, and hands each MoE layer's experts to the CPU's worker —
-        #   `sys__scheduler__add` with that layer's picture over a snapshot of the names, its answer waited on with
+        #   `sys__scheduler__add` with that layer's closure form over a snapshot of the names, its answer waited on with
         #   `sys__answer__wait` and the buffer it comes to copied across
         fused = self._fused_body() if self.FUSED else None
         fused_tok = fused
         if self.CH and self.EPLAN is not None:
             self._rows_procedures()
         if self.EPLAN is not None:
-            m.view("names")
+            m.closure_starter_bindings("names")
         # ⭐ A POSITION, AND THEN ITS HEAD — the step runs `(begin (position tok pos) <head>)`, the head greedy, drawn on
         #   the card or the logits left (▶ `step`)
         if fused is not None:
@@ -2275,7 +2276,7 @@ class Glm5(Generates):
         m.act_as(CARD)
 
     def _rows_procedures(self):
-        """A chunk of a prompt as rows: each CPU's picture over the chunk, answered as the routed rows it computed, and a
+        """A chunk of a prompt as rows: each CPU's closure form over the chunk, answered as the routed rows it computed, and a
         procedure a layer."""
         m, H = self.m, self.H
         for i, cpu in enumerate(self.CPUS):
@@ -2283,23 +2284,23 @@ class Glm5(Generates):
             c = lambda name: self.cn(i, name)
             for l in self.run_layers:
                 if self.moe[l]:
-                    m.picture("xr%d_%d" % (l, i), "(begin (nn__buffer__copy hands %s %d) "
-                              "(ai_z__glm_5_3__experts_rows %s exr%d_%d %s (sys__node_array__get nrows 0)) %s)"
-                              % (c("hands"), self.CH * self.HAND, c("hands"), l, i, c("rrows"), c("rrows")))
+                    m.closure_form("xr%d_%d" % (l, i), "(begin (nn__buffer__copy handed_inputs %s %d) "
+                                   "(ai_z__glm_5_3__experts_rows %s exr%d_%d %s (sys__node_array__get nrows 0)) %s)"
+                                   % (c("handed_inputs"), self.CH * self.HANDED_INPUT, c("handed_inputs"), l, i, c("rrows"), c("rrows")))
         m.act_as(CARD)
         ws = [(i, cpu["w"]) for i, cpu in enumerate(self.CPUS)]
         for l in self.run_layers:
             body = ("(ai_z__glm_5_3__kda_rows srows at%d n rwork)" % l if self.kinds[l] == "d"
                     else "(ai_z__glm_5_3__mla_rows srows at%d first n rwork)" % l)
             if self.moe[l]:
-                body += (" (ai_z__glm_5_3__route_rows srows mo%d hands carries n rwork) " % l
+                body += (" (ai_z__glm_5_3__route_rows srows mo%d handed_inputs carries n rwork) " % l
                          # the card's tier told of the chunk's picks, so the prompt warms it (NN-48)
-                         + ("(nn__expert_tier__note hands %s %d n %d %d %s) " % (expert_tier.BINDING, l, self.HAND, self.HAND - 8 * self.TOPK,
+                         + ("(nn__expert_tier__note handed_inputs %s %d n %d %d %s) " % (expert_tier.BINDING, l, self.HANDED_INPUT, self.HANDED_INPUT - 8 * self.TOPK,
                                                                        expert_tier.THRESHOLD)
                             if self.CPLAN is not None else "")
                          + "(let (" + " ".join("(expert_sums%d (sys__scheduler__add %d names xr%d_%d))" % (i, w, l, i) for i, w in ws) + ") "
                          # the card's share computed while the CPUs compute theirs
-                         + ("(ai_z__glm_5_3__experts_rows hands exkr%d rrows_k n %s) " % (l, expert_tier.BINDING) if self.CPLAN is not None else "")
+                         + ("(ai_z__glm_5_3__experts_rows handed_inputs exkr%d rrows_k n %s) " % (l, expert_tier.BINDING) if self.CPLAN is not None else "")
                          # ⛳ WAITED FOR WITHOUT A BOUND: `sys__answer__wait` gives up after ~15 s where the computation
                          #   cannot park, and a chunk's experts read from the disk can take longer — so the card asks
                          #   `sys__answer__ready` of each answer until it is filled, then collects. `(< 1 0)` is #f: the loop

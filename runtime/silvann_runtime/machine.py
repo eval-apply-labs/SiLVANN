@@ -59,7 +59,7 @@ NO_DMA = 0x4E50444D
 
 
 # The evaluator's stops, by their word (▶ src/engine/eval.cuh, "A STOP IS A PANIC").
-STOPS = {"EVAV": "a call it could not make — a procedure given the wrong number of arguments",
+STOPS = {"EVAV": "a call it could not make — a procedure it could not read",
          "EVNR": "a form it had no room to make — a frozen form to thaw, or a call's body to copy",
          "EVAD": "a descent it had no room to remember"}
 
@@ -98,7 +98,7 @@ def _unindent(text):
 
 
 # A program's line in `programs.lisp`, before its text: what it is, its name, and the worker it was defined as.
-_ENTRY = re.compile(r"^;; (defun|picture|view)(?: (\S+))?, as worker (-?\d+)$")
+_ENTRY = re.compile(r"^;; (defun|closure_form|closure_starter_bindings)(?: (\S+))?, as worker (-?\d+)$")
 
 
 OPENCL_FAMILIES = ("intel_opencl2", "khronos_opencl2", "nvidia_opencl1", "intel_opencl1_igpu")
@@ -245,7 +245,8 @@ class Machine:
     on_panic = None
 
     def __init__(self, silicon=None, engine="cpu"):
-        # every procedure, picture and view defined, in order: (what, worker, name, text) — ▶ `write_programs`
+        # every procedure, closure form and closure starter bindings defined, in order: (what, worker, name, text) — ▶
+        #   `write_programs`
         self.programs = []
         self._thread = threading.local()   # the worker `act_as` last chose, a thread's own (▶ `worker`)
         self.worker_moved = {}         # a `(worker N ...)` form's N -> the worker it is here (▶ `_source_forms`)
@@ -395,10 +396,10 @@ class Machine:
         return got
 
     def run_in(self, worker, text, view=None):
-        """A program's answer as (kind, value), run on worker `worker` in the bindings the view bound as `view`
-        names — the program's own where it is None. ⭐ A THREAD THAT DRIVES ONE WORKER (⚖ 2026-11-04 the resident machine):
-        the program runs on that worker beside every other worker's, and nothing waits for them to be idle, as a
-        `grid` does — what it hands out it collects. The thread acts as `worker` for the call and as it did after."""
+        """A program's answer as (kind, value), run on worker `worker` in the closure starter bindings bound by the name
+        `view` — the program's own where it is None. ⭐ A THREAD THAT DRIVES ONE WORKER (⚖ 2026-11-04 the resident
+        machine): the program runs on that worker beside every other worker's, and nothing waits for them to be idle, as
+        a `grid` does — what it hands out it collects. The thread acts as `worker` for the call and as it did after."""
         with self._evaluating():
             env = self._env_of(view)
             cell = self.comp.compose(text)
@@ -422,14 +423,15 @@ class Machine:
         return kind, value
 
     def _env_of(self, view):
-        """The bindings a program runs in: the program's own, or the view bound by that name — read once and held."""
+        """The bindings a program runs in: the program's own, or the closure starter bindings bound by that name — read
+        once and held."""
         if view is None:
             return (self.K["sys__object_reference"], 0, self.env)
         views = self.__dict__.setdefault("_views", {})
         if view not in views:
             kind, at = self.run("(begin %s)" % view)
             if kind not in (self.K["sys__object_reference"], self.K["sys__quoted_array"]) or not at:
-                raise EngineError("%r names no view (kind %s)" % (view, kind))
+                raise EngineError("%r names no closure starter bindings (kind %s)" % (view, kind))
             views[view] = (kind, 0, at)
         return views[view]
 
@@ -496,11 +498,12 @@ class Machine:
         return kind, value
 
     def bind(self, name, cell):
-        """An object — a picture, a view — bound by name; the binding keeps its own hold and this one goes back."""
+        """An object — a closure form, closure starter bindings — bound by name; the binding keeps its own hold and this
+        one goes back."""
         e, K, V = self.e, self.K, self.V
         with self._evaluating():
             lst = e.list_create()
-            for c in ((K["sys__standard"], V["sys__bindings__add"], 0), (K["sys__value_int"], 0, self.env),
+            for c in ((K["sys__standard"], V["sys__closure_bindings__add"], 0), (K["sys__value_int"], 0, self.env),
                       self.comp._cell_quoted_name(name), cell):
                 if not e.list_append(lst, *c):
                     raise EngineError("an append was refused")
@@ -512,9 +515,11 @@ class Machine:
         if kind != K["sys__value_true"]:
             raise EngineError("binding %r was refused (kind %s)" % (name, kind))
 
-    def picture(self, name, text):
-        """A program frozen and bound by name — what `sys__scheduler__add` hands another worker."""
-        self.programs.append(("picture", self.worker, name, text))
+    def closure_form(self, name, text):
+        """A program frozen and bound by name: a closure form, which carries no environment — `sys__scheduler__add` queues
+        it on another worker, which runs it in the closure starter bindings it is handed, so one form serves every set
+        of bindings."""
+        self.programs.append(("closure_form", self.worker, name, text))
         if self.recording:
             return
         cell = self.comp.compose(text)
@@ -547,13 +552,16 @@ class Machine:
         (▶ lisp/generate.lisp) and ends there."""
         return bool(self.e.process_stop(int(pid)))
 
-    def view(self, name):
-        """A read-only snapshot of the bindings as they stand, bound by name — the names a computed worker sees."""
-        self.programs.append(("view", self.worker, name, ""))
+    def closure_starter_bindings(self, name):
+        """Closure starter bindings: the read-only snapshot a closure starts from — the bindings as they stand
+        (`sys__closure_bindings__viewonly`), bound by name — the names a closure form reads on the worker that runs it.
+        ⚖ 2026-12-11 *"rename closure_bindings into closure_starter_bindings"*: the live bindings keep the verbs'
+        name, `sys__closure_bindings__*`."""
+        self.programs.append(("closure_starter_bindings", self.worker, name, ""))
         if self.recording:
             return
         e, K, V = self.e, self.K, self.V
-        self.bind(name, e.create_executable([(K["sys__standard"], V["sys__bindings__viewonly"], 0),
+        self.bind(name, e.create_executable([(K["sys__standard"], V["sys__closure_bindings__viewonly"], 0),
                                              (K["sys__object_reference"], 0, self.env)]))
 
     def defun(self, text):
@@ -566,10 +574,13 @@ class Machine:
         """A model's Lisp file — `lisp/<name>.lisp` in its folder (▶ `ModelFolder.program`) — every top-level form in
         order, handed to the evaluator as a REPL hands it a line. A `defun` — or an `if` choosing between defuns by a
         setting the boot bound — is defined as it is; three forms are the machine's rather than the language's:
-            (worker N form ...)     the forms inside defined as worker N (▶ `act_as`) — or as the worker the model
-                                    moved N to in `worker_moved` (Qwen's CPU, worker 1, after a group's cards)
-            (picture name form)     the form frozen and bound by name, for `sys__scheduler__add` to hand another worker
-            (view name)             the bindings as they stand, bound by name — what a computed worker sees"""
+            (worker N form ...)            the forms inside defined as worker N (▶ `act_as`) — or as the worker the
+                                           model moved N to in `worker_moved` (Qwen's CPU, worker 1, after a group's
+                                           cards)
+            (closure_form name form)       the form frozen and bound by name, a closure form for `sys__scheduler__add`
+                                           to queue on another worker
+            (closure_starter_bindings name)  the bindings as they stand, bound by name — the closure starter bindings
+                                           a closure form reads on the worker that runs it"""
         with open(path, encoding="utf-8") as f:            # its comments are UTF-8, whatever the system's own
             self._source_forms(read_all(f.read()), os.path.basename(path))
 
@@ -581,15 +592,15 @@ class Machine:
                 self.act_as(self.worker_moved.get(form[1], form[1]))
                 self._source_forms(form[2:], name)
                 self.act_as(before)
-            elif head == "picture":
-                self.picture(form[1], to_text(form[2]))
-            elif head == "view":
-                self.view(form[1])
+            elif head == "closure_form":
+                self.closure_form(form[1], to_text(form[2]))
+            elif head == "closure_starter_bindings":
+                self.closure_starter_bindings(form[1])
             elif head in ("defun", "if"):
                 self.defun(to_text(form))
             else:
-                raise EngineError("%s: a top-level form is a defun, an if, worker, picture or view — not %r"
-                                  % (name, to_text(form)[:60]))
+                raise EngineError("%s: a top-level form is a defun, an if, worker, closure_form or "
+                                  "closure_starter_bindings — not %r" % (name, to_text(form)[:60]))
 
     def bind_values(self, values):
         """Names bound to values, `{name: value}`: an int, a float, True or False, or a form's text (a plane, say),
@@ -600,7 +611,7 @@ class Machine:
             return repr(float(v)) if isinstance(v, float) else str(v)
         items = sorted(values.items())
         for at in range(0, len(items), 32):
-            self.must("(begin %s (< 0 1))" % " ".join("(sys__bindings__add %d '%s %s)" % (self.env, k, text(v))
+            self.must("(begin %s (< 0 1))" % " ".join("(sys__closure_bindings__add %d '%s %s)" % (self.env, k, text(v))
                                                        for k, v in items[at:at + 32]), "the values", "sys__value_true")
 
     def array(self, name, items):
@@ -657,8 +668,8 @@ class Machine:
         before = self.worker
         for what, worker, name, text in held:
             self.act_as(worker)
-            {"defun": lambda: self.defun(text), "picture": lambda: self.picture(name, text),
-             "view": lambda: self.view(name)}[what]()
+            {"defun": lambda: self.defun(text), "closure_form": lambda: self.closure_form(name, text),
+             "closure_starter_bindings": lambda: self.closure_starter_bindings(name)}[what]()
         self.act_as(before)
         self.read_from = path
         return True
@@ -736,12 +747,12 @@ class Machine:
     def matrix_turboquant(self, name, planes, codes_halves, scales_at, rows, cols, bits):
         """A TurboQuant matrix bound by name (▶ `matrix_turboquant_text`), made by the worker this thread acts as — the
         one whose planes they are."""
-        self.must("(sys__bindings__add %d '%s %s)" % (self.env, name, self.matrix_turboquant_text(
+        self.must("(sys__closure_bindings__add %d '%s %s)" % (self.env, name, self.matrix_turboquant_text(
             planes, codes_halves, scales_at, rows, cols, bits)), "the matrix %r" % name, "sys__value_true")
 
     def _bound(self, getnew, asked, name, payload):
         with self._evaluating():
-            kind, ref = self.comp.run("(let ((b %s)) (sys__bindings__add %d '%s b) b)" % (getnew, self.env, name))
+            kind, ref = self.comp.run("(let ((b %s)) (sys__closure_bindings__add %d '%s b) b)" % (getnew, self.env, name))
         if kind != self.K["sys__object_reference"]:
             raise EngineError("a buffer of %s for %r was refused (fault %s)" % (asked, name, self.e.sys.fault()))
         at = self.e.sys.peek(self.e.sys.full_address(ref))[2][0]
@@ -756,11 +767,11 @@ class Machine:
         """A node array of the cells, bound by name — a verb's plane table."""
         text = ("(let ((t (sys__object__create %d %d))) " % (self.K["sys__node_array"], len(cells))
                 + " ".join("(sys__node_array__set t %d %s)" % (i, c) for i, c in enumerate(cells))
-                + " (sys__bindings__add %d '%s t))" % (self.env, name))
+                + " (sys__closure_bindings__add %d '%s t))" % (self.env, name))
         self.must(text, "the table %r" % name, "sys__value_true")
 
     def node_array(self, name, n):
-        self.must("(let ((t (sys__object__create %d %d))) (sys__bindings__add %d '%s t))"
+        self.must("(let ((t (sys__object__create %d %d))) (sys__closure_bindings__add %d '%s t))"
                   % (self.K["sys__node_array"], n, self.env, name), "the array %r" % name, "sys__value_true")
 
     def read(self, at, nbytes):

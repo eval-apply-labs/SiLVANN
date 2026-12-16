@@ -89,6 +89,97 @@ static sys__heap_node nn_abi__vector__rotate_adjacent_pairs(const sys__heap_node
     return nn_abi__answer__operand(&argv[2]);
 }
 
+/* `(nn__matrix__rotate_adjacent_pairs values angles out rows heads row_stride head_stride rotated inverse)` —
+ * `nn__vector__rotate_adjacent_pairs` for `rows` rows in one launch, each by its own angles: row `r`'s first turned half
+ * `row_stride` halves on in `values` and `out`, its `heads` heads `head_stride` apart, its angles `rotated` floats on in
+ * `angles` (the cosines then the sines). `out` may be `values`. Refused: an odd `rotated` or one past the stride, heads
+ * past a row (NPLN), a room the rows pass (NPBN), `inverse` neither 0 nor 1. */
+static sys__heap_node nn_abi__matrix__rotate_adjacent_pairs(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 9u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at[3] = {0}, room[3] = {0}, dims[5] = {0};
+    for (unsigned i = 0u; i < 3u; ++i)
+        if (!nn__primitives__room(&argv[i], &at[i], &room[i])) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    for (unsigned i = 0u; i < 5u; ++i)
+        if (!nn__attention__zzprivate_dim(&argv[3u + i], &dims[i])) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (argv[8].dtype != SYS__KIND__VALUE_INT || argv[8].args[0] > 1ull) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t rows = dims[0], heads = dims[1], row_stride = dims[2], head_stride = dims[3], rotated = dims[4];
+    if (rotated % 2ull != 0ull || rotated > head_stride || (heads - 1ull) * head_stride + rotated > row_stride)
+        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_LENGTH);
+    const uint64_t halves = (rows - 1ull) * row_stride + (heads - 1ull) * head_stride + rotated;
+    if (!nn__primitives__fits(halves, room[0]) || !nn__primitives__fits(halves, room[2]) || 4ull * rows * rotated > room[1])
+        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__matrix__rotate_adjacent_pairs((uint16_t*)(uintptr_t)at[2], (const uint16_t*)(uintptr_t)at[0], (const float*)(uintptr_t)at[1], rows, heads,
+                                          head_stride, row_stride, rotated, argv[8].args[0], ctx->fault_word);
+    return nn_abi__answer__operand(&argv[2]);
+}
+
+/* `(nn__matrix__attention_absorb query weights out heads nope latent stride scale rows)` — `nn__vector__attention_absorb`
+ * for `rows` rows in one launch: row `t`'s queries `heads · nope` halves on, its absorbed latents `heads · latent` on. */
+static sys__heap_node nn_abi__matrix__attention_absorb(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 9u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at[3] = {0}, room[3] = {0}, heads = 0, nope = 0, latent = 0, stride = 0, rows = 0;
+    if (argv[7].dtype != SYS__KIND__VALUE_FLOAT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    for (unsigned i = 0u; i < 3u; ++i)
+        if (!nn__primitives__room(&argv[i], &at[i], &room[i])) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (!nn__attention__zzprivate_dim(&argv[3], &heads) || !nn__attention__zzprivate_dim(&argv[4], &nope)
+     || !nn__attention__zzprivate_dim(&argv[5], &latent) || !nn__attention__zzprivate_dim(&argv[6], &stride)
+     || !nn__attention__zzprivate_dim(&argv[8], &rows))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (nope > stride || !nn__primitives__fits(rows * heads * nope, room[0]) || !nn__primitives__fits(heads * stride * latent, room[1])
+     || !nn__primitives__fits(rows * heads * latent, room[2])) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__matrix__attention_absorb((uint16_t*)(uintptr_t)at[2], (const uint16_t*)(uintptr_t)at[0], (const uint16_t*)(uintptr_t)at[1], heads, nope, latent,
+                                     stride, (float)sys__heap_node__real(argv[7].args[0]), rows, ctx->fault_word);
+    return nn_abi__answer__operand(&argv[2]);
+}
+
+/* `(nn__matrix__attention_expand answer weights out heads width latent stride offset rows)` —
+ * `nn__vector__attention_expand` for `rows` rows in one launch: row `t`'s latents `heads · latent` halves on, its
+ * expanded answers `heads · width` on. */
+static sys__heap_node nn_abi__matrix__attention_expand(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 9u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at[3] = {0}, room[3] = {0}, heads = 0, width = 0, latent = 0, stride = 0, rows = 0;
+    for (unsigned i = 0u; i < 3u; ++i)
+        if (!nn__primitives__room(&argv[i], &at[i], &room[i])) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (!nn__attention__zzprivate_dim(&argv[3], &heads) || !nn__attention__zzprivate_dim(&argv[4], &width)
+     || !nn__attention__zzprivate_dim(&argv[5], &latent) || !nn__attention__zzprivate_dim(&argv[6], &stride)
+     || argv[7].dtype != SYS__KIND__VALUE_INT || !nn__attention__zzprivate_dim(&argv[8], &rows))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t offset = argv[7].args[0];
+    if (offset > stride || width > stride - offset || !nn__primitives__fits(rows * heads * latent, room[0])
+     || !nn__primitives__fits(heads * stride * latent, room[1]) || !nn__primitives__fits(rows * heads * width, room[2]))
+        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__matrix__attention_expand((uint16_t*)(uintptr_t)at[2], (const uint16_t*)(uintptr_t)at[0], (const uint16_t*)(uintptr_t)at[1], heads, width, latent,
+                                     stride, offset, rows, ctx->fault_word);
+    return nn_abi__answer__operand(&argv[2]);
+}
+
+/* `(nn__matrix__copy_rows in in_stride out out_stride width rows)` — `rows` rows of `width` halves, `in_stride` halves
+ * apart in `in`, written `out_stride` apart in `out`, in one launch: a part of each row of a wider record into rows of
+ * its own, or a chunk's rows into the rows of a wider record. `in` and `out` do not overlap. Answers `out`. */
+static sys__heap_node nn_abi__matrix__copy_rows(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 6u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t in_at = 0, in_room = 0, out_at = 0, out_room = 0, in_stride = 0, out_stride = 0, width = 0, rows = 0;
+    if (!nn__primitives__room(&argv[0], &in_at, &in_room) || !nn__primitives__room(&argv[2], &out_at, &out_room)
+     || !nn__attention__zzprivate_dim(&argv[1], &in_stride) || !nn__attention__zzprivate_dim(&argv[3], &out_stride)
+     || !nn__attention__zzprivate_dim(&argv[4], &width) || !nn__attention__zzprivate_dim(&argv[5], &rows))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (width > in_stride || width > out_stride) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_LENGTH);
+    if (!nn__primitives__fits((rows - 1ull) * in_stride + width, in_room) || !nn__primitives__fits((rows - 1ull) * out_stride + width, out_room))
+        return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const uint64_t in_end = in_at + 2ull * ((rows - 1ull) * in_stride + width), out_end = out_at + 2ull * ((rows - 1ull) * out_stride + width);
+    if (in_at < out_end && out_at < in_end) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_BOUNDS);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    nn->nn__matrix__copy((uint16_t*)(uintptr_t)out_at, out_stride, (const uint16_t*)(uintptr_t)in_at, in_stride, width, rows);
+    return nn_abi__answer__operand(&argv[2]);
+}
+
 /* `(nn__vector__attention_softmax_sink scores sink rows length)` — each of `rows` rows of `length` scores (fp32) made weights,
  * its sum taking one more term `exp(sink[r])` (`sink` rows halves): DeepSeek-V4's attention sink. In place. */
 static sys__heap_node nn_abi__vector__attention_softmax_sink(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
@@ -380,6 +471,10 @@ SYS__ENGINE__ABI__ENTRY(nn_abi__vector__rotate_halves)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__attention_decode)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__rope_angles)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__rotate_adjacent_pairs)
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__rotate_adjacent_pairs)
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__attention_absorb)
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__attention_expand)
+SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__copy_rows)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__attention_softmax_sink)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__attention_score)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__attention_mix)

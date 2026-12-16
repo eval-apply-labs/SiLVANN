@@ -1,6 +1,7 @@
 """SiLVANN's command line for what is not the server.
 
-    python3 silvann_core.py download-model <name>     a model into models/<name>/, from Hugging Face — or, when it is
+    python3 silvann_core.py download-model <name>     a model into models/<name>/, from Hugging Face (a pack this
+                                                      release does not list by its repository, owner/name) — or, when it is
                                                       there, the files of its pack it lacks or holds otherwise
     python3 silvann_core.py check-model <name> [--json]   what download-model would fetch for a model that is here
     python3 silvann_core.py check-versions [--json]   each model here against its pack's version: update or done
@@ -304,14 +305,29 @@ def main(argv):
         return hf_token(argv[1:])
     if argv[:1] == ["users"]:
         return users_command(argv[1:])
+    if len(argv) >= 2 and argv[0] in ("loader-status", "loader-allow"):
+        # a model the engine does not recognise and its own Python initializer (▶ silvann_runtime/model_loader.py): what
+        #   the UI asks before it starts a server — the file, its hash, whether the person said yes to it — and their yes
+        from silvann_runtime import model_loader
+        folder = str(MODELS / argv[1])
+        if argv[0] == "loader-allow":
+            try:
+                model_loader.allow(folder, argv[2] if len(argv) > 2 else "")
+            except Refused as ex:
+                raise SystemExit(str(ex))
+        print(json.dumps(model_loader.status(folder)))
+        return 0
     if len(argv) >= 2 and argv[0] == "download-model":
         if not os.environ.get("HF_TOKEN") and saved_token():
             os.environ["HF_TOKEN"] = saved_token()          # huggingface_hub reads it at each request
+        # a pack this release does not list is named by its repository, owner/name: its folder is the name's
+        repo = argv[1] if argv[1].count("/") == 1 and all(argv[1].split("/")) else None
+        name = argv[1].split("/")[-1] if repo else argv[1]
         try:
-            folder = ensure_model(str(MODELS / argv[1]), yes=True)
+            folder = ensure_model(str(MODELS / name), repo=repo, yes=True)
         except Refused as ex:
             raise SystemExit(str(ex))
-        print("%s is in %s — configs: %s" % (argv[1], folder, default_config(folder)))
+        print("%s is in %s — configs: %s" % (name, folder, default_config(folder)))
         return 0
     if len(argv) >= 2 and argv[0] == "check-model":
         if not os.environ.get("HF_TOKEN") and saved_token():

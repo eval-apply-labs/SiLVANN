@@ -18,7 +18,7 @@
  * is ready"*.
  *
  * A program asks a worker for a value and names where the value goes (`sys__scheduler__add`), so nothing has to find it
- * afterwards: whoever holds the answer reads it. It is a value like any other — bound, passed in a picture's names,
+ * afterwards: whoever holds the answer reads it. It is a value like any other — bound, passed in a closure's bindings,
  * handed to another computation — and it lives as long as somebody holds it: the asker, each reader, and the request
  * on its way, which keeps it until the value is filed. An asker that walks away leaves nothing behind.
  *

@@ -18,10 +18,12 @@
 ;;   CARDS GROUP          how many cards, and their group's number
 ;;   TP_POS               a node array: the position, set by card 0 before it hands the others their token — a
 ;;                        prompt chunk's first position, and TP_N its rows
-;;   TP_I                 a node array, a cell a card: the layer a card's picture is at — a picture writes no binding
+;;   TP_I                 a node array, a cell a card: the layer a card's closure form is at — a closure form writes no
+;;                        binding
 ;;   TOP_K                the router's picks: the cell past them says which card adds the shared expert
 ;;   X_OF H_OF ZERO_OF CS_OF MIXER_OF MLP_OF XS_OF H1S_OF MIXER_ROWS_OF MLP_ROWS_OF
-;;                        a card's own buffers and tables, an array indexed by its worker: a picture names them through
+;;                        a card's own buffers and tables, an array indexed by its worker: a closure form names them
+;;                        through
 ;;                        (sys__worker__id), as it cannot call a procedure
 
 
@@ -29,48 +31,48 @@
 (if ROUTED
     (if CARD_TIER
         (defun (mlp_tp i)
-          (begin (ai_qwen_3__pre_expert h (nth PRE i) hand picks)
+          (begin (ai_qwen_3__pre_expert h (nth PRE i) handed_input picks)
                  ;; the visit first, so the CPU runs beside the cards' experts (▶ qwen3_5.lisp ⑤)
-                 (ai_qwen_3__experts hand picks (nth EXPERTS_TIER i) routed_k nn__expert_tier 1)
+                 (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER i) routed_k nn__expert_tier 1)
                  (sys__node_array__set HERE 0 i)
                  (let ((expert_sum (sys__scheduler__add CPU names xq_ready)))     ; answered as the CPU's c_routed
-                   (ai_qwen_3__experts hand picks (nth EXPERTS_TIER i) routed_k nn__expert_tier)
+                   (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER i) routed_k nn__expert_tier)
                    (nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES))
                  (nn__vector__add routed routed_k routed HIDDEN)
                  (if (eq? (nth picks TOP_K) 1)
-                     (ai_qwen_3__post_expert h hand routed (nth POST i) x)
+                     (ai_qwen_3__post_expert h handed_input routed (nth POST i) x)
                      (nn__vector__add h routed x HIDDEN))
                  (nn__vector__partials_reduce GROUP x x HIDDEN)))
         (defun (mlp_tp i)
-          (begin (ai_qwen_3__pre_expert h (nth PRE i) hand picks)
+          (begin (ai_qwen_3__pre_expert h (nth PRE i) handed_input picks)
                  (sys__node_array__set HERE 0 i)
                  (let ((expert_sum (sys__scheduler__add CPU names xq)))
                    (nn__buffer__copy (sys__answer__wait expert_sum) routed HIDDEN_BYTES))
-                 (ai_qwen_3__post_expert h hand routed (nth POST i) x)
+                 (ai_qwen_3__post_expert h handed_input routed (nth POST i) x)
                  (nn__vector__partials_reduce GROUP x x HIDDEN))))
     (defun (mlp_tp i) (nn__vector__mlp h (nth MLP i) x h GROUP)))
 
 (if ROUTED
     (if CARD_TIER
         (defun (mlp_rows_tp i n)
-          (begin (ai_qwen_3__pre_expert_rows h1s (nth PRE i) hands n)
-                 (nn__expert_tier__note hands nn__expert_tier (nth LAYER i) n HAND_ROW HAND_PICKS_AT
+          (begin (ai_qwen_3__pre_expert_rows h1s (nth PRE i) handed_inputs n)
+                 (nn__expert_tier__note handed_inputs nn__expert_tier (nth LAYER i) n HANDED_INPUT_ROW HANDED_INPUT_PICKS_AT
                                         nn__expert_major__vram_promotion_threshold_picks)
                  (sys__node_array__set HERE 0 i) (sys__node_array__set nrows 0 n)
                  (let ((expert_sums (sys__scheduler__add CPU names xr)))          ; answered as the CPU's c_rrows
-                   (ai_qwen_3__experts_rows hands (nth EXPERTS_TIER_ROWS i) rrows_k n nn__expert_tier)
+                   (ai_qwen_3__experts_rows handed_inputs (nth EXPERTS_TIER_ROWS i) rrows_k n nn__expert_tier)
                    (while '(eq? (sys__answer__ready expert_sums) (< 1 0)) '(< 0 1))
                    (nn__buffer__copy (sys__answer__wait expert_sums) rrows ROWS_BYTES))
                  (nn__vector__add rrows rrows_k rrows ROWS_HALVES)
-                 (ai_qwen_3__post_expert_rows h1s hands rrows (nth POST i) xs n)
+                 (ai_qwen_3__post_expert_rows h1s handed_inputs rrows (nth POST i) xs n)
                  (nn__vector__partials_reduce GROUP xs xs (* n HIDDEN))))
         (defun (mlp_rows_tp i n)
-          (begin (ai_qwen_3__pre_expert_rows h1s (nth PRE i) hands n)
+          (begin (ai_qwen_3__pre_expert_rows h1s (nth PRE i) handed_inputs n)
                  (sys__node_array__set HERE 0 i) (sys__node_array__set nrows 0 n)
                  (let ((expert_sums (sys__scheduler__add CPU names xr)))
                    (while '(eq? (sys__answer__ready expert_sums) (< 1 0)) '(< 0 1))
                    (nn__buffer__copy (sys__answer__wait expert_sums) rrows ROWS_BYTES))
-                 (ai_qwen_3__post_expert_rows h1s hands rrows (nth POST i) xs n)
+                 (ai_qwen_3__post_expert_rows h1s handed_inputs rrows (nth POST i) xs n)
                  (nn__vector__partials_reduce GROUP xs xs (* n HIDDEN)))))
     (defun (mlp_rows_tp i n) (nn__matrix__mlp h1s (nth MLP_ROWS i) xs n GROUP)))
 
@@ -96,8 +98,8 @@
     (type x)))
 
 
-;; ── every other card: its angles, its residual from card 0, its layers — one picture, the same for each card ─────────
-(picture tp_card
+;; ── every other card: its angles, its residual from card 0, its layers — one closure form, the same for each card ────
+(closure_form tp_card
   (begin
     (nn__vector__rope_angles (nth CS_OF (sys__worker__id)) (nth TP_POS 0) THETA ROTARY)
     (nn__vector__partials_reduce GROUP (nth ZERO_OF (sys__worker__id)) (nth X_OF (sys__worker__id)) HIDDEN)
@@ -116,13 +118,13 @@
                   (if CARD_TIER
                       (begin
                         (ai_qwen_3__pre_expert (nth H_OF (sys__worker__id)) (nth (nth PRE_OF (sys__worker__id)) (nth TP_I (sys__worker__id)))
-                                               (nth HAND_OF (sys__worker__id)) (nth PICKS_OF (sys__worker__id)))
-                        (ai_qwen_3__experts (nth HAND_OF (sys__worker__id)) (nth PICKS_OF (sys__worker__id))
+                                               (nth HANDED_INPUT_OF (sys__worker__id)) (nth PICKS_OF (sys__worker__id)))
+                        (ai_qwen_3__experts (nth HANDED_INPUT_OF (sys__worker__id)) (nth PICKS_OF (sys__worker__id))
                                             (nth (nth EXPERTS_TIER_OF (sys__worker__id)) (nth TP_I (sys__worker__id)))
                                             (nth ROUTED_K_OF (sys__worker__id)) nn__expert_tier)
                         (if (eq? (nth (nth PICKS_OF (sys__worker__id)) TOP_K) 1)
                             (begin
-                              (ai_qwen_3__post_expert (nth ZERO_OF (sys__worker__id)) (nth HAND_OF (sys__worker__id))
+                              (ai_qwen_3__post_expert (nth ZERO_OF (sys__worker__id)) (nth HANDED_INPUT_OF (sys__worker__id))
                                                       (nth ROUTED_K_OF (sys__worker__id))
                                                       (nth (nth POST_OF (sys__worker__id)) (nth TP_I (sys__worker__id)))
                                                       (nth X_OF (sys__worker__id)))
@@ -155,7 +157,7 @@
     (type xs)))
 
 ;; every other card: zeros where card 0 has the chunk's embeddings, the group's reduce of them its rows, then its layers
-(picture tp_rows_card
+(closure_form tp_rows_card
   (begin
     (nn__vector__zero (nth XS_OF (sys__worker__id)))
     (nn__vector__partials_reduce GROUP (nth XS_OF (sys__worker__id)) (nth XS_OF (sys__worker__id)) (* (nth TP_N 0) HIDDEN))
@@ -178,5 +180,5 @@
               (sys__node_array__set TP_I (sys__worker__id) (+ (nth TP_I (sys__worker__id)) 1))))
     (type x)))
 
-;; what a card's picture sees: the bindings as they stand
-(view tp_names)
+;; what a card's closure form sees: the closure starter bindings, the bindings as they stand
+(closure_starter_bindings tp_names)

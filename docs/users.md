@@ -311,10 +311,12 @@ download a model too, with its progress.
 
 A model lands in `models/<name>/` with a `configs/default.json` and its program in `lisp/` — the Lisp the evaluator
 runs it with, yours to read and change. A pack carries a program for each release that changed it, `lisp/v0.24.0/` and
-so on, and a release reads the one of the highest release at or below its own: an update of SiLVANN reads the program
-written for it, and an older release keeps reading its own. A server's boot fetches this release's program from the pack
-when the folder does not hold it as the pack does — a few files of text; a file you changed is kept, and the boot says
-so. Your own program goes in `lisp/dev/`, which a boot reads before any other and never fetches over.
+so on, and a release reads the one of the highest release at or below its own and of its own major — a 3.x release a
+`v3.*` folder alone: an update of SiLVANN reads the program written for it, and an older release keeps reading its own.
+A model whose pack has no program for the release's major yet is refused at its boot, saying so, until its pack has one.
+A server's boot fetches this release's program from the pack when the folder does not hold it as the pack does — a few
+files of text; a file you changed is kept, and the boot says so. Your own program goes in `lisp/dev/`, which a boot
+reads before any other and never fetches over.
 
 **An update fetches what changed.** A pack carries its version (`version.json`), raised whenever its files change,
 and a folder keeps the version it was downloaded or last updated at: the UI's **Download models** says **update** or
@@ -419,7 +421,7 @@ went leaves it two minutes after its last answer or ping (`POST /sessions/ping`,
 
 If the engine's evaluator stops — a word like `EVAV`, `EVNR` or `EVAD` in front of the answer's error (`EVNR` and
 `EVAD`: its heap had no room) — the model's machine is shut down and the server ends with it, its last line
-`⛔ stopped: EVAV — …`, which the UI shows (`silvann_cli` says the server has stopped, and ends). Every conversation is
+`⛔ stopped: EVNR — …`, which the UI shows (`silvann_cli` says the server has stopped, and ends). Every conversation is
 saved as it ends, and one that was on the card is read again from its text the next time it runs. Nothing starts the
 server again by itself: start it from the UI's Options, or as you started it.
 
@@ -763,7 +765,7 @@ split over two CPU sockets — they are written once, at the first start, to `mo
 when a token picks it, so the disk's speed is the answer's speed. On our test machine GLM 5.3 Flash answered at
 5.7 tokens a second with 128 GB of RAM from a disk that reads 5 GB/s. Keep the disk cool: a hot NVMe drive slows itself down. Every measurement: [`results.md`](results.md). The engine keeps as many experts
 as the memory there is allows — the process's own limit when it has one — less a quarter of it for everything else,
-at least 3 GB and at most 8 GB: a machine where the server may hold 32 GB keeps about 24 GB of experts.
+at least 3 GB and at most 4 GB: a machine where the server may hold 32 GB keeps about 28 GB of experts.
 
 **The next layer's experts read ahead** (`experts_ahead`, `"auto"` by default — the Qwen MoE models and GLM 5.3 Flash):
 each layer's router also guesses the next layer's picks, and the experts it guesses best that are not in memory are read

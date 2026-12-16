@@ -22,6 +22,7 @@
 #include "ai_deepseek_4/language_contract.cuh"
 #include "ai_qwen_4/language_contract.cuh"
 #include "ai_thinkingmachines__inkling_2/language_contract.cuh"
+#include "ai_baidu__ernie_5_5/language_contract.cuh"
 #include "language_contract_kinds.cuh"
 
 /* Each package's card side. */
@@ -33,5 +34,6 @@
 #include "ai_deepseek_4/manifest__gpu.cuh"
 #include "ai_qwen_4/manifest__gpu.cuh"
 #include "ai_thinkingmachines__inkling_2/manifest__gpu.cuh"
+#include "ai_baidu__ernie_5_5/manifest__gpu.cuh"
 
 #endif /* SILVANN__PACKAGES_MANIFEST__GPU_CUH */

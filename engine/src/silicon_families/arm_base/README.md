@@ -27,7 +27,9 @@ Raspberry Pi 3) has no Arm family: the host family runs the language and answers
   not cover:
   - the exact GEMVs (`nn__vector__matrix_multiply_vector_tq_tqfp16_fp16`, `_groups`, `_groups_n`, `_groups_sum`) — at 4 bits a byte's two codes split and
     each level's half found by `tbl` in two tables of sixteen; at 8 a table of 256 floats; at 16 the code is the weight —
-    eight running sums of four lanes, one order for every dot (`arm_base__zzprivate_sum8`);
+    eight running sums of four lanes, one order for every dot (`arm_base__zzprivate_sum8`); the weighted sum over a chunk's
+    rows (`nn__matrix__matrix_multiply_grouped_sum_tq{8,4}_tqfp16_fp16`, the shared down) through `_groups_sum` an input at a
+    time, each input that door's bytes;
   - the expert-major GEMM (`nn__expert__rows`, `nn__expert__rows_sum`, `nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16`) — a prompt's routed experts: rows decoded
     once to floats, three rows by four pairs in eight passes, each (row, pair) summed as the gemv sums it, so the gemv's bits;
   - the expert-major GEMM in integers (`nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16`, `nn__expert__rows_sum_int8`, with `experts_int8`) — `x` quantised

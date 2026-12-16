@@ -470,8 +470,29 @@ def _one_boot_at_a_time():
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+def _ask_loader(folder, yes):
+    """⭐ A MODEL THE ENGINE DOES NOT RECOGNISE RUNS ITS OWN PYTHON ONLY AFTER A YES (▶ silvann_runtime/model_loader.py):
+    asked here at a terminal, the file named so it is read first; given by `--run-model-loader`; else the boot is
+    refused with the question. A yes is kept for those bytes, and a file that changes is asked about again."""
+    from silvann_runtime import model_loader
+    now = model_loader.status(str(folder))
+    if now is None or now["allowed"]:
+        return
+    if not yes:
+        if not sys.stdin.isatty():
+            raise model_loader.unconfirmed(str(folder))
+        print("[silvann_server] ⚠ %s\n[silvann_server]   show code: %s  (SHA-256 %s)"
+              % (model_loader.QUESTION, now["file"], now["sha256"]), flush=True)
+        if input("[silvann_server]   run it? [y/N] ").strip().lower() not in ("y", "yes"):
+            raise SR.Refused("%s's Python initializer was not run: the model was not started" % folder.name)
+    model_loader.allow(str(folder), now["sha256"])
+    print("[silvann_server] %s runs its own initializer, %s (SHA-256 %s)" % (folder.name, now["file"], now["sha256"][:12]),
+          flush=True)
+
+
 def _boot(args):
     folder = Path(ensure_model(args.model))
+    _ask_loader(folder, args.run_model_loader)
     if args.config:
         p = Path(args.config)
         if not p.exists():
@@ -2670,6 +2691,9 @@ def main():
     p.add_argument("--model", required=True, help="the model folder (fetched from Hugging Face if it is not there)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)          # the port the UI looks for by default
+    p.add_argument("--run-model-loader", action="store_true",
+                   help="yes to a model the engine does not recognise running its own Python initializer "
+                        "(lisp/…/silvann_model_loader.py) — read it first")
     args = p.parse_args()
     for line in USERS.settle():                               # a machine from before its mode was written keeps it
         print("[silvann_server] %s" % line, flush=True)

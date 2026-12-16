@@ -24,6 +24,12 @@
  *             in pick order at the end, so the answer is the same whatever order the experts ran in. With a tier, only
  *             the picks marked held are this worker's, four experts a batch, each waited for only while its copy is on
  *             its way. `mask`, where it is not 0, is handed the picks before the rows are summed.
+ * ⭐ A's PICKS IN ASCENDING EXPERT INDEX (src/docs/design/pending/integer_experts.md §2): with A's products a position's
+ *   downs are summed, and a row's sums laid out, by the experts' index — on every side and in both forms one order.
+ *   With `apart` each worker keeps its picks' products apart — `position` a slot a pick at `routed` (K·H floats, the
+ *   pick's place in the hand its slot), `rows` a slot a row's pick (n·K·H floats, a row's picks by index) — and one
+ *   worker sums every worker's after: `sum` and `rows_sum`, `others` (0 none) another worker's slots of the same shape,
+ *   each slot filled by one of the two. The answer is the one-worker sum's to the bit.
  * Each answers 0, or the fault to answer with. */
 static uint64_t nn__routed__top_k(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights, uint64_t logits,
                                   uint64_t bias, float scale, uint64_t n, uint64_t k, uint64_t* chosen);
@@ -32,6 +38,11 @@ static uint64_t nn__routed__top_k(sys__engine__ctx* ctx, const nn__dispatcher* n
 static uint64_t nn__routed__top_k_scored(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights,
                                          uint64_t logits, uint64_t bias, float scale, uint64_t n, uint64_t k, uint64_t score,
                                          uint64_t* chosen);
+/* `top_k_scored` over two routers' logits — `logits` the first's `n`, then the second's — an expert's score their scores'
+ *   sum and each weight times its expert's `factor` (▶ `nn__vector__top_k_scored_pair`) */
+static uint64_t nn__routed__top_k_scored_pair(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights,
+                                              uint64_t logits, uint64_t bias, uint64_t factor, uint64_t n, uint64_t k,
+                                              uint64_t score, uint64_t* chosen);
 /* ⭐ A GUESS OF ANOTHER LAYER'S PICKS (NN-138): `top_k_scored` into `picks` — its `k` the guess's width, the likeliest
  *   first — launched and not waited for where the picks are the card's view of the heap, so the router's own pick after it
  *   waits for both; elsewhere waited for as `top_k` is. */
@@ -42,5 +53,9 @@ static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__dispatcher
                                      uint64_t picks, const nn__expert_tier* tier, uint64_t routed, nn__routed__done* done);
 static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn, const nn__routed* r, uint64_t hands, uint64_t n,
                                  const nn__expert_tier* tier, uint64_t routed, nn__routed__rows_mask mask, void* model);
+static uint64_t nn__routed__sum(sys__engine__ctx* ctx, const nn__dispatcher* nn, const nn__routed* r, uint64_t products, uint64_t others,
+                                uint64_t picks, uint64_t routed);
+static uint64_t nn__routed__rows_sum(sys__engine__ctx* ctx, const nn__dispatcher* nn, const nn__routed* r, uint64_t products,
+                                     uint64_t others, uint64_t n, uint64_t routed);
 
 #endif /* SILVANN__PACKAGES_NN_CPU_ROUTED__HEADER_CUH */

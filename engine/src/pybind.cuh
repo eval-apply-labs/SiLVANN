@@ -476,24 +476,25 @@ PYBIND11_MODULE(SILVANN_MODULE_NAME, m) {
        "Build a list from cells in one call; answers the cell that names it. It takes nothing: a caller "
        "that nested one form into another owns both and gives the inner one back.");
 
-    /* A program frozen into something nobody may write to, and a program back from one. A caller holds
+    /* A program frozen into a closure form, which nobody may write to, and a program back from one. A caller holds
      * both after a freeze and holds the new list after a thaw — neither call gives anything back by
      * itself, the way nothing else through this door does either. */
     m.def("freeze", [](std::tuple<unsigned int, unsigned long long, unsigned long long> program) {
         sys__heap_node got;
         const sys__heap_node cell = engine_abi__cell__make(std::get<0>(program), std::get<1>(program), std::get<2>(program));
-        if (!silvann_wheel_short([&] { return engine_abi__picture__freeze(cell, &got); }))
-            throw std::runtime_error("the program has no picture");
+        if (!silvann_wheel_short([&] { return engine_abi__closure_form__freeze(cell, &got); }))
+            throw std::runtime_error("the program has no closure form");
         return py::make_tuple((unsigned int)got.dtype, got.op_code, got.args[0]);
-    }, py::arg("program"), "Freeze a program into a picture; answers the cell that names it.");
+    }, py::arg("program"), "Freeze a program into a closure form; answers the cell that names it.");
 
-    m.def("thaw", [](std::tuple<unsigned int, unsigned long long, unsigned long long> picture) {
+    m.def("thaw", [](std::tuple<unsigned int, unsigned long long, unsigned long long> closure_form) {
         sys__heap_node got;
-        const sys__heap_node cell = engine_abi__cell__make(std::get<0>(picture), std::get<1>(picture), std::get<2>(picture));
-        if (!silvann_wheel_short([&] { return engine_abi__picture__thaw(cell, &got); }))
-            throw std::runtime_error("the picture did not come back");
+        const sys__heap_node cell = engine_abi__cell__make(std::get<0>(closure_form), std::get<1>(closure_form),
+                                                           std::get<2>(closure_form));
+        if (!silvann_wheel_short([&] { return engine_abi__closure_form__thaw(cell, &got); }))
+            throw std::runtime_error("the closure form did not come back");
         return py::make_tuple((unsigned int)got.dtype, got.op_code, got.args[0]);
-    }, py::arg("picture"), "Make a private list from a picture; answers the cell that names it.");
+    }, py::arg("closure_form"), "Make a private list from a closure form; answers the cell that names it.");
 
     /* Running one, named the way a program names anything. */
     m.def("execute", [](std::tuple<unsigned int, unsigned long long, unsigned long long> bindings,
@@ -505,7 +506,7 @@ PYBIND11_MODULE(SILVANN_MODULE_NAME, m) {
             throw std::runtime_error("execute did not run");
         return py::make_tuple((unsigned int)got.dtype, got.args[0]);
     }, py::arg("bindings"), py::arg("program"),
-       "Run a PICTURE of a program against an environment, both named by a cell.");
+       "Run a CLOSURE FORM of a program against an environment, both named by a cell.");
 
     m.def("release", [](unsigned long long offset) { return silvann_wheel_short([&] { return engine_abi__heap_object__release(offset); }); },
           py::arg("offset"),
@@ -570,7 +571,7 @@ PYBIND11_MODULE(SILVANN_MODULE_NAME, m) {
             throw std::runtime_error("eval did not run");
         return py::make_tuple(kind, value);
     }, py::arg("bindings"), py::arg("program"),
-       "Run a PICTURE of a program; answers (kind, value). Freeze a list to get one.");
+       "Run a CLOSURE FORM of a program; answers (kind, value). Freeze a list to get one.");
 
     /* Run a program on the worker named, queued there with the host as the caller. The answer comes back as the
      * same pair `eval` gives; `outcome` is what happened, so a caller with no value can tell a refusal from a
@@ -580,7 +581,7 @@ PYBIND11_MODULE(SILVANN_MODULE_NAME, m) {
         const int ok = silvann_wheel_long([&] { return engine_abi__program__dispatch(bindings, program, onto, &kind, &value, &outcome); });
         return py::make_tuple(kind, value, outcome, ok != 0);
     }, py::arg("bindings"), py::arg("program"), py::arg("onto") = 1u,
-       "Dispatch a program picture onto a worker. -> (kind, value, outcome, ran).");
+       "Dispatch a program's closure form onto a worker. -> (kind, value, outcome, ran).");
 
     /* Run a program on the whole machine: worker zero runs it, every other worker resident to be given work BY it.
      * What it hands out and to whom is the program's own business. */
@@ -597,15 +598,15 @@ PYBIND11_MODULE(SILVANN_MODULE_NAME, m) {
     }, py::arg("bindings"), py::arg("program"),
        "Run a program with every booted worker available to it. -> (kind, value, ran).");
 
-    /* Scheduling from out here, as a program's `sys__scheduler__add`, `sys__answer__ready` and `sys__answer__wait` do, from the host's own
-     * slot (▶ `engine/abi/residency.cuh`). The workers are resident, so they work whatever another thread is running,
+    /* Scheduling from out here, as a program's `sys__scheduler__add`, `sys__answer__ready` and `sys__answer__wait` do, from
+     * the host's own slot (▶ `engine/abi/residency.cuh`). The workers are resident, so they work whatever another thread is running,
      * and a worker runs what they queue when it parks. */
     m.def("place", [](unsigned worker, unsigned long long bindings, unsigned long long program) {
         unsigned long long answer = 0ull;
         { py::gil_scoped_release step_aside; answer = engine_abi__program__place(worker, bindings, program); }
         return answer;
     }, py::arg("worker"), py::arg("bindings"), py::arg("program"),
-       "Queue a program picture on a worker, into a new answer. Answers the answer, yours to `release` once read, or 0 "
+       "Queue a program's closure form on a worker, into a new answer. Answers the answer, yours to `release` once read, or 0 "
        "where it was not queued: no engine, no such worker, an operand missing, or the queue's refusal. The queue takes "
        "holds of its own; yours stay yours.");
 

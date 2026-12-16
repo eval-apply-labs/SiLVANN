@@ -9,8 +9,9 @@
 ;; What the boot binds before this file is read (▶ glm5.py `_bindings`):
 ;;   the shape       HIDDEN HIDDEN_BYTES MULT MEAN (1/MULT) VOCAB EPSILON RUN · HEAD_CODES HEAD_SCALES HEAD_BITS
 ;;                   EMBEDDING — the embedding table in RAM, a TurboQuant matrix of VOCAB rows
-;;                   HAND HAND_PICKS_AT HAND_BYTES — a hand row, its picks' place, a position's hand to a socket
-;;                   ROWS_HANDS_BYTES ROWS_BYTES ROWS_HALVES — a chunk's hands, and its routed rows, to and from a socket
+;;                   HANDED_INPUT HANDED_INPUT_PICKS_AT HANDED_INPUT_BYTES — a handed input row, its picks' place, a
+;;                   position's handed input to a socket
+;;                   ROWS_HANDED_INPUTS_BYTES ROWS_BYTES ROWS_HALVES — a chunk's handed inputs, and its routed rows, to and from a socket
 ;;   the settings    CARD_TIER — true where the card holds a tier of the routed experts; EXPERTS_ON_CARD — true
 ;;                   where it holds every one of them, and no socket runs any; AHEAD — how many of the next layer's
 ;;                   experts each socket reads ahead from the disk, 0 as many as the disk reads while a layer computes
@@ -21,7 +22,7 @@
 ;;   a socket each   SOCKETS of them: SOCKET (its worker), ROUTED_INTO / RROWS_INTO (where its share lands on the card),
 ;;                   ASKED (its answer to the last share the card asked of it — ASKED_OF a seat's own);
 ;;                   ▶ glm5_cpu.lisp for what each runs
-;;   the buffers     streams xin h hr e u hu hand picks guess routed hm hn hnr srows hands carries rrows rwork … (▶ `_card_buffers`),
+;;   the buffers     streams xin h hr e u hu handed_input picks guess routed hm hn hnr srows handed_inputs carries rrows rwork … (▶ `_card_buffers`),
 ;;                   PROMPT (a chunk's tokens)
 
 
@@ -84,15 +85,15 @@
 
 
 ;; ── the CPU sockets: each handed layer `i`'s share of its picks, and their shares summed back ─────────────────────────
-;; HERE names the layer for the picture each runs (▶ glm5_cpu.lisp). Each socket's answer is kept in its cell of ASKED:
+;; HERE names the layer for the closure form each runs (▶ glm5_cpu.lisp). Each socket's answer is kept in its cell of ASKED:
 ;; the card waits on it there, and copies the buffer it comes to — the socket's share — into ROUTED_INTO's, the first
 ;; socket's into `routed` and the others' added onto it.
-(defun (sockets_start i picture)
+(defun (sockets_start i closure_form)
   (let ((s 0))
     (sys__node_array__set HERE 0 i)
     (while '(< s SOCKETS)
-           '(begin (sys__node_array__set ASKED s (sys__scheduler__add (nth SOCKET s) names picture)) (set! s (+ s 1))))
-    (type hand)))
+           '(begin (sys__node_array__set ASKED s (sys__scheduler__add (nth SOCKET s) names closure_form)) (set! s (+ s 1))))
+    (type handed_input)))
 
 (defun (sockets_wait)
   (let ((s 0))
@@ -116,11 +117,11 @@
 ;;   (measurements/2026-10-30_nn146_threads_floaters_dl380.md)
 (if (eq? SOCKETS 2)
     (begin
-      (defun (sockets_start i picture)
+      (defun (sockets_start i closure_form)
         (begin (sys__node_array__set HERE 0 i)
-               (sys__node_array__set ASKED 0 (sys__scheduler__add (nth SOCKET 0) names picture))
-               (sys__node_array__set ASKED 1 (sys__scheduler__add (nth SOCKET 1) names picture))
-               (type hand)))
+               (sys__node_array__set ASKED 0 (sys__scheduler__add (nth SOCKET 0) names closure_form))
+               (sys__node_array__set ASKED 1 (sys__scheduler__add (nth SOCKET 1) names closure_form))
+               (type handed_input)))
       (defun (sockets_wait)
         (begin (sys__answer__wait (nth ASKED 0)) (sys__answer__wait (nth ASKED 1))))
       (defun (sockets_sum)
@@ -141,7 +142,7 @@
     (if CARD_TIER (nn__expert_tier__written nn__expert_tier) 0)
     (set! s 0)
     ;; ⛳ THE CHUNK'S ROWS BACK, NOT A WHOLE CHUNK'S: a draft's check is two rows, and a chunk is 256 — MEASURED 2026-10-19,
-    ;;   node-01, the two rows' hand-off was 5.5 ms a layer copying 256 rows' hands out and sums back (▶ src_glm5_rows2_profile)
+    ;;   node-01, the two rows' hand-off was 5.5 ms a layer copying 256 rows' handed inputs out and sums back (▶ src_glm5_rows2_profile)
     (while '(< s SOCKETS)
            '(begin (nn__buffer__copy (sys__answer__wait (nth ASKED s)) (nth RROWS_INTO s) (* (nth nrows 0) HIDDEN_BYTES))
                    (if (< 0 s) (let ((k (* (nth nrows 0) HIDDEN))) (nn__vector__add (nn__vector__view rrows 0 k) (nn__vector__view (nth RROWS_INTO s) 0 k) (nn__vector__view rrows 0 k))) 0)
@@ -155,7 +156,7 @@
       (ai_z__glm_5_3__kda streams (nth AT i))
       (ai_z__glm_5_3__mla streams (nth AT i) pos)))
 
-;; the routed MLP: the router's picks into the hand, a card tier's share computed and marked, every socket handed the
+;; the routed MLP: the router's picks into the handed input, a card tier's share computed and marked, every socket handed the
 ;; rest while the card runs the shared expert, the shares summed — and the card tier's — and the streams closed.
 ;; ⛳ THE TIER'S EXPERTS BEFORE THE SOCKETS START, NOT BESIDE THEM (NN-99 ④, measured): the visit-first order Qwen takes
 ;;   (▶ qwen3_5.lisp) drains the card's queue a layer to start the sockets early — GLM's card experts are short, and the
@@ -165,30 +166,30 @@
 (defun (tier_and_sockets i)
   (if CARD_TIER
       (if VISIT_FIRST
-          (begin (ai_z__glm_5_3__experts hand picks (nth EXK i) routed_k nn__expert_tier 1)
+          (begin (ai_z__glm_5_3__experts handed_input picks (nth EXK i) routed_k nn__expert_tier 1)
                  (sockets_start i xf_ready)
-                 (ai_z__glm_5_3__experts hand picks (nth EXK i) routed_k nn__expert_tier))
-          (begin (ai_z__glm_5_3__experts hand picks (nth EXK i) routed_k nn__expert_tier) (sockets_start i xf)))
+                 (ai_z__glm_5_3__experts handed_input picks (nth EXK i) routed_k nn__expert_tier))
+          (begin (ai_z__glm_5_3__experts handed_input picks (nth EXK i) routed_k nn__expert_tier) (sockets_start i xf)))
       (sockets_start i xf)))
 ;; the router — and, where the experts are read ahead (AHEAD_NEXT, NN-138), the next MoE layer's router on the same input,
 ;; its likeliest picks into `guess` for the sockets to read the first of while this layer computes (▶ glm5_cpu.lisp `xf`)
 (defun (route i)
   (if (< 0 (nth AHEAD_NEXT i))
-      (ai_z__glm_5_3__route streams (nth MO i) hand picks (nth MO (nth AHEAD_NEXT i)) guess)
-      (ai_z__glm_5_3__route streams (nth MO i) hand picks)))
+      (ai_z__glm_5_3__route streams (nth MO i) handed_input picks (nth MO (nth AHEAD_NEXT i)) guess)
+      (ai_z__glm_5_3__route streams (nth MO i) handed_input picks)))
 ;; with EXPERTS_ON_CARD every routed expert of these layers is in a slot on the card: the card computes every pick, and
 ;; no socket is started or waited for
 (if EXPERTS_ON_CARD
     (defun (moe i)
-      (begin (ai_z__glm_5_3__route streams (nth MO i) hand picks)
-             (ai_z__glm_5_3__experts hand picks (nth EXK i) routed)
-             (ai_z__glm_5_3__shared hand (nth MO i))
+      (begin (ai_z__glm_5_3__route streams (nth MO i) handed_input picks)
+             (ai_z__glm_5_3__experts handed_input picks (nth EXK i) routed)
+             (ai_z__glm_5_3__shared handed_input (nth MO i))
              (ai_z__glm_5_3__close streams (nth MO i) routed)))
     (defun (moe i)
       (begin
         (route i)
         (tier_and_sockets i)
-        (ai_z__glm_5_3__shared hand (nth MO i))
+        (ai_z__glm_5_3__shared handed_input (nth MO i))
         (sockets_wait)
         (if CARD_TIER (nn__expert_tier__written nn__expert_tier) 0)     ; the CPUs done: an exclusive tier's writes go now
         (sockets_sum)
@@ -211,12 +212,12 @@
 
 
 ;; ── two seats: two conversations on one card, the card on one while the sockets compute the other's experts ─────────
-;; A seat is a conversation's cartridge on the card: its streams, its hand and picks, its attention tables over its own
+;; A seat is a conversation's cartridge on the card: its streams, its handed input and picks, its attention tables over its own
 ;; state and its MLP tables over its own scratch (the MoE site's carry lives there from the router to the close). The
-;; weights are the same for both. A section runs on seat `k` inside a `let` binding that seat's names — STREAMS_OF HAND_OF
+;; weights are the same for both. A section runs on seat `k` inside a `let` binding that seat's names — STREAMS_OF HANDED_INPUT_OF
 ;; PICKS_OF AT_OF MO_OF, each seat's by seat — so the sites above run unchanged, and the names are unbound when it ends.
 ;; The sockets read the names as they stood when the programs were defined: they are told the seat in HERE's second cell
-;; (▶ glm5_cpu.lisp `xf2`), each seat its own hand and routed share on each of them, and the card keeps each seat's
+;; (▶ glm5_cpu.lisp `xf2`), each seat its own handed input and routed share on each of them, and the card keeps each seat's
 ;; answers in its own array, ASKED_OF's. A seat stepped a position at a time — `position` inside its `let`, which binds
 ;; SEAT as well — hands its sockets the same way.
 ;; The pair's step: seat 1 half a layer behind seat 0. A MoE layer runs seat 0's attention and router while the sockets
@@ -228,7 +229,7 @@
     (begin
       ;; a seat's attention and router: its picks read back
       (defun (seat_front k i pos)
-        (let ((streams (nth STREAMS_OF k)) (hand (nth HAND_OF k)) (picks (nth PICKS_OF k)) (AT (nth AT_OF k)) (MO (nth MO_OF k)))
+        (let ((streams (nth STREAMS_OF k)) (handed_input (nth HANDED_INPUT_OF k)) (picks (nth PICKS_OF k)) (AT (nth AT_OF k)) (MO (nth MO_OF k)))
           (mixer i pos)
           (route i)
           (type streams)))
@@ -240,15 +241,15 @@
           (while '(< s SOCKETS)
                  '(begin (sys__node_array__set (nth ASKED_OF k) s (sys__scheduler__add (nth SOCKET s) names xf2))
                          (set! s (+ s 1))))
-          (type hand)))
+          (type handed_input)))
       ;; a seat's answers waited on
       (defun (seat_wait k)
         (let ((s 0))
           (while '(< s SOCKETS) '(begin (sys__answer__wait (nth (nth ASKED_OF k) s)) (set! s (+ s 1))))))
-      ;; the card's shared expert on a seat's hand
+      ;; the card's shared expert on a seat's handed input
       (defun (seat_shared k i)
-        (let ((hand (nth HAND_OF k)) (MO (nth MO_OF k)))
-          (ai_z__glm_5_3__shared hand (nth MO i))))
+        (let ((handed_input (nth HANDED_INPUT_OF k)) (MO (nth MO_OF k)))
+          (ai_z__glm_5_3__shared handed_input (nth MO i))))
       ;; a seat's shares copied off the sockets, from the buffers its answers come to, and summed into routed
       (defun (seat_sum k)
         (let ((s 0))
@@ -274,7 +275,7 @@
           (while '(< s SOCKETS)
                  '(begin (sys__node_array__set (nth ASKED_OF SEAT) s (sys__scheduler__add (nth SOCKET s) names xf2))
                          (set! s (+ s 1))))
-          (type hand)))
+          (type handed_input)))
       (defun (sockets_wait)
         (seat_wait SEAT))
       (defun (sockets_sum)
@@ -322,17 +323,17 @@
 ;; ── a layer over a prompt's rows ────────────────────────────────────────────────────────────────────────────────────
 (if EXPERTS_ON_CARD
     (defun (moe_rows i n)
-      (begin (ai_z__glm_5_3__route_rows srows (nth MO i) hands carries n rwork)
-             (ai_z__glm_5_3__experts_rows hands (nth EXKR i) rrows n)
+      (begin (ai_z__glm_5_3__route_rows srows (nth MO i) handed_inputs carries n rwork)
+             (ai_z__glm_5_3__experts_rows handed_inputs (nth EXKR i) rrows n)
              (ai_z__glm_5_3__close_rows srows (nth MO i) rrows carries n rwork)))
     (defun (moe_rows i n)
-      (begin (ai_z__glm_5_3__route_rows srows (nth MO i) hands carries n rwork)
+      (begin (ai_z__glm_5_3__route_rows srows (nth MO i) handed_inputs carries n rwork)
              ;; the card's tier told of the chunk's picks, so the prompt warms it
-             (if CARD_TIER (nn__expert_tier__note hands nn__expert_tier (nth LAYER i) n HAND HAND_PICKS_AT
+             (if CARD_TIER (nn__expert_tier__note handed_inputs nn__expert_tier (nth LAYER i) n HANDED_INPUT HANDED_INPUT_PICKS_AT
                                                   nn__expert_major__vram_promotion_threshold_picks) 0)
              (sockets_start i xr)
              ;; the card's share computed while the CPUs compute theirs
-             (if CARD_TIER (ai_z__glm_5_3__experts_rows hands (nth EXKR i) rrows_k n nn__expert_tier) 0)
+             (if CARD_TIER (ai_z__glm_5_3__experts_rows handed_inputs (nth EXKR i) rrows_k n nn__expert_tier) 0)
              (sockets_sum_rows)
              (if CARD_TIER (let ((k (* n HIDDEN))) (nn__vector__add (nn__vector__view rrows 0 k) (nn__vector__view rrows_k 0 k) (nn__vector__view rrows 0 k))) 0)
              (ai_z__glm_5_3__close_rows srows (nth MO i) rrows carries n rwork))))
@@ -352,8 +353,8 @@
 
 
 ;; ── a prompt read layer-major: a slice of chunks, every layer once over all of it (NN-115 ③) ─────────────────────────
-;; With STREAM (▶ glm5.py `_prefill_streamed`) a slice of chunks is held on the card — SROWS_S its rows' streams, HANDS_S
-;; and CARRIES_S its MoE sites' hands and carries, RROWS_S its routed rows — and each layer runs once over it: every chunk's
+;; With STREAM (▶ glm5.py `_prefill_streamed`) a slice of chunks is held on the card — SROWS_S its rows' streams, HANDED_INPUTS_S
+;; and CARRIES_S its MoE sites' handed inputs and carries, RROWS_S its routed rows — and each layer runs once over it: every chunk's
 ;; attention and router in order, then the layer's experts once over all the slice's rows, streamed onto the card through
 ;; the tier's ring (a note with NOTE_STREAM: every pick the card's, the sockets computing none, the ones picked the line's
 ;; times or more into the tier first), then every chunk's close. `w` rows a chunk, the slice's last chunk `last_n`.
@@ -383,15 +384,15 @@
                              (ai_z__glm_5_3__mla_rows (part_rows SROWS_S c n SROW_HALVES w) (nth AT i) (+ first (* c w)) n rwork))
                          (if (nth MOE i)
                              (ai_z__glm_5_3__route_rows (part_rows SROWS_S c n SROW_HALVES w) (nth MO i)
-                                                        (part_rows HANDS_S c n HAND_HALVES w)
+                                                        (part_rows HANDED_INPUTS_S c n HANDED_INPUT_HALVES w)
                                                         (part_rows CARRIES_S c n CARRY_HALVES w) n rwork)
                              (ai_z__glm_5_3__mlp_rows (part_rows SROWS_S c n SROW_HALVES w) (nth ML i) n rwork))
                          (set! c (+ c 1))))
           (if (nth MOE i)
               (begin
-                (nn__expert_tier__note HANDS_S nn__expert_tier (nth LAYER i) all HAND HAND_PICKS_AT
+                (nn__expert_tier__note HANDED_INPUTS_S nn__expert_tier (nth LAYER i) all HANDED_INPUT HANDED_INPUT_PICKS_AT
                                        (+ nn__expert_major__vram_promotion_threshold_picks NOTE_STREAM))
-                (ai_z__glm_5_3__experts_rows HANDS_S (nth EXKS i) RROWS_S all nn__expert_tier)
+                (ai_z__glm_5_3__experts_rows HANDED_INPUTS_S (nth EXKS i) RROWS_S all nn__expert_tier)
                 (set! c 0)
                 (while '(< c k)
                        '(begin (set! n (if (eq? c (- k 1)) last_n w))

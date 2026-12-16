@@ -142,7 +142,11 @@
 /* ⭐ optional, past the mask's three — A SHARED EXPERT WITH NO GATE (MiniCPM5's): a half 1 on the card, by which its down is
  * weighted where the hand holds no gate for it (▶ AI_QWEN_3__PRE__SHARED_UNGATED). Not with a mask. */
 #define AI_QWEN_3__POST__SHARED_ONE    9u
-/* ⭐ optional, past the mask's cells: 1 where the routed experts' products are in integers — nn's int8 gemvs, the
+/* ⭐ optional, past the mask's cells: 3 where the routed experts' products are A's — x in int8 with one scale a vector, a row
+ * one int32 (src/docs/design/pending/integer_experts.md §1), on the CPU and on a card's tier alike; 4 where they are A's
+ * and each pick's product is kept apart — a position's `routed` K·H floats, a slot a pick in the hand's order, every slot
+ * this worker does not compute 0 — for `ai_qwen_3__experts_sum` to add every worker's once, in ascending expert index
+ * (§2: the one-worker sum's bits; a position's verb only, not with a mask); 1 where they are in integers — nn's int8 gemvs, the
  * activation quantised in blocks of 32 (`nn__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16` / `…_sum_int8`) — 0 where they are exact. A
  * position's experts on the CPU are exact where the cell is absent; a prompt's rows there (`experts_rows`, nn's expert-major
  * `nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16` / `nn__expert__rows_sum_int8`, in blocks of 256) are in integers where it is absent. */

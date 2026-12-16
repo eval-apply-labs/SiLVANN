@@ -171,7 +171,8 @@
     X(4, ai_qwen_image, "ai_qwen_image") \
     X(5, ai_deepseek_4, "ai_deepseek_4") \
     X(6, ai_qwen_4, "ai_qwen_4") \
-    X(7, ai_thinkingmachines__inkling_2, "ai_thinkingmachines__inkling_2")
+    X(7, ai_thinkingmachines__inkling_2, "ai_thinkingmachines__inkling_2") \
+    X(8, ai_baidu__ernie_5_5, "ai_baidu__ernie_5_5")
 
 /* The ids, generated, so that nobody writes a number twice.
  *

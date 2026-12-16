@@ -283,12 +283,14 @@ static __device__ inline void khronos_opencl1_base__zzprivate_mix_rows(uint16_t*
         if (e >= head_dimension) continue;
         const float* pu = scores + u * p_row;
         const uint16_t* vg = vector + u * v_row + g * head_dimension + e;
-        float sum[16];
-        for (uint64_t a = 0u; a < Q; ++a) sum[a] = 0.0f;
+        float sum[16], part[16];                               /* in nn's chunks: a chunk's multiply-adds, then the chunks' sums in order */
+        for (uint64_t a = 0u; a < Q; ++a) { sum[a] = 0.0f; part[a] = 0.0f; }
         for (uint64_t t = 0u; t < length; ++t) {
             const float vf = nn__silicon__half_to_float(vg[t * row]);
             for (uint64_t a = 0u; a < Q; ++a)
-                if (a < qn) sum[a] += pu[(h0 + a) * length + t] * vf;
+                if (a < qn) part[a] = nn_base__float__multiply_add(pu[(h0 + a) * length + t], vf, part[a]);
+            if ((t + 1u) % NN__ATTENTION__SUM_CHUNK == 0u || t + 1u == length)
+                for (uint64_t a = 0u; a < Q; ++a) { sum[a] = nn_base__attention__sum_in_order(sum[a], t / NN__ATTENTION__SUM_CHUNK, part[a]); part[a] = 0.0f; }
         }
         for (uint64_t a = 0u; a < qn; ++a) out[u * o_row + (h0 + a) * head_dimension + e] = nn_base__half__from_float(sum[a], overflowed);
     }
@@ -1206,61 +1208,119 @@ static __device__ inline void khronos_opencl1_base__zzprivate_scores_tq(float* s
         scores[h * length + t] = dot * inv;
     }
 }
-/* …and a key row a run of 16 lanes: the block's runs on rows one after another (row `t · kv_heads + g`, so a block reads
- *   its sixteen rows' codes as one stretch), each lane `head_dim / 16` elements of its row — their codes in whole words,
- *   their levels times the row's scale once — and its products with each of the key head's group of query heads, the
- *   run folded a query (`lanes_sum_each`). Each code is read once for the group, where an item a (head, position) reads it
- *   once a head. The dot is added in another order than nn's, its lanes' sums folded — within the bench's tolerance of
- *   nn's host body — and in the same order every run. */
-#ifndef KHRONOS_OPENCL1_BASE__TQ_RUN
-#define KHRONOS_OPENCL1_BASE__TQ_RUN 16u
-#endif
-static __device__ inline void khronos_opencl1_base__zzprivate_scores_tq_runs(float* scores, const uint16_t* query, const uint8_t* codes, const uint16_t* scales,
+/* A softmax's sum in nn's chunks (▶ nn's `NN__ATTENTION__SUM_CHUNK`): chunk `c` made and summed in turn by lane `c % lanes`,
+ *   which every loop over the positions here gives it — no lane reads a term another wrote, as the folds keep the block's
+ *   own memory alone in step — then the chunks' sums in order, chunk 0's the sum itself, each handed to every lane by a fold
+ *   the others add zeros to. */
+static __device__ inline float khronos_opencl1_base__zzprivate_chunks_sum(const float* ph, uint64_t length) {
+    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), chunks = (length + NN__ATTENTION__SUM_CHUNK - 1u) / NN__ATTENTION__SUM_CHUNK;
+    float total = 0.0f;
+    for (uint64_t r0 = 0u; r0 < chunks; r0 += lanes) {
+        const uint64_t c = r0 + lane, c0 = c * NN__ATTENTION__SUM_CHUNK;
+        float part = 0.0f;
+        if (c < chunks)
+            for (uint64_t t = c0; t < c0 + NN__ATTENTION__SUM_CHUNK && t < length; ++t) part += ph[t];
+        const uint64_t n = chunks - r0 < lanes ? chunks - r0 : lanes;
+        for (uint64_t k = 0u; k < n; ++k) total = nn_base__attention__sum_in_order(total, r0 + k, nn__silicon__lanes_sum(lane == k ? part : 0.0f));
+    }
+    return total;
+}
+/* …and an item a key row: its codes read once and its group's dots kept side by side, each its elements in nn's order — the
+ *   same terms in the same order as an item a (head, position), so the same bits, the codes read once a group. */
+#define KHRONOS_OPENCL1_BASE__SCORES_GROUP 16u
+static __device__ inline void khronos_opencl1_base__zzprivate_scores_tq_rows(float* scores, const uint16_t* query, const uint8_t* codes, const uint16_t* scales,
                                                                              uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension, uint64_t length,
                                                                              uint64_t d, const float* table) {
-    const uint64_t group = query_heads / key_value_heads, row_bytes = nn__turboquant__row_bytes(d, head_dimension), items = length * key_value_heads;
-    const uint32_t D = (uint32_t)d, mask = (1u << D) - 1u, R = KHRONOS_OPENCL1_BASE__TQ_RUN;
-    const uint32_t lane = (uint32_t)nn__silicon__lane(), j = lane % R, run = lane / R, runs = (uint32_t)nn__silicon__lanes() / R;
-    const uint32_t E = (uint32_t)(head_dimension / R), words = E * D / 32u;
+    const uint64_t group = query_heads / key_value_heads, row_bytes = nn__turboquant__row_bytes(d, head_dimension);
+    const uint32_t D = (uint32_t)d, per = 16u / D, mask = (1u << D) - 1u, units = (uint32_t)(head_dimension / per);
     const float* levels = table + (d == 8u ? 0u : 256u);
     const float inv = 1.0f / nn__silicon__sqrtf((float)(uint32_t)head_dimension);
-    for (uint64_t i0 = (uint64_t)nn__silicon__block() * runs; i0 < items; i0 += (uint64_t)nn__silicon__blocks() * runs) {
-        const uint64_t it = i0 + run, row = it < items ? it : 0u, g = row % key_value_heads, t = row / key_value_heads;
-        const uint32_t* kw = (const uint32_t*)(const void*)(codes + row * row_bytes + j * (E * D / 8u));
-        uint32_t w[4] = { 0u, 0u, 0u, 0u };
-        for (uint32_t k = 0u; k < words; ++k) w[k] = kw[k];
-        const float scale = nn__silicon__half_to_float(scales[row]);
-        float lv[16];
-        for (uint32_t e = 0u; e < E; ++e) lv[e] = scale * levels[(w[e * D / 32u] >> ((D * e) % 32u)) & mask];
-        for (uint64_t i = 0u; i < group; ++i) {
-            const uint64_t h = g * group + i;
-            const uint16_t* qh = query + h * head_dimension + j * E;
-            float part = 0.0f;
-            for (uint32_t e = 0u; e < E; ++e) part += nn__silicon__half_to_float(qh[e]) * lv[e];
-            const float dot = khronos_opencl1_base__zzpackage_lanes_sum_each(part, R);
-            if (it < items && j == 0u) scores[h * length + t] = dot * inv;
+    for (uint64_t it = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); it < key_value_heads * length;
+         it += nn__silicon__blocks() * nn__silicon__lanes()) {
+        const uint64_t g = it % key_value_heads, t = it / key_value_heads;
+        const uint16_t* kr = (const uint16_t*)(const void*)(codes + it * row_bytes);
+        const uint16_t* qg = query + g * group * head_dimension;
+        const float scale = nn__silicon__half_to_float(scales[it]);
+        float dot[KHRONOS_OPENCL1_BASE__SCORES_GROUP];
+        for (uint64_t i = 0u; i < group; ++i) dot[i] = 0.0f;
+        for (uint32_t u = 0u; u < units; ++u) {
+            const uint32_t unit = kr[u];
+            for (uint32_t s = 0u; s < per; ++s) {
+                const float lv = scale * levels[(unit >> (D * s)) & mask];
+                for (uint64_t i = 0u; i < group; ++i) dot[i] += nn__silicon__half_to_float(qg[i * head_dimension + u * per + s]) * lv;
+            }
         }
+        for (uint64_t i = 0u; i < group; ++i) scores[(g * group + i) * length + t] = dot[i] * inv;
     }
 }
-/* nn's first pass's second half, a block a head: the largest score into `m`, `e^(score − m)` in place, their sum `l`. */
+/* nn's first pass's second half, a block a head: the largest score into `m`, `e^(score − m)` in place, their sum `l` in nn's
+ *   chunks, a chunk's positions its lane's. */
 static __device__ inline void khronos_opencl1_base__zzprivate_residual_weights(float* scores, float* residual, uint64_t query_heads, uint64_t head_dimension,
                                                                                uint64_t length) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
     for (uint64_t h = nn__silicon__block(); h < query_heads; h += nn__silicon__blocks()) {
         float* ph = scores + h * length;
         float top = -NN__KERNELS__INFINITY;
-        for (uint64_t t = lane; t < length; t += lanes) if (ph[t] > top) top = ph[t];
+        for (uint64_t c0 = lane * NN__ATTENTION__SUM_CHUNK; c0 < length; c0 += lanes * NN__ATTENTION__SUM_CHUNK)
+            for (uint64_t t = c0; t < c0 + NN__ATTENTION__SUM_CHUNK && t < length; ++t) if (ph[t] > top) top = ph[t];
         top = nn__silicon__lanes_max(top);
-        float part = 0.0f;
-        for (uint64_t t = lane; t < length; t += lanes) {
-            ph[t] = nn__silicon__expf(ph[t] - top);
-            part += ph[t];
-        }
-        const float sum = nn__silicon__lanes_sum(part);
+        for (uint64_t c0 = lane * NN__ATTENTION__SUM_CHUNK; c0 < length; c0 += lanes * NN__ATTENTION__SUM_CHUNK)
+            for (uint64_t t = c0; t < c0 + NN__ATTENTION__SUM_CHUNK && t < length; ++t) ph[t] = nn__silicon__expf(ph[t] - top);
+        const float sum = khronos_opencl1_base__zzprivate_chunks_sum(ph, length);
         if (lane == 0u) {
             residual[h * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension)] = top;
             residual[h * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension) + 1u] = sum;
         }
+    }
+}
+/* …and over a long tier, its chunks at once: an item a (head, chunk) its chunk's largest, an item a head the head's (the
+ *   largest whatever the order), an item a (head, chunk) its `e^(score − m)` in place and their sum in turn, an item a head
+ *   the chunks' sums in turn — nn's terms in nn's order, so nn's bits. `part` holds a head's chunks' numbers. */
+static __device__ inline void khronos_opencl1_base__zzprivate_chunks_top(float* part, const float* scores, uint64_t query_heads, uint64_t length) {
+    const uint64_t chunks = (length + NN__ATTENTION__SUM_CHUNK - 1u) / NN__ATTENTION__SUM_CHUNK;
+    for (uint64_t it = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); it < query_heads * chunks;
+         it += nn__silicon__blocks() * nn__silicon__lanes()) {
+        const uint64_t c = it % chunks, h = it / chunks, t0 = c * NN__ATTENTION__SUM_CHUNK;
+        const uint64_t t1 = length - t0 < NN__ATTENTION__SUM_CHUNK ? length : t0 + NN__ATTENTION__SUM_CHUNK;
+        const float* ph = scores + h * length;
+        float top = -NN__KERNELS__INFINITY;
+        for (uint64_t t = t0; t < t1; ++t) if (ph[t] > top) top = ph[t];
+        part[it] = top;
+    }
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_chunks_head_top(float* residual, const float* part, uint64_t query_heads, uint64_t head_dimension,
+                                                                              uint64_t length) {
+    const uint64_t chunks = (length + NN__ATTENTION__SUM_CHUNK - 1u) / NN__ATTENTION__SUM_CHUNK;
+    for (uint64_t h = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); h < query_heads; h += nn__silicon__blocks() * nn__silicon__lanes()) {
+        float top = -NN__KERNELS__INFINITY;
+        for (uint64_t c = 0u; c < chunks; ++c) if (part[h * chunks + c] > top) top = part[h * chunks + c];
+        residual[h * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension)] = top;
+    }
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_chunks_exp(float* part, float* scores, const float* residual, uint64_t query_heads,
+                                                                         uint64_t head_dimension, uint64_t length) {
+    const uint64_t chunks = (length + NN__ATTENTION__SUM_CHUNK - 1u) / NN__ATTENTION__SUM_CHUNK;
+    for (uint64_t it = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); it < query_heads * chunks;
+         it += nn__silicon__blocks() * nn__silicon__lanes()) {
+        const uint64_t c = it % chunks, h = it / chunks, t0 = c * NN__ATTENTION__SUM_CHUNK;
+        const uint64_t t1 = length - t0 < NN__ATTENTION__SUM_CHUNK ? length : t0 + NN__ATTENTION__SUM_CHUNK;
+        const float top = residual[h * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension)];
+        float* ph = scores + h * length;
+        float sum = 0.0f;
+        for (uint64_t t = t0; t < t1; ++t) {
+            ph[t] = nn__silicon__expf(ph[t] - top);
+            sum += ph[t];
+        }
+        part[it] = sum;
+    }
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_chunks_head_sum(float* residual, const float* part, uint64_t query_heads, uint64_t head_dimension,
+                                                                              uint64_t length) {
+    const uint64_t chunks = (length + NN__ATTENTION__SUM_CHUNK - 1u) / NN__ATTENTION__SUM_CHUNK;
+    for (uint64_t h = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); h < query_heads; h += nn__silicon__blocks() * nn__silicon__lanes()) {
+        float sum = 0.0f;
+        for (uint64_t c = 0u; c < chunks; ++c) sum = nn_base__attention__sum_in_order(sum, c, part[h * chunks + c]);
+        residual[h * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension) + 1u] = sum;
     }
 }
 /* Its second pass, `acc`: over the halves' tier (`d` 0) or a TurboQuant one. */
@@ -1275,13 +1335,14 @@ static __device__ inline void khronos_opencl1_base__zzprivate_residual_mix_any(f
          it += nn__silicon__blocks() * nn__silicon__lanes()) {
         const uint64_t h = it / head_dimension, e = it % head_dimension, g = h / group;
         const float* ph = scores + h * length;
-        float sum = 0.0f;
+        float sum = 0.0f, part = 0.0f;                         /* in nn's chunks: a chunk's multiply-adds, then the chunks' sums in order */
         if (!d) {
             const uint16_t* vh = vector + g * head_dimension + e;
             for (uint64_t t = 0u; t < length; ++t) {
-                sum += *ph * nn__silicon__half_to_float(*vh);
+                part = nn_base__float__multiply_add(*ph, nn__silicon__half_to_float(*vh), part);
                 ++ph;
                 vh += row;
+                if ((t + 1u) % NN__ATTENTION__SUM_CHUNK == 0u || t + 1u == length) { sum = nn_base__attention__sum_in_order(sum, t / NN__ATTENTION__SUM_CHUNK, part); part = 0.0f; }
             }
         } else {
             /* element `e` of row `t · key_value_heads + g`: its container and its code's shift, the same each row */
@@ -1291,10 +1352,11 @@ static __device__ inline void khronos_opencl1_base__zzprivate_residual_mix_any(f
             const uint16_t* sc = scales + g;
             for (uint64_t t = 0u; t < length; ++t) {
                 const uint32_t unit = (uint32_t)c[0] | ((uint32_t)c[1] << 8);
-                sum += *ph * (nn__silicon__half_to_float(*sc) * levels[(unit >> shift) & mask]);
+                part = nn_base__float__multiply_add(*ph, nn__silicon__half_to_float(*sc) * levels[(unit >> shift) & mask], part);
                 ++ph;
                 c += stride;
                 sc += key_value_heads;
+                if ((t + 1u) % NN__ATTENTION__SUM_CHUNK == 0u || t + 1u == length) { sum = nn_base__attention__sum_in_order(sum, t / NN__ATTENTION__SUM_CHUNK, part); part = 0.0f; }
             }
         }
         residual[h * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension) + 2u + e] = sum;
@@ -1310,100 +1372,47 @@ static __device__ inline void khronos_opencl1_base__zzprivate_residual_mix_tq(fl
     khronos_opencl1_base__zzprivate_residual_mix_any(residual, scores, 0, codes, scales, query_heads, key_value_heads, head_dimension, length, d, table);
 }
 
-/* ⭐ THE SAME OVER A LONG TIER, ITS POSITIONS IN SLICES — as AMD's and CUDA's (NN-118): the passes above give the weights'
- *   largest and sum a block a head and the mix a lane a (head, element), each a chain down the whole tier with one read in
- *   flight, so a decoded row over 12,000 positions keeps 3,072 lanes of the card busy. Here a head's positions are cut into
- *   `slices` of `length / slices` (the last takes the rest), a block a head and a slice:
- *   · the weights in three launches after the scores: a slice's largest, kept in the residual's sums (a head's two numbers
- *     a slice there before the mix writes them); each score exponentiated against the head's largest — the bits the
- *     one-block pass leaves — and the slice's total kept beside; then the head's largest and its total, the slices' in
- *     their order.
- *   · the mix in two: a lane a container of a position's row (two codes at 8 bits, four at 4) and a chain, the block's
- *     lanes `C` chains a container, chain `c` the slice's positions `c, c + C, …` one after another from the first; the
- *     chains folded together (`lanes_sum_each`, which every lane of the block reaches once it has read its weights) and
- *     left in the first `head_dim` weights of the slice (a slice is `head_dim` positions or more); then each element's
- *     slices added in their order. The weights are the door's after the mix (▶ nn's `nn__vector__attention_residual_mix_tq`).
- *   The sums are added in another order than the passes above — within the bench's tolerance of nn's host body — and in
- *   the same order every run. `MEASURED` (precision, an RTX 5060 Ti through NVIDIA's OpenCL; `test/src_gemv_27b_bench.cpp`,
- *   BENCH_ATTENTION_ONLY): 24 heads over 8 of 128 at 90,000 positions and 8 bits, the mix 17,078 µs → 1,667 and, with the
- *   scores a key row a run below, the weights 3,560 → 1,296; Inkling 2 Mini after 20,035 positions, every expert on the
- *   card, 18.2 tokens/s → 25.5 (measurements/2026-11-27_tiered_decode_precision.md). */
-static __device__ inline void khronos_opencl1_base__zzprivate_tq_slice_top(const float* scores, float* residual, uint64_t heads, uint64_t head_dimension,
-                                                                           uint64_t length, uint64_t slices) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), per = length / slices;
-    for (uint64_t b = nn__silicon__block(); b < heads * slices; b += nn__silicon__blocks()) {
-        const uint64_t f = b % heads, s = b / heads, lo = s * per, hi = s + 1u == slices ? length : lo + per;
-        const float* pf = scores + f * length;
-        float top = -NN__KERNELS__INFINITY;
-        for (uint64_t t = lo + lane; t < hi; t += lanes) if (pf[t] > top) top = pf[t];
-        top = nn__silicon__lanes_max(top);
-        if (lane == 0u) residual[f * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension) + 2u + s] = top;
-    }
-}
-static __device__ inline void khronos_opencl1_base__zzprivate_tq_slice_exp(float* scores, float* residual, uint64_t heads, uint64_t head_dimension,
-                                                                           uint64_t length, uint64_t slices) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), per = length / slices;
-    for (uint64_t b = nn__silicon__block(); b < heads * slices; b += nn__silicon__blocks()) {
-        const uint64_t f = b % heads, s = b / heads, lo = s * per, hi = s + 1u == slices ? length : lo + per;
-        const float* kept = residual + f * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension) + 2u;
-        float top = kept[0];
-        for (uint64_t i = 1u; i < slices; ++i) top = kept[i] > top ? kept[i] : top;
-        float* pf = scores + f * length;
-        float part = 0.0f;
-        for (uint64_t t = lo + lane; t < hi; t += lanes) {
-            pf[t] = nn__silicon__expf(pf[t] - top);
-            part += pf[t];
-        }
-        const float sum = nn__silicon__lanes_sum(part);
-        if (lane == 0u) residual[f * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension) + 2u + slices + s] = sum;
-    }
-}
-static __device__ inline void khronos_opencl1_base__zzprivate_tq_slice_total(float* residual, uint64_t heads, uint64_t head_dimension, uint64_t slices) {
-    for (uint64_t f = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); f < heads; f += nn__silicon__blocks() * nn__silicon__lanes()) {
-        float* r = residual + f * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension);
-        float top = r[2], sum = 0.0f;
-        for (uint64_t s = 1u; s < slices; ++s) top = r[2u + s] > top ? r[2u + s] : top;
-        for (uint64_t s = 0u; s < slices; ++s) sum += r[2u + slices + s];
-        r[0] = top;
-        r[1] = sum;
-    }
-}
-static __device__ inline void khronos_opencl1_base__zzprivate_mix_tq_slice(float* scores, const uint8_t* codes, const uint16_t* scales, uint64_t query_heads,
-                                                                           uint64_t key_value_heads, uint64_t head_dimension, uint64_t length, uint64_t d,
-                                                                           uint64_t slices, const float* table) {
-    const uint64_t group = query_heads / key_value_heads, row_bytes = nn__turboquant__row_bytes(d, head_dimension), per = length / slices;
-    const uint32_t D = (uint32_t)d, each = 16u / D, mask = (1u << D) - 1u, units = (uint32_t)(head_dimension / each);
-    const uint32_t C = (uint32_t)nn__silicon__lanes() / units, lane = (uint32_t)nn__silicon__lane(), u = lane / C, c = lane % C;
+/* ⭐ …AND OVER A LONG TIER, ITS CHUNKS AT ONCE (NN-274): nn's mix sums each element in chunks of 256, so a chunk's sum is an item
+ *   of its own — an item a (head, chunk, element), its chunk's terms in turn, as the pass above adds them, into card memory
+ *   the door keeps — then an item a (head, element) adding its chunks' sums in turn into `acc`: the same terms in the same
+ *   order as the pass above, so the same bits, a chunk's items where it had a chain. */
+static __device__ inline void khronos_opencl1_base__zzprivate_mix_tq_chunks(float* part, const float* scores, const uint8_t* codes, const uint16_t* scales,
+                                                                            uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension, uint64_t length,
+                                                                            uint64_t d, const float* table) {
+    const uint64_t group = query_heads / key_value_heads, row_bytes = nn__turboquant__row_bytes(d, head_dimension);
+    const uint64_t chunks = (length + NN__ATTENTION__SUM_CHUNK - 1u) / NN__ATTENTION__SUM_CHUNK;
+    const uint32_t D = (uint32_t)d, per = 16u / D, mask = (1u << D) - 1u;
     const float* levels = table + (d == 8u ? 0u : 256u);
-    const uint64_t stride = key_value_heads * row_bytes;
-    for (uint64_t b = nn__silicon__block(); b < query_heads * slices; b += nn__silicon__blocks()) {
-        const uint64_t h = b % query_heads, s = b / query_heads, g = h / group;
-        const uint64_t lo = s * per, hi = s + 1u == slices ? length : lo + per;
-        float* ph = scores + h * length;
-        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        const uint8_t* cr = codes + g * row_bytes + 2u * u;
-        for (uint64_t t = lo + c; t < hi; t += C) {
-            const uint8_t* at = cr + t * stride;
-            const uint32_t unit = (uint32_t)at[0] | ((uint32_t)at[1] << 8);
-            const float w = ph[t], scale = nn__silicon__half_to_float(scales[t * key_value_heads + g]);
-            for (uint32_t k = 0u; k < each; ++k) acc[k] += w * (scale * levels[(unit >> (D * k)) & mask]);
+    for (uint64_t it = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); it < query_heads * chunks * head_dimension;
+         it += nn__silicon__blocks() * nn__silicon__lanes()) {
+        const uint64_t e = it % head_dimension, rest = it / head_dimension, c = rest % chunks, h = rest / chunks, g = h / group;
+        const uint64_t t0 = c * NN__ATTENTION__SUM_CHUNK, t1 = length - t0 < NN__ATTENTION__SUM_CHUNK ? length : t0 + NN__ATTENTION__SUM_CHUNK;
+        const uint64_t at = (e / per) * 2u, stride = key_value_heads * row_bytes;
+        const uint32_t shift = D * (uint32_t)(e % per);
+        const float* ph = scores + h * length + t0;
+        const uint8_t* cc = codes + (t0 * key_value_heads + g) * row_bytes + at;
+        const uint16_t* sc = scales + t0 * key_value_heads + g;
+        float sum = 0.0f;
+        for (uint64_t t = t0; t < t1; ++t) {
+            const uint32_t unit = (uint32_t)cc[0] | ((uint32_t)cc[1] << 8);
+            sum = nn_base__float__multiply_add(*ph, nn__silicon__half_to_float(*sc) * levels[(unit >> shift) & mask], sum);
+            ++ph;
+            cc += stride;
+            sc += key_value_heads;
         }
-        for (uint32_t k = 0u; k < each; ++k) {
-            const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each(acc[k], C);
-            if (c == 0u) ph[lo + u * each + k] = sum;
-        }
+        part[it] = sum;
     }
 }
-static __device__ inline void khronos_opencl1_base__zzprivate_tq_slice_add(float* residual, const float* scores, uint64_t heads, uint64_t head_dimension,
-                                                                           uint64_t length, uint64_t slices) {
-    const uint64_t per = length / slices;
-    for (uint64_t it = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); it < heads * head_dimension;
+static __device__ inline void khronos_opencl1_base__zzprivate_mix_chunks_add(float* residual, const float* part, uint64_t query_heads, uint64_t head_dimension,
+                                                                             uint64_t length) {
+    const uint64_t chunks = (length + NN__ATTENTION__SUM_CHUNK - 1u) / NN__ATTENTION__SUM_CHUNK;
+    for (uint64_t it = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); it < query_heads * head_dimension;
          it += nn__silicon__blocks() * nn__silicon__lanes()) {
-        const uint64_t f = it / head_dimension, e = it % head_dimension;
-        const float* pf = scores + f * length;
+        const uint64_t e = it % head_dimension, h = it / head_dimension;
+        const float* pc = part + h * chunks * head_dimension + e;
         float sum = 0.0f;
-        for (uint64_t s = 0u; s < slices; ++s) sum += pf[s * per + e];
-        residual[f * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension) + 2u + e] = sum;
+        for (uint64_t c = 0u; c < chunks; ++c) sum = nn_base__attention__sum_in_order(sum, c, pc[c * head_dimension]);
+        residual[h * NN__ATTENTION__RESIDUAL_FLOATS(head_dimension) + 2u + e] = sum;
     }
 }
 
@@ -1421,9 +1430,12 @@ static __device__ inline void khronos_opencl1_base__zzprivate_mix(uint16_t* out,
         const float* ph = scores + h * length;
         const uint16_t* vh = vector + (h / group) * head_dimension + e;
         float sum = 0.0f;
-        uint64_t t = 0u;
-        /* a position's value a row on: the pointer steps, no index multiplied */
-        for (; t + KHRONOS_OPENCL1_BASE__MIX_AHEAD <= length; t += KHRONOS_OPENCL1_BASE__MIX_AHEAD) {
+        /* in nn's chunks: within each, a position's value a row on (the pointer steps, no index multiplied), read ahead */
+        for (uint64_t c0 = 0u; c0 < length; c0 += NN__ATTENTION__SUM_CHUNK) {
+        const uint64_t c1 = length - c0 < NN__ATTENTION__SUM_CHUNK ? length : c0 + NN__ATTENTION__SUM_CHUNK;
+        float part = 0.0f;
+        uint64_t t = c0;
+        for (; t + KHRONOS_OPENCL1_BASE__MIX_AHEAD <= c1; t += KHRONOS_OPENCL1_BASE__MIX_AHEAD) {
             float w[KHRONOS_OPENCL1_BASE__MIX_AHEAD], x[KHRONOS_OPENCL1_BASE__MIX_AHEAD];
             for (uint32_t j = 0u; j < KHRONOS_OPENCL1_BASE__MIX_AHEAD; ++j) {
                 w[j] = ph[j];
@@ -1431,12 +1443,14 @@ static __device__ inline void khronos_opencl1_base__zzprivate_mix(uint16_t* out,
                 vh += row;
             }
             ph += KHRONOS_OPENCL1_BASE__MIX_AHEAD;
-            for (uint32_t j = 0u; j < KHRONOS_OPENCL1_BASE__MIX_AHEAD; ++j) sum += w[j] * x[j];
+            for (uint32_t j = 0u; j < KHRONOS_OPENCL1_BASE__MIX_AHEAD; ++j) part = nn_base__float__multiply_add(w[j], x[j], part);
         }
-        for (; t < length; ++t) {
-            sum += *ph * nn__silicon__half_to_float(*vh);
+        for (; t < c1; ++t) {
+            part = nn_base__float__multiply_add(*ph, nn__silicon__half_to_float(*vh), part);
             ++ph;
             vh += row;
+        }
+        sum = nn_base__attention__sum_in_order(sum, c0 / NN__ATTENTION__SUM_CHUNK, part);
         }
         out[h * head_dimension + e] = nn_base__half__from_float(sum, overflowed);
     }
@@ -1580,6 +1594,228 @@ static __device__ inline void khronos_opencl1_base__zzprivate_rotate_blocks(uint
     }
 }
 
+/* ⭐ NN-272's A AT 4 BITS — nn's `…_grouped_int8_tq4_tqfp16_fp16` and `…_grouped_sum_int8_tq4_tqfp16_fp16` (▶ nn's kernels.cuh,
+ *   "THE EXPERTS' PRODUCTS IN INTEGERS WHOLE"): a row's `Σ q · level` an int32, the same in any order, so a run of 16 lanes
+ *   a row's sixteen-byte stretches, four columns a `dot4` (`dp4a` where the card has it), the run's integers folded
+ *   (`lanes_sum_each_int`). EVERY OUTPUT IS nn's TO THE BIT: the integers are, and the float steps — the quantising
+ *   (`a_quantise`) and a row's value (`a_value`) — are nn's expressions with no product fused into the add after it; `127 / m`
+ *   and `m / 127` are not divided here but looked up, made on the host for every half (`quotients`, ▶ doors.cuh), since
+ *   OpenCL C 1.2's division need not round as nn's host does. A lane quantises its columns of `x` once for the run's `R`
+ *   rows; a byte of codes is its two columns' int8 levels through `pairs` (256 words in the card's memory). */
+static __device__ inline uint32_t khronos_opencl1_base__zzprivate_a_largest(const uint16_t* values, uint64_t columns) {
+    uint32_t mx = 0u;
+    for (uint64_t c = nn__silicon__lane(); c < columns; c += nn__silicon__lanes()) {
+        const uint32_t m = (uint32_t)values[c] & 0x7FFFu;
+        if (m > mx && m < 0x7C00u) mx = m;                     /* infinities and NaNs are not a scale */
+    }
+    return (uint32_t)nn__silicon__lanes_max((float)mx);         /* the bits as a float: exact under 2^24 */
+}
+/* A lane's 32 columns from `xs`, quantised: eight words, four columns a word, the first the low byte. */
+static __device__ inline void khronos_opencl1_base__zzprivate_a_stage(uint32_t* qw, const uint16_t* xs, float inverse) {
+    for (uint64_t w = 0u; w < 8u; ++w)
+        qw[w] = khronos_opencl1_base__zzpackage_a_quantise(xs[4u * w], inverse) | (khronos_opencl1_base__zzpackage_a_quantise(xs[4u * w + 1u], inverse) << 8)
+              | (khronos_opencl1_base__zzpackage_a_quantise(xs[4u * w + 2u], inverse) << 16)
+              | (khronos_opencl1_base__zzpackage_a_quantise(xs[4u * w + 3u], inverse) << 24);
+}
+/* Sixteen bytes of codes (four words) against a lane's eight staged words: onto `acc`. */
+static __device__ inline int32_t khronos_opencl1_base__zzprivate_a_dot(const uint32_t* cw, const uint32_t* qw, const uint16_t* pairs, int32_t acc) {
+    for (uint64_t q = 0u; q < 4u; ++q) {
+        const uint32_t b = cw[q];
+        const uint32_t l0 = (uint32_t)pairs[b & 0xFFu] | ((uint32_t)pairs[(b >> 8) & 0xFFu] << 16);
+        const uint32_t l1 = (uint32_t)pairs[(b >> 16) & 0xFFu] | ((uint32_t)pairs[b >> 24] << 16);
+        acc = khronos_opencl1_base__zzpackage_dot4(l0, qw[2u * q], acc);
+        acc = khronos_opencl1_base__zzpackage_dot4(l1, qw[2u * q + 1u], acc);
+    }
+    return acc;
+}
+static __device__ inline uint16_t khronos_opencl1_base__zzprivate_a_scale(const uint8_t* lut, uint64_t r) {
+    return (uint16_t)((uint32_t)lut[r * 2u] | ((uint32_t)lut[r * 2u + 1u] << 8));
+}
+/* The gates and ups: every group's rows one list, a run `R` of them. */
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv_rows(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+                                                                          const uint16_t* pairs, const float* quotients, float third,
+                                                                          unsigned int* overflowed, const uint64_t R) {
+    const uint64_t lane = nn__silicon__lane(), W = KHRONOS_OPENCL1_BASE__GEMV_RUN, runs = nn__silicon__lanes() / W, j = lane % W;
+    const uint64_t span = runs * R, row_bytes = columns / 2u;
+    const uint32_t bits = khronos_opencl1_base__zzprivate_a_largest(values, columns);
+    const float inverse = quotients[bits], c = quotients[32768u + bits];
+    uint64_t units = 0u;
+    for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) units += (gate.rows[i] + span - 1u) / span;
+    for (uint64_t u = nn__silicon__block(); u < units; u += nn__silicon__blocks()) {
+        uint64_t i = 0u, first = 0u;
+        while (u >= first + (gate.rows[i] + span - 1u) / span) { first += (gate.rows[i] + span - 1u) / span; ++i; }
+        const uint64_t r0 = (u - first) * span + (lane / W) * R, rows = gate.rows[i];
+        const uint8_t* codes = (const uint8_t*)(uintptr_t)gate.codes[i] + r0 * row_bytes;
+        int32_t part[4];
+        for (uint64_t k = 0u; k < R; ++k) part[k] = 0;
+        for (uint64_t at = 16u * j; at < row_bytes; at += 16u * W) {
+            uint32_t qw[8];
+            khronos_opencl1_base__zzprivate_a_stage(qw, values + at * 2u, inverse);
+            for (uint64_t k = 0u; k < R; ++k)
+                if (r0 + k < rows) part[k] = khronos_opencl1_base__zzprivate_a_dot((const uint32_t*)(codes + k * row_bytes + at), qw, pairs, part[k]);
+        }
+        for (uint64_t k = 0u; k < R; ++k) {
+            const uint64_t r = r0 + k;
+            const int32_t sum = khronos_opencl1_base__zzpackage_lanes_sum_each_int(r < rows ? part[k] : 0, (uint32_t)W);
+            if (j == 0u && r < rows)
+                out[gate.out_at[i] + r] = nn_base__half__from_float(
+                    khronos_opencl1_base__zzpackage_a_value(sum, c, khronos_opencl1_base__zzprivate_a_scale((const uint8_t*)(uintptr_t)gate.luts[i], r), third),
+                    overflowed);
+        }
+    }
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+                                                                     const uint16_t* pairs, const float* quotients, float third, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_a_gemv_rows(out, gate, values, columns, pairs, quotients, third, overflowed, 1u);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+                                                                      const uint16_t* pairs, const float* quotients, float third, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_a_gemv_rows(out, gate, values, columns, pairs, quotients, third, overflowed, 2u);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv4(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+                                                                      const uint16_t* pairs, const float* quotients, float third, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_a_gemv_rows(out, gate, values, columns, pairs, quotients, third, overflowed, 4u);
+}
+/* The downs, weighted, onto the residual: a run `R` rows, each group's integers folded, then its value times its weight
+ *   added to the row's sum in the groups' order from 0 — the product and the add each rounded by itself (nn's
+ *   `nn_base__float__*`) — the residual added once, as nn's body. `residual` may be `out`: a row's one writer reads its
+ *   element first. With `products`, each pick's product in its slot instead (`…_grouped_products_…`). */
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv_sum_rows(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                              const uint16_t* weight, const uint16_t* residual, uint64_t rows,
+                                                                              uint64_t columns, const uint16_t* pairs, const float* quotients,
+                                                                              float third, unsigned int* overflowed, float* products, const uint64_t R) {
+    const uint64_t lane = nn__silicon__lane(), W = KHRONOS_OPENCL1_BASE__GEMV_RUN, runs = nn__silicon__lanes() / W, j = lane % W;
+    const uint64_t span = runs * R, units = (rows + span - 1u) / span, row_bytes = columns / 2u;
+    uint32_t bits[NN__MATRIX_GROUPS__MAX];
+    for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i)
+        bits[i] = khronos_opencl1_base__zzprivate_a_largest(values + i * columns, columns);
+    for (uint64_t u = nn__silicon__block(); u < units; u += nn__silicon__blocks()) {
+        const uint64_t r0 = u * span + (lane / W) * R;
+        float acc[4];
+        for (uint64_t k = 0u; k < R; ++k) acc[k] = 0.0f;
+        for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
+            const float inverse = quotients[bits[i]], c = quotients[32768u + bits[i]];
+            const uint8_t* codes = (const uint8_t*)(uintptr_t)gate.codes[i] + r0 * row_bytes;
+            const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
+            const float wi = nn__silicon__half_to_float(weight[gate.out_at[i]]);
+            int32_t part[4];
+            for (uint64_t k = 0u; k < R; ++k) part[k] = 0;
+            for (uint64_t at = 16u * j; at < row_bytes; at += 16u * W) {
+                uint32_t qw[8];
+                khronos_opencl1_base__zzprivate_a_stage(qw, values + i * columns + at * 2u, inverse);
+                for (uint64_t k = 0u; k < R; ++k)
+                    if (r0 + k < rows) part[k] = khronos_opencl1_base__zzprivate_a_dot((const uint32_t*)(codes + k * row_bytes + at), qw, pairs, part[k]);
+            }
+            for (uint64_t k = 0u; k < R; ++k) {
+                const uint64_t r = r0 + k;
+                const int32_t sum = khronos_opencl1_base__zzpackage_lanes_sum_each_int(r < rows ? part[k] : 0, (uint32_t)W);
+                if (j == 0u && r < rows) {
+                    const float pr = nn_base__float__multiply(khronos_opencl1_base__zzpackage_a_value(sum, c, khronos_opencl1_base__zzprivate_a_scale(lut, r), third), wi);
+                    if (products) products[gate.out_at[i] * rows + r] = pr;
+                    else acc[k] = nn_base__float__add(acc[k], pr);
+                }
+            }
+        }
+        for (uint64_t k = 0u; k < R; ++k) {
+            const uint64_t r = r0 + k;
+            if (j == 0u && r < rows && !products) out[r] = nn_base__half__from_float(nn__silicon__half_to_float(residual[r]) + acc[k], overflowed);
+        }
+    }
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv_sum(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
+                                                                         const uint16_t* residual, uint64_t rows, uint64_t columns, const uint16_t* pairs,
+                                                                         const float* quotients, float third, unsigned int* overflowed, float* products) {
+    khronos_opencl1_base__zzprivate_a_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, pairs, quotients, third, overflowed, products, 1u);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv_sum2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
+                                                                          const uint16_t* residual, uint64_t rows, uint64_t columns, const uint16_t* pairs,
+                                                                          const float* quotients, float third, unsigned int* overflowed, float* products) {
+    khronos_opencl1_base__zzprivate_a_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, pairs, quotients, third, overflowed, products, 2u);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv_sum4(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
+                                                                          const uint16_t* residual, uint64_t rows, uint64_t columns, const uint16_t* pairs,
+                                                                          const float* quotients, float third, unsigned int* overflowed, float* products) {
+    khronos_opencl1_base__zzprivate_a_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, pairs, quotients, third, overflowed, products, 4u);
+}
+
+/* ⭐ …AND THE PROMPT'S GEMM, A AT 4 BITS — nn's `…_grouped_pairs_int8_tq4_tqfp16_fp16` and `nn__expert__rows_sum_int8_tq4`, in two launches. Here
+ *   a lane cannot keep a staged vector for the rows after its own, so each pair's vector is quantised once first, a block a
+ *   pair (`a_quantise_rows`: its largest's bits at `bits[j]`, its int8 values at `q + j · columns`, in the card's memory the
+ *   door keeps), and the GEMM is integers alone: a run of 16 lanes a weight row and `A_P` pairs, each sixteen bytes of codes
+ *   turned into levels once for all of them, each pair's 32 values two sixteen-byte reads, the run's integers folded. A
+ *   pair's value is nn's (`a_value`): written as a half (`SUM` 0), or added (each step rounded) onto its out-row's running sum with the pair's
+ *   weight (`SUM` 1), each out-row written by the one lane holding it. A row past `held` adds nothing. */
+#define KHRONOS_OPENCL1_BASE__A_P 4u
+static __device__ inline void khronos_opencl1_base__zzprivate_a_quantise_rows(uint8_t* q, uint32_t* bits, const uint16_t* values, const uint32_t* rows,
+                                                                              uint64_t count, uint64_t columns, const float* quotients) {
+    for (uint64_t j = nn__silicon__block(); j < count; j += nn__silicon__blocks()) {
+        const uint16_t* x = values + (uint64_t)rows[2u * j] * columns;
+        const uint32_t b = khronos_opencl1_base__zzprivate_a_largest(x, columns);
+        const float inverse = quotients[b];
+        uint32_t* qj = (uint32_t*)(void*)(q + j * columns);
+        for (uint64_t w = nn__silicon__lane(); w < columns / 4u; w += nn__silicon__lanes())
+            qj[w] = khronos_opencl1_base__zzpackage_a_quantise(x[4u * w], inverse) | (khronos_opencl1_base__zzpackage_a_quantise(x[4u * w + 1u], inverse) << 8)
+                  | (khronos_opencl1_base__zzpackage_a_quantise(x[4u * w + 2u], inverse) << 16)
+                  | (khronos_opencl1_base__zzpackage_a_quantise(x[4u * w + 3u], inverse) << 24);
+        if (nn__silicon__lane() == 0u) bits[j] = b;
+    }
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemm_of(uint16_t* out, float* acc, const uint8_t* weights, const uint8_t* scales,
+                                                                        const uint8_t* q, const uint32_t* bits, const uint32_t* rows, const uint16_t* weight,
+                                                                        uint64_t count, uint64_t out_rows, uint64_t columns, uint64_t held,
+                                                                        const uint16_t* pairs, const float* quotients, float third,
+                                                                        unsigned int* overflowed, const uint32_t SUM) {
+    const uint64_t lane = nn__silicon__lane(), W = KHRONOS_OPENCL1_BASE__GEMV_RUN, runs = nn__silicon__lanes() / W, j = lane % W;
+    const uint64_t P = KHRONOS_OPENCL1_BASE__A_P, tiles = (count + P - 1u) / P, items = out_rows * tiles, row_bytes = columns / 2u;
+    /* every lane of a block walks the same items, so every run reaches every fold; an item past the last is made, not written */
+    for (uint64_t first = nn__silicon__block() * runs; first < items; first += nn__silicon__blocks() * runs) {
+        const uint64_t it = first + lane / W, r = it / tiles, p0 = (it % tiles) * P;
+        const bool real = it < items && r < held;
+        const uint8_t* row = weights + (real ? r : 0u) * row_bytes;
+        int32_t part[4];
+        for (uint64_t p = 0u; p < P; ++p) part[p] = 0;
+        if (real)
+            for (uint64_t at = 16u * j; at < row_bytes; at += 16u * W) {
+                const uint32_t* cw = (const uint32_t*)(row + at);
+                uint32_t lv[8];
+                for (uint64_t g = 0u; g < 4u; ++g) {
+                    const uint32_t b = cw[g];
+                    lv[2u * g] = (uint32_t)pairs[b & 0xFFu] | ((uint32_t)pairs[(b >> 8) & 0xFFu] << 16);
+                    lv[2u * g + 1u] = (uint32_t)pairs[(b >> 16) & 0xFFu] | ((uint32_t)pairs[b >> 24] << 16);
+                }
+                for (uint64_t p = 0u; p < P; ++p) {
+                    if (p0 + p >= count) break;
+                    const uint32_t* qw = (const uint32_t*)(q + (p0 + p) * columns + at * 2u);
+                    int32_t a = part[p];
+                    for (uint64_t w = 0u; w < 8u; ++w) a = khronos_opencl1_base__zzpackage_dot4(lv[w], qw[w], a);
+                    part[p] = a;
+                }
+            }
+        for (uint64_t p = 0u; p < P; ++p) {
+            const int32_t sum = khronos_opencl1_base__zzpackage_lanes_sum_each_int(part[p], (uint32_t)W);
+            if (j != 0u || !real || p0 + p >= count) continue;
+            const uint64_t jj = p0 + p, at = (uint64_t)rows[2u * jj + 1u] * out_rows + r;
+            const float v = khronos_opencl1_base__zzpackage_a_value(sum, quotients[32768u + bits[jj]], khronos_opencl1_base__zzprivate_a_scale(scales, r), third);
+            if (SUM) acc[at] = nn_base__float__add(acc[at], nn_base__float__multiply(v, nn__silicon__half_to_float(weight[rows[2u * jj]])));
+            else out[at] = nn_base__half__from_float(v, overflowed);
+        }
+    }
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemm(uint16_t* out, const uint8_t* weights, const uint8_t* scales, const uint8_t* q,
+                                                                     const uint32_t* bits, const uint32_t* rows, uint64_t count, uint64_t out_rows,
+                                                                     uint64_t columns, const uint16_t* pairs, const float* quotients, float third,
+                                                                     unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_a_gemm_of(out, 0, weights, scales, q, bits, rows, 0, count, out_rows, columns, 0xFFFFFFFFFFFFFFFFull, pairs, quotients,
+                                              third, overflowed, 0u);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_a_gemm_sum(float* acc, const uint8_t* weights, const uint8_t* scales, const uint8_t* q,
+                                                                         const uint32_t* bits, const uint32_t* rows, const uint16_t* weight, uint64_t count,
+                                                                         uint64_t out_rows, uint64_t columns, uint64_t held, const uint16_t* pairs,
+                                                                         const float* quotients, float third) {
+    khronos_opencl1_base__zzprivate_a_gemm_of(0, acc, weights, scales, q, bits, rows, weight, count, out_rows, columns, held, pairs, quotients, third, 0,
+                                              1u);
+}
+
 /* ⭐ THE GEMV OF HALVES — `d` 16, a router's matrix (Inkling 2's 128 × 2,304 an application), no scales:
  *   `out[r] = half(Σ_c W[r][c] · x[c])`. nn's body is the generic gemv, a block a row; here a block is four runs of 64
  *   lanes, a run a row — so a router's 128 rows are 32 blocks — each lane two halves a read through `dot2` and four
@@ -1627,12 +1863,6 @@ static __device__ inline void khronos_opencl1_base__zzprivate_gemv16(uint16_t* o
     X(khronos_opencl1_base__zzprivate_residual_weights, (float* p, float* res, uint64_t q_heads, uint64_t head_dim, uint64_t length)) \
     X(khronos_opencl1_base__zzprivate_residual_mix16, (float* res, const float* p, const uint16_t* v, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length)) \
     X(khronos_opencl1_base__zzprivate_residual_mix_tq, (float* res, const float* p, const uint8_t* codes, const uint16_t* scales, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length, uint64_t d, const float* table)) \
-    X(khronos_opencl1_base__zzprivate_scores_tq_runs, (float* p, const uint16_t* q, const uint8_t* codes, const uint16_t* scales, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length, uint64_t d, const float* table)) \
-    X(khronos_opencl1_base__zzprivate_tq_slice_top, (const float* p, float* res, uint64_t heads, uint64_t head_dim, uint64_t length, uint64_t slices)) \
-    X(khronos_opencl1_base__zzprivate_tq_slice_exp, (float* p, float* res, uint64_t heads, uint64_t head_dim, uint64_t length, uint64_t slices)) \
-    X(khronos_opencl1_base__zzprivate_tq_slice_total, (float* res, uint64_t heads, uint64_t head_dim, uint64_t slices)) \
-    X(khronos_opencl1_base__zzprivate_mix_tq_slice, (float* p, const uint8_t* codes, const uint16_t* scales, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length, uint64_t d, uint64_t slices, const float* table)) \
-    X(khronos_opencl1_base__zzprivate_tq_slice_add, (float* res, const float* p, uint64_t heads, uint64_t head_dim, uint64_t length, uint64_t slices)) \
     X(khronos_opencl1_base__zzprivate_mix, (uint16_t* o, const float* p, const uint16_t* v, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length, unsigned int* over)) \
     X(khronos_opencl1_base__zzprivate_hyper_logits_fp32, (float* lg, const float* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult, float norm_eps)) \
     X(khronos_opencl1_base__zzprivate_norm, (uint16_t* o, const uint16_t* x, const uint16_t* w, uint64_t n, float eps, unsigned int* over)) \
@@ -1655,6 +1885,22 @@ static __device__ inline void khronos_opencl1_base__zzprivate_gemv16(uint16_t* o
     X(khronos_opencl1_base__zzprivate_rotate_rows, (uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t cols, uint64_t rows, unsigned int* over)) \
     X(khronos_opencl1_base__zzprivate_rotate_blocks, (uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t n, uint64_t block, uint64_t inverse, unsigned int* over)) \
     X(khronos_opencl1_base__zzprivate_gemv16, (uint16_t* out, const uint16_t* w, const uint16_t* x, uint64_t rows, uint64_t cols, unsigned int* over)) \
+    X(khronos_opencl1_base__zzprivate_a_quantise_rows, (uint8_t* q, uint32_t* bits, const uint16_t* x, const uint32_t* rows, uint64_t count, uint64_t cols, const float* quotients)) \
+    X(khronos_opencl1_base__zzprivate_a_gemm, (uint16_t* out, const uint8_t* w, const uint8_t* scales, const uint8_t* q, const uint32_t* bits, const uint32_t* rows, uint64_t count, uint64_t out_rows, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over)) \
+    X(khronos_opencl1_base__zzprivate_a_gemm_sum, (float* acc, const uint8_t* w, const uint8_t* scales, const uint8_t* q, const uint32_t* bits, const uint32_t* rows, const uint16_t* weight, uint64_t count, uint64_t out_rows, uint64_t cols, uint64_t held, const uint16_t* pairs, const float* quotients, float third)) \
+    X(khronos_opencl1_base__zzprivate_a_gemv, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over)) \
+    X(khronos_opencl1_base__zzprivate_a_gemv2, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over)) \
+    X(khronos_opencl1_base__zzprivate_a_gemv4, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over)) \
+    X(khronos_opencl1_base__zzprivate_a_gemv_sum, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w, uint16_t* residual, uint64_t rows, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over, float* products)) \
+    X(khronos_opencl1_base__zzprivate_a_gemv_sum2, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w, uint16_t* residual, uint64_t rows, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over, float* products)) \
+    X(khronos_opencl1_base__zzprivate_a_gemv_sum4, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w, uint16_t* residual, uint64_t rows, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over, float* products)) \
+    X(khronos_opencl1_base__zzprivate_scores_tq_rows, (float* scores, const uint16_t* query, const uint8_t* codes, const uint16_t* scales, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length, uint64_t d, const float* table)) \
+    X(khronos_opencl1_base__zzprivate_chunks_top, (float* part, const float* scores, uint64_t q_heads, uint64_t length)) \
+    X(khronos_opencl1_base__zzprivate_chunks_head_top, (float* residual, const float* part, uint64_t q_heads, uint64_t head_dim, uint64_t length)) \
+    X(khronos_opencl1_base__zzprivate_chunks_exp, (float* part, float* scores, const float* residual, uint64_t q_heads, uint64_t head_dim, uint64_t length)) \
+    X(khronos_opencl1_base__zzprivate_chunks_head_sum, (float* residual, const float* part, uint64_t q_heads, uint64_t head_dim, uint64_t length)) \
+    X(khronos_opencl1_base__zzprivate_mix_tq_chunks, (float* part, const float* scores, const uint8_t* codes, const uint16_t* scales, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length, uint64_t d, const float* table)) \
+    X(khronos_opencl1_base__zzprivate_mix_chunks_add, (float* residual, const float* part, uint64_t q_heads, uint64_t head_dim, uint64_t length)) \
     X(khronos_opencl1_base__zzprivate_kda_steps, (float* S, const uint16_t* conved, const float* eg, const uint16_t* b, const uint16_t* gate, const uint16_t* w, uint16_t* out, uint64_t heads, float eps, uint64_t rows, unsigned int* over)) \
     X(khronos_opencl1_base__zzprivate_absorb1, (uint16_t* out, const uint16_t* q, const uint16_t* W, uint64_t heads, uint64_t nope, uint64_t latent, uint64_t stride, float scale, uint64_t rows, unsigned int* over)) \
     X(khronos_opencl1_base__zzprivate_absorb16, (uint16_t* out, const uint16_t* q, const uint16_t* W, uint64_t heads, uint64_t nope, uint64_t latent, uint64_t stride, float scale, uint64_t rows, unsigned int* over)) \
@@ -1680,6 +1926,9 @@ static __device__ inline void khronos_opencl1_base__zzprivate_gemv16(uint16_t* o
     X(khronos_opencl1_base__zzprivate_gemv) X(khronos_opencl1_base__zzprivate_gemv2) X(khronos_opencl1_base__zzprivate_gemv4) \
     X(khronos_opencl1_base__zzprivate_gemv_sum) X(khronos_opencl1_base__zzprivate_gemv_sum2) X(khronos_opencl1_base__zzprivate_gemv_sum4) \
     X(khronos_opencl1_base__zzprivate_gemm4) X(khronos_opencl1_base__zzprivate_gemm8) \
-    X(khronos_opencl1_base__zzprivate_gemm_sum4) X(khronos_opencl1_base__zzprivate_gemm_sum8)
+    X(khronos_opencl1_base__zzprivate_gemm_sum4) X(khronos_opencl1_base__zzprivate_gemm_sum8) \
+    X(khronos_opencl1_base__zzprivate_a_gemv) X(khronos_opencl1_base__zzprivate_a_gemv2) X(khronos_opencl1_base__zzprivate_a_gemv4) \
+    X(khronos_opencl1_base__zzprivate_a_gemv_sum) X(khronos_opencl1_base__zzprivate_a_gemv_sum2) X(khronos_opencl1_base__zzprivate_a_gemv_sum4) \
+    X(khronos_opencl1_base__zzprivate_a_gemm) X(khronos_opencl1_base__zzprivate_a_gemm_sum)
 
 #endif /* SILVANN__SILICON_FAMILIES_KHRONOS_OPENCL1_BASE_OVERRIDES_KERNELS_CUH */

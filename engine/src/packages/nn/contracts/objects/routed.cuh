@@ -22,6 +22,11 @@ typedef struct nn__routed {
     uint64_t up_lut, down, down_lut;            /* each plane's place in a slot                                     */
     uint64_t first, count;                      /* the experts this worker holds: `first` to `first + count`        */
     bool     int8;                              /* the products in integers                                         */
+    bool     int16;                             /* ...or in integers whole: x in int16, a row one integer (NN-272)  */
+    bool     int8_vector;                       /* ...or x in int8 with one scale a vector, a row one int32 (NN-272) */
+    bool     apart;                             /* A's products kept apart: each pick's `w · down` its own slot of
+                                                 * `hidden` floats, the sum `nn__routed__sum`'s once every worker's
+                                                 * slots are in (src/docs/design/pending/integer_experts.md §2)      */
     float    limit;                             /* the activation: SwiGLU, its gate and up clamped at `limit`, or —
                                                  * 0 — SwiGLU as nn's `nn__matrix__silu_multiply` computes it                    */
     float    gate_cap, up_cap;                  /* or — `gate_cap` not 0 — SwiGLU soft-capped: the gate's factor and

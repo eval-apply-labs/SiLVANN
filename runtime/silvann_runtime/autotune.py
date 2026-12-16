@@ -88,7 +88,7 @@ DISK_CHUNK = 1024        # GLM's prompt rows a step with its experts on the disk
 #   with 4,096 (the tier 2.0 GB), 172.3 with 10,240 — the CPU's path 11–14
 STREAM_ROWS = 4096
 FREED_GB = 1             # a card this much emptier than when a kept choice was made chooses again (`_freed`)
-RULES = 13               # the rules' version, in what a kept choice was made for: a change to them chooses again
+RULES = 14               # the rules' version, in what a kept choice was made for: a change to them chooses again
 REGISTER_TABLES = 512    # registered RAM over the card memory that maps it: an 8-byte page-table entry a 4 KiB page.
                          # MEASURED node03 2026-10-26: GLM's 142 GiB registered took 281 MiB more of the MI50 at its peak
                          # (measurements/2026-10-26_v0200_r730_rows_node03.md, vram_register.sh); held beside the margin,
@@ -1196,6 +1196,33 @@ def _setup(p, ctx, options, takes, grow=False):
     if got is None:
         return None
     chunked += streamed
+
+    def prompt_slot(opts):
+        """The card's slot for the prompt — the least tier the model takes, a slot a layer — and the most context beside
+        it, as (options, context, what it adds to the why); None where the context is the config's, where the model takes
+        no tier, or where not even MIN_CONTEXT boots beside the slot. ⚖ 2026-12-13 the architect: *"i think we should
+        pretty much always add the prefill slot for the card, and then calculate the context otherwise the user
+        experience is agony"* · *"i'd much rather have a bit less context than super slow prefill"* — `MEASURED` the
+        Precision, DeepSeek on a 16 GB 5060 Ti from the disk (measurements/2026-12-13_v300_rows_precision.md): with no
+        tier beside the whole length its 100k prompt had not finished after 1 h 35 min; v1.9.0's 2 GB tier read it in
+        36 min."""
+        if not grow or not _takes_tier(p, opts):
+            return None
+        least = getattr(p.model(ctx, dict(opts, card_experts_gb=TIER_MAX_GB)), "TIER_LEAST", 0)
+        slotted = dict(opts, card_experts_gb=max(STEP_GB, -(-least // int(STEP_GB * 2**30)) * STEP_GB))
+        if beside:
+            most = _most(p, dict(slotted, stream=STREAM_ROWS), ctx)
+            if most is not None:
+                return dict(slotted, stream=STREAM_ROWS), most, beside
+        most = _most(p, slotted, ctx)
+        return None if most is None else (slotted, most, "")
+
+    def slot_why(slotted, added):
+        return ("the experts on the CPU from %s (%s), %g GB of the card a tier of them, the least it takes%s: the prompt's "
+                "slot first, the context the rest%s" % (where, gb, slotted["card_experts_gb"],
+                                                        ", fed from the disk's cache in RAM" if from_disk else "",
+                                                        chunked + added) + computing)
+
     if got < ctx:
         # the whole length does not fit beside the model: a tier lent the cache's unreached rows keeps the least it takes
         #   and the context the rest, so a short conversation has the card's free memory for its experts and a long one
@@ -1210,6 +1237,9 @@ def _setup(p, ctx, options, takes, grow=False):
                     lent["stream"], most, chunked = STREAM_ROWS, most_streamed, chunked + beside
             return (lent, most, "the experts on the CPU from %s (%s), a tier of %g GB of its own lent the cache's rows a "
                     "conversation has not reached%s" % (where, gb, least, chunked) + computing)
+        slot = prompt_slot(cpu)
+        if slot is not None:
+            return slot[0], slot[1], slot_why(slot[0], slot[2])
         if streamed and not _streamed(p, got, cpu):
             # a model that streams its prompt through the card's tier only (Inkling's) has none to stream through here
             del cpu["stream"]
@@ -1233,6 +1263,9 @@ def _setup(p, ctx, options, takes, grow=False):
     else:
         tier = largest_tier(cpu)
     if not tier:
+        slot = prompt_slot(cpu)
+        if slot is not None:
+            return slot[0], slot[1], slot_why(slot[0], slot[2])
         return cpu, ctx, "the experts on the CPU from %s (%s), no room on the card for a tier%s" % (where, gb, chunked) + computing
     cpu["card_experts_gb"] = tier
     why = "the experts on the CPU from %s (%s), %g GB of the card a tier of them%s" % (

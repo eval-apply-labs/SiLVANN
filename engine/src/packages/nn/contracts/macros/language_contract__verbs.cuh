@@ -350,10 +350,9 @@
     X(PKG, 128, "nn__vector__convert_fp16_tqfp16", nn_abi__vector__convert_fp16_tqfp16, NN__VECTOR__CONVERT_FP16_TQFP16) \
     X(PKG, 129, "nn__vector__convert_tqfp16_fp16", nn_abi__vector__convert_tqfp16_fp16, NN__VECTOR__CONVERT_TQFP16_FP16) \
     X(PKG, 130, "nn__matrix__create_tqfp16", nn_abi__matrix__create_tqfp16, NN__MATRIX__CREATE_TQFP16) \
-    /* ⭐ THE PRODUCTS — ⚖ 2026-12-06 *"nn__vector__matrix_multiply_vector is good for gemv"*: the generic verbs, and the   */ \
-    /* typed operators a word a pair of datatypes — the weights', then the input's. ▶                               */ \
-    /* `cpu/opcodes/matrix__abi.cuh`.                                                                               */ \
-    X(PKG, 131, "nn__vector__matrix_multiply_vector", nn_abi__vector__matrix_multiply_vector, NN__VECTOR__MATRIX_MULTIPLY_VECTOR) \
+    /* ⭐ THE PRODUCTS — ⚖ 2026-12-06 *"nn__vector__matrix_multiply_vector is good for gemv"*: the typed operators a word */ \
+    /* a pair of datatypes — the weights', then the input's; the generic verbs over them nn's defuns (`init.lisp`).  */ \
+    /* ▶ `cpu/opcodes/matrix__abi.cuh`.                                                                             */ \
     X(PKG, 132, "nn__vector__matrix_multiply_vector_tq1_tqfp16_fp16", nn_abi__vector__matrix_multiply_vector_tq1_tqfp16_fp16, NN__VECTOR__MATRIX_MULTIPLY_VECTOR_TQ1_TQFP16_FP16) \
     X(PKG, 133, "nn__vector__matrix_multiply_vector_tq2_tqfp16_fp16", nn_abi__vector__matrix_multiply_vector_tq2_tqfp16_fp16, NN__VECTOR__MATRIX_MULTIPLY_VECTOR_TQ2_TQFP16_FP16) \
     X(PKG, 134, "nn__vector__matrix_multiply_vector_tq3_tqfp16_fp16", nn_abi__vector__matrix_multiply_vector_tq3_tqfp16_fp16, NN__VECTOR__MATRIX_MULTIPLY_VECTOR_TQ3_TQFP16_FP16) \
@@ -361,7 +360,6 @@
     X(PKG, 136, "nn__vector__matrix_multiply_vector_tq5_tqfp16_fp16", nn_abi__vector__matrix_multiply_vector_tq5_tqfp16_fp16, NN__VECTOR__MATRIX_MULTIPLY_VECTOR_TQ5_TQFP16_FP16) \
     X(PKG, 137, "nn__vector__matrix_multiply_vector_tq8_tqfp16_fp16", nn_abi__vector__matrix_multiply_vector_tq8_tqfp16_fp16, NN__VECTOR__MATRIX_MULTIPLY_VECTOR_TQ8_TQFP16_FP16) \
     X(PKG, 138, "nn__vector__matrix_multiply_vector_fp16_fp16_fp16", nn_abi__vector__matrix_multiply_vector_fp16_fp16_fp16, NN__VECTOR__MATRIX_MULTIPLY_VECTOR_FP16_FP16_FP16) \
-    X(PKG, 139, "nn__matrix__matrix_multiply", nn_abi__matrix__matrix_multiply, NN__MATRIX__MATRIX_MULTIPLY) \
     X(PKG, 140, "nn__matrix__matrix_multiply_tq1_tqfp16_fp16", nn_abi__matrix__matrix_multiply_tq1_tqfp16_fp16, NN__MATRIX__MATRIX_MULTIPLY_TQ1_TQFP16_FP16) \
     X(PKG, 141, "nn__matrix__matrix_multiply_tq2_tqfp16_fp16", nn_abi__matrix__matrix_multiply_tq2_tqfp16_fp16, NN__MATRIX__MATRIX_MULTIPLY_TQ2_TQFP16_FP16) \
     X(PKG, 142, "nn__matrix__matrix_multiply_tq3_tqfp16_fp16", nn_abi__matrix__matrix_multiply_tq3_tqfp16_fp16, NN__MATRIX__MATRIX_MULTIPLY_TQ3_TQFP16_FP16) \
@@ -388,8 +386,8 @@
     /* ⭐ SwiGLU NAMED AS THE CHAIN OF ITS OPERATIONS — ⚖ 2026-12-06 *"retire combine for silu__multiply"*.          */ \
     X(PKG, 155, "nn__vector__silu_multiply", nn_abi__vector__silu_multiply, NN__VECTOR__SILU_MULTIPLY) \
     /* ⭐ THE GENERIC CONVERSION — ⚖ 2026-12-06 *"should nn__matrix__decode be nn__matrix__convert?"*: decode and    */ \
-    /* encode as one verb, out's datatype saying which. ▶ `cpu/opcodes/matrix__abi.cuh`.                            */ \
-    X(PKG, 156, "nn__matrix__convert", nn_abi__matrix__convert, NN__MATRIX__CONVERT) \
+    /* encode as one verb, out's datatype saying which — a vector's here, a matrix's nn's defun (`init.lisp`).      */ \
+    /* ▶ `cpu/opcodes/matrix__abi.cuh`.                                                                             */ \
     X(PKG, 157, "nn__vector__convert", nn_abi__vector__convert, NN__VECTOR__CONVERT) \
     /* ⭐ THE WEIGHTS' TRANSPOSE TIMES A VECTOR — ⚖ *"multiply a vector for a matrix and then multiply it for its     */ \
     /* transposed matrix."*: the generic and its typed operator, a base verb DeltaNet's readout is a defun over.     */ \
@@ -423,6 +421,39 @@
     X(PKG, 174, "nn__matrix__from_vectors", nn_abi__matrix__from_vectors, NN__MATRIX__FROM_VECTORS) \
     /* ⭐ A·Bᵀ, ROW AGAINST ROW — ⚖ 2026-12-08 *"nn__matrix__multiply_transpose"*: a TurboQuant table's rows against rows */ \
     /* of halves in the pack's basis, out fp16 — the attention's scores over a cache of tq8 rows (NN-262).            */ \
-    X(PKG, 175, "nn__matrix__multiply_transpose", nn_abi__matrix__multiply_transpose, NN__MATRIX__MULTIPLY_TRANSPOSE)
+    X(PKG, 175, "nn__matrix__multiply_transpose", nn_abi__matrix__multiply_transpose, NN__MATRIX__MULTIPLY_TRANSPOSE) \
+    /* ⭐ WORDS ERNIE 5.5's PROGRAM IS WRITTEN OVER (NN-264): a router of two with a factor an expert, a position's and  */ \
+    /* a chunk's; a group of positions pooled; multimax; a norm a row of a matrix. ▶ `cpu/opcodes/vector__abi.cuh`.     */ \
+    X(PKG, 176, "nn__vector__top_k_scored_pair", nn_abi__vector__top_k_scored_pair, NN__VECTOR__TOP_K_SCORED_PAIR) \
+    X(PKG, 177, "nn__matrix__top_k_scored_pair", nn_abi__matrix__top_k_scored_pair, NN__MATRIX__TOP_K_SCORED_PAIR) \
+    X(PKG, 178, "nn__vector__attention_index_pool", nn_abi__vector__attention_index_pool, NN__VECTOR__ATTENTION_INDEX_POOL) \
+    X(PKG, 179, "nn__vector__multimax", nn_abi__vector__multimax, NN__VECTOR__MULTIMAX) \
+    X(PKG, 180, "nn__matrix__rmsnorm", nn_abi__matrix__rmsnorm, NN__MATRIX__RMSNORM) \
+    X(PKG, 181, "nn__matrix__attention_hyper_connection_pre_fp32", nn_abi__matrix__attention_hyper_connection_pre_fp32, NN__MATRIX__ATTENTION_HYPER_CONNECTION_PRE_FP32) \
+    X(PKG, 182, "nn__matrix__attention_hyper_connection_post_fp32", nn_abi__matrix__attention_hyper_connection_post_fp32, NN__MATRIX__ATTENTION_HYPER_CONNECTION_POST_FP32) \
+    X(PKG, 183, "nn__matrix__rotate_adjacent_pairs", nn_abi__matrix__rotate_adjacent_pairs, NN__MATRIX__ROTATE_ADJACENT_PAIRS) \
+    X(PKG, 184, "nn__matrix__softcap_silu_multiply", nn_abi__matrix__softcap_silu_multiply, NN__MATRIX__SOFTCAP_SILU_MULTIPLY) \
+    X(PKG, 185, "nn__matrix__attention_absorb", nn_abi__matrix__attention_absorb, NN__MATRIX__ATTENTION_ABSORB) \
+    X(PKG, 186, "nn__matrix__attention_expand", nn_abi__matrix__attention_expand, NN__MATRIX__ATTENTION_EXPAND) \
+    X(PKG, 187, "nn__matrix__copy_rows", nn_abi__matrix__copy_rows, NN__MATRIX__COPY_ROWS) \
+    X(PKG, 188, "nn__vector__quotient", nn_abi__vector__quotient, NN__VECTOR__QUOTIENT) \
+    X(PKG, 189, "nn__vector__remainder", nn_abi__vector__remainder, NN__VECTOR__REMAINDER) \
+    /* ⭐ WHAT A GENERIC OF nn's INIT READS AND TAKES — ⚖ 2026-12-10 *"go with b"* · *"i think it is important to have */ \
+    /* a nn__int__vector_length or a nn__list__matrix_dimensions too"*: a vector's length and a matrix's dimensions,  */ \
+    /* scratch shaped like an operand, and a datatype into itself a word each, so the name a generic builds is a     */ \
+    /* word for every pair it takes. ▶ `cpu/opcodes/matrix__abi.cuh`, `cpu/buffer__impl.cuh`.                      */ \
+    X(PKG, 190, "nn__vector__length", nn_abi__vector__length, NN__VECTOR__LENGTH) \
+    X(PKG, 191, "nn__matrix__dimensions", nn_abi__matrix__dimensions, NN__MATRIX__DIMENSIONS) \
+    X(PKG, 192, "nn__vector__getnew_like", nn_abi__vector__getnew_like, NN__VECTOR__GETNEW_LIKE) \
+    X(PKG, 193, "nn__matrix__getnew_like", nn_abi__matrix__getnew_like, NN__MATRIX__GETNEW_LIKE) \
+    X(PKG, 194, "nn__matrix__convert_fp16_fp16", nn_abi__matrix__convert_fp16_fp16, NN__MATRIX__CONVERT_FP16_FP16) \
+    X(PKG, 195, "nn__matrix__convert_fp32_fp32", nn_abi__matrix__convert_fp32_fp32, NN__MATRIX__CONVERT_FP32_FP32) \
+    X(PKG, 196, "nn__matrix__convert_tqfp16_tqfp16", nn_abi__matrix__convert_tqfp16_tqfp16, NN__MATRIX__CONVERT_TQFP16_TQFP16) \
+    X(PKG, 197, "nn__matrix__convert_tq1_tq1", nn_abi__matrix__convert_tq1_tq1, NN__MATRIX__CONVERT_TQ1_TQ1) \
+    X(PKG, 198, "nn__matrix__convert_tq2_tq2", nn_abi__matrix__convert_tq2_tq2, NN__MATRIX__CONVERT_TQ2_TQ2) \
+    X(PKG, 199, "nn__matrix__convert_tq3_tq3", nn_abi__matrix__convert_tq3_tq3, NN__MATRIX__CONVERT_TQ3_TQ3) \
+    X(PKG, 200, "nn__matrix__convert_tq4_tq4", nn_abi__matrix__convert_tq4_tq4, NN__MATRIX__CONVERT_TQ4_TQ4) \
+    X(PKG, 201, "nn__matrix__convert_tq5_tq5", nn_abi__matrix__convert_tq5_tq5, NN__MATRIX__CONVERT_TQ5_TQ5) \
+    X(PKG, 202, "nn__matrix__convert_tq8_tq8", nn_abi__matrix__convert_tq8_tq8, NN__MATRIX__CONVERT_TQ8_TQ8)
 
 #endif /* SILVANN__PACKAGES_NN_CONTRACTS_MACROS_LANGUAGE_CONTRACT__VERBS_CUH */

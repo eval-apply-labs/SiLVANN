@@ -7,7 +7,7 @@
 #include "../../manifest__header.cuh"   /* the list of packages, which the gathers below are driven by */
 #include "../language_contract.cuh"
 #include "heap_object__header.cuh"
-#include "bindings__header.cuh"
+#include "closure_bindings__header.cuh"
 #include "computing_base__header.cuh"
 #include "fault__header.cuh"
 #include "error.cuh"

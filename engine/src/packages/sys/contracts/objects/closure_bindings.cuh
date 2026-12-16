@@ -1,5 +1,5 @@
-#ifndef SILVANN__PACKAGES_SYS_CONTRACTS_OBJECTS_BINDINGS_CUH
-#define SILVANN__PACKAGES_SYS_CONTRACTS_OBJECTS_BINDINGS_CUH
+#ifndef SILVANN__PACKAGES_SYS_CONTRACTS_OBJECTS_CLOSURE_BINDINGS_CUH
+#define SILVANN__PACKAGES_SYS_CONTRACTS_OBJECTS_CLOSURE_BINDINGS_CUH
 
 /* This file includes nothing. Its one borrowed name is the chunk width `WIDTH_MAX` is made of, from
  * `heap.cuh`, which a macro needs only where it is expanded. */
@@ -7,40 +7,40 @@
 #include <stdint.h>
 
 /* The head, and one node holding what it is made of. */
-#define SYS__BINDINGS__NODES 2u
+#define SYS__CLOSURE_BINDINGS__NODES 2u
 
 /* ── WHERE THINGS ARE IN EITHER TABLE ────────────────────────────────────────────────────────────── */
-#define SYS__BINDINGS__HATCH      0u   /* element 0: the dictionary for names past the width, or nothing */
-#define SYS__BINDINGS__FIRST_NAME 1u   /* element 1 holds name 0, so a name's cell is its number plus one */
+#define SYS__CLOSURE_BINDINGS__HATCH      0u   /* element 0: the dictionary for names past the width, or nothing */
+#define SYS__CLOSURE_BINDINGS__FIRST_NAME 1u   /* element 1 holds name 0, so a name's cell is its number plus one */
 
 /* ── WHAT THE PAYLOAD NODE HOLDS ─────────────────────────────────────────────────────────────────────
  * The two tables, and one value. The first and the last are this object's own to give up when it dies;
  * the middle one is a hold on something somebody else made, given up the same way.
  * ────────────────────────────────────────────────────────────────────────────────────────────────── */
-#define SYS__BINDINGS__SCOPES  0u   /* the per-symbol stacks: the width in place, the rest behind the hatch */
-#define SYS__BINDINGS__BASE    1u   /* the flat table underneath, shared and read-only, or nothing    */
-#define SYS__BINDINGS__UNBOUND 2u   /* the one error every name that nobody has bound answers with    */
+#define SYS__CLOSURE_BINDINGS__SCOPES  0u   /* the per-symbol stacks: the width in place, the rest behind the hatch */
+#define SYS__CLOSURE_BINDINGS__BASE    1u   /* the flat table underneath, shared and read-only, or nothing    */
+#define SYS__CLOSURE_BINDINGS__UNBOUND 2u   /* the one error every name that nobody has bound answers with    */
 /* ⭐ ONE COMPUTATION'S ALONE, OR NOT: 1 for the environment `begin` builds over a snapshot — nobody else names it, so it
  *   may move with its computation to another worker (`sys__scheduler__continue_on`); 0 for one somebody made to keep and
  *   share, the host's among them, which never moves. A word, not a hold: nothing is given up for it. */
-#define SYS__BINDINGS__ALONE   3u
+#define SYS__CLOSURE_BINDINGS__ALONE   3u
 
-#define SYS__BINDINGS__FAULT_EMPTY    0x424E4445ull /* "BNDE" — asked for a bindings with no symbols  */
-#define SYS__BINDINGS__FAULT_KIND     0x424E444Eull /* "BNDN" — asked of something that is Not one    */
-#define SYS__BINDINGS__FAULT_RANGE    0x424E444Full /* "BNDO" — a numbered name Outside the array     */
-#define SYS__BINDINGS__FAULT_NOT_NAME 0x424E444Dull /* "BNDM" — a cell that is not a naMe at all      */
-#define SYS__BINDINGS__FAULT_HATCH    0x424E4448ull /* "BNDH" — a base whose Hatch is not read-only   */
-#define SYS__BINDINGS__FAULT_UNBOUND  0x424E4455ull /* "BNDU" — nothing is bound to that name         */
-#define SYS__BINDINGS__FAULT_MISFIT   0x424E4446ull /* "BNDF" — a base that is not the table's size   */
-#define SYS__BINDINGS__FAULT_NO_SCOPE 0x424E4453ull /* "BNDS" — no Scope of this one's own holds it   */
-#define SYS__BINDINGS__FAULT_NO_VIEW  0x424E4456ull /* "BNDV" — the View could not be made; log says why */
+#define SYS__CLOSURE_BINDINGS__FAULT_EMPTY    0x424E4445ull /* "BNDE" — asked for a bindings with no symbols  */
+#define SYS__CLOSURE_BINDINGS__FAULT_KIND     0x424E444Eull /* "BNDN" — asked of something that is Not one    */
+#define SYS__CLOSURE_BINDINGS__FAULT_RANGE    0x424E444Full /* "BNDO" — a numbered name Outside the array     */
+#define SYS__CLOSURE_BINDINGS__FAULT_NOT_NAME 0x424E444Dull /* "BNDM" — a cell that is not a naMe at all      */
+#define SYS__CLOSURE_BINDINGS__FAULT_HATCH    0x424E4448ull /* "BNDH" — a base whose Hatch is not read-only   */
+#define SYS__CLOSURE_BINDINGS__FAULT_UNBOUND  0x424E4455ull /* "BNDU" — nothing is bound to that name         */
+#define SYS__CLOSURE_BINDINGS__FAULT_MISFIT   0x424E4446ull /* "BNDF" — a base that is not the table's size   */
+#define SYS__CLOSURE_BINDINGS__FAULT_NO_SCOPE 0x424E4453ull /* "BNDS" — no Scope of this one's own holds it   */
+#define SYS__CLOSURE_BINDINGS__FAULT_NO_VIEW  0x424E4456ull /* "BNDV" — the View could not be made; log says why */
 
 /* The widest either table can be: one allocation, less its head and the hatch. 508 at the shipping width. */
-#define SYS__BINDINGS__WIDTH_MAX  ((uint64_t)SYS__HEAP__CHUNK_NODES - (uint64_t)SYS__CHUNK__FIRST - 2ull)
+#define SYS__CLOSURE_BINDINGS__WIDTH_MAX  ((uint64_t)SYS__HEAP__CHUNK_NODES - (uint64_t)SYS__CHUNK__FIRST - 2ull)
 
 #include <stdint.h>
 
-/* ── ABOUT `sys__bindings__zzprivate_scope` IN `cpu/bindings__impl.cuh`, WHICH HAS NO DECLARATION HERE ──
+/* ── ABOUT `sys__closure_bindings__zzprivate_scope` IN `cpu/closure_bindings__impl.cuh`, WHICH HAS NO DECLARATION HERE ──
  * It answers a name's scope stack, HELD, or nothing when the name is not one this environment has. Every
  * caller that keeps the stack across anything reads through it; the borrowing reads go through
  * `zzprivate_scope_in_place`, where the range test is.
@@ -51,11 +51,11 @@
  * an invariant of the code around it rather than of the reference itself: the day a verb replaces a
  * name's stack, an uncounted read here becomes a use-after-free with nothing to point at.
  * ⛳ RETIREMENT, AND BOTH ITS HALVES ARE ANSWERED. The accessor that hands out an element without
- * counting is `sys__node_array__zzpackage_at`, which the lookup in `cpu/bindings__impl.cuh` reads through, and
+ * counting is `sys__node_array__zzpackage_at`, which the lookup in `cpu/closure_bindings__impl.cuh` reads through, and
  * `sys__node_array__borrow`; and the reads are `MEASURED` — deleting this retain and the releases that
  * balance it is 7.730 → 5.651 us per name read, −2.079 us, 26.9% of a name read
  * (`measurements/2026-09-14_S98n_what_a_name_read_is_made_of.md` §①). That saving is spent by
- * `sys__bindings__zzengine_get_noretain`, which reads a name through the borrowing form in `cpu/bindings__impl.cuh` and owes
+ * `sys__closure_bindings__zzengine_get_noretain`, which reads a name through the borrowing form in `cpu/closure_bindings__impl.cuh` and owes
  * nothing for the answer.
  * ⇒ ⭐ WHAT IS LEFT TO DECIDE HERE IS SAFETY AND NOT COST. A borrow is sound only where nothing
  * allocates, releases or pops between the read and the use, so every caller that keeps the stack across
@@ -88,6 +88,6 @@ typedef struct {
     uint64_t bindings;   /* whose scopes these are, or nothing              */
     uint64_t scopes;     /* the array, which cannot move while it is        */
     uint64_t width;      /* how many names it holds in place, past its hatch */
-} sys__bindings_reach;
+} sys__closure_bindings_reach;
 
-#endif /* SILVANN__PACKAGES_SYS_CONTRACTS_OBJECTS_BINDINGS_CUH */
+#endif /* SILVANN__PACKAGES_SYS_CONTRACTS_OBJECTS_CLOSURE_BINDINGS_CUH */

@@ -93,10 +93,10 @@ the switch over all of them is written once, over `PACKAGE_LIST`, and never edit
 | | what it is |
 |---|---|
 | list | the program's own shape: cells, with sublists; the evaluator walks these |
-| node array | n contiguous nodes; a *picture* of a program is a list frozen into one, read-only and shareable |
+| node array | n contiguous nodes; a *closure form* is a program's list frozen into one, read-only and shareable |
 | string | text held by the machine, with a 64-byte hash |
 | symbol | a name registered once and numbered once, spelled by an interned string |
-| bindings | what each name means right now, and what it meant before — a stack of meanings per name |
+| closure bindings | what each name means right now, and what it meant before — a stack of meanings per name |
 | procedure | what a name means when it names a function (`defun`) |
 | dictionary | values found by key, in a balanced tree of small sorted leaves (why: `src/docs/design/dictionary.md`, in the development repository) |
 | stack | a chunked last-in-first-out stack |
@@ -113,8 +113,9 @@ a number, tagged like a kind. From Python, `e.verbs()` lists them. ▶
 
 ```
 arithmetic   add sub mul less eq, and their int__ / float__ forms
-control      if begin prog1 while unquote
-names        let defun bindings__set bindings__define bindings__viewonly bindings__add bindings__remove
+control      if begin prog1 begin0 while unquote
+names        let defun closure_bindings__set closure_bindings__define closure_bindings__viewonly closure_bindings__add
+             closure_bindings__remove closure_bindings__has
 objects      create type clone
 node arrays  node_array__get node_array__set
 lists        list__shared_append list__shared_take list__shared_length
@@ -176,7 +177,7 @@ and a refusal with nobody to return to lands on the fault channel as a four-lett
 ▶ `cpu/error.cuh`, `cpu/fault__header.cuh`. The program goes on: a refusal is a value.
 
 **The evaluator stopping is a panic.** Its stops — a descent it has no room to record (`EVAD`), a form it
-has no room to make (`EVNR`), a call it cannot make or a head that is not a verb (`EVAV`) — abandon the
+has no room to make (`EVNR`), a call it cannot make (`EVAV`) — abandon the
 evaluation where it stands, so the machine stops with it: the word is kept, and every door refuses until a shutdown and a boot.
 ▶ `engine/eval.cuh`, "A STOP IS A PANIC".
 

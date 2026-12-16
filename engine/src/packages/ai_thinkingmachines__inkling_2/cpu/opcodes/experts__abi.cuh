@@ -28,7 +28,7 @@ static uint64_t ai_thinkingmachines__inkling_2__experts__zzprivate_read(uint64_t
         return AI_THINKINGMACHINES__INKLING_2__EXPERTS__FAULT_TABLE;
     const uint64_t H = v[AI_THINKINGMACHINES__INKLING_2__EXP__HIDDEN], I = v[AI_THINKINGMACHINES__INKLING_2__EXP__INTER], K = v[AI_THINKINGMACHINES__INKLING_2__EXP__TOP_K], E = v[AI_THINKINGMACHINES__INKLING_2__EXP__EXPERTS];
     if (H == 0u || I == 0u || K == 0u || K > E || K > AI_THINKINGMACHINES__INKLING_2__HAND__WEIGHTS || K > NN__MATRIX_GROUPS__MAX
-     || H > (1ull << 24) || I > (1ull << 24) || v[AI_THINKINGMACHINES__INKLING_2__EXP__INT8] > 1u
+     || H > (1ull << 24) || I > (1ull << 24) || v[AI_THINKINGMACHINES__INKLING_2__EXP__INT8] > 4u
      || !(r[AI_THINKINGMACHINES__INKLING_2__EXP__GATE_CAP] > 0.0f) || !(r[AI_THINKINGMACHINES__INKLING_2__EXP__UP_CAP] > 0.0f)
      || !nn__primitives__fits(512u, room[AI_THINKINGMACHINES__INKLING_2__EXP__SIGNS]) || !nn__primitives__fits(H, room[AI_THINKINGMACHINES__INKLING_2__EXP__ZERO]))
         return AI_THINKINGMACHINES__INKLING_2__EXPERTS__FAULT_TABLE;
@@ -37,7 +37,9 @@ static uint64_t ai_thinkingmachines__inkling_2__experts__zzprivate_read(uint64_t
     rt->layer = v[AI_THINKINGMACHINES__INKLING_2__EXP__LAYER]; rt->type = v[AI_THINKINGMACHINES__INKLING_2__EXP__TYPE];
     rt->hidden = H; rt->inter = I; rt->experts = E; rt->top_k = K; rt->bits = v[AI_THINKINGMACHINES__INKLING_2__EXP__D];
     rt->up_lut = v[AI_THINKINGMACHINES__INKLING_2__EXP__UP_LUT]; rt->down = v[AI_THINKINGMACHINES__INKLING_2__EXP__DOWN]; rt->down_lut = v[AI_THINKINGMACHINES__INKLING_2__EXP__DOWN_LUT];
-    rt->first = 0u; rt->count = E; rt->int8 = v[AI_THINKINGMACHINES__INKLING_2__EXP__INT8] == 1u;
+    rt->first = 0u; rt->count = E; rt->int8 = v[AI_THINKINGMACHINES__INKLING_2__EXP__INT8] == 1u; rt->int16 = v[AI_THINKINGMACHINES__INKLING_2__EXP__INT8] == 2u;
+    rt->int8_vector = v[AI_THINKINGMACHINES__INKLING_2__EXP__INT8] == 3u || v[AI_THINKINGMACHINES__INKLING_2__EXP__INT8] == 4u;
+    rt->apart = v[AI_THINKINGMACHINES__INKLING_2__EXP__INT8] == 4u;
     rt->gate_cap = r[AI_THINKINGMACHINES__INKLING_2__EXP__GATE_CAP]; rt->up_cap = r[AI_THINKINGMACHINES__INKLING_2__EXP__UP_CAP];
     rt->signs = at[AI_THINKINGMACHINES__INKLING_2__EXP__SIGNS]; rt->zero = at[AI_THINKINGMACHINES__INKLING_2__EXP__ZERO];
     rt->scratch = at[AI_THINKINGMACHINES__INKLING_2__EXP__SCRATCH]; rt->scratch_room = room[AI_THINKINGMACHINES__INKLING_2__EXP__SCRATCH];
@@ -87,7 +89,8 @@ static sys__heap_node ai_thinkingmachines__inkling_2__experts__zzabi_apply(const
     const uint64_t read = ai_thinkingmachines__inkling_2__experts__zzprivate_read(argv[2].args[0], &rt);
     if (read != 0u) return sys__engine__abi__error(read);
     if (sys__node_array__length(argv[1].args[0]) < rt.top_k
-     || !nn__primitives__fits(AI_THINKINGMACHINES__INKLING_2__HAND__HALVES(rt.hidden), h_room) || !nn__primitives__fits(rt.hidden, r_room))
+     || !nn__primitives__fits(AI_THINKINGMACHINES__INKLING_2__HAND__HALVES(rt.hidden), h_room)
+     || !nn__primitives__fits(rt.apart ? 2u * rt.top_k * rt.hidden : rt.hidden, r_room))
         return sys__engine__abi__error(AI_THINKINGMACHINES__INKLING_2__EXPERTS__FAULT_TABLE);
     nn__expert_tier tier;
     bool tier_ok = true;
@@ -130,7 +133,8 @@ static sys__heap_node ai_thinkingmachines__inkling_2__experts_rows__zzabi_apply(
     const uint64_t read = ai_thinkingmachines__inkling_2__experts__zzprivate_read(argv[2].args[0], &rt);
     if (read != 0u) return sys__engine__abi__error(read);
     const uint64_t n = argv[1].args[0];
-    if (n == 0u || n > AI_THINKINGMACHINES__INKLING_2__SLICE_ROWS_MAX || n * rt.hand_bytes > h_room || !nn__primitives__fits(n * rt.hidden, r_room))
+    if (n == 0u || n > AI_THINKINGMACHINES__INKLING_2__SLICE_ROWS_MAX || n * rt.hand_bytes > h_room
+     || !nn__primitives__fits(rt.apart ? 2u * n * rt.top_k * rt.hidden : n * rt.hidden, r_room))
         return sys__engine__abi__error(AI_THINKINGMACHINES__INKLING_2__EXPERTS__FAULT_TABLE);
     nn__expert_tier tier;
     bool tier_ok = true;
@@ -142,7 +146,57 @@ static sys__heap_node ai_thinkingmachines__inkling_2__experts_rows__zzabi_apply(
     return f != 0u ? sys__engine__abi__error(f) : nn_abi__answer__operand(&argv[3]);
 }
 
+/* `(ai_thinkingmachines__inkling_2__experts_sum products [others] picks table routed)` -> `routed`: a position's picks'
+ * products, which each worker computing them left apart (the table's cell 4), summed in ascending expert index into
+ * `routed` — `others`, where it is handed, another worker's slots added in (▶ `contracts/objects/experts.cuh`). */
+static sys__heap_node ai_thinkingmachines__inkling_2__experts_sum__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 4u && argc != 5u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    const unsigned at = argc - 4u;                         /* 1 where `others` is handed */
+    uint64_t products = 0, p_room = 0, others = 0, o_room = 0, routed = 0, r_room = 0;
+    if (!nn__primitives__room(&argv[0], &products, &p_room) || (at == 1u && !nn__primitives__room(&argv[1], &others, &o_room))
+     || !nn__primitives__room(&argv[3u + at], &routed, &r_room)
+     || !sys__heap_node__carries_reference(argv[1u + at].dtype) || !sys__node_array__is(argv[1u + at].args[0])
+     || !sys__heap_node__carries_reference(argv[2u + at].dtype) || !sys__node_array__is(argv[2u + at].args[0]))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    nn__routed rt;
+    const uint64_t read = ai_thinkingmachines__inkling_2__experts__zzprivate_read(argv[2u + at].args[0], &rt);
+    if (read != 0u) return sys__engine__abi__error(read);
+    if (!rt.apart || !nn__primitives__fits(2u * rt.top_k * rt.hidden, p_room) || (at == 1u && !nn__primitives__fits(2u * rt.top_k * rt.hidden, o_room))
+     || !nn__primitives__fits(rt.hidden, r_room))
+        return sys__engine__abi__error(AI_THINKINGMACHINES__INKLING_2__EXPERTS__FAULT_TABLE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const uint64_t f = nn__routed__sum(ctx, nn, &rt, products, others, argv[1u + at].args[0], routed);
+    return f != 0u ? sys__engine__abi__error(f) : nn_abi__answer__operand(&argv[3u + at]);
+}
+
+/* `(ai_thinkingmachines__inkling_2__experts_rows_sum products [others] n table routed)` -> `routed`: a chunk's `n` rows of
+ * picks' products, which each worker computing them left apart (a row's picks by expert index), summed a row at a time
+ * into `routed` — `others`, where it is handed, another worker's slots added in. */
+static sys__heap_node ai_thinkingmachines__inkling_2__experts_rows_sum__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 4u && argc != 5u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    const unsigned at = argc - 4u;
+    uint64_t products = 0, p_room = 0, others = 0, o_room = 0, routed = 0, r_room = 0;
+    if (!nn__primitives__room(&argv[0], &products, &p_room) || (at == 1u && !nn__primitives__room(&argv[1], &others, &o_room))
+     || !nn__primitives__room(&argv[3u + at], &routed, &r_room) || argv[1u + at].dtype != SYS__KIND__VALUE_INT
+     || !sys__heap_node__carries_reference(argv[2u + at].dtype) || !sys__node_array__is(argv[2u + at].args[0]))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    nn__routed rt;
+    const uint64_t read = ai_thinkingmachines__inkling_2__experts__zzprivate_read(argv[2u + at].args[0], &rt);
+    if (read != 0u) return sys__engine__abi__error(read);
+    const uint64_t n = argv[1u + at].args[0], slots = 2u * n * rt.top_k * rt.hidden;
+    if (!rt.apart || n == 0u || n > AI_THINKINGMACHINES__INKLING_2__SLICE_ROWS_MAX || !nn__primitives__fits(slots, p_room)
+     || (at == 1u && !nn__primitives__fits(slots, o_room)) || !nn__primitives__fits(n * rt.hidden, r_room))
+        return sys__engine__abi__error(AI_THINKINGMACHINES__INKLING_2__EXPERTS__FAULT_TABLE);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const uint64_t f = nn__routed__rows_sum(ctx, nn, &rt, products, others, n, routed);
+    return f != 0u ? sys__engine__abi__error(f) : nn_abi__answer__operand(&argv[3u + at]);
+}
+
 SYS__ENGINE__ABI__BRIDGE(ai_thinkingmachines__inkling_2__experts__zzabi_adapter, ai_thinkingmachines__inkling_2__experts__zzabi_apply)
+SYS__ENGINE__ABI__BRIDGE(ai_thinkingmachines__inkling_2__experts_sum__zzabi_adapter, ai_thinkingmachines__inkling_2__experts_sum__zzabi_apply)
+SYS__ENGINE__ABI__BRIDGE(ai_thinkingmachines__inkling_2__experts_rows_sum__zzabi_adapter, ai_thinkingmachines__inkling_2__experts_rows_sum__zzabi_apply)
 SYS__ENGINE__ABI__BRIDGE(ai_thinkingmachines__inkling_2__experts_rows__zzabi_adapter, ai_thinkingmachines__inkling_2__experts_rows__zzabi_apply)
 
 #endif /* SILVANN__PACKAGES_AI_THINKINGMACHINES__INKLING_2_CPU_OPCODES_EXPERTS__ABI_CUH */

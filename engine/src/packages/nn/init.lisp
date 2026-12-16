@@ -75,3 +75,121 @@
     (nn__vector__view angles 0 rotated nn__vector__datatype__fp32)
     (nn__vector__view out 0 (+ (* (- heads 1) head_stride) rotated) nn__vector__datatype__fp16)
     head_stride rotated inverse))
+
+;; ══ THE GENERICS — A TYPED WORD BUILT BY ITS NAME AND CALLED ═════════════════════════════════════════════════════════════
+;; ⚖ 2026-12-10 "the tq4 c verb is likely fine as long as it has the specific wrappers, because we want the method to call
+;; the function by string construction" · "go with b": a generic reads its operands' datatypes, builds the name of the
+;; typed word they name with sys__string__concatenate and sys__string__to_name, and calls it with funcall. An input the
+;; typed word does not take is converted first, by the conversion built by its name the same way, into scratch shaped
+;; like it (nn__vector__getnew_like, nn__matrix__getnew_like), and the product converted into out's datatype; every size,
+;; and every refusal of one, is the typed word's and the conversions' own, in C. Each step that may fail is asked
+;; sys__error__is, and the first error is the generic's answer, its fault word the one raised. A pair no typed word takes
+;; is refused (NMDT, nn__matrix__fault__datatype).
+
+;; the weights times a vector, into out: the typed operator the weights' datatype names, called by its name — an input it
+;; does not take converted first, and the product converted into out's datatype, fp16 or tqfp16. The operator is
+;; nn__vector__matrix_multiply_vector_tq4_tqfp16_fp16 for a TurboQuant matrix at 4 bits, _fp16_fp16_fp16 for an fp16 one; an
+;; fp16 input is turned into tqfp16 for a TurboQuant matrix, a tqfp16 one turned back into fp16 for an fp16 matrix.
+;; Weights that are no matrix answer nn__matrix__datatype's refusal; weights no operator takes, or an input or out neither
+;; fp16 nor tqfp16, are refused (NMDT).
+(defun (nn__vector__matrix_multiply_vector weights in out)
+  (let ((weights_datatype (nn__matrix__datatype weights))
+        (input_datatype (nn__vector__datatype in))
+        (out_datatype (nn__vector__datatype out)))
+    (if (sys__error__is weights_datatype)
+        weights_datatype
+        (let ((takes (if (eq? weights_datatype 'fp16) 'fp16 'tqfp16)))
+          (let ((operator (sys__string__to_name (sys__string__concatenate 'nn__vector__matrix_multiply_vector_
+                                                                         weights_datatype '_ takes '_fp16))))
+            (if (and (sys__verb__has operator)
+                     (or (eq? input_datatype 'fp16) (eq? input_datatype 'tqfp16))
+                     (or (eq? out_datatype 'fp16) (eq? out_datatype 'tqfp16)))
+                (let ((input (if (eq? input_datatype takes)
+                                 in
+                                 (let ((turned (nn__vector__getnew_like in (if (eq? takes 'fp16) nn__vector__datatype__fp16
+                                                                                                nn__vector__datatype__tqfp16))))
+                                   (if (sys__error__is turned)
+                                       turned
+                                       (funcall (sys__string__to_name (sys__string__concatenate 'nn__vector__convert_
+                                                                                               input_datatype '_ takes))
+                                                in turned))))))
+                  (if (sys__error__is input)
+                      input
+                      (if (eq? out_datatype 'fp16)
+                          (funcall operator weights input out)
+                          (let ((product (nn__vector__getnew_like out nn__vector__datatype__fp16)))
+                            (if (sys__error__is product)
+                                product
+                                (let ((multiplied (funcall operator weights input product)))
+                                  (if (sys__error__is multiplied)
+                                      multiplied
+                                      (funcall (sys__string__to_name (sys__string__concatenate 'nn__vector__convert_fp16_
+                                                                                              out_datatype))
+                                               product out))))))))
+                (sys__object__create sys__error nn__matrix__fault__datatype)))))))
+
+;; the weights times a matrix of inputs, a row each, into out, a row a product: the typed operator the weights' datatype
+;; names, called by its name — inputs it does not take converted first, and the products converted into out's datatype,
+;; fp16 or tqfp16. The operator is nn__matrix__matrix_multiply_tq4_tqfp16_fp16 for a TurboQuant matrix at 4 bits,
+;; _fp16_fp16_fp16 for an fp16 one. Weights that are no matrix answer nn__matrix__datatype's refusal; weights no operator
+;; takes, or inputs or out neither fp16 nor tqfp16, are refused (NMDT).
+(defun (nn__matrix__matrix_multiply weights in out)
+  (let ((weights_datatype (nn__matrix__datatype weights))
+        (input_datatype (nn__matrix__datatype in))
+        (out_datatype (nn__matrix__datatype out)))
+    (if (sys__error__is weights_datatype)
+        weights_datatype
+        (let ((takes (if (eq? weights_datatype 'fp16) 'fp16 'tqfp16)))
+          (let ((operator (sys__string__to_name (sys__string__concatenate 'nn__matrix__matrix_multiply_
+                                                                         weights_datatype '_ takes '_fp16))))
+            (if (and (sys__verb__has operator)
+                     (or (eq? input_datatype 'fp16) (eq? input_datatype 'tqfp16))
+                     (or (eq? out_datatype 'fp16) (eq? out_datatype 'tqfp16)))
+                (let ((input (if (eq? input_datatype takes)
+                                 in
+                                 (let ((turned (nn__matrix__getnew_like in (if (eq? takes 'fp16) nn__matrix__datatype__fp16
+                                                                                                nn__matrix__datatype__tqfp16))))
+                                   (if (sys__error__is turned)
+                                       turned
+                                       (funcall (sys__string__to_name (sys__string__concatenate 'nn__matrix__convert_
+                                                                                               input_datatype '_ takes))
+                                                in turned))))))
+                  (if (sys__error__is input)
+                      input
+                      (if (eq? out_datatype 'fp16)
+                          (funcall operator weights input out)
+                          (let ((product (nn__matrix__getnew_like out nn__matrix__datatype__fp16)))
+                            (if (sys__error__is product)
+                                product
+                                (let ((multiplied (funcall operator weights input product)))
+                                  (if (sys__error__is multiplied)
+                                      multiplied
+                                      (funcall (sys__string__to_name (sys__string__concatenate 'nn__matrix__convert_fp16_
+                                                                                              out_datatype))
+                                               product out))))))))
+                (sys__object__create sys__error nn__matrix__fault__datatype)))))))
+
+;; the matrix into out, a matrix of its shape, in out's datatype: the conversion the pair of datatypes names, called by its
+;; name — fp16 and a TurboQuant width, which no one word joins, through tqfp16. The conversion is
+;; nn__matrix__convert_tq4_tqfp16, _tqfp16_tq8, _fp16_tqfp16, a datatype into itself _tq8_tq8 …; fp16 into TurboQuant is
+;; turned and encoded, TurboQuant into fp16 decoded and turned back, in scratch of the matrix's shape. A pair with no
+;; conversion, or an operand that is no matrix, is refused (NMDT).
+(defun (nn__matrix__convert matrix out)
+  (let ((from (nn__matrix__datatype matrix))
+        (to (nn__matrix__datatype out)))
+    (if (or (sys__error__is from) (sys__error__is to))
+        (sys__object__create sys__error nn__matrix__fault__datatype)
+        (let ((conversion (sys__string__to_name (sys__string__concatenate 'nn__matrix__convert_ from '_ to))))
+          (if (sys__verb__has conversion)
+              (funcall conversion matrix out)
+              (let ((into_turned (sys__string__to_name (sys__string__concatenate 'nn__matrix__convert_ from '_tqfp16)))
+                    (out_of_turned (sys__string__to_name (sys__string__concatenate 'nn__matrix__convert_tqfp16_ to))))
+                (if (and (or (eq? from 'fp16) (eq? to 'fp16)) (sys__verb__has into_turned) (sys__verb__has out_of_turned))
+                    (let ((turned (nn__matrix__getnew_like matrix nn__matrix__datatype__tqfp16)))
+                      (if (sys__error__is turned)
+                          turned
+                          (let ((converted (funcall into_turned matrix turned)))
+                            (if (sys__error__is converted)
+                                converted
+                                (funcall out_of_turned turned out)))))
+                    (sys__object__create sys__error nn__matrix__fault__datatype))))))))

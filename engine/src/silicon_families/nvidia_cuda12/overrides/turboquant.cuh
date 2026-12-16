@@ -649,6 +649,39 @@ static void nn_nvidia_cuda12__matrix__matrix_multiply_grouped_tq_tqfp16_fp16(uin
     }
 }
 
+/* ⭐ THE WEIGHTED SUM OVER `n` INPUTS, a door a width — a prompt's shared expert's down over every row of a chunk:
+ *   `out`, `values`, `weight` and `residual` each `k` strides on (in halves), a `weight_stride` 0 one weight for all. Here an
+ *   input at a time through the one-input sum door above, so each answer is that door's to the bit, as nn's contract asks,
+ *   on the tensor cores where nn's body is its generic gemv; one body answers both widths' doors (the one-input door reads
+ *   each group's width from the groups). */
+static void nvidia_cuda12__zzprivate_grouped_sum_inputs(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate, const uint16_t* values,
+                                                        uint64_t values_stride, const uint16_t* weight, uint64_t weight_stride,
+                                                        const uint16_t* residual, uint64_t residual_stride, uint64_t rows, uint64_t columns,
+                                                        uint64_t length, unsigned int* overflowed) {
+    for (uint64_t k = 0u; k < length; ++k)
+        nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out + k * out_stride, gate, values + k * values_stride,
+                                                                                   weight + k * weight_stride, residual + k * residual_stride,
+                                                                                   rows, columns, overflowed);
+}
+static void nn_nvidia_cuda12__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate,
+                                                                                const uint16_t* values, uint64_t values_stride,
+                                                                                const uint16_t* weight, uint64_t weight_stride,
+                                                                                const uint16_t* residual, uint64_t residual_stride,
+                                                                                uint64_t rows, uint64_t columns, uint64_t length,
+                                                                                unsigned int* overflowed) {
+    nvidia_cuda12__zzprivate_grouped_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual,
+                                                residual_stride, rows, columns, length, overflowed);
+}
+static void nn_nvidia_cuda12__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate,
+                                                                                const uint16_t* values, uint64_t values_stride,
+                                                                                const uint16_t* weight, uint64_t weight_stride,
+                                                                                const uint16_t* residual, uint64_t residual_stride,
+                                                                                uint64_t rows, uint64_t columns, uint64_t length,
+                                                                                unsigned int* overflowed) {
+    nvidia_cuda12__zzprivate_grouped_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual,
+                                                residual_stride, rows, columns, length, overflowed);
+}
+
 /* ══ ⭐ THE int8 GEMV AT 4 BITS — a warp a row ═════════════════════════════════════════════════════════════════════════
  * nn's definition (`nn/gpu/kernels/kernels.cuh`, `rows_i8`): `x` quantised in blocks of 32 columns (nn's
  * `zzabi_quantise`), each block's int8 products with the int8 levels summed in int32 — exact — then the block's float scale,

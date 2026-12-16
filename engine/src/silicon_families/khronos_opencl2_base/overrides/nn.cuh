@@ -84,6 +84,17 @@ static void nn_khronos_opencl2_base__vector__matrix_multiply_vector_grouped_tq_t
     nn__silicon__launch(0, "khronos_opencl2_base__gemv_groups", khronos_opencl2_base__zzprivate_groups_for(total), KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP,
                         args, sizes, 5u);
 }
+/* The groups over `n` inputs: each input through the one-input door above, its own kernel or nn's as that door's fit finds
+ * it, so each input's answers are that door's bytes. */
+static void nn_khronos_opencl2_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                                  uint64_t columns, uint64_t length, uint64_t out_stride,
+                                                                                  unsigned int* overflowed) {
+    for (uint64_t k = 0u; k < length; ++k) {
+        uint16_t* o = out;
+        const nn__matrix_groups gk = nn__matrix_groups__input(&gate, &o, k, out_stride);
+        nn_khronos_opencl2_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(o, gk, values + k * columns, columns, overflowed);
+    }
+}
 
 /* ⭐ THE GROUPED GEMV ONTO A RESIDUAL; anything else is the generic door. Its kernel reads each group's `x` from global
  *   memory and holds none of it, so no width is too wide for it — the 27B's down projection is 17,408 columns, which the
@@ -104,6 +115,38 @@ static void nn_khronos_opencl2_base__vector__matrix_multiply_vector_grouped_sum_
     const size_t sizes[] = { sizeof out, sizeof gate, sizeof values, sizeof weight, sizeof residual, sizeof rows, sizeof columns, sizeof overflowed };
     nn__silicon__launch(0, "khronos_opencl2_base__gemv_groups_sum", khronos_opencl2_base__zzprivate_groups_for(rows), KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP,
                         args, sizes, 8u);
+}
+/* ⭐ THE WEIGHTED SUM OVER `length` INPUTS (NN-238, the shared down over a chunk's rows), a door a width: each input through
+ *   the one-input door above, `out`, `values`, `weight` and `residual` each `k` strides on (in halves), a `weight_stride` 0
+ *   one weight for all — input `k` that door's bytes, its own kernel or nn's as that door's fit test finds it, as nn's
+ *   contract asks, and `length` inputs the cost of `length` one-input launches. One body answers both widths' doors: the
+ *   one-input door reads each group's width from the groups. */
+static void khronos_opencl2_base__zzprivate_grouped_sum_inputs(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate, const uint16_t* values,
+                                                               uint64_t values_stride, const uint16_t* weight, uint64_t weight_stride,
+                                                               const uint16_t* residual, uint64_t residual_stride, uint64_t rows, uint64_t columns,
+                                                               uint64_t length, unsigned int* overflowed) {
+    for (uint64_t k = 0u; k < length; ++k)
+        nn_khronos_opencl2_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out + k * out_stride, gate, values + k * values_stride,
+                                                                                         weight + k * weight_stride, residual + k * residual_stride,
+                                                                                         rows, columns, overflowed);
+}
+static void nn_khronos_opencl2_base__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate,
+                                                                                      const uint16_t* values, uint64_t values_stride,
+                                                                                      const uint16_t* weight, uint64_t weight_stride,
+                                                                                      const uint16_t* residual, uint64_t residual_stride,
+                                                                                      uint64_t rows, uint64_t columns, uint64_t length,
+                                                                                      unsigned int* overflowed) {
+    khronos_opencl2_base__zzprivate_grouped_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual,
+                                                       residual_stride, rows, columns, length, overflowed);
+}
+static void nn_khronos_opencl2_base__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate,
+                                                                                      const uint16_t* values, uint64_t values_stride,
+                                                                                      const uint16_t* weight, uint64_t weight_stride,
+                                                                                      const uint16_t* residual, uint64_t residual_stride,
+                                                                                      uint64_t rows, uint64_t columns, uint64_t length,
+                                                                                      unsigned int* overflowed) {
+    khronos_opencl2_base__zzprivate_grouped_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual,
+                                                       residual_stride, rows, columns, length, overflowed);
 }
 
 /* ⭐ THE ROTATION of whole 512-blocks, and of the widths nn's door ladders — 512-blocks, then a 256, then a 128 (Inkling 2's
@@ -729,10 +772,49 @@ static void nn_khronos_opencl2_base__matrix__attention_residual_mix(float* resid
                         KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 8u);
 }
 
+/* ⭐ nn'S SOFTMAXES WITH A SINK, a work-group a row (`kernels.cuh`); a device without the kernels, nn's generic door. */
+static void nn_khronos_opencl2_base__vector__attention_softmax_sink_bias(float* scores, const float* bias, const uint16_t* sink, uint64_t rows,
+                                                                         uint64_t length) {
+    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__softmax_sink_bias") || rows == 0u || length == 0u) {
+        nn_base__vector__attention_softmax_sink_bias(scores, bias, sink, rows, length);
+        return;
+    }
+    void* args[] = { &scores, &bias, &sink, &rows, &length };
+    const size_t sizes[] = { sizeof scores, sizeof bias, sizeof sink, sizeof rows, sizeof length };
+    const uint32_t groups = rows < NN__KERNELS__BLOCKS_MAX ? (uint32_t)rows : NN__KERNELS__BLOCKS_MAX;
+    nn__silicon__launch(0, "khronos_opencl2_base__softmax_sink_bias", groups, KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 5u);
+}
+static void nn_khronos_opencl2_base__matrix__attention_window_softmax(float* scores, uint64_t p_row, const uint16_t* sink, uint64_t sink_row,
+                                                                      uint64_t len0, uint64_t step, uint64_t heads, uint64_t rows) {
+    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__window_softmax") || rows == 0u || heads == 0u) {
+        nn_base__matrix__attention_window_softmax(scores, p_row, sink, sink_row, len0, step, heads, rows);
+        return;
+    }
+    void* args[] = { &scores, &p_row, &sink, &sink_row, &len0, &step, &heads, &rows };
+    const size_t sizes[] = { sizeof scores, sizeof p_row, sizeof sink, sizeof sink_row, sizeof len0, sizeof step, sizeof heads, sizeof rows };
+    const uint64_t items = rows * heads;
+    const uint32_t groups = items < NN__KERNELS__BLOCKS_MAX ? (uint32_t)items : NN__KERNELS__BLOCKS_MAX;
+    nn__silicon__launch(0, "khronos_opencl2_base__window_softmax", groups, KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 8u);
+}
+static void nn_khronos_opencl2_base__vector__attention_residual_sink_bias(float* scores, float* residual, const float* bias, const uint16_t* sink,
+                                                                          uint64_t query_heads, uint64_t head_dimension, uint64_t first, uint64_t length) {
+    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__residual_sink_bias") || query_heads == 0u || length == 0u || first > length) {
+        nn_base__vector__attention_residual_sink_bias(scores, residual, bias, sink, query_heads, head_dimension, first, length);
+        return;
+    }
+    void* args[] = { &scores, &residual, &bias, &sink, &query_heads, &head_dimension, &first, &length };
+    const size_t sizes[] = { sizeof scores, sizeof residual, sizeof bias, sizeof sink, sizeof query_heads, sizeof head_dimension, sizeof first,
+                             sizeof length };
+    const uint32_t groups = query_heads < NN__KERNELS__BLOCKS_MAX ? (uint32_t)query_heads : NN__KERNELS__BLOCKS_MAX;
+    nn__silicon__launch(0, "khronos_opencl2_base__residual_sink_bias", groups, KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 8u);
+}
 static inline void khronos_opencl2_base__override_doors(nn__dispatcher* nn) {
     nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16            = nn_khronos_opencl2_base__vector__matrix_multiply_vector_tq_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16     = nn_khronos_opencl2_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_grouped_tq_tqfp16_fp16           = nn_khronos_opencl2_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16 = nn_khronos_opencl2_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16 = nn_khronos_opencl2_base__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16 = nn_khronos_opencl2_base__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16;
     nn->nn__matrix__hadamard_ladder       = nn_khronos_opencl2_base__matrix__hadamard_ladder;
     nn->nn__vector__rmsnorm_hadamard_rotate             = nn_khronos_opencl2_base__vector__rmsnorm_hadamard_rotate;
     nn->nn__vector__rmsnorm_pair_hadamard_rotate        = nn_khronos_opencl2_base__vector__rmsnorm_pair_hadamard_rotate;
@@ -768,6 +850,9 @@ static inline void khronos_opencl2_base__override_doors(nn__dispatcher* nn) {
     nn->nn__matrix__attention_window_mix          = nn_khronos_opencl2_base__matrix__attention_window_mix;
     nn->nn__matrix__attention_weights        = nn_khronos_opencl2_base__matrix__attention_weights;
     nn->nn__matrix__attention_residual_mix   = nn_khronos_opencl2_base__matrix__attention_residual_mix;
+    nn->nn__vector__attention_softmax_sink_bias  = nn_khronos_opencl2_base__vector__attention_softmax_sink_bias;
+    nn->nn__vector__attention_residual_sink_bias = nn_khronos_opencl2_base__vector__attention_residual_sink_bias;
+    nn->nn__matrix__attention_window_softmax     = nn_khronos_opencl2_base__matrix__attention_window_softmax;
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_KHRONOS_OPENCL2_BASE_OVERRIDES_NN_CUH */

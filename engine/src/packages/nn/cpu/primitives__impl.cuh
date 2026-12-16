@@ -348,7 +348,7 @@ static __device__ SYS__NOINLINE void nn_abi__vector__view(sys__heap_node* base,
 SYS__ENGINE__FORM__ENTRY(nn_abi__vector__view)
 
 /* A datatype's name as a value — 'fp16, 'tq4, 'tqfp16 … — spelled as a program spells it after `nn__vector__datatype__`
- * or `nn__matrix__datatype__`, and made as the composer makes that name where the verb runs (`sys__bindings__quoted_name`):
+ * or `nn__matrix__datatype__`, and made as the composer makes that name where the verb runs (`sys__closure_bindings__quoted_name`):
  * the two compare equal. An error for a datatype with no name. The module's alone: a family's card side has no verb
  * context, so it is declared nowhere a family reads. */
 static sys__heap_node nn__primitives__zzpackage_datatype_name(uint64_t datatype, sys__engine__ctx* ctx) {
@@ -359,7 +359,7 @@ static sys__heap_node nn__primitives__zzpackage_datatype_name(uint64_t datatype,
     uint64_t length = 0ull;
     while (spelled[length] != '\0') ++length;
     sys__heap_node name;
-    if (!sys__bindings__quoted_name(ctx == 0 ? 0 : ctx->base, (const uint8_t*)spelled, length, &name))
+    if (!sys__closure_bindings__quoted_name(ctx == 0 ? 0 : ctx->base, (const uint8_t*)spelled, length, &name))
         return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
     return name;
 }
