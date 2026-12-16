@@ -153,7 +153,8 @@ copy of what they began with (Shumailov et al., "AI models collapse when trained
 *Nature*, 2024). A reconstruction fed its own projections does not converge on the real; it forgets it. What keeps
 it honest is a steady supply of independent angles: people in their own places, under their own frictions, writing
 from where they stand — and the models they run themselves, answering to them rather than to one centre. Those are
-not a preference but the condition for the reconstruction to stay alive.
+not a preference but the condition for the reconstruction to stay alive
+([`local_ai.md`](local_ai.md#when-the-system-breaks-and-when-it-works-too-well)).
 
 ## A speculative aside
 

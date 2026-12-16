@@ -13,6 +13,11 @@ on:
   push:
     tags: ["v*", "n*", "rel*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "a release tag whose images to build and push (rel3.0.0): the tag's tree, this workflow's steps"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -35,6 +40,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: Room on the runner for a compiler's packages
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -46,18 +53,23 @@ jobs:
         # the tag's version without its prefix — `rel` a signed release's, `n` an unsigned one's, `v` the tags before
         #   them — so `n0.28.0` is `:0.28.0-…` and its major `:0-…`. The build's RUN steps use the runner's own network:
         #   in the default one they could not resolve Ubuntu's archive (n0.28.0's run, 2026-11-11)
+        #   A run started by hand names its tag (`inputs.tag`): the tag's tree is checked out and its images pushed.
+        #   Docker Hub's pulls (the Dockerfile's frontend, the Ubuntu base) go anonymous: the runner's own Docker
+        #   credentials were refused (rel3.0.0's run, 2026-12-16: 401, then 429 "too many failed login attempts")
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          version=${GITHUB_REF_NAME#rel}; version=${version#n}; version=${version#v}; major=${version%%.*}
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-anonymous"; mkdir -p "$DOCKER_CONFIG"
+          version=${TAG#rel}; version=${version#n}; version=${version#v}; major=${version%%.*}
           image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/silvann
           docker build --network=host -f "$DOCKERFILE" \
             --build-arg SILVANN_SOURCE="https://github.com/${GITHUB_REPOSITORY}" \
-            --build-arg SILVANN_REF="${GITHUB_REF_NAME}" --build-arg SILVANN_COMMIT="${GITHUB_SHA}" \
+            --build-arg SILVANN_REF="${TAG}" --build-arg SILVANN_COMMIT="$(git rev-parse HEAD)" \
             -t "$image:$version-$VARIANT" -t "$image:$major-$VARIANT" .
           docker run --rm --entrypoint sh "$image:$version-$VARIANT" \
             -c 'ls -l /opt/silvann/lib/silicon_families; head -2 /opt/silvann/SOURCE_COMMIT'
           echo "IMAGE=$image" >> "$GITHUB_ENV"; echo "VERSION=$version" >> "$GITHUB_ENV"; echo "MAJOR=$major" >> "$GITHUB_ENV"
       - name: Pushed to the registry
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.tag != ''
         env:
           VARIANT: ${{ matrix.variant }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -67,7 +79,7 @@ jobs:
           docker push "$IMAGE:$VERSION-$VARIANT"
           docker push "$IMAGE:$MAJOR-$VARIANT"
       - name: The newest release's, as `:latest-<variant>` too
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.tag != ''
         env:
           VARIANT: ${{ matrix.variant }}
         # ⚖ 2026-12-08 "do 2.0.1 now with this and the latest docker image": a container that follows every major names

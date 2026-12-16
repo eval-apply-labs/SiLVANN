@@ -85,6 +85,50 @@ left, more argument feeds the temper rather than drawing it off, and a tool that
 and not reopened. The decisions, and the responsibility for them, stay with the people at the table. What it supplies is
 what mediation most often lacks on the other side: a voice that is calm, informed, and not the person they are angry at.
 
+## When the system breaks, and when it works too well
+
+A system can fail the people who depend on it in two ways: by breaking, or by working too well.
+
+The first is the easy case to see. A service can go down, change its terms, withdraw from a country, or close. A
+network can be cut by a disaster, a war or a government. A model on your own machine is a compressed library that keeps
+working through all of it: no account, no connection, no provider still in business. It is insurance in the plain sense,
+a small and dull thing to hold that decides the outcome in the rare case it is needed.
+
+The second is harder to see, because nothing visibly goes wrong. In 1939 the Italian Marxist Bruno Rizzi argued in *The
+Bureaucratization of the World* that the planned economies of his time were converging on a new kind of rule, a
+technocratic state run by a bureaucratic elite that controls the means of production without owning them; James Burnham
+made a similar case two years later in *The Managerial Revolution*. Whatever one makes of their politics, the warning is
+worth reading with the eye of someone who designs learning systems.
+
+A market is something like gradient descent run across a whole society. Each household, firm and community tries
+something, bears the result, and adjusts, and the sum of those small corrections finds solutions no planner could have
+specified. A managerial class that decides for everyone is the opposite approach: knowledge engineered by hand, by
+experts, into one design. The Bitter Lesson of AI research (Rich Sutton, 2019) is that methods which search and learn at
+scale beat methods built on their designers' knowledge, however expert, once there is enough computation to let them.
+Applied to society, it names the managerial class's error: the gall to think it knows better than the people doing
+the descent in the first person, the ones who feel the loss where it lands. A society that replaces its many small
+searches with one managed plan loses the capacity that made it work, which is what Rizzi feared from the other side.
+
+Gradient descent only works under two conditions, and both apply to people. The first is freedom to move: communities
+have to be able to make their own choices, or there is nothing to learn from. The second is an honest loss: those who
+choose have to bear the cost of their choices rather than socialise it, or the signal that should correct them points
+the wrong way, and the whole system descends towards the wrong place with great confidence. A socialised cost is the
+palliative of [`inspiration.md`](inspiration.md#pain-and-the-loss): the pain that should have corrected the map, numbed
+before it reaches the people who drew it.
+
+AI makes both conditions sharper. If the capacity to reason, draft, plan and decide is supplied as a service by a few
+operators, state or private, then the means of production of thought sits with a managing class, whatever its
+intentions. A community that can run a capable model on its own machines can explore, decide and build its own systems
+without asking permission, and it answers for the results itself. That is not a case against the large services; it is
+the case for keeping an alternative that does not depend on them. A society as complex as ours needs many independent
+experiments, each of them paying for its own mistakes, and local AI is one of the things that keeps them possible.
+
+This is the practical side of an idea in [`inspiration.md`](inspiration.md#why-the-angles-have-to-stay-many): a model's
+weights are a scan of the maps people have agreed on, their hyperstitions, reconstructed from many projections the way a
+CT scanner reconstructs a body, and a reconstruction kept to a single angle collapses into a blander copy of itself. The
+angles stay many only if the places they are taken from stay free to differ, and able to run their own models to think
+with.
+
 ## The elephant in the room: bad actors
 
 Anything that helps people helps bad actors too, and a model anyone can run is no exception. The question is where the

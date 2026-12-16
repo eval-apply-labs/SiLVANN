@@ -48,8 +48,8 @@ The name says the bits: `D8E4` is the dense matrices at 8 and the experts at 4; 
 part is the one that pays — ▶ [`compression.md`](compression.md), and how close each pack comes to the original weights
 is in [`results.md`](results.md#how-good-each-pack-is-perplexity). `silvann list` (`python3 silvann_core.py list-models`)
 lists the packs on offer and any other that is here — every pack is on [Hugging Face](https://huggingface.co/eval-apply) —
-and `download-model NAME` fetches one into `models/`; a pack the list does not name, by its repository, as
-`download-model eval-apply/silvann_tq_D8E4_ernie_5.5_flash_preview` fetches ERNIE 5.5 Flash Preview's.
+and `download-model NAME` fetches one into `models/` — a pack the list does not offer too, as GLM 5.3 Flash's
+(`download-model silvann_tq_D8E4_glm_5.3_flash`), and any other by its repository (`owner/name`).
 
 Each model keeps its own licence, which is in its folder once downloaded: Qwen's, Mistral's, OpenBMB's and Baidu's
 Apache-2.0, GLM's and DeepSeek's MIT — but Qwen 3.8 Flash-Next's, the Qwen Community License 1.0.
@@ -410,7 +410,9 @@ of the RAM, so 30 GB is its least. In the chat on the RTX 5060 Ti from the disk:
 <!-- rates:model ERNIE 5.5 Flash Preview -->
 | GPU | RAM | CPU | Disk | Setup | Prefill | Decode | Max context | Version |
 |---|---|---|---|---|---|---|---|---|
+| [16 GB · RTX 5060 Ti](results.md#a-16-gb-card) | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | `D8E4` · the experts from the disk, a 0.25 GB tier (`auto`) | 57.1 positions/s | 4.35 tokens/s after 100k | — | v3.0.0 |
 | [32 GB · MI50](results.md#a-24-or-32-gb-card) | 188 GB | 2× Xeon E5-2680 v4 (28 cores) | — | `D8E4` · every expert in RAM, a 6 GB tier, the prompt as rows of 128 streamed onto the card 1,024 rows a slice (`stream`) | 72.0-72.2 positions/s | 10.38-10.44 tokens/s after 3k | 4,096 as run | v3.0.0 |
+| [32 GB · MI50](results.md#a-24-or-32-gb-card) | 188 GB | 2× Xeon E5-2680 v4 (28 cores) | — | `D8E4` · every expert in RAM, a 6 GB tier, the prompt as rows of 128 streamed onto the card 1,024 rows a slice (`stream`) | 35.3 positions/s | 7.86 tokens/s after 100k | 102,400 | v3.0.0 |
 | [32 GB · MI50](results.md#a-24-or-32-gb-card) | 188 GB | 2× Xeon E5-2680 v4 (28 cores) | — | `D8E4` · every expert in RAM, a 6 GB tier, the prompt as rows of 128 | 37.0-37.6 positions/s | 10.09-10.49 tokens/s after 3k | 4,096 as run | v3.0.0 |
 <!-- /rates -->
 
@@ -442,9 +444,9 @@ and MXFP4 experts): its last logits over BF16's top five 10.7 % from them agains
 both (`measurements/2026-12-09_nn264_ernie55_first_runs_node-01.md`). Its chat is Baidu's own template, the thinking on
 or off, and it calls the tool in its own format.
 
-This release does not list its pack: `download-model eval-apply/silvann_tq_D8E4_ernie_5.5_flash_preview` fetches it by
-its repository. The Python that loads its weights and binds the names its program reads travels in the pack too, beside
-the program (`lisp/v2.1.0/silvann_model_loader.py`), and the engine runs it only once you have said yes to that file:
+`silvann list` offers its pack, in GLM 5.3 Flash's place (`download-model silvann_tq_D8E4_ernie_5.5_flash_preview`).
+The Python that loads its weights and binds the names its program reads travels in the pack too, beside the program
+(`lisp/v3.0.0/silvann_model_loader.py`), and the engine runs it only once you have said yes to that file:
 the UI asks before it starts the server — "This model is not recognised: do you really want to execute its Python
 initializer?" — with its code a click away; a server started at a terminal asks there, and `--run-model-loader` answers
 yes ahead. The yes is kept for the file's bytes (`.silvann_model_loaders.json` beside the model folders), and a file

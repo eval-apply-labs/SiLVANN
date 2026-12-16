@@ -1,6 +1,6 @@
 # SiLVANN
 
-> **Public beta, v3.0.0.** The normal path has been tested on a reasonable sample of cards, but a bug-free experience is
+> **Public beta, v3.0.1.** The normal path has been tested on a reasonable sample of cards, but a bug-free experience is
 > not expected yet. It is shared for enthusiasts with patience, who can follow a guide and do some troubleshooting. The
 > cards it has run on — NVIDIA's from a GTX 1080 Ti to a B200, AMD's MI50, MI355X and RDNA4 Radeons, and Windows natively
 > on one PC — are in [`docs/platforms.md`](docs/platforms.md); less common setups may not behave as expected, and a
@@ -58,8 +58,8 @@ measured on, how fast it reads a prompt and answers after one:
 | [16 GB](docs/results.md#a-16-gb-card) | 62 GB | 4 cores | — | [Qwen 4 35B-A3B](docs/models.md#qwen-4-35b-a3b) `D8E4` | the experts and the n-gram table in RAM, a tier lent the cache, the prompt streamed onto the card | 448.9 positions/s | 30.41 tokens/s after 100k | 300,032 |
 | [16 GB](docs/results.md#a-16-gb-card) | 12 GB | 4 cores | NVMe, 5.7 GB/s | [Qwen 3.8 Flash-Next](docs/models.md#qwen-38-flash-next) `D8E4` | the experts and the n-gram table from the disk, a tier lent the cache, the prompt streamed onto the card | 197.1 positions/s | 7.14 tokens/s after 100k | 182,272 |
 | [16 GB](docs/results.md#a-16-gb-card) | 58 GB | 28 cores | NVMe, 3.6 GB/s | [Qwen 3.8 Flash-Next](docs/models.md#qwen-38-flash-next) `D8E4` | the experts from the disk, a 50 GB cache, the prompt streamed onto the card | 175.2 positions/s | 12.98 tokens/s after 100k | 192,512 |
-| [16 GB](docs/results.md#a-16-gb-card) | 32 GB | 4 cores | NVMe, 5.7 GB/s | [GLM 5.3 Flash](docs/models.md#glm-53-flash) `D8E4` | the experts from the disk, a tier lent the cache, the prompt streamed onto the card | 102.6 positions/s | 2.94 tokens/s after 100k | 302,080 |
-| [32 GB](docs/results.md#a-24-or-32-gb-card) | 160 GB | 28 cores | — | [GLM 5.3 Flash](docs/models.md#glm-53-flash) `D8E4` | every expert in RAM, a tier on the card, `experts_int8` | 72.1 positions/s | 9.86 tokens/s after 100k | 1,048,576 |
+| [16 GB](docs/results.md#a-16-gb-card) | 32 GB | 4 cores | NVMe, 5.7 GB/s | [ERNIE 5.5 Flash Preview](docs/models.md#ernie-55-flash-preview) `D8E4` | the experts from the disk, a tier on the card | 57.1 positions/s | 4.35 tokens/s after 100k | — |
+| [32 GB](docs/results.md#a-24-or-32-gb-card) | 188 GB | 28 cores | — | [ERNIE 5.5 Flash Preview](docs/models.md#ernie-55-flash-preview) `D8E4` | every expert in RAM, a tier on the card, the prompt streamed onto the card | 35.3 positions/s | 7.86 tokens/s after 100k | 102,400 |
 | [16 GB](docs/results.md#a-16-gb-card) | 62 GB | 4 cores | NVMe, 5.7 GB/s | [DeepSeek-V4.1-Flash](docs/models.md#deepseek-v41-flash) `D8E4` | the experts from the disk, a tier on the card, the prompt streamed onto the card | 48.9 positions/s | 3.41 tokens/s after 100k | 1,048,576 |
 | [32 GB](docs/results.md#a-24-or-32-gb-card) | 384 GB (DDR4-2133) | 48 cores | NVMe (n-gram tables) | [DeepSeek-V4.1-Flash](docs/models.md#deepseek-v41-flash) `D8E4` | every expert in RAM, a CPU worker a socket, a 17.25 GB tier, the prompt streamed onto the card, the n-gram tables from the disk | 48.3 positions/s | 11.92 tokens/s after 100k | 1,048,576 |
 <!-- /rates -->
@@ -74,7 +74,7 @@ every machine one model was measured on, its packs and its notes: [`docs/models.
 names no setup chooses its own when the server starts, by trying it on the card: where its experts go, how much of the
 card holds the ones used most, the context the card has room for ([`docs/config.md`](docs/config.md)).
 
-**New in v3.0.0**: [`docs/release_logs/v3.md`](docs/release_logs/v3.md); the 2.x releases:
+**New in v3.0.1**: [`docs/release_logs/v3.md`](docs/release_logs/v3.md#v301); the 2.x releases:
 [`docs/release_logs/v2.md`](docs/release_logs/v2.md); the 1.x releases:
 [`docs/release_logs/v1.md`](docs/release_logs/v1.md); every 0.x release before them:
 [`docs/release_logs/v0.md`](docs/release_logs/v0.md).

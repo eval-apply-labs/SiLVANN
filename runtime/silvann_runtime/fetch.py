@@ -47,6 +47,8 @@ KNOWN = {
     "silvann_tq_D8E4_qwen4_35b_a3b": ("eval-apply/silvann_tq_D8E4_qwen4_35b_a3b", "38 GB", "Qwen/Qwen4-35B-A3B"),
     "silvann_tq_D8E4_minicpm5_15b_a2.5b": ("eval-apply/silvann_tq_D8E4_minicpm5_15b_a2.5b", "7.7 GB",
                                            "openbmb/MiniCPM5-15B-A2.5B"),
+    "silvann_tq_D8E4_ernie_5.5_flash_preview": ("eval-apply/silvann_tq_D8E4_ernie_5.5_flash_preview", "155 GB",
+                                                "baidu/ERNIE-5.5-Flash-Preview-BF16"),
 }
 # ⭐ THE PACKS A USER IS OFFERED — `silvann list` and the UI's "Download models" show these, and any other that is
 #   already here: the README's lineup and the picture model. ⚖ 2026-11-24 the architect: *"we should also remove some of
@@ -55,7 +57,7 @@ KNOWN = {
 #   write a cleaner showcase program with qwen4 for the lisp in v2.1"*. A pack KNOWN names and this does not is still
 #   fetched by its name, updated where it is here, and sent its release's program.
 LISTED = ("silvann_tq_D4_qwen3.5_2b", "silvann_tq_D8E4_minicpm5_15b_a2.5b", "silvann_tq_D8E4_qwen4_35b_a3b",
-          "silvann_tq_D8E4_inkling2_mini", "silvann_tq_D8E4_qwen3.8_flash_next", "silvann_tq_D8E4_glm_5.3_flash",
+          "silvann_tq_D8E4_inkling2_mini", "silvann_tq_D8E4_qwen3.8_flash_next", "silvann_tq_D8E4_ernie_5.5_flash_preview",
           "silvann_tq_D8E4_deepseek_v4.1_flash_1214", "silvann_tq_D8_qwen_image_2.1")
 PACKS_PAGE = "https://huggingface.co/eval-apply"
 
