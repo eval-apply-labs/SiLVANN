@@ -57,8 +57,9 @@ tu() {   # family
 
 # ⭐ A FAMILY IS BUILT FOR THE CARDS IT INCLUDES, read from the targets row of its own `includes.cuh`, so
 #   the list that decides which cards a family takes and the list its binary has code for are one list.
-targets() {   # family · row macro
-    grep -E "^#define $2\(X\)" "src/silicon_families/$1/includes.cuh" | grep -oE 'X\([a-z0-9_]+\)' | sed -E 's/X\((.*)\)/\1/'
+targets() {   # family · row macro — a row continued past a backslash read whole
+    sed -e ':a' -e '/\\$/N; s/\\\n/ /; ta' "src/silicon_families/$1/includes.cuh" | grep -E "^#define $2\(X\)" \
+        | grep -oE 'X\([a-z0-9_]+\)' | sed -E 's/X\((.*)\)/\1/'
 }
 
 # ⛳ THE PHANTOM GCC DIR — ▶ setup.py. A `libstdc++-N-dev` can sit above the real toolchain with no

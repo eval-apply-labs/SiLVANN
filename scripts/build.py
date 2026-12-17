@@ -118,9 +118,10 @@ def clang_builtins(clang_cl):
 def targets(family, row):
     """A family's cards, from the targets row of its own `includes.cuh` — the list build_silicon_families.sh reads."""
     with open(os.path.join(SRC, "silicon_families", family, "includes.cuh"), encoding="utf-8") as f:
-        for line in f:
-            if re.match(r"^#define %s\(X\)" % row, line):
-                return re.findall(r"X\(([a-z0-9_]+)\)", line)
+        text = re.sub(r"\\\n", " ", f.read())            # a row continued past a backslash read whole
+    for line in text.split("\n"):
+        if re.match(r"^#define %s\(X\)" % row, line):
+            return re.findall(r"X\(([a-z0-9_]+)\)", line)
     return []
 
 
