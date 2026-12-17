@@ -167,58 +167,109 @@ static __device__ __forceinline__ uint32_t nvidia_cuda12__zzprivate_index_key(fl
     return (cast.u & 0x80000000u) != 0u ? ~cast.u : (cast.u | 0x80000000u);
 }
 
-/* ⭐ THE TOP `k` OF `pools` SCORES, AS POSITIONS — nn's `nn__vector__attention_index_select` and `select_rows`: the `k`-th largest key found a bit
- *   at a time across the block, as nn's body finds it, then the pools above it and those equal to it by lowest index, in
- *   index order. nn's body walks every pool twice on one lane for that last part; here the first warp walks them 32 at a
- *   time: a pool's place among the chosen is the count of chosen pools below it in the warp (a ballot) plus those of the
- *   warp's steps before, and an equal key is chosen while the equal keys below it leave room — so `index` and `count` are
- *   nn's, to the bit. */
-static __device__ __forceinline__ void nvidia_cuda12__zzprivate_index_select_one(uint32_t* index, uint32_t* count, const float* scores,
-                                                                                 uint64_t pools, uint64_t k, uint64_t kpool,
-                                                                                 uint64_t tail_first, uint64_t tail) {
-    const uint32_t WARP = NVIDIA_CUDA12__ZZPACKAGE_WARP;
-    const uint64_t t = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    uint32_t cut = 0u;
-    if (pools > k) {
-        for (int bit = 31; bit >= 0; --bit) {
-            const uint32_t want = cut | (1u << (uint32_t)bit);
-            float have = 0.0f;
-            for (uint64_t p = t; p < pools; p += lanes) have += nvidia_cuda12__zzprivate_index_key(scores[p]) >= want ? 1.0f : 0.0f;
-            if (nn__silicon__lanes_sum(have) >= (float)k) cut = want;
+/* ⭐ THE TOP `k` OF `pools` SCORES, AS POSITIONS — nn's `nn__vector__attention_index_select` and `select_rows`: the `k`-th
+ *   largest key, then the pools above it and those equal to it by lowest index, in index order — so `index` and `count`
+ *   are nn's, to the bit. nn's body finds that key a bit at a time, 32 walks over every pool; here the block finds it a byte
+ *   at a time, four walks, each counting the pools that match the bytes found so far into 256 bins in shared memory, the
+ *   largest byte whose bin and those above it reach the rank still wanted taken, and the counts above it subtracted — the
+ *   same key, since both are the `k`-th largest, and the pools above it the counts subtracted. The chosen are then written
+ *   in runs of SELECT_RUN blocks of pools: a pool's place among the chosen is the count chosen below it in its warp (a
+ *   ballot), in the warps and the blocks of pools before it in the run (their totals in shared memory) and in the runs
+ *   before; an equal key is chosen while the equal keys below it, counted the same way, leave room. A lane reads
+ *   SELECT_RUN scores a step, a block apart, so one block keeps that many reads in flight. Every thread of the block
+ *   reaches each wait — the walks' bounds are the block's alike. */
+#define NVIDIA_CUDA12__ZZPRIVATE_SELECT_RUN 8u
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_select_block(uint32_t* index, uint32_t* count, const float* scores,
+                                                                              uint64_t pools, uint64_t k, uint64_t kpool,
+                                                                              uint64_t tail_first, uint64_t tail) {
+    const uint32_t WARP = NVIDIA_CUDA12__ZZPACKAGE_WARP, RUN = NVIDIA_CUDA12__ZZPRIVATE_SELECT_RUN;
+    __shared__ uint32_t bins[256];
+    __shared__ uint32_t warp_same[NVIDIA_CUDA12__ZZPRIVATE_SELECT_RUN][NN__SILICON__LANES_MAX / NVIDIA_CUDA12__ZZPACKAGE_WARP];
+    __shared__ uint32_t warp_take[NVIDIA_CUDA12__ZZPRIVATE_SELECT_RUN][NN__SILICON__LANES_MAX / NVIDIA_CUDA12__ZZPACKAGE_WARP];
+    __shared__ uint32_t found[2];
+    const uint32_t t = (uint32_t)threadIdx.x, lanes = (uint32_t)blockDim.x, warps = lanes / WARP;
+    const uint32_t lane = t % WARP, warp = t / WARP, below = (1u << lane) - 1u;
+    const uint64_t step = (uint64_t)lanes * RUN;
+    const bool some = pools > k;
+    uint32_t cut = 0u, mask = 0u, key[NVIDIA_CUDA12__ZZPRIVATE_SELECT_RUN];
+    uint64_t want = k;
+    if (some) {
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (uint32_t i = t; i < 256u; i += lanes) bins[i] = 0u;
+            __syncthreads();
+            for (uint64_t base = 0u; base < pools; base += step) {
+                for (uint32_t j = 0u; j < RUN; ++j) {
+                    const uint64_t p = base + (uint64_t)j * lanes + t;
+                    key[j] = p < pools ? nvidia_cuda12__zzprivate_index_key(scores[p]) : 0u;
+                }
+                for (uint32_t j = 0u; j < RUN; ++j) {
+                    const uint64_t p = base + (uint64_t)j * lanes + t;
+                    if (p < pools && (key[j] & mask) == cut) atomicAdd(&bins[(key[j] >> (uint32_t)shift) & 255u], 1u);
+                }
+            }
+            __syncthreads();
+            if (t == 0u) {
+                uint64_t above = 0u;
+                uint32_t b = 255u;
+                while (b > 0u && above + bins[b] < want) { above += bins[b]; --b; }
+                found[0] = b; found[1] = (uint32_t)above;
+            }
+            __syncthreads();
+            cut |= found[0] << (uint32_t)shift;
+            mask |= 255u << (uint32_t)shift;
+            want -= found[1];
+            __syncthreads();
         }
     }
-    if (t >= WARP) return;
-    const uint32_t lane = (uint32_t)t, below = (1u << lane) - 1u;
-    uint64_t above = 0u;
-    if (pools > k) {
-        for (uint64_t p = lane; p < pools; p += WARP) above += nvidia_cuda12__zzprivate_index_key(scores[p]) > cut ? 1u : 0u;
-        for (uint32_t off = WARP / 2u; off > 0u; off >>= 1) above += __shfl_xor_sync(0xFFFFFFFFu, above, (int)off);
-    }
-    const uint64_t ties = pools > k ? k - above : 0u;
-    uint64_t n = 0u, equal = 0u;                          /* the same in every lane: pools chosen, equal keys passed */
-    for (uint64_t base = 0u; base < pools; base += WARP) {
-        const uint64_t p = base + lane;
-        const bool real = p < pools;
-        const uint32_t key = real ? nvidia_cuda12__zzprivate_index_key(scores[p]) : 0u;
-        const bool same = real && pools > k && key == cut;
-        const uint32_t same_mask = __ballot_sync(0xFFFFFFFFu, same);
-        const bool take = real && (pools <= k || key > cut || (same && equal + (uint64_t)__popc(same_mask & below) < ties));
-        const uint32_t take_mask = __ballot_sync(0xFFFFFFFFu, take);
-        if (take) {
-            const uint64_t at = (n + (uint64_t)__popc(take_mask & below)) * kpool;
-            for (uint64_t i = 0u; i < kpool; ++i) index[at + i] = (uint32_t)(p * kpool + i);
+    const uint64_t ties = some ? want : 0u;               /* the equal keys taken; the rest of `k` lies above `cut` */
+    uint64_t n = 0u, equal = 0u;                          /* the same in every thread: pools chosen, equal keys passed */
+    uint32_t same_mask[NVIDIA_CUDA12__ZZPRIVATE_SELECT_RUN];
+    for (uint64_t base = 0u; base < pools; base += step) {
+        for (uint32_t j = 0u; j < RUN; ++j) {
+            const uint64_t p = base + (uint64_t)j * lanes + t;
+            key[j] = p < pools ? nvidia_cuda12__zzprivate_index_key(scores[p]) : 0u;
         }
-        n += (uint64_t)__popc(take_mask);
-        equal += (uint64_t)__popc(same_mask);
+        for (uint32_t j = 0u; j < RUN; ++j) {
+            const uint64_t p = base + (uint64_t)j * lanes + t;
+            same_mask[j] = __ballot_sync(0xFFFFFFFFu, p < pools && some && key[j] == cut);
+            if (lane == 0u) warp_same[j][warp] = (uint32_t)__popc(same_mask[j]);
+        }
+        __syncthreads();
+        uint64_t same_run = equal;                        /* the equal keys before block of pools `j`, then before this warp */
+        for (uint32_t j = 0u; j < RUN; ++j) {
+            const uint64_t p = base + (uint64_t)j * lanes + t;
+            uint64_t before = same_run + (uint64_t)__popc(same_mask[j] & below);
+            for (uint32_t w = 0u; w < warps; ++w) { if (w < warp) before += warp_same[j][w]; same_run += warp_same[j][w]; }
+            const bool real = p < pools;
+            const bool same = (same_mask[j] >> lane) & 1u;
+            const bool take = real && (!some || key[j] > cut || (same && before < ties));
+            const uint32_t take_mask = __ballot_sync(0xFFFFFFFFu, take);
+            if (lane == 0u) warp_take[j][warp] = (uint32_t)__popc(take_mask);
+            key[j] = take ? 1u + (uint32_t)__popc(take_mask & below) : 0u;   /* 1 + its place in the warp, or 0 */
+        }
+        __syncthreads();
+        uint64_t take_run = n;
+        for (uint32_t j = 0u; j < RUN; ++j) {
+            const uint64_t p = base + (uint64_t)j * lanes + t;
+            uint64_t before = take_run;
+            for (uint32_t w = 0u; w < warps; ++w) { if (w < warp) before += warp_take[j][w]; take_run += warp_take[j][w]; }
+            if (key[j] != 0u) {
+                const uint64_t at = (before + key[j] - 1u) * kpool;
+                for (uint64_t i = 0u; i < kpool; ++i) index[at + i] = (uint32_t)(p * kpool + i);
+            }
+        }
+        n = take_run;
+        equal = same_run;
+        __syncthreads();
     }
-    for (uint64_t i = lane; i < tail; i += WARP) index[n * kpool + i] = (uint32_t)(tail_first + i);
-    if (lane == 0u) count[0] = (uint32_t)(n * kpool + tail);
+    for (uint64_t i = t; i < tail; i += lanes) index[n * kpool + i] = (uint32_t)(tail_first + i);
+    if (t == 0u) count[0] = (uint32_t)(n * kpool + tail);
 }
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_INDEX_BOUNDS void nvidia_cuda12__zzprivate_index_select(uint32_t* index, uint32_t* count, const float* scores,
                                                                                     uint64_t pools, uint64_t key, uint64_t kpool,
                                                                                     uint64_t tail_first, uint64_t tail) {
     if (nn__silicon__block() != 0u) return;
-    nvidia_cuda12__zzprivate_index_select_one(index, count, scores, pools, key, kpool, tail_first, tail);
+    nvidia_cuda12__zzprivate_select_block(index, count, scores, pools, key, kpool, tail_first, tail);
 }
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_INDEX_BOUNDS void nvidia_cuda12__zzprivate_index_select_rows(uint32_t* index, uint64_t index_row,
                                                                                          uint32_t* counts, const float* scores,
@@ -226,7 +277,7 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_INDEX_BOUNDS void nvidia_cuda12__zzpr
                                                                                          uint64_t len0, uint64_t rows) {
     for (uint64_t u = nn__silicon__block(); u < rows; u += nn__silicon__blocks()) {
         const uint64_t len = len0 + u, pools = len / kpool;
-        nvidia_cuda12__zzprivate_index_select_one(index + u * index_row, counts + u, scores + u * scores_row, pools, key, kpool,
+        nvidia_cuda12__zzprivate_select_block(index + u * index_row, counts + u, scores + u * scores_row, pools, key, kpool,
                                                   pools * kpool, len - pools * kpool);
     }
 }

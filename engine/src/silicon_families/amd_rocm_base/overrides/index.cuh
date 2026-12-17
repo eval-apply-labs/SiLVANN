@@ -123,23 +123,36 @@ static __device__ inline uint32_t amd_rocm_base__zzprivate_index_key(float f) {
     return (cast.u & 0x80000000u) != 0u ? ~cast.u : (cast.u | 0x80000000u);
 }
 
-/* ⭐ THE TOP `k` OF `pools` SCORES, AS POSITIONS — nn's `nn__vector__attention_index_select`: the `k`-th largest key found a bit at a time across
- *   the block, as nn's body finds it, then the pools above it and those equal to it by lowest index, in index order. nn's
- *   body walks every pool twice on one lane for that last part: `MEASURED` with rocprof on DeepSeek's chunk (node03), 257
- *   us a call over ~700 latents. Here the first wave walks them 64 at a time: a pool's place among the chosen is the count
- *   of chosen pools below it in the wave (a ballot) plus those of the waves' steps before, and an equal key is chosen while
- *   the equal keys below it leave room — so `index` and `count` are nn's, to the bit. */
+/* ⭐ THE TOP `k` OF `pools` SCORES, AS POSITIONS — nn's `nn__vector__attention_index_select`: the `k`-th largest key, then the pools above
+ *   it and those equal to it by lowest index, in index order. nn's body finds that key a bit at a time, 32 passes over the
+ *   pools with a fold each, and walks every pool twice on one lane for the rest. Here the key is found a byte at a time:
+ *   4 passes, each counting the pools whose key matches the bytes found so far into 256 bins in shared memory, the next byte
+ *   the bin where the count from the top reaches what is still wanted. The key is the same — the `k`-th largest is one key
+ *   however it is found — and with it the count above it and the ties wanted. Then each wave takes a run of the pools:
+ *   its pools above the key and equal to it counted first, the waves' counts staged, and after a wait each wave walks its
+ *   run as the first wave walked them all, a pool's place the chosen below it in the wave (a ballot) plus those of the
+ *   waves and steps before, an equal key chosen while the equal keys below it leave room — so `index` and `count` are nn's,
+ *   to the bit. A block of 1,024 lanes, each lane's keys read eight at once and none behind a branch. A call over ERNIE
+ *   5.5's ~96,000 positions took 3.4 ms with the bit-at-a-time key and one wave's walk (`MEASURED` rocprof, node-01's MI50,
+ *   roctracer on only through the last 4,096 positions of a 100k prompt: 83.0 s of the window's 171 s); the door bench's
+ *   2,048 of 98,000 3,734 µs then, 285 µs here (node03's MI50 — measurements/2026-12-17_ernie_100k_node-01.md). */
+#define AMD_ROCM_BASE__ZZPRIVATE_SELECT_WAVES 16u     /* the most waves a block: 1,024 lanes */
+#define AMD_ROCM_BASE__ZZPRIVATE_SELECT_LANES 1024u   /* a row's block: sixteen waves, each a sixteenth of the pools */
+#define AMD_ROCM_BASE__ZZPRIVATE_SELECT_BOUNDS __launch_bounds__(1024)
+#define AMD_ROCM_BASE__ZZPRIVATE_SELECT_ROWS_LANES 512u   /* the rows' blocks, a row each: eight waves, their registers whole */
+#define AMD_ROCM_BASE__ZZPRIVATE_SELECT_ROWS_BOUNDS __launch_bounds__(512)
+#define AMD_ROCM_BASE__ZZPRIVATE_SELECT_AHEAD 8u      /* a lane's keys read at once */
 static __device__ inline void amd_rocm_base__zzprivate_index_select_one(uint32_t* index, uint32_t* count, const float* scores,
                                                                            uint64_t pools, uint64_t k, uint64_t kpool, uint64_t tail_first,
                                                                            uint64_t tail);
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_index_select(uint32_t* index, uint32_t* count, const float* scores,
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_SELECT_BOUNDS void amd_rocm_base__zzprivate_index_select(uint32_t* index, uint32_t* count, const float* scores,
                                                                                                    uint64_t pools, uint64_t key, uint64_t kpool,
                                                                                                    uint64_t tail_first, uint64_t tail) {
     if (nn__silicon__block() != 0u) return;
     amd_rocm_base__zzprivate_index_select_one(index, count, scores, pools, key, kpool, tail_first, tail);
 }
 /* ⭐ THE SAME FOR `rows` ROWS AT ONCE (NN-115 ③) — nn's `select_rows`: a block a row, each the kernel above's to the bit. */
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_index_select_rows(uint32_t* index, uint64_t index_row,
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_SELECT_ROWS_BOUNDS void amd_rocm_base__zzprivate_index_select_rows(uint32_t* index, uint64_t index_row,
                                                                                                         uint32_t* counts, const float* scores,
                                                                                                         uint64_t scores_row, uint64_t key,
                                                                                                         uint64_t kpool, uint64_t len0,
@@ -154,45 +167,106 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
 static __device__ inline void amd_rocm_base__zzprivate_index_select_one(uint32_t* index, uint32_t* count, const float* scores,
                                                                            uint64_t pools, uint64_t k, uint64_t kpool, uint64_t tail_first,
                                                                            uint64_t tail) {
-    const uint64_t t = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    uint32_t cut = 0u;
-    if (pools > k) {
-        for (int bit = 31; bit >= 0; --bit) {
-            const uint32_t want = cut | (1u << (uint32_t)bit);
-            float have = 0.0f;
-            for (uint64_t p = t; p < pools; p += lanes) have += amd_rocm_base__zzprivate_index_key(scores[p]) >= want ? 1.0f : 0.0f;
-            if (nn__silicon__lanes_sum(have) >= (float)k) cut = want;
+    constexpr uint32_t W = AMD_ROCM_BASE__ZZPRIVATE_WAVE, AHEAD = AMD_ROCM_BASE__ZZPRIVATE_SELECT_AHEAD;
+    __shared__ uint32_t bins[256];
+    __shared__ uint32_t digit[2];                                         /* the byte found, and the pools above its bin */
+    __shared__ uint64_t over[AMD_ROCM_BASE__ZZPRIVATE_SELECT_WAVES], equals[AMD_ROCM_BASE__ZZPRIVATE_SELECT_WAVES];
+    const uint32_t t = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
+    const uint32_t lane = t % W, wave = t / W, waves = lanes / W;
+    const bool few = pools <= k;
+    const uint64_t last = pools > 0u ? pools - 1u : 0u;                 /* a load past the pools reads the last one, unused */
+    uint32_t cut = 0u, mask = 0u;
+    uint64_t ties = 0u;
+    if (!few) {
+        uint64_t need = k;                                               /* the pools still wanted among those matching `cut` */
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (uint32_t i = t; i < 256u; i += lanes) bins[i] = 0u;
+            __syncthreads();                                              /* the bins cleared */
+            for (uint64_t p0 = t; p0 < pools; p0 += (uint64_t)lanes * AHEAD) {
+                uint32_t key[AHEAD];
+#pragma unroll
+                for (uint32_t a = 0u; a < AHEAD; ++a) {                 /* every load issued, none behind a branch */
+                    const uint64_t p = p0 + (uint64_t)lanes * a;
+                    key[a] = amd_rocm_base__zzprivate_index_key(scores[p < pools ? p : last]);
+                }
+#pragma unroll
+                for (uint32_t a = 0u; a < AHEAD; ++a)
+                    if (p0 + (uint64_t)lanes * a < pools && (key[a] & mask) == cut) atomicAdd(&bins[(key[a] >> (uint32_t)shift) & 255u], 1u);
+            }
+            __syncthreads();                                              /* every pool counted */
+            if (t == 0u) {
+                uint64_t above = 0u;
+                uint32_t d = 255u;
+                while (d > 0u && above + bins[d] < need) above += bins[d--];
+                digit[0] = d;
+                digit[1] = (uint32_t)above;
+            }
+            __syncthreads();                                              /* the byte found */
+            cut |= digit[0] << (uint32_t)shift;
+            mask |= 255u << (uint32_t)shift;
+            need -= digit[1];
+            __syncthreads();                                              /* read before the next pass writes them */
+        }
+        ties = need;                                                     /* the equal keys wanted: `k` less those above the key */
+    }
+    /* each wave a run of the pools, whole steps of the wave: its pools above the key and equal to it counted */
+    const uint64_t steps = (pools + W - 1u) / W, per = (steps + waves - 1u) / waves;
+    const uint64_t r0 = (uint64_t)wave * per * W, r1 = r0 + per * W < pools ? r0 + per * W : pools;
+    uint64_t mine_over = 0u, mine_equal = 0u;
+    for (uint64_t base = r0 + lane; base < r1; base += (uint64_t)W * AHEAD) {
+        uint32_t key[AHEAD];
+#pragma unroll
+        for (uint32_t a = 0u; a < AHEAD; ++a) {
+            const uint64_t p = base + (uint64_t)W * a;
+            key[a] = amd_rocm_base__zzprivate_index_key(scores[p < r1 ? p : last]);
+        }
+#pragma unroll
+        for (uint32_t a = 0u; a < AHEAD; ++a) {
+            const bool real = base + (uint64_t)W * a < r1;
+            mine_over += real && (few || key[a] > cut) ? 1u : 0u;
+            mine_equal += real && !few && key[a] == cut ? 1u : 0u;
         }
     }
-    if (t >= AMD_ROCM_BASE__ZZPRIVATE_WAVE) return;
-    const uint32_t lane = (uint32_t)t;
+    for (uint32_t off = W / 2u; off > 0u; off >>= 1) {
+        mine_over += (uint64_t)AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR((long long)mine_over, (int)off);
+        mine_equal += (uint64_t)AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR((long long)mine_equal, (int)off);
+    }
+    if (lane == 0u) { over[wave] = mine_over; equals[wave] = mine_equal; }
+    __syncthreads();                                                      /* the waves' counts staged */
+    uint64_t n = 0u, equal = 0u;                                          /* the same in every lane: chosen, equal keys passed */
+    for (uint32_t w = 0u; w < wave; ++w) {
+        n += over[w];
+        equal += equals[w];
+    }
+    n += equal < ties ? equal : ties;
     const uint64_t below = (1ull << lane) - 1ull;
-    uint64_t above = 0u;
-    if (pools > k) {
-        for (uint64_t p = lane; p < pools; p += AMD_ROCM_BASE__ZZPRIVATE_WAVE)
-            above += amd_rocm_base__zzprivate_index_key(scores[p]) > cut ? 1u : 0u;
-        for (uint32_t off = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; off > 0u; off >>= 1)
-            above += (uint64_t)AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR((long long)above, (int)off);
-    }
-    const uint64_t ties = pools > k ? k - above : 0u;
-    uint64_t n = 0u, equal = 0u;                          /* the same in every lane: pools chosen, equal keys passed */
-    for (uint64_t base = 0u; base < pools; base += AMD_ROCM_BASE__ZZPRIVATE_WAVE) {
-        const uint64_t p = base + lane;
-        const bool real = p < pools;
-        const uint32_t key = real ? amd_rocm_base__zzprivate_index_key(scores[p]) : 0u;
-        const bool same = real && pools > k && key == cut;
-        const uint64_t same_mask = __ballot(same);
-        const bool take = real && (pools <= k || key > cut || (same && equal + (uint64_t)__popcll(same_mask & below) < ties));
-        const uint64_t take_mask = __ballot(take);
-        if (take) {
-            const uint64_t at = (n + (uint64_t)__popcll(take_mask & below)) * kpool;
-            for (uint64_t i = 0u; i < kpool; ++i) index[at + i] = (uint32_t)(p * kpool + i);
+    for (uint64_t base = r0; base < r1; base += (uint64_t)W * AHEAD) {
+        uint32_t key[AHEAD];
+#pragma unroll
+        for (uint32_t a = 0u; a < AHEAD; ++a) {
+            const uint64_t p = base + (uint64_t)W * a + lane;
+            key[a] = amd_rocm_base__zzprivate_index_key(scores[p < r1 ? p : last]);
         }
-        n += (uint64_t)__popcll(take_mask);
-        equal += (uint64_t)__popcll(same_mask);
+#pragma unroll
+        for (uint32_t a = 0u; a < AHEAD; ++a) {
+            const uint64_t p = base + (uint64_t)W * a + lane;
+            const bool real = p < r1;
+            const bool same = real && !few && key[a] == cut;
+            const uint64_t same_mask = __ballot(same);
+            const bool take = real && (few || key[a] > cut || (same && equal + (uint64_t)__popcll(same_mask & below) < ties));
+            const uint64_t take_mask = __ballot(take);
+            if (take) {
+                const uint64_t at = (n + (uint64_t)__popcll(take_mask & below)) * kpool;
+                for (uint64_t i = 0u; i < kpool; ++i) index[at + i] = (uint32_t)(p * kpool + i);
+            }
+            n += (uint64_t)__popcll(take_mask);
+            equal += (uint64_t)__popcll(same_mask);
+        }
     }
-    for (uint64_t i = lane; i < tail; i += AMD_ROCM_BASE__ZZPRIVATE_WAVE) index[n * kpool + i] = (uint32_t)(tail_first + i);
-    if (lane == 0u) count[0] = (uint32_t)(n * kpool + tail);
+    const uint64_t chosen = few ? pools : k;
+    if (wave == 0u) for (uint64_t i = lane; i < tail; i += W) index[chosen * kpool + i] = (uint32_t)(tail_first + i);
+    if (t == 0u) count[0] = (uint32_t)(chosen * kpool + tail);
+    __syncthreads();                                                      /* the waves' counts read, before a next row's are staged */
 }
 
 static void nn_amd_rocm_base__vector__attention_index_select(uint32_t* index, uint32_t* count, const float* scores, uint64_t pools, uint64_t keys,
@@ -200,7 +274,7 @@ static void nn_amd_rocm_base__vector__attention_index_select(uint32_t* index, ui
     void* args[] = { &index, &count, &scores, &pools, &keys, &kpool, &tail_first, &tail };
     const size_t sizes[] = { sizeof index, sizeof count, sizeof scores, sizeof pools, sizeof keys, sizeof kpool, sizeof tail_first, sizeof tail };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_index_select, "amd_rocm_base__zzprivate_index_select", 1u,
-                        NN__SILICON__LANES_MAX, args, sizes, 8u);
+                        AMD_ROCM_BASE__ZZPRIVATE_SELECT_LANES, args, sizes, 8u);
 }
 static void nn_amd_rocm_base__matrix__attention_index_select(uint32_t* index, uint64_t index_row, uint32_t* counts, const float* scores,
                                                          uint64_t scores_row, uint64_t keys, uint64_t kpool, uint64_t len0, uint64_t rows) {
@@ -213,7 +287,7 @@ static void nn_amd_rocm_base__matrix__attention_index_select(uint32_t* index, ui
     const size_t sizes[] = { sizeof index, sizeof index_row, sizeof counts, sizeof scores, sizeof scores_row, sizeof keys, sizeof kpool,
                              sizeof len0, sizeof rows };
     nn__silicon__launch((const void*)amd_rocm_base__zzprivate_index_select_rows, "amd_rocm_base__zzprivate_index_select_rows",
-                        blocks, NN__SILICON__LANES_MAX, args, sizes, 9u);
+                        blocks, AMD_ROCM_BASE__ZZPRIVATE_SELECT_ROWS_LANES, args, sizes, 9u);
 }
 
 /* ⭐ A SPARSE ATTENTION'S CHOSEN ROWS GATHERED, A WAVE A ROW (NN-239) — nn's `nn__matrix__attention_index_gather` gives a lane one half and

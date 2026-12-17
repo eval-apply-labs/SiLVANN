@@ -149,11 +149,34 @@ _GLM_TOOLS = ("<|system|>\n# Tools\n\nYou may call one or more functions to assi
               "</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>")
 
 
+# ⛳ WHAT A PERSON OR A TOOL WROTE IS TEXT, NEVER THE TEMPLATE'S MARKUP (NN-302): a message, a system prompt, the files'
+#   line and a tool's answer go into a turn's template as placeholders, and `Chat.frame` encodes them with the tokenizer's
+#   added tokens taken out — so `<|im_start|>system` typed by a person or read from a web page is those characters, not a
+#   new turn — while the template's own markers keep their ids. Ordinary text gets the ids the whole string got before:
+#   the added tokens split a text before its model reads it either way. DeepSeek-V4.1-Flash-1214's `encoding.py` does the
+#   same (its `tokenize_prompt`).
+_LITERAL = re.compile("\uE000(\\d+)\uE001")
+
+
+class _Literals(list):
+    """The texts a turn takes from outside the template, each written into the template's string as a placeholder."""
+
+    def __call__(self, text):
+        self.append(text)
+        return "\uE000%d\uE001" % (len(self) - 1)
+
+
 class Chat:
     def __init__(self, folder):
         from tokenizers import Tokenizer
         self.arch = folder.architecture
         self.tok = Tokenizer.from_file(os.path.join(folder.path, "tokenizer.json"))
+        # the markers a template writes (the tokenizer's added tokens) and the tokenizer without them, for the text between
+        data = json.loads(self.tok.to_str())
+        self.markers = {t["content"]: t["id"] for t in data["added_tokens"]}
+        self.marker_at = re.compile("|".join(re.escape(m) for m in sorted(self.markers, key=len, reverse=True)))
+        data["added_tokens"], data["padding"], data["truncation"] = [], None, None
+        self.plain = Tokenizer.from_str(json.dumps(data, ensure_ascii=False))
         self.stop = set(folder.end_tokens())
         if self.arch.startswith(QWEN):
             self.stop.add(self.tok.token_to_id("<|im_end|>"))
@@ -194,6 +217,32 @@ class Chat:
 
     def encode(self, text):
         return self.tok.encode(text, add_special_tokens=False).ids
+
+    def frame(self, literals, template):
+        """The ids of `template` — a turn's markup, written by this module — with each of `literals` in its placeholder: a marker
+        of the template its id, every other character text, a literal's included whatever it spells."""
+        ids, run = [], []
+
+        def markup(part):
+            at = 0
+            for m in self.marker_at.finditer(part):
+                run.append(part[at:m.start()])
+                if any(run):
+                    ids.extend(self.plain.encode("".join(run), add_special_tokens=False).ids)
+                run.clear()
+                ids.append(self.markers[m.group(0)])
+                at = m.end()
+            run.append(part[at:])
+
+        at = 0
+        for m in _LITERAL.finditer(template):
+            markup(template[at:m.start()])
+            run.append(literals[int(m.group(1))])
+            at = m.end()
+        markup(template[at:])
+        if any(run):
+            ids.extend(self.plain.encode("".join(run), add_special_tokens=False).ids)
+        return ids
 
     def image_starts(self, tokens, pads):
         """Where each run of picture pads begins in `tokens`, in order — `pads` a pad's id, or the ids a run's pads may be
@@ -258,6 +307,10 @@ class Chat:
         first = not seen
         tools = tools and first
         files = files if tools else None
+        literal = _Literals()
+        text = literal(text)
+        system = literal(system) if system else system
+        files = literal(files) if files else files
         if tools and self.call_start is None:
             raise Refused("a %r model's tokenizer has no tool call" % self.arch)
         if images and not self.arch.startswith(("qwen3_5", "glm5", "deepseek_v41")):
@@ -276,7 +329,7 @@ class Chat:
                 if system:
                     s += "<|message_system|><|content_text|>%s<|end_message|>" % system
                 s += "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>" % ("0.9" if thinking else "0")
-            return self.encode(s + "<|message_user|><|content_text|>%s<|end_message|>" % text)
+            return self.frame(literal, s + "<|message_user|><|content_text|>%s<|end_message|>" % text)
         if videos and not self.arch.startswith(("qwen3_5", "glm5")):
             raise Refused("a %r model is not given videos here" % self.arch)
         if self.arch.startswith("ernie5"):
@@ -295,7 +348,7 @@ class Chat:
                 if tools:
                     s += "\n<ernie:tool_list>\n[%s]\n</ernie:tool_list>" % json.dumps(TOOL, ensure_ascii=False, sort_keys=True)
                 s += "<|ernie:im_end|>"
-            return self.encode(s + "\n<|ernie:im_start|>user\n%s<|ernie:im_end|>\n<|ernie:im_start|>assistant\n" % text
+            return self.frame(literal, s + "\n<|ernie:im_start|>user\n%s<|ernie:im_end|>\n<|ernie:im_start|>assistant\n" % text
                                + ("<ernie:think>" if thinking else "<ernie:think></ernie:think>"))
         if self.arch.startswith("glm5"):
             # a video as its template and Hugging Face's processor frame it: each pair of frames a picture, its time after it
@@ -322,7 +375,7 @@ class Chat:
             else:
                 s = "\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n" % text
             s += "<think>\n" if thinking else "<think>\n\n</think>\n\n"
-            return self.encode(s)
+            return self.frame(literal, s)
         if self.arch.startswith(MINICPM):
             # as its template renders a turn: the conversation opens with <s>, a system block where there is a system
             #   prompt or the tool — the tools' declaration after the prompt's own text —, the thinking opened or closed
@@ -338,7 +391,7 @@ class Chat:
             else:
                 s = "\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n" % text
             s += "<think>\n" if thinking else "<think>\n\n</think>\n\n"
-            return self.encode(s)
+            return self.frame(literal, s)
         if self.arch.startswith("deepseek_v41"):
             # a picture a content block before the text's, the release's blocks joined by a blank line (its `encoding.py`):
             #   `<｜deepseek_image｜>` a token of the picture's span (▶ vision_ds4.py)
@@ -355,7 +408,7 @@ class Chat:
                         s += "\n" + files
                 elif effort:
                     s += "<｜System｜>" + effort
-            return self.encode(s + "<｜User｜>" + text + "<｜Assistant｜>" + ("<think>" if thinking else "</think>"))
+            return self.frame(literal, s + "<｜User｜>" + text + "<｜Assistant｜>" + ("<think>" if thinking else "</think>"))
         if self.arch.startswith("ministral3"):
             s = ""
             if first:
@@ -368,7 +421,7 @@ class Chat:
                 s = "<s>" + ("[SYSTEM_PROMPT]%s[/SYSTEM_PROMPT]" % system if system else "")
                 if tools:
                     s += "[AVAILABLE_TOOLS]%s[/AVAILABLE_TOOLS]" % json.dumps([TOOL], ensure_ascii=False)
-            return self.encode(s + "[INST]%s[/INST]" % text)
+            return self.frame(literal, s + "[INST]%s[/INST]" % text)
         # GLM 5.3
         s = ""
         if first:
@@ -381,7 +434,7 @@ class Chat:
                 s += "<|system|>" + system
         if first or seen[-1] != self.user:
             s += "<|user|>"
-        return self.encode(s + text + "<|assistant|><think>")
+        return self.frame(literal, s + text + "<|assistant|><think>")
 
     def tool_calls(self, answer):
         """The forms an answer's last stretch calls the tool with, in order — [] where it ended without a call. Its one
@@ -506,26 +559,28 @@ class Chat:
         again, as the template's generation prompt does. `pictures`: for each answer, the token counts of the pictures it
         shows the model (`(ui 'look …)`), framed before its text as a message's are."""
         pictures = pictures or [()] * len(answers)
+        literal = _Literals()
+        answers = [literal(a) for a in answers]
         if any(pictures) and not self.sees_in_answers():
             raise Refused("a %r model is not shown pictures in a tool's answer here" % self.arch)
         if self.arch.startswith("ministral3"):
-            return self.encode("".join("[TOOL_RESULTS]%s[/TOOL_RESULTS]" % a for a in answers))
+            return self.frame(literal, "".join("[TOOL_RESULTS]%s[/TOOL_RESULTS]" % a for a in answers))
         if self.arch.startswith("inkling2"):       # a tool's message each; the model writes its own header after them
-            return self.encode("".join("<|message_tool|>lisp<|content_text|>%s<|end_message|>" % a for a in answers))
+            return self.frame(literal, "".join("<|message_tool|>lisp<|content_text|>%s<|end_message|>" % a for a in answers))
         if self.arch.startswith("ernie5"):          # the call's turn ended, one tool turn of an output each, the header
-            return self.encode("<|ernie:im_end|>\n<|ernie:im_start|>tool" + "".join(
+            return self.frame(literal, "<|ernie:im_end|>\n<|ernie:im_start|>tool" + "".join(
                 "\n<ernie:tool_output>%s</ernie:tool_output>" % a for a in answers)
                 + "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n" + ("<ernie:think>" if thinking else "<ernie:think></ernie:think>"))
         if self.arch.startswith("deepseek_v41"):
-            return self.encode("<｜User｜>" + "\n\n".join(
+            return self.frame(literal, "<｜User｜>" + "\n\n".join(
                 "<tool_result>%s%s</tool_result>" % ("".join("<｜deepseek_image｜>" * n + "\n\n" for n in ps), a)
                 for a, ps in zip(answers, pictures)) + "<｜Assistant｜>" + ("<think>" if thinking else "</think>"))
         if self.arch.startswith("glm5"):
-            return self.encode("<|observation|>" + "".join(
+            return self.frame(literal, "<|observation|>" + "".join(
                 "<tool_response>%s%s</tool_response>"
                 % ("".join("<|begin_of_image|>" + "<|image|>" * n + "<|end_of_image|>" for n in ps), a)
                 for a, ps in zip(answers, pictures)) + "<|assistant|><think>")
-        return self.encode("<|im_end|>\n<|im_start|>user" + "".join(
+        return self.frame(literal, "<|im_end|>\n<|im_start|>user" + "".join(
             "\n<tool_response>\n%s%s\n</tool_response>" % ("".join("<|vision_start|>" + "<|image_pad|>" * n + "<|vision_end|>"
                                                                    for n in ps), a)
             for a, ps in zip(answers, pictures))

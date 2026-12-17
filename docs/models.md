@@ -410,9 +410,9 @@ of the RAM, so 30 GB is its least. In the chat on the RTX 5060 Ti from the disk:
 <!-- rates:model ERNIE 5.5 Flash Preview -->
 | GPU | RAM | CPU | Disk | Setup | Prefill | Decode | Max context | Version |
 |---|---|---|---|---|---|---|---|---|
-| [16 GB · RTX 5060 Ti](results.md#a-16-gb-card) | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | `D8E4` · the experts from the disk, a 0.25 GB tier (`auto`) | 57.1 positions/s | 4.35 tokens/s after 100k | — | v3.0.0 |
+| [16 GB · RTX 5060 Ti](results.md#a-16-gb-card) | 32 GB | Xeon W-2123 (4 cores) | NVMe array, 5.7 GB/s | `D8E4` · the experts from the disk, a 0.25 GB tier (`auto`) | 92.8 positions/s | 4.87 tokens/s after 100k | — | v3.0.2 |
 | [32 GB · MI50](results.md#a-24-or-32-gb-card) | 188 GB | 2× Xeon E5-2680 v4 (28 cores) | — | `D8E4` · every expert in RAM, a 6 GB tier, the prompt as rows of 128 streamed onto the card 1,024 rows a slice (`stream`) | 72.0-72.2 positions/s | 10.38-10.44 tokens/s after 3k | 4,096 as run | v3.0.0 |
-| [32 GB · MI50](results.md#a-24-or-32-gb-card) | 188 GB | 2× Xeon E5-2680 v4 (28 cores) | — | `D8E4` · every expert in RAM, a 6 GB tier, the prompt as rows of 128 streamed onto the card 1,024 rows a slice (`stream`) | 35.3 positions/s | 7.86 tokens/s after 100k | 102,400 | v3.0.0 |
+| [32 GB · MI50](results.md#a-24-or-32-gb-card) | 188 GB | 2× Xeon E5-2680 v4 (28 cores) | — | `D8E4` · every expert in RAM, a 6 GB tier, the prompt as rows of 128 streamed onto the card 1,024 rows a slice (`stream`) | 51.5 positions/s | 9.24 tokens/s after 100k | 102,400 | v3.0.2 |
 | [32 GB · MI50](results.md#a-24-or-32-gb-card) | 188 GB | 2× Xeon E5-2680 v4 (28 cores) | — | `D8E4` · every expert in RAM, a 6 GB tier, the prompt as rows of 128 | 37.0-37.6 positions/s | 10.09-10.49 tokens/s after 3k | 4,096 as run | v3.0.0 |
 <!-- /rates -->
 
