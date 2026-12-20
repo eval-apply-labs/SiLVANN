@@ -732,190 +732,22 @@ static void nn_amd_rocm_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp
                         AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 6u);
 }
 
-/* ══ ⭐⭐ THE EXPERT-MAJOR GEMM IN INTEGERS — `nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16`, `nn__expert__rows_sum_int8` ══════
- * nn's definition (`nn/gpu/kernels/kernels.cuh`, THE EXPERT-MAJOR GEMM IN INTEGERS): each pair's row of `x` cut into blocks
- * of NN__EXPERT__INT8_BLOCK (256) columns, a block quantised to int8 by its largest magnitude (127 over it, rounded half
- * away from zero, nn's expression), the weights as the width's int8 levels, a block's products summed in int32 — exact —
- * and scaled by the block's scale; the row's scale and 1/127 last, into a half or weighted into the fp32 sum. What is
- * this family's own: a block a TILE of 64 matrix rows by 16 pairs, walking the columns a block of 256 at a time — the
- * tile's 16 rows of `x` quantised into shared memory once for its 64 matrix rows, the tile's codes turned into int8
- * levels there (`v_perm_b32`) once for its 16 pairs — and a lane's four matrix rows by one pair summed four products at
- * a time (`v_dot4_i32_i8`). The integer sums are nn's exactly; a pair's blocks are added in column order, where nn's lanes
- * add them in its fold's. 4 bits over whole blocks of 256 columns, `x` and the codes on 16 bytes; anything else is the
- * generic door.
- * ⛳ THE BARRIERS are the tile's own, as the tile above: the block waits once a slice is staged, and once more before the
- *   next slice overwrites it — every thread of the block on the same tile and slice. */
-#define AMD_ROCM_BASE__ZZPRIVATE_I8_TR 64u                            /* matrix rows a tile */
-#define AMD_ROCM_BASE__ZZPRIVATE_I8_TP 16u                            /* pairs a tile */
-#define AMD_ROCM_BASE__ZZPRIVATE_I8_KW (NN__EXPERT__INT8_BLOCK / 4u)  /* words of int8 a row of a slice */
-static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile_int8(const amd_rocm_base__tile_job* jp) {
-    const amd_rocm_base__tile_job& j = *jp;
-    const uint32_t KW = AMD_ROCM_BASE__ZZPRIVATE_I8_KW;
-    __shared__ uint32_t wq[AMD_ROCM_BASE__ZZPRIVATE_I8_TR][AMD_ROCM_BASE__ZZPRIVATE_I8_KW + 1u];
-    __shared__ uint32_t xq[AMD_ROCM_BASE__ZZPRIVATE_I8_TP][AMD_ROCM_BASE__ZZPRIVATE_I8_KW + 1u];
-    __shared__ float xs[AMD_ROCM_BASE__ZZPRIVATE_I8_TP];
-    uint32_t lev[4];
-    amd_rocm_base__zzpackage_levels_int8(lev);
-    const uint32_t t = (uint32_t)nn__silicon__lane();
-    /* the sums: a lane's pair `tp` and its four matrix rows from `4 tr`; the staging: sixteen lanes a pair, sixteen columns
-     *   each (`sp`, `sc`), and four lanes a matrix row, 64 codes each (`sr`, `sq`) */
-    const uint32_t tp = t % AMD_ROCM_BASE__ZZPRIVATE_I8_TP, tr = t / AMD_ROCM_BASE__ZZPRIVATE_I8_TP;
-    const uint32_t sp = t / 16u, sc = t % 16u, sr = t / 4u, sq = t % 4u;
-    for (uint64_t b = nn__silicon__block(); b < j.first[j.count]; b += nn__silicon__blocks()) {
-        uint64_t i = 0u;
-        while (b >= j.first[i + 1u]) ++i;
-        const uint64_t tiles_p = (j.pairs[i] + AMD_ROCM_BASE__ZZPRIVATE_I8_TP - 1u) / AMD_ROCM_BASE__ZZPRIVATE_I8_TP, local = b - j.first[i];
-        const uint64_t r0 = (local / tiles_p) * AMD_ROCM_BASE__ZZPRIVATE_I8_TR, p0 = (local % tiles_p) * AMD_ROCM_BASE__ZZPRIVATE_I8_TP;
-        const uint64_t row_bytes = j.cols / 2u;
-        const uint32_t* pr = j.rows + 2u * j.pairs_at[i];
-        const bool x_in = p0 + sp < j.pairs[i], w_in = r0 + sr < j.out_rows[i];
-        /* `x` and the codes said to be in the card's memory (▶ turboquant.cuh's `global_byte`): global loads, counted apart
-         *   from shared memory's */
-        amd_rocm_base__global_word* xrow = (amd_rocm_base__global_word*)(uintptr_t)(x_in ? j.x + (uint64_t)pr[2u * (p0 + sp)] * j.cols : j.x);
-        amd_rocm_base__global_word* wrow = (amd_rocm_base__global_word*)(uintptr_t)(j.codes[i] + (w_in ? (r0 + sr) * row_bytes : 0u));
-        float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint64_t k0 = 0u; k0 < j.cols; k0 += NN__EXPERT__INT8_BLOCK) {
-            /* a pair's block of `x`: its largest magnitude across its sixteen lanes, then nn's quantisation of each value */
-            uint16_t h[16];
-            if (x_in) {
-#pragma unroll
-                for (uint32_t e = 0u; e < 4u; ++e) {
-                    const uint64_t v = xrow[(k0 + 16u * sc) / 4u + e];
-#pragma unroll
-                    for (uint32_t f = 0u; f < 4u; ++f) h[4u * e + f] = (uint16_t)(v >> (16u * f));
-                }
-            } else {
-#pragma unroll
-                for (uint32_t e = 0u; e < 16u; ++e) h[e] = 0u;
-            }
-            float mx = 0.0f;
-#pragma unroll
-            for (uint32_t e = 0u; e < 16u; ++e) {
-                const float v = nn__silicon__half_to_float(h[e]);
-                const float a = v < 0.0f ? -v : v;
-                if (a > mx) mx = a;
-            }
-#pragma unroll
-            for (uint32_t off = 8u; off > 0u; off >>= 1) {
-                const float o = AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(mx, (int)off);
-                if (o > mx) mx = o;
-            }
-            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
-#pragma unroll
-            for (uint32_t w = 0u; w < 4u; ++w) {
-                uint32_t packed = 0u;
-#pragma unroll
-                for (uint32_t e = 0u; e < 4u; ++e) {
-                    const float q = nn__silicon__half_to_float(h[4u * w + e]) * inv;
-                    const int32_t v = q >= 0.0f ? (int32_t)(q + 0.5f) : -(int32_t)(-q + 0.5f);
-                    packed |= ((uint32_t)(uint8_t)(int8_t)v) << (8u * e);
-                }
-                xq[sp][4u * sc + w] = packed;
-            }
-            if (sc == 0u) xs[sp] = mx / 127.0f;
-            /* a matrix row's 64 codes as int8 levels, four a word */
-            if (w_in) {
-                uint32_t v[8];
-#pragma unroll
-                for (uint32_t e = 0u; e < 4u; ++e) {
-                    const uint64_t u = wrow[(k0 / 2u + 32u * sq) / 8u + e];
-                    v[2u * e] = (uint32_t)u; v[2u * e + 1u] = (uint32_t)(u >> 32);
-                }
-#pragma unroll
-                for (uint32_t e = 0u; e < 8u; ++e) {
-                    wq[sr][16u * sq + 2u * e]      = amd_rocm_base__zzpackage_levels4(lev, v[e] & 0xFFFFu);
-                    wq[sr][16u * sq + 2u * e + 1u] = amd_rocm_base__zzpackage_levels4(lev, v[e] >> 16);
-                }
-            } else {
-#pragma unroll
-                for (uint32_t e = 0u; e < 16u; ++e) wq[sr][16u * sq + e] = 0u;
-            }
-            __syncthreads();
-            int32_t dot[4] = {0, 0, 0, 0};
-#pragma unroll 8
-            for (uint32_t w = 0u; w < KW; ++w) {
-                const uint32_t xv = xq[tp][w];
-#pragma unroll
-                for (uint32_t a = 0u; a < 4u; ++a) dot[a] = amd_rocm_base__zzpackage_dot4(wq[4u * tr + a][w], xv, dot[a]);
-            }
-            const float scale_x = xs[tp];
-#pragma unroll
-            for (uint32_t a = 0u; a < 4u; ++a) sum[a] += (float)dot[a] * scale_x;
-            __syncthreads();
-        }
-        if (p0 + tp >= j.pairs[i]) continue;
-        const uint32_t xr = pr[2u * (p0 + tp)], orow = pr[2u * (p0 + tp) + 1u];
-        amd_rocm_base__global_byte* lut = (amd_rocm_base__global_byte*)(uintptr_t)j.luts[i];
-#pragma unroll
-        for (uint32_t a = 0u; a < 4u; ++a) {
-            const uint64_t r = r0 + 4u * tr + a;
-            if (r >= j.out_rows[i]) continue;
-            const float v = sum[a] * amd_rocm_base__zzpackage_row_scale(lut, r) / 127.0f;
-            const uint64_t at = (uint64_t)orow * j.out_rows[i] + r;
-            if (j.out) j.out[j.out_at[i] + at] = nn_base__half__from_float(v, j.over);
-            else j.acc[at] += v * nn__silicon__half_to_float(j.w[xr]);
-        }
-    }
-}
-static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_tile_int8_4(amd_rocm_base__tile_job j) {
-    amd_rocm_base__zzprivate_tile_int8(&j);
-}
-/* The call as tiles, or false for the generic door: 4 bits, whole blocks of 256 columns, `x` and every matrix's codes on 16
- *   bytes. */
-static inline bool amd_rocm_base__zzprivate_tiles_int8(amd_rocm_base__tile_job* j) {
-    if (j->count == 0u || j->count > NN__EXPERT_GROUPS__MAX || j->cols == 0u || j->cols % NN__EXPERT__INT8_BLOCK != 0u
-     || ((uint64_t)(uintptr_t)j->x) % 16u != 0u) return false;
-    for (uint64_t i = 0u; i < j->count; ++i)
-        if (j->d[i] != 4u || j->codes[i] % 16u != 0u || j->out_rows[i] == 0u) return false;
-    j->first[0] = 0u;
-    for (uint64_t i = 0u; i < j->count; ++i)
-        j->first[i + 1u] = j->first[i] + ((j->out_rows[i] + AMD_ROCM_BASE__ZZPRIVATE_I8_TR - 1u) / AMD_ROCM_BASE__ZZPRIVATE_I8_TR)
-                                       * ((j->pairs[i] + AMD_ROCM_BASE__ZZPRIVATE_I8_TP - 1u) / AMD_ROCM_BASE__ZZPRIVATE_I8_TP);
-    if (j->first[j->count] == 0u) return true;
-    const uint32_t blocks = j->first[j->count] < NN__KERNELS__BLOCKS_MAX ? (uint32_t)j->first[j->count] : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { j };
-    const size_t sizes[] = { sizeof *j };
-    nn__silicon__launch((const void*)amd_rocm_base__zzprivate_tile_int8_4, "amd_rocm_base__zzprivate_tile_int8_4", blocks,
-                        AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 1u);
-    return true;
-}
-
-static void nn_amd_rocm_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16(uint16_t* out, nn__expert_groups gate, const uint16_t* values,
-                                                                                    const uint32_t* rows, uint64_t columns, unsigned int* overflowed) {
-    amd_rocm_base__tile_job j = {};
-    for (uint64_t i = 0u; i < gate.count && i < NN__EXPERT_GROUPS__MAX; ++i) {
-        j.codes[i] = gate.codes[i]; j.luts[i] = gate.luts[i]; j.out_rows[i] = gate.out_rows[i]; j.d[i] = gate.d[i];
-        j.out_at[i] = gate.out_at[i]; j.pairs_at[i] = gate.pairs_at[i]; j.pairs[i] = gate.pairs[i];
-    }
-    j.count = gate.count; j.cols = columns; j.out = out; j.acc = 0; j.x = values; j.rows = rows; j.w = 0; j.over = overflowed;
-    if (!amd_rocm_base__zzprivate_tiles_int8(&j))
-        nn_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16(out, gate, values, rows, columns, overflowed);
-}
-static void nn_amd_rocm_base__expert__rows_sum_int8(float* acc, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales,
-                                                    uint64_t scales_room, const uint16_t* values, const uint32_t* rows, const uint16_t* weight,
-                                                    uint64_t count, uint64_t d, uint64_t out_rows, uint64_t columns) {
-    const uint64_t row_bytes = columns * d / 8u;
-    bool done = false;
-    if (count != 0u && row_bytes != 0u && out_rows <= weights_room / row_bytes && out_rows <= scales_room / 2u) {
-        amd_rocm_base__tile_job j = {};
-        j.codes[0] = (uint64_t)(uintptr_t)weights; j.luts[0] = (uint64_t)(uintptr_t)scales; j.out_rows[0] = out_rows; j.d[0] = d;
-        j.out_at[0] = 0u; j.pairs_at[0] = 0u; j.pairs[0] = count; j.count = 1u; j.cols = columns;
-        j.out = 0; j.acc = acc; j.x = values; j.rows = rows; j.w = weight; j.over = 0;
-        done = amd_rocm_base__zzprivate_tiles_int8(&j);
-    }
-    if (!done) nn_base__expert__rows_sum_int8(acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns);
-}
-
 /* ══ ⭐⭐ THE EXPERT-MAJOR GEMM IN int8 WITH ONE SCALE A VECTOR — `nn__matrix__matrix_multiply_grouped_pairs_int8_tq4_tqfp16_fp16`,
  *    `nn__expert__rows_sum_int8_tq4` (NN-272's A, ▶ src/docs/design/pending/integer_experts.md) ══════════════════════════
  * nn's definition: each pair's row of `x` quantised by its own largest magnitude (`nn_base__expert__int8_vector_*`), a
  * matrix row's products with it summed whole in int32, and nn's float step of that integer — so a row's answer is the
- * GEMV's to the bit. What is this family's own: the int8 tile above — 64 matrix rows by 16 pairs, the columns 256 at a
+ * GEMV's to the bit. What is this family's own: a TILE of 64 matrix rows by 16 pairs, the columns 256 at a
  * time, the codes turned into int8 levels once for the tile's pairs, `v_dot4_i32_i8` — with one scale a pair, found over
  * the pair's whole row before the first slice (sixteen lanes a pair, their largest bits shuffled together), no float
  * until the row is whole, and the last slice padded with zeros where the columns are not a multiple of 256 (a zero
- * level times anything is nothing). Columns a multiple of 64, 4 bits, `x` and the codes on 16 bytes; else the generic door.
- * ⛳ THE BARRIERS are the int8 tile's: the block waits once a slice is staged and once more before the next overwrites it. */
+ * level times anything is nothing). Columns a multiple of 64, 4 bits, `x` and the codes on 8 bytes — the tile reads both a
+ * word of 8 bytes at a time, and a row of either is a multiple of 32 bytes from there — else the generic door.
+ * ⛳ THE BARRIERS are the tile's own, as the float tile's above: the block waits once a slice is staged and once more
+ *   before the next overwrites it — every thread of the block on the same tile and slice. */
+#define AMD_ROCM_BASE__ZZPRIVATE_I8_TR 64u                            /* matrix rows a tile */
+#define AMD_ROCM_BASE__ZZPRIVATE_I8_TP 16u                            /* pairs a tile */
+#define AMD_ROCM_BASE__ZZPRIVATE_I8_KC 256u                           /* columns a slice */
+#define AMD_ROCM_BASE__ZZPRIVATE_I8_KW (AMD_ROCM_BASE__ZZPRIVATE_I8_KC / 4u)  /* words of int8 a row of a slice */
 static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile_int8_vector(const amd_rocm_base__tile_job* jp) {
     const amd_rocm_base__tile_job& j = *jp;
     const uint32_t KW = AMD_ROCM_BASE__ZZPRIVATE_I8_KW;
@@ -958,7 +790,7 @@ static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile_int8_vector
         const float m = nn_base__expert__int8_vector_largest((uint32_t)bigf), inverse = nn_base__expert__int8_vector_inverse(m);
         if (sc == 0u) xm[sp] = m;
         int32_t dot[4] = {0, 0, 0, 0};
-        for (uint64_t k0 = 0u; k0 < j.cols; k0 += NN__EXPERT__INT8_BLOCK) {
+        for (uint64_t k0 = 0u; k0 < j.cols; k0 += AMD_ROCM_BASE__ZZPRIVATE_I8_KC) {
             /* a pair's sixteen values of the slice, quantised by the pair's one scale; past the row, zeros */
             const bool x_here = x_in && k0 + 16u * sc < j.cols;
 #pragma unroll
@@ -1014,12 +846,14 @@ static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile_int8_vector
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_tile_int8_vector_4(amd_rocm_base__tile_job j) {
     amd_rocm_base__zzprivate_tile_int8_vector(&j);
 }
-/* The call as tiles, or false for the generic door: 4 bits, columns a multiple of 64, `x` and every matrix's codes on 16 bytes. */
+/* The call as tiles, or false for the generic door: 4 bits, columns a multiple of 64, `x` and every matrix's codes on 8 bytes
+ *   (nn's routed scratch puts a chunk's activations on 8: `MEASURED` the 35B's downs beside a card tier, nn's generic body
+ *   for every call whose picks left them off 16). */
 static inline bool amd_rocm_base__zzprivate_tiles_int8_vector(amd_rocm_base__tile_job* j) {
     if (j->count == 0u || j->count > NN__EXPERT_GROUPS__MAX || j->cols == 0u || j->cols % 64u != 0u
-     || ((uint64_t)(uintptr_t)j->x) % 16u != 0u) return false;
+     || ((uint64_t)(uintptr_t)j->x) % 8u != 0u) return false;
     for (uint64_t i = 0u; i < j->count; ++i)
-        if (j->d[i] != 4u || j->codes[i] % 16u != 0u || j->out_rows[i] == 0u) return false;
+        if (j->d[i] != 4u || j->codes[i] % 8u != 0u || j->out_rows[i] == 0u) return false;
     j->first[0] = 0u;
     for (uint64_t i = 0u; i < j->count; ++i)
         j->first[i + 1u] = j->first[i] + ((j->out_rows[i] + AMD_ROCM_BASE__ZZPRIVATE_I8_TR - 1u) / AMD_ROCM_BASE__ZZPRIVATE_I8_TR)

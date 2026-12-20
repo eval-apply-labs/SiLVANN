@@ -156,13 +156,13 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_A_BOUNDS void nvidia_cuda12__zzprivat
 /* ⭐ A POSITION'S DOWNS, WEIGHTED, ONTO THE RESIDUAL — each group its own staged vector, a warp a row: its lanes take the row's
  *   (group, sixteen-byte run) items in turn across every group at once — a short row (Qwen 4's 512 columns, sixteen runs)
  *   fills the warp, and every group's codes are asked for together — each item's integer added into its group's. Then each
- *   group's integer summed over the warp, and the float steps in the groups' order: `acc = acc + v_i · w_i` from 0, the
- *   product and the add each rounded by itself, the residual added once, as nn's body. With `products`, each pick's
- *   `v_i · w_i` in its slot instead (`…_grouped_products_…`), summed later by `nn__expert__products_sum`. */
+ *   group's integer summed over the warp, and the float steps in the groups' order: `acc = fma(v_i, w_i, acc)` from 0,
+ *   the residual added once, as nn's body. With `products`, each pick's `v_i` in its slot instead and its `w_i` beside
+ *   the `slots` slots (`…_grouped_products_…`), summed later by `nn__expert__products_sum`. */
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_A_BOUNDS void nvidia_cuda12__zzprivate_a_groups_sum(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
                                                                                              const uint16_t* weight, const uint16_t* residual,
                                                                                              uint64_t rows, uint64_t columns, unsigned int* overflowed,
-                                                                                             float* products) {
+                                                                                             float* products, uint64_t slots) {
     __shared__ __align__(16) uint32_t qs[NVIDIA_CUDA12__ZZPRIVATE_A_STAGED / 4u];
     __shared__ uint16_t pairs[256];
     __shared__ float largest[NVIDIA_CUDA12__ZZPRIVATE_A_VECTORS];
@@ -171,6 +171,8 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_A_BOUNDS void nvidia_cuda12__zzprivat
     nvidia_cuda12__zzprivate_a_stage(qs, largest, values, 0, n, columns);
     const uint32_t lane = (uint32_t)nn__silicon__lane(), W = NVIDIA_CUDA12__ZZPACKAGE_WARP, l = lane % W;
     const uint64_t warps = nn__silicon__lanes() / W, row_bytes = columns / 2u, chunks = row_bytes / 16u, items = (uint64_t)n * chunks;
+    if (products && nn__silicon__block() == 0u && lane == 0u)
+        for (uint32_t i = 0u; i < n; ++i) products[slots * rows + gate.out_at[i]] = nn__silicon__half_to_float(weight[gate.out_at[i]]);
     for (uint64_t r = (uint64_t)nn__silicon__block() * warps + lane / W; r < rows; r += (uint64_t)nn__silicon__blocks() * warps) {
         int32_t part[NVIDIA_CUDA12__ZZPRIVATE_A_VECTORS] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         for (uint64_t it = l; it < items; it += W) {
@@ -188,9 +190,8 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_A_BOUNDS void nvidia_cuda12__zzprivat
             if (i >= n) break;
             const int32_t sum = nvidia_cuda12__zzprivate_a_warp_sum(part[i]);
             const float v = nvidia_cuda12__zzprivate_a_value(sum, largest[i], nvidia_cuda12__zzprivate_a_scale((const uint8_t*)(uintptr_t)gate.luts[i], r));
-            const float p = nn_base__float__multiply(v, nn__silicon__half_to_float(weight[gate.out_at[i]]));
-            if (products) { if (l == 0u) products[gate.out_at[i] * rows + r] = p; }
-            else acc = nn_base__float__add(acc, p);
+            if (products) { if (l == 0u) products[gate.out_at[i] * rows + r] = v; }
+            else acc = nn_base__float__multiply_add(v, nn__silicon__half_to_float(weight[gate.out_at[i]]), acc);
         }
         if (l == 0u && !products) out[r] = nn_base__half__from_float(__fadd_rn(nn__silicon__half_to_float(residual[r]), acc), overflowed);
     }
@@ -441,29 +442,32 @@ static void nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_sum_int8_tq
     }
     const uint32_t blocks = nvidia_cuda12__zzprivate_a_blocks(rows);
     float* products = 0;
-    void* args[] = { &out, &gate, &values, &weight, &residual, &rows, &columns, &overflowed, &products };
+    uint64_t slots = 0u;
+    void* args[] = { &out, &gate, &values, &weight, &residual, &rows, &columns, &overflowed, &products, &slots };
     const size_t sizes[] = { sizeof out, sizeof gate, sizeof values, sizeof weight, sizeof residual, sizeof rows, sizeof columns, sizeof overflowed,
-                             sizeof products };
+                             sizeof products, sizeof slots };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_a_groups_sum, "nvidia_cuda12__zzprivate_a_groups_sum", blocks,
-                        NVIDIA_CUDA12__ZZPRIVATE_A_LANES, args, sizes, 9u);
+                        NVIDIA_CUDA12__ZZPRIVATE_A_LANES, args, sizes, 10u);
 }
 static void nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16(float* products, nn__matrix_groups gate,
                                                                                               const uint16_t* values, const uint16_t* weight,
+                                                                                              uint64_t slots, uint64_t stride, uint64_t first,
                                                                                               uint64_t rows, uint64_t columns) {
-    if (gate.count == 0u || gate.count > NN__MATRIX_GROUPS__MAX || rows == 0u || !nvidia_cuda12__zzprivate_a_fits(columns, gate.count)
-     || !nvidia_cuda12__zzprivate_a_codes_fit(gate.codes, gate.d, gate.count)) {
-        nn_base__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16(products, gate, values, weight, rows, columns);
+    /* the kernel writes whole slots: a part of every slot (`stride` past `rows`, or `first` past 0) is nn's body's */
+    if (gate.count == 0u || gate.count > NN__MATRIX_GROUPS__MAX || rows == 0u || stride != rows || first != 0u
+     || !nvidia_cuda12__zzprivate_a_fits(columns, gate.count) || !nvidia_cuda12__zzprivate_a_codes_fit(gate.codes, gate.d, gate.count)) {
+        nn_base__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16(products, gate, values, weight, slots, stride, first, rows, columns);
         return;
     }
     const uint32_t blocks = nvidia_cuda12__zzprivate_a_blocks(rows);
     uint16_t* out = 0;
     const uint16_t* residual = 0;
     unsigned int* overflowed = 0;
-    void* args[] = { &out, &gate, &values, &weight, &residual, &rows, &columns, &overflowed, &products };
+    void* args[] = { &out, &gate, &values, &weight, &residual, &rows, &columns, &overflowed, &products, &slots };
     const size_t sizes[] = { sizeof out, sizeof gate, sizeof values, sizeof weight, sizeof residual, sizeof rows, sizeof columns, sizeof overflowed,
-                             sizeof products };
+                             sizeof products, sizeof slots };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_a_groups_sum, "nvidia_cuda12__zzprivate_a_groups_sum", blocks,
-                        NVIDIA_CUDA12__ZZPRIVATE_A_LANES, args, sizes, 9u);
+                        NVIDIA_CUDA12__ZZPRIVATE_A_LANES, args, sizes, 10u);
 }
 /* The GEMM's vectors a block: as many as fit the staged room, eight at most. */
 static inline uint32_t nvidia_cuda12__zzprivate_a_p(uint64_t columns) {

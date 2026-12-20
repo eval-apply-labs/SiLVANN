@@ -85,6 +85,28 @@ static inline bool khronos_opencl1_base__zzprivate_dp4a(cl_device_id d) {
         && (major > 6u || (major == 6u && minor >= 1u));
 }
 
+/* Whether a card's OpenCL has Intel's sub-groups of a size a kernel may require (the GEMV's run of 16 one sub-group, ▶
+ * overrides/kernels.cuh's `SUB_GROUP_16_ROWS`): its extensions name `cl_intel_subgroups` and `cl_intel_required_subgroup_size`,
+ * each a whole word. A card whose compiler refuses the program with them has it built without. */
+static inline bool khronos_opencl1_base__zzprivate_extension(const char* list, const char* name) {
+    const size_t n = strlen(name);
+    for (const char* at = strstr(list, name); at; at = strstr(at + 1, name))
+        if ((at == list || at[-1] == ' ') && (at[n] == ' ' || at[n] == 0)) return true;
+    return false;
+}
+static inline bool khronos_opencl1_base__zzprivate_sub_groups(cl_device_id d) {
+    size_t n = 0u;
+    if (clGetDeviceInfo(d, CL_DEVICE_EXTENSIONS, 0, 0, &n) != CL_SUCCESS || n == 0u) return false;
+    char* list = (char*)calloc(n + 1u, 1u);
+    bool sub_groups = list && clGetDeviceInfo(d, CL_DEVICE_EXTENSIONS, n, list, 0) == CL_SUCCESS
+                   && khronos_opencl1_base__zzprivate_extension(list, "cl_intel_subgroups")
+                   && khronos_opencl1_base__zzprivate_extension(list, "cl_intel_required_subgroup_size");
+    free(list);
+    return sub_groups;
+}
+/* …and whether the card's compiler refused the program with them, so it is built without */
+static bool khronos_opencl1_base__zzprivate_sub_groups_refused[KHRONOS_OPENCL1_BASE__DEVICES_MAX];
+
 /* Whether a card divides (and takes a square root) correctly rounded when asked: OpenCL C 1.2 lets a float division be
  *   2.5 ulp off, which leaves a SiLU's `x / (1 + e)` an ulp from nn's host body — nn's activations are a CPU's bits
  *   (`MEASURED` the Precision, RTX 5060 Ti through NVIDIA's OpenCL, `BENCH_ACTIVATIONS_ONLY=1`: 3 of 5 activations 1 ulp
@@ -122,13 +144,23 @@ static inline bool khronos_opencl1_base__zzprivate_program_up(khronos_opencl1_ba
     if (err != CL_SUCCESS) return false;
     const bool read_only = khronos_opencl1_base__zzprivate_read_only(s->device[card]);
     const char* dp4a = khronos_opencl1_base__zzprivate_dp4a(s->device[card]) ? " -D KHRONOS_OPENCL1_BASE__DP4A" : "";
+    const bool sub_groups = !khronos_opencl1_base__zzprivate_sub_groups_refused[card] && khronos_opencl1_base__zzprivate_sub_groups(s->device[card]);
     const char* divide = khronos_opencl1_base__zzprivate_divide(s->device[card]) ? " -cl-fp32-correctly-rounded-divide-sqrt" : "";
     char options[512], small[512];
-    snprintf(options, sizeof options, "%s%s%s%s%s", read_only ? "-cl-std=CL1.2 -D KHRONOS_OPENCL1_BASE__READ_ONLY" : "-cl-std=CL1.2", divide, dp4a,
-             KHRONOS_OPENCL1_BASE__BUILD_OPTIONS, KHRONOS_OPENCL1_BASE__BUILD_OPTIONS_LARGE);
-    snprintf(small, sizeof small, "%s%s%s%s", read_only ? "-cl-std=CL1.2 -D KHRONOS_OPENCL1_BASE__READ_ONLY" : "-cl-std=CL1.2", divide, dp4a,
-             KHRONOS_OPENCL1_BASE__BUILD_OPTIONS);
+    snprintf(options, sizeof options, "%s%s%s%s%s%s", read_only ? "-cl-std=CL1.2 -D KHRONOS_OPENCL1_BASE__READ_ONLY" : "-cl-std=CL1.2", divide, dp4a,
+             sub_groups ? " -D KHRONOS_OPENCL1_BASE__SUB_GROUPS" : "", KHRONOS_OPENCL1_BASE__BUILD_OPTIONS, KHRONOS_OPENCL1_BASE__BUILD_OPTIONS_LARGE);
+    snprintf(small, sizeof small, "%s%s%s%s%s", read_only ? "-cl-std=CL1.2 -D KHRONOS_OPENCL1_BASE__READ_ONLY" : "-cl-std=CL1.2", divide, dp4a,
+             sub_groups ? " -D KHRONOS_OPENCL1_BASE__SUB_GROUPS" : "", KHRONOS_OPENCL1_BASE__BUILD_OPTIONS);
     cl_int built_code = clBuildProgram(p, 1u, &s->device[card], options, 0, 0);
+    if (built_code != CL_SUCCESS && sub_groups) {
+        /* the sub-groups' kernels refused: the program as every other card builds it, said once */
+        khronos_opencl1_base__zzprivate_say_build(p, s->device[card], built_code, options);
+        (void)clReleaseProgram(p);
+        khronos_opencl1_base__zzprivate_sub_groups_refused[card] = true;
+        khronos_opencl1_base__zzprivate_tried[card] = false;
+        fprintf(stderr, KHRONOS_OPENCL1_BASE__NAME ": built again without the sub-groups' kernels\n");
+        return khronos_opencl1_base__zzprivate_program_up(s, card);
+    }
     if (built_code != CL_SUCCESS) {
         khronos_opencl1_base__zzprivate_say_build(p, s->device[card], built_code, options);
         if (KHRONOS_OPENCL1_BASE__BUILD_OPTIONS_LARGE[0] == 0) { (void)clReleaseProgram(p); return false; }
@@ -220,6 +252,11 @@ static inline void nn_khronos_opencl1_base__silicon__launch(const void* kernel, 
  *   the card's compiler did not build its kernel — a body is one lane of one, and nn's base answers it; the GEMM's tile
  *   alone is this family's here, the card's, so the host body runs the loops its kernel runs. */
 static __device__ inline float khronos_opencl1_base__zzpackage_lanes_sum_each(float part, uint32_t width) { (void)width; return part; }
+static __device__ inline float khronos_opencl1_base__zzpackage_run16_sum(float part) { return part; }
+static __device__ inline float khronos_opencl1_base__zzpackage_run8_sum(float part) { return part; }
+static __device__ inline float khronos_opencl1_base__zzpackage_dot_halves_alone(const uint16_t* a, const uint16_t* b, uint32_t length) {
+    (void)a; (void)b; (void)length; return 0.0f;      /* the card's alone: no host body reaches it */
+}
 static __device__ inline void khronos_opencl1_base__zzpackage_levels_stage(const float* table) { (void)table; }
 static __device__ inline float khronos_opencl1_base__zzpackage_level4(const float* table, uint32_t e) { return table[256u + e]; }
 static __device__ inline float khronos_opencl1_base__zzpackage_level8(const float* table, uint32_t e) { return table[e]; }

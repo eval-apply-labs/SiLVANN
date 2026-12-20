@@ -3,6 +3,7 @@
 
 /* What this file needs, named where a reader — and an editor — can follow it. */
 #include "../../../operating_systems/os.cuh"   /* threads, locks, the clock and the processors: the system's */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,8 +56,15 @@ typedef struct x86_avx2__pool {
     sys_os__lock     lock;
     sys_os__condition wake;
     sys_os__lock     caller;                  /* held from a launch's job written to its last block done (▶ run_body) */
-    /* the launch in flight */
-    void            (*fn)(void*);
+    /* the launch in flight — ⛳ ONE CACHE LINE, ALIGNED TO ITS START: a worker reads the job, claims a run of blocks and
+     *   counts it done in these few fields, so their placement decides what a launch costs. Left to the link, the line began
+     *   wherever the fields above ended, and in one build the job (`fn`, `arg`, `blocks`) fell on one line with the
+     *   caller's lock and the counters (`next`, `done`, `generation`) on the next: every claim then took two lines from
+     *   another core. `MEASURED` node03, A's int8 GEMM over 3 experts 77 x 768 with 5 pairs each, the same source linked
+     *   with the pool at an offset of 32 bytes from a line against 0: 205-250 against 77-78 us a call, the median of 200
+     *   (measurements/2026-12-17_nn286_a_gemm_x86_node03.md); and each counter on a line of its own was slower than one
+     *   line: 182-183 against 70-72 us. */
+    alignas(64) void (*fn)(void*);
     void*             arg;
     uint32_t          blocks;
     uint64_t          next;                    /* the launch's generation above, the next block number below */
@@ -67,6 +75,8 @@ typedef struct x86_avx2__pool {
     sys_os__cpus     own;                     /* the whole machine's: the CPUs of the caller's core, left free for it */
     sys_os__cpus     worked;                  /* ...and the CPUs of the cores the threads are on, siblings included */
 } x86_avx2__pool;
+static_assert(offsetof(x86_avx2__pool, node) + sizeof(int) - offsetof(x86_avx2__pool, fn) <= 64u,
+              "the launch in flight is one cache line");
 
 static x86_avx2__pool x86_avx2__zzprivate_pools[X86_AVX2__DEVICES_MAX];
 static sys_os__lock x86_avx2__zzprivate_pools_lock = SYS_OS__LOCK_INIT;

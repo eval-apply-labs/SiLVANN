@@ -410,20 +410,39 @@ static void nn_amd_rocm_base__vector__top_k_biased(uint64_t* values, uint64_t st
 
 /* ⭐ A MESSAGE GATE'S END IN ONE LAUNCH — nn's `nn__vector__hadamard_rotate_multiply_gate_tanh` at 8 bits over a rank of 64: the rank rotated as
  *   `nn__vector__hadamard_blocks` rotates a block of 64 (`hadamard_at`, the block's first wave, into the block's own memory), forget's
- *   and gain's rows over it as the narrow kernel sums a row (`narrow_sum8`, sixteen lanes a row), each rounded to a half as
- *   that product writes it, and the gate as nn's `gate_tanh` body takes the two. So `o` is, to the bit, the family's three
+ *   and gain's rows over it in nn's order (NN-290's ①, ▶ `gate_rank_dot`), each rounded to a half as that product writes it,
+ *   and the gate as nn's `gate_tanh` body takes the two. So `o` is, to the bit, the family's three
  *   doors' — one launch for three, the rank and the products never leaving the block; `rotated` and `products` are not
  *   written. The rotated rank and the 8-bit levels are staged and waited for once, before any lane takes a row, every
  *   thread of the block reaching it. Forget's `n` rows then gain's, one after another, their codes on 8 bytes; anything
  *   else is nn's three doors. */
 #define AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK 64u
+/* A row of 64 eight-bit codes against the rotated rank, nn's order (NN-290's ①, ▶ nn's `nn__turboquant__zzpackage_row_dot`):
+ *   its 16 four-byte units each a partial — lane `b` of the row's sixteen its unit `b`, a fused chain over the unit's four
+ *   columns from +0 — the other 48 of the 64 partials +0, then the halving tree, its first two steps adding those zeros.
+ *   The sum on lane `b` 0. */
+static __device__ inline float amd_rocm_base__zzprivate_gate_rank_dot(const uint8_t* codes, const uint16_t* rotated, const uint16_t* table8,
+                                                                      uint64_t row, uint32_t lane, uint32_t b) {
+    const uint32_t word = ((const uint32_t*)(const void*)(codes + row * AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK))[b];
+    float acc = 0.0f;
+#pragma unroll
+    for (uint32_t e = 0u; e < 4u; ++e)
+        acc = nn_base__float__multiply_add(nn__silicon__half_to_float(table8[(word >> (8u * e)) & 0xFFu]),
+                                           nn__silicon__half_to_float(rotated[4u * b + e]), acc);
+    acc = nn_base__float__add(acc, 0.0f);                          /* the tree's step of 32: partial b + partial b + 32 (+0) */
+    acc = nn_base__float__add(acc, 0.0f);                          /* ...of 16: + partial b + 16 (+0) */
+    for (uint32_t h = 8u; h >= 1u; h /= 2u) {
+        const float other = __int_as_float(AMD_ROCM_BASE__ZZPACKAGE_SHFL(__float_as_int(acc), (int)(lane + h)));
+        if (b < h) acc = nn_base__float__add(acc, other);
+        if (h == 1u) break;
+    }
+    return acc;
+}
 static __device__ inline void amd_rocm_base__zzprivate_gate_rank_rows8(uint16_t* out, const uint16_t* first, const uint16_t* second, const uint16_t* rank,
                                                                           const uint16_t* sign, const uint8_t* codes, const uint8_t* scales,
                                                                           uint64_t length, unsigned int* overflowed) {
     const uint32_t L = 16u, W = AMD_ROCM_BASE__ZZPRIVATE_WAVE;
-    const uint64_t cols = AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK;
     __shared__ uint16_t rotated[AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK];
-    __shared__ uint4 xs[AMD_ROCM_BASE__ZZPRIVATE_GATE_RANK / 8u];
     __shared__ uint16_t table8[256];
     for (uint32_t e = (uint32_t)nn__silicon__lane(); e < 256u; e += AMD_ROCM_BASE__ZZPRIVATE_ROWS * W)
         table8[e] = nn_base__turboquant__levels(8u)[e];
@@ -431,23 +450,15 @@ static __device__ inline void amd_rocm_base__zzprivate_gate_rank_rows8(uint16_t*
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(nn__silicon__lane() / W));
     if (wave == 0u) amd_rocm_base__zzpackage_hadamard_at<1u>(rotated, rank, 0u, sign, 0u, overflowed);
     __syncthreads();
-    /* the rotated rank as the narrow kernel holds an `first`, each eight as (x0,x2) (x4,x6) (x1,x3) (x5,x7) — moves, not sums */
-    const uint32_t t = (uint32_t)nn__silicon__lane();
-    if (t < cols) {
-        const uint32_t p = t % 8u;
-        ((uint16_t*)(void*)xs)[t - p + ((p & 1u) != 0u ? 4u + p / 2u : p / 2u)] = rotated[t];
-    }
-    __syncthreads();
     const uint32_t per = W / L, seat = lane / L, b = lane % L;   /* a wave's rows, this lane's */
-    const bool real = b < cols / 32u;
     for (uint64_t r0 = (nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave) * per; r0 < length;
          r0 += nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS * per) {
         const uint64_t r = r0 + seat, mr = r < length ? r : length - 1u;
         const float forget_scale = nn__silicon__half_to_float((uint16_t)((uint32_t)scales[mr * 2ull] | ((uint32_t)scales[mr * 2ull + 1ull] << 8)));
         const float gain_scale = nn__silicon__half_to_float((uint16_t)((uint32_t)scales[(length + mr) * 2ull]
                                                                        | ((uint32_t)scales[(length + mr) * 2ull + 1ull] << 8)));
-        const float forget_sum = amd_rocm_base__zzpackage_narrow_sum8<16u>(codes, xs, table8, mr, cols, b, real);
-        const float gain_sum = amd_rocm_base__zzpackage_narrow_sum8<16u>(codes, xs, table8, length + mr, cols, b, real);
+        const float forget_sum = amd_rocm_base__zzprivate_gate_rank_dot(codes, rotated, table8, mr, lane, b);
+        const float gain_sum = amd_rocm_base__zzprivate_gate_rank_dot(codes, rotated, table8, length + mr, lane, b);
         if (b == 0u && r < length) {
             const uint16_t forget = nn_base__half__from_float(forget_sum * forget_scale, overflowed);
             const uint16_t gain = nn_base__half__from_float(gain_sum * gain_scale, overflowed);

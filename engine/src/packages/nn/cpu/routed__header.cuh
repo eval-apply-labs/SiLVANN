@@ -14,22 +14,25 @@
  *   position  one position's picks this worker holds into `routed = Σ w_j · down_j(act(gate_up_j(x)))`, `x` and the
  *             weights the hand's — and 0 where it holds none. The picks in memory are computed while the rest arrive
  *             (read into a slot where the slots are a cache, a mapped file's pages started), and every pick's down is
- *             summed in pick order: the order the experts arrived in changes nothing in the sum. With a card's tier
+ *             summed in ascending expert index: the order the experts arrived in changes nothing in the sum. With a card's tier
  *             (`tier` not 0) the picks it holds are computed here and marked held — their number plus `experts` — for
  *             the other workers to skip. `done`, where it is not 0, says what was computed, for a model's mask.
  *   rows      the same over a chunk's `n` hand rows, EXPERT-MAJOR: every expert the chunk used runs once over the rows
  *             that picked it; where the slots are a cache a batch at a time, the next batch read while one computes,
  *             from the least picked to the most (so the most used are the most recent when it ends); where they are a
- *             mapped file the ones in memory first. Each pick's down lands in a sum of its own and the rows are added
- *             in pick order at the end, so the answer is the same whatever order the experts ran in. With a tier, only
+ *             mapped file the ones in memory first. Each pick's down lands in a sum of its own and a row's are added
+ *             in ascending expert index at the end, so the answer is the same whatever order the experts ran in. With a tier, only
  *             the picks marked held are this worker's, four experts a batch, each waited for only while its copy is on
  *             its way. `mask`, where it is not 0, is handed the picks before the rows are summed.
- * ⭐ A's PICKS IN ASCENDING EXPERT INDEX (src/docs/design/pending/integer_experts.md §2): with A's products a position's
- *   downs are summed, and a row's sums laid out, by the experts' index — on every side and in both forms one order.
- *   With `apart` each worker keeps its picks' products apart — `position` a slot a pick at `routed` (K·H floats, the
- *   pick's place in the hand its slot), `rows` a slot a row's pick (n·K·H floats, a row's picks by index) — and one
- *   worker sums every worker's after: `sum` and `rows_sum`, `others` (0 none) another worker's slots of the same shape,
- *   each slot filled by one of the two. The answer is the one-worker sum's to the bit.
+ * ⭐ THE PICKS IN ASCENDING EXPERT INDEX (src/docs/design/pending/integer_experts.md §2; NN-290, ⚖ 2026-12-18 exact's
+ *   as A's): a position's downs are summed, and a row's sums laid out, by the experts' index — exact's and A's, on every
+ *   side and in both forms one order.
+ *   With `apart` (A's) each worker keeps its picks apart — `position` a pick's value (its dot times its scales, before
+ *   its weight) in a slot a pick at `routed` (K·H floats, the pick's place in the hand its slot) and its weight beside
+ *   the slots (K floats more, at K·H), `rows` a slot a row's pick (n·K·H floats, a row's picks by index, each its
+ *   product with its weight) — and one worker sums every worker's after: `sum` and `rows_sum`, `others` (0 none) another
+ *   worker's slots of the same shape, each slot and weight filled by one of the two. The answer is the one-worker
+ *   sum's to the bit.
  * Each answers 0, or the fault to answer with. */
 static uint64_t nn__routed__top_k(sys__engine__ctx* ctx, const nn__dispatcher* nn, uint64_t picks, uint64_t weights, uint64_t logits,
                                   uint64_t bias, float scale, uint64_t n, uint64_t k, uint64_t* chosen);

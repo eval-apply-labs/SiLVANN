@@ -13,12 +13,11 @@
  * instruction and the integer addition (which turns on for that path by default)"*. x86_base is x86_avx2's primitives
  * built for x86-64-v2 (▶ ../../x86_base/unit.cuh), and this file is the doors it runs faster than nn's generic bodies —
  * the experts' products, the work a CPU worker does beside a card:
- *  - IN INTEGERS — `nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16`, the grouped gemvs' and the expert GEMM's `_int8` doors — on every x86-64-v2
- *    processor, in SSSE3's 128-bit registers: a 4-bit code's int8 level through one `pshufb`, sixteen products a
- *    `pmaddubsw`, their pairs summed by `pmaddwd`, a block's sums by integer adds; then nn's float step a block. The order
- *    is nn's definition's — a block's products summed whole in integers, then `part += dot · scale` block after block —
- *    so each answer is nn's body's, to the bit. The runtime takes this arithmetic by default where the CPU worker is
- *    x86_base (`experts_int8`).
+ *  - IN INTEGERS — `nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16` and A's grouped gemvs' and expert GEMM's
+ *    `_int8_tq4_` doors — on every x86-64-v2 processor, in SSSE3's 128-bit registers: a 4-bit code's int8 level through
+ *    one `pshufb`, sixteen products a `pmaddubsw`, their pairs summed by `pmaddwd`, the sums by integer adds; then nn's
+ *    float step — a block's for the gemv, a row's for A's. The order is nn's definition's, so each answer is nn's body's,
+ *    to the bit. The runtime takes A by default where the CPU worker is x86_base (`experts_int8`).
  *  - IN FLOATS — the exact gemvs and the expert GEMM — where the processor has AVX and F16C (the Xeon E5 v2, Ivy Bridge),
  *    in AVX's 256-bit registers: a multiply and then an add where x86_avx2 fuses them, a 4-bit code's level through
  *    SSSE3's `pshufb` as a half widened by F16C. A processor without them (a Pentium, a Celeron) keeps nn's bodies, and
@@ -102,9 +101,9 @@ static inline float x86_avx2__zzprivate_base_scale(const uint8_t* scales, uint64
 }
 
 /* ══ ⭐⭐ IN INTEGERS ══════════════════════════════════════════════════════════════════════════════════════════════════════
- * nn's definitions (`kernels.cuh`): `x` cut into blocks — 32 for the gemvs, `NN__EXPERT__INT8_BLOCK` (256) for the expert
- * GEMM — each quantised by its largest magnitude (127 to it, half away from zero), the weights as the width's int8 levels,
- * a block's products summed in integers and scaled once, the row's scale and 1/127 last. */
+ * nn's definitions (`kernels.cuh`): the int8 gemv's `x` cut into blocks of 32, each quantised by its largest magnitude (127
+ * to it, half away from zero), the weights as the width's int8 levels, a block's products summed in integers and scaled
+ * once, the row's scale and 1/127 last; A's `x` one scale a vector, a row's products one integer. */
 
 /* Block `x[0..n)` quantised into `q` as nn's definition says, its scale answered; `n` a multiple of 16. In C, a half
  *   widened as the family widens it, the comparison and the rounding nn's own. */
@@ -150,7 +149,7 @@ static X86_AVX2__ZZPRIVATE_BASE_AVX float x86_avx2__zzprivate_base_quantise_avx(
 static inline float x86_avx2__zzprivate_base_quantise(const uint16_t* values, int8_t* query, uint32_t length) {
     return x86_avx2__zzprivate_base_avx ? x86_avx2__zzprivate_base_quantise_avx(values, query, length) : x86_avx2__zzprivate_base_quantise_c(values, query, length);
 }
-/* `n` values of `x` quantised a block of 32 at a time into the call's scratch, as nn's int8 gemvs say — and each block
+/* `n` values of `x` quantised a block of 32 at a time into the call's scratch, as nn's int8 gemv says — and each block
  *   split into `xp`, its 16 even columns then its 16 odd, as a 4-bit row's bytes hold their codes (▶ `dot_i8`). */
 static inline void x86_avx2__zzprivate_base_quantise_x(const uint16_t* values, uint64_t length) {
     for (uint64_t b = 0; b < length / 32u; ++b) {
@@ -206,13 +205,14 @@ static inline __m128i x86_avx2__zzprivate_base_t8(void) {
     return _mm_loadu_si128((const __m128i*)nn_base__turboquant__levels_int8(4u));
 }
 
-/* ── the int8 gemvs ─────────────────────────────────────────────────────────────────────────────────────────────────── */
+/* ── the int8 gemv ──────────────────────────────────────────────────────────────────────────────────────────────────── */
 typedef struct x86_avx2__base_i8_call {
     uint16_t* out; const uint8_t* weights; const uint8_t* luts; uint64_t rows, cols;   /* one matrix */
     nn__matrix_groups g;                                                          /* several */
     const int8_t* xq; const float* xs;   /* x quantised, each block of 32 split (▶ `quantise_x`), and its scales */
     const uint16_t* w; const uint16_t* residual; unsigned int* over;
-    float* products;               /* A's products apart: each pick's into its slot (nn's products door), not summed */
+    float* products;               /* A's values apart: each pick's into its slot (nn's products door), not summed */
+    uint64_t stride, first;        /* ...a slot's floats, and where in it the rows go (▶ the door) */
 } x86_avx2__base_i8_call;
 
 static void x86_avx2__zzprivate_base_gemv_i8(void* a) {
@@ -222,38 +222,6 @@ static void x86_avx2__zzprivate_base_gemv_i8(void* a) {
     for (uint64_t r = c->rows * b / n; r < c->rows * (b + 1u) / n; ++r) {
         const float part = x86_avx2__zzprivate_base_dot_i8(c->weights + r * (c->cols / 2u), c->xq, c->xs, c->cols, t8);
         c->out[r] = nn_base__half__from_float(part * x86_avx2__zzprivate_base_scale(c->luts, r) / 127.0f, c->over);
-    }
-}
-/* every group's rows, one `x`: the flat row range of this block */
-static void x86_avx2__zzprivate_base_groups_i8(void* a) {
-    const x86_avx2__base_i8_call* c = (const x86_avx2__base_i8_call*)a;
-    const __m128i t8 = x86_avx2__zzprivate_base_t8();
-    const uint64_t b = nn__silicon__block(), n = nn__silicon__blocks();
-    const uint64_t t0 = c->rows * b / n, t1 = c->rows * (b + 1u) / n;
-    uint64_t i = 0u, base = 0u;
-    for (uint64_t t = t0; t < t1; ++t) {
-        while (t >= base + c->g.rows[i]) { base += c->g.rows[i]; ++i; }
-        const uint64_t r = t - base;
-        const float part = x86_avx2__zzprivate_base_dot_i8((const uint8_t*)(uintptr_t)c->g.codes[i] + r * (c->cols / 2u), c->xq, c->xs,
-                                                           c->cols, t8);
-        c->out[c->g.out_at[i] + r] = nn_base__half__from_float(
-            part * x86_avx2__zzprivate_base_scale((const uint8_t*)(uintptr_t)c->g.luts[i], r) / 127.0f, c->over);
-    }
-}
-/* every group's row `r`, each over its own `x`, weighted onto the residual in the groups' order */
-static void x86_avx2__zzprivate_base_groups_sum_i8(void* a) {
-    const x86_avx2__base_i8_call* c = (const x86_avx2__base_i8_call*)a;
-    const __m128i t8 = x86_avx2__zzprivate_base_t8();
-    const uint64_t b = nn__silicon__block(), n = nn__silicon__blocks();
-    for (uint64_t r = c->rows * b / n; r < c->rows * (b + 1u) / n; ++r) {
-        float part = 0.0f;
-        for (uint64_t i = 0u; i < c->g.count; ++i) {
-            const float mine = x86_avx2__zzprivate_base_dot_i8((const uint8_t*)(uintptr_t)c->g.codes[i] + r * (c->cols / 2u),
-                                                               c->xq + i * c->cols, c->xs + i * (c->cols / 32u), c->cols, t8);
-            part += mine * x86_avx2__zzprivate_base_scale((const uint8_t*)(uintptr_t)c->g.luts[i], r) / 127.0f
-                  * nn__silicon__half_to_float(c->w[c->g.out_at[i]]);
-        }
-        c->out[r] = nn_base__half__from_float(nn__silicon__half_to_float(c->residual[r]) + part, c->over);
     }
 }
 static inline bool x86_avx2__zzprivate_base_groups_i8_fit(const nn__matrix_groups* gate, uint64_t columns) {
@@ -274,32 +242,6 @@ static void nn_x86_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(uint
     c.out = out; c.weights = weights; c.luts = scales; c.rows = rows; c.cols = columns;
     c.xq = x86_avx2__zzprivate_base_xp; c.xs = x86_avx2__zzprivate_base_xs; c.over = overflowed;
     x86_avx2__zzpackage_run(x86_avx2__zzprivate_base_blocks_for(rows), x86_avx2__zzprivate_base_gemv_i8, &c);
-}
-static void nn_x86_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
-                                                     unsigned int* overflowed) {
-    if (!x86_avx2__zzprivate_base_groups_i8_fit(&gate, columns) || !x86_avx2__zzprivate_base_x_room_for(columns)) {
-        nn_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16(out, gate, values, columns, overflowed); return;
-    }
-    x86_avx2__zzpackage_start();
-    x86_avx2__zzprivate_base_quantise_x(values, columns);
-    uint64_t total = 0u;
-    for (uint64_t i = 0u; i < gate.count; ++i) total += gate.rows[i];
-    x86_avx2__base_i8_call c = {};
-    c.out = out; c.g = gate; c.rows = total; c.cols = columns;
-    c.xq = x86_avx2__zzprivate_base_xp; c.xs = x86_avx2__zzprivate_base_xs; c.over = overflowed;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_base_blocks_for(total), x86_avx2__zzprivate_base_groups_i8, &c);
-}
-static void nn_x86_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
-                                                         const uint16_t* residual, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
-    if (!x86_avx2__zzprivate_base_groups_i8_fit(&gate, columns) || !x86_avx2__zzprivate_base_x_room_for(gate.count * columns)) {
-        nn_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16(out, gate, values, weight, residual, rows, columns, overflowed); return;
-    }
-    x86_avx2__zzpackage_start();
-    x86_avx2__zzprivate_base_quantise_x(values, gate.count * columns);
-    x86_avx2__base_i8_call c = {};
-    c.out = out; c.g = gate; c.rows = rows; c.cols = columns; c.w = weight; c.residual = residual;
-    c.xq = x86_avx2__zzprivate_base_xp; c.xs = x86_avx2__zzprivate_base_xs; c.over = overflowed;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_base_blocks_for(rows), x86_avx2__zzprivate_base_groups_sum_i8, &c);
 }
 
 /* ── THE GROUPED GEMVS IN int8 WITH ONE SCALE A VECTOR — nn's A doors (`…_int8_tq4_…`) (NN-272's variant A, a prototype), SSSE3:
@@ -382,11 +324,10 @@ static void x86_avx2__zzprivate_base_groups_sum_i8v(void* a) {
                                                                        c->xq + i * c->cols, c->cols, t8);
             const uint8_t* lut = (const uint8_t*)(uintptr_t)c->g.luts[i];
             const float v = nn_base__expert__int8_vector_value(sum, c->xs[i], (uint16_t)((uint32_t)lut[2u * r] | ((uint32_t)lut[2u * r + 1u] << 8)));
-            const float product = nn_base__float__multiply(v, nn__silicon__half_to_float(c->w[c->g.out_at[i]]));
-            if (c->products != 0) c->products[c->g.out_at[i] * c->rows + r] = product;
-            else acc = nn_base__float__add(acc, product);
+            if (c->products != 0) c->products[c->g.out_at[i] * c->stride + c->first + r] = v;
+            else acc = nn_base__float__multiply_add(v, nn__silicon__half_to_float(c->w[c->g.out_at[i]]), acc);
         }
-        if (c->products == 0) c->out[r] = nn_base__half__from_float(nn__silicon__half_to_float(c->residual[r]) + acc, c->over);
+        if (c->products == 0) c->out[r] = nn_base__half__from_float(nn_base__float__add(nn__silicon__half_to_float(c->residual[r]), acc), c->over);
     }
 }
 static void nn_x86_base__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
@@ -417,22 +358,26 @@ static void nn_x86_base__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqf
     x86_avx2__zzpackage_run(x86_avx2__zzprivate_base_blocks_for(rows), x86_avx2__zzprivate_base_groups_sum_i8v, &c);
 }
 static void nn_x86_base__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16(float* products, nn__matrix_groups gate, const uint16_t* values,
-                                                                                                const uint16_t* weight, uint64_t rows, uint64_t columns) {
+                                                                                                const uint16_t* weight, uint64_t slots, uint64_t stride,
+                                                                                                uint64_t first, uint64_t rows, uint64_t columns) {
     if (!x86_avx2__zzprivate_base_groups_i8_fit(&gate, columns) || !x86_avx2__zzprivate_base_x_room_for(gate.count * columns)) {
-        nn_base__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16(products, gate, values, weight, rows, columns); return;
+        nn_base__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16(products, gate, values, weight, slots, stride, first, rows, columns);
+        return;
     }
+    for (uint64_t i = 0u; i < gate.count; ++i) products[slots * stride + gate.out_at[i]] = nn__silicon__half_to_float(weight[gate.out_at[i]]);   /* the weights beside */
     x86_avx2__zzpackage_start();
     x86_avx2__zzprivate_base_quantise_vectors(values, gate.count, columns);
     x86_avx2__base_i8_call c = {};
-    c.products = products; c.g = gate; c.rows = rows; c.cols = columns; c.w = weight;
+    c.products = products; c.stride = stride; c.first = first; c.g = gate; c.rows = rows; c.cols = columns; c.w = weight;
     c.xq = x86_avx2__zzprivate_base_xp; c.xs = x86_avx2__zzprivate_base_xs;
     x86_avx2__zzpackage_run(x86_avx2__zzprivate_base_blocks_for(rows), x86_avx2__zzprivate_base_groups_sum_i8v, &c);
 }
 
-/* ── the expert-major GEMM in integers: nn's `nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16` / `nn__expert__rows_sum_int8` ─────────────────────────────
- * Each named row of `x` quantised once a call, a block of 256 at a time, on the pool; a matrix row's 4-bit codes to their
- * int8 levels once, onto the stack; then its pairs four at a time, each chunk of sixteen levels and their magnitudes
- * loaded once for the four. */
+/* ── THE EXPERT-MAJOR GEMM IN int8 WITH ONE SCALE A VECTOR, SSSE3 — nn's A GEMM doors (`…_int8_tq4_…`) (NN-272's A, ▶
+ *   src/docs/design/pending/integer_experts.md): each row of `x` the pairs name quantised once by its own largest (nn's
+ *   functions — eight at a time through F16C where the processor has it), a matrix row's codes turned into int8 levels
+ *   once for its pairs, each pair's products `pmaddubsw` then `pmaddwd` into int32s over the whole row, and nn's float step
+ *   of that integer — a row the GEMV's bits. */
 typedef struct x86_avx2__base_gemm_i8_call {
     const uint16_t* x; int8_t* xq; float* xs; uint64_t cols, x0, nx;                  /* rows x0 … x0 + nx of x, quantised */
     uint16_t* out; float* acc; const uint8_t* weights; const uint8_t* luts; const uint32_t* rows; const uint16_t* w;
@@ -441,134 +386,8 @@ typedef struct x86_avx2__base_gemm_i8_call {
     unsigned int* over;
 } x86_avx2__base_gemm_i8_call;
 
-static void x86_avx2__zzprivate_base_quantise_rows(void* a) {
-    const x86_avx2__base_gemm_i8_call* c = (const x86_avx2__base_gemm_i8_call*)a;
-    const uint64_t b = nn__silicon__block(), n = nn__silicon__blocks(), per = c->cols / NN__EXPERT__INT8_BLOCK;
-    for (uint64_t r = c->nx * b / n; r < c->nx * (b + 1u) / n; ++r)
-        for (uint64_t k = 0; k < per; ++k)
-            c->xs[r * per + k] = x86_avx2__zzprivate_base_quantise(c->x + (c->x0 + r) * c->cols + k * NN__EXPERT__INT8_BLOCK,
-                                                                   c->xq + r * c->cols + k * NN__EXPERT__INT8_BLOCK,
-                                                                   NN__EXPERT__INT8_BLOCK);
-}
-/* One matrix row against its pairs: the row's levels decoded once, then the pairs four at a time, each pair's sum nn's
- *   `part` — a block's integers summed whole, then `part += dot · scale` block after block — times the row's scale over
- *   127, rounded into `out` or weighted into `acc`. */
-static inline void x86_avx2__zzprivate_base_row_pairs_i8(const uint8_t* row, float scale, const x86_avx2__base_gemm_i8_call* c,
-                                                         const uint32_t* rows, const uint16_t* weight, uint64_t count, uint64_t out_rows,
-                                                         uint64_t r, uint16_t* out, float* acc, __m128i t8) {
-    const uint64_t cols = c->cols, per = cols / NN__EXPERT__INT8_BLOCK;
-    int8_t w8[cols] __attribute__((aligned(16)));
-    for (uint64_t k = 0; k < cols; k += 32u) {
-        __m128i lv[2];
-        x86_avx2__zzprivate_base_levels32(row + k / 2u, t8, lv);
-        _mm_store_si128((__m128i*)(w8 + k), lv[0]);
-        _mm_store_si128((__m128i*)(w8 + k + 16u), lv[1]);
-    }
-    for (uint64_t j = 0; j < count; j += 4u) {
-        const uint64_t n = count - j < 4u ? count - j : 4u;
-        const int8_t* xr[4];
-        const float* sr[4];
-        for (uint64_t q = 0; q < 4u; ++q) {
-            const uint64_t xrow = (uint64_t)rows[2u * (j + (q < n ? q : 0u))] - c->x0;
-            xr[q] = c->xq + xrow * cols; sr[q] = c->xs + xrow * per;
-        }
-        float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint64_t B = 0; B < per; ++B) {
-            __m128i s[4] = {_mm_setzero_si128(), _mm_setzero_si128(), _mm_setzero_si128(), _mm_setzero_si128()};
-            for (uint64_t k = B * NN__EXPERT__INT8_BLOCK; k < (B + 1u) * NN__EXPERT__INT8_BLOCK; k += 16u) {
-                const __m128i wv = _mm_load_si128((const __m128i*)(w8 + k)), aw = _mm_abs_epi8(wv);
-                for (uint64_t q = 0; q < n; ++q)
-                    s[q] = _mm_add_epi32(s[q], x86_avx2__zzprivate_base_products(wv, aw, _mm_loadu_si128((const __m128i*)(xr[q] + k))));
-            }
-            for (uint64_t q = 0; q < n; ++q) part[q] += (float)x86_avx2__zzprivate_base_sum4(s[q]) * sr[q][B];
-        }
-        for (uint64_t q = 0; q < n; ++q) {
-            const float v = part[q] * scale / 127.0f;
-            const uint64_t at = (uint64_t)rows[2u * (j + q) + 1u] * out_rows + r;
-            if (out) out[at] = nn_base__half__from_float(v, c->over);
-            else acc[at] += v * nn__silicon__half_to_float(weight[rows[2u * (j + q)]]);
-        }
-    }
-}
-static void x86_avx2__zzprivate_base_expert_rows_i8(void* a) {
-    const x86_avx2__base_gemm_i8_call* c = (const x86_avx2__base_gemm_i8_call*)a;
-    const __m128i t8 = x86_avx2__zzprivate_base_t8();
-    const uint64_t b = nn__silicon__block(), n = nn__silicon__blocks(), row_bytes = c->cols / 2u;
-    for (uint64_t r = c->out_rows * b / n; r < c->out_rows * (b + 1u) / n; ++r)
-        x86_avx2__zzprivate_base_row_pairs_i8(c->weights + r * row_bytes, x86_avx2__zzprivate_base_scale(c->luts, r), c, c->rows, c->w,
-                                              c->count, c->out_rows, r, c->out, c->acc, t8);
-}
-static void x86_avx2__zzprivate_base_expert_groups_i8(void* a) {
-    const x86_avx2__base_gemm_i8_call* c = (const x86_avx2__base_gemm_i8_call*)a;
-    const __m128i t8 = x86_avx2__zzprivate_base_t8();
-    const uint64_t b = nn__silicon__block(), n = nn__silicon__blocks();
-    const uint64_t t0 = c->total * b / n, t1 = c->total * (b + 1u) / n;
-    uint64_t i = 0u, base = 0u;
-    for (uint64_t t = t0; t < t1; ++t) {
-        while (t >= base + c->g.out_rows[i]) { base += c->g.out_rows[i]; ++i; }
-        const uint64_t r = t - base;
-        x86_avx2__zzprivate_base_row_pairs_i8((const uint8_t*)(uintptr_t)c->g.codes[i] + r * (c->cols / 2u),
-                                              x86_avx2__zzprivate_base_scale((const uint8_t*)(uintptr_t)c->g.luts[i], r), c,
-                                              c->rows + 2u * c->g.pairs_at[i], 0, c->g.pairs[i], c->g.out_rows[i], r,
-                                              c->out + c->g.out_at[i], 0, t8);
-    }
-}
-/* The rows of `x` the pairs name — the run from the lowest to the highest — quantised once, on the pool. False when there
- *   is no room for them. */
-static inline bool x86_avx2__zzprivate_base_quantise_pairs(x86_avx2__base_gemm_i8_call* c, const uint16_t* values, const uint32_t* rows,
-                                                           uint64_t pairs, uint64_t columns) {
-    uint64_t lo = ~0ull, hi = 0u;
-    for (uint64_t j = 0; j < pairs; ++j) {
-        if ((uint64_t)rows[2u * j] < lo) lo = rows[2u * j];
-        if ((uint64_t)rows[2u * j] + 1u > hi) hi = (uint64_t)rows[2u * j] + 1u;
-    }
-    if (pairs == 0u || !x86_avx2__zzprivate_base_x_room_for((hi - lo) * columns)) return false;
-    c->x = values; c->xq = x86_avx2__zzprivate_base_xq; c->xs = x86_avx2__zzprivate_base_xs; c->cols = columns; c->x0 = lo; c->nx = hi - lo;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_base_blocks_for(c->nx), x86_avx2__zzprivate_base_quantise_rows, c);
-    return true;
-}
-/* ⛳ A ROW OF LEVELS ON THE STACK AT THE ROW'S OWN WIDTH, as x86_avx2's int8 GEMM has it: at most 32,768 bytes. */
+/* ⛳ A ROW OF LEVELS ON THE STACK AT THE ROW'S OWN WIDTH, as x86_avx2's A GEMM has it: at most 32,768 bytes. */
 #define X86_AVX2__ZZPRIVATE_BASE_GEMM_COLS 32768u
-static inline bool x86_avx2__zzprivate_base_gemm_i8_fit(uint64_t d, uint64_t columns) {
-    return d == 4u && columns != 0u && columns % NN__EXPERT__INT8_BLOCK == 0u && columns <= X86_AVX2__ZZPRIVATE_BASE_GEMM_COLS;
-}
-static void nn_x86_base__expert__rows_sum_int8(float* acc, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales,
-                                                         uint64_t scales_room, const uint16_t* values, const uint32_t* rows, const uint16_t* weight,
-                                                         uint64_t count, uint64_t d, uint64_t out_rows, uint64_t columns) {
-    x86_avx2__base_gemm_i8_call c = {};
-    if (!x86_avx2__zzprivate_base_gemm_i8_fit(d, columns) || count == 0u || out_rows > weights_room / (columns / 2u) || out_rows > scales_room / 2u) {
-        nn_base__expert__rows_sum_int8(acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns); return;
-    }
-    x86_avx2__zzpackage_start();
-    if (!x86_avx2__zzprivate_base_quantise_pairs(&c, values, rows, count, columns)) {
-        nn_base__expert__rows_sum_int8(acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns); return;
-    }
-    c.acc = acc; c.weights = weights; c.luts = scales; c.rows = rows; c.w = weight; c.count = count; c.out_rows = out_rows;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_base_blocks_for(out_rows), x86_avx2__zzprivate_base_expert_rows_i8, &c);
-}
-static void nn_x86_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16(uint16_t* out, nn__expert_groups gate, const uint16_t* values, const uint32_t* rows,
-                                                       uint64_t columns, unsigned int* overflowed) {
-    bool fit = gate.count != 0u && gate.count <= NN__EXPERT_GROUPS__MAX;
-    uint64_t total = 0u, last = 0u;
-    for (uint64_t i = 0u; fit && i < gate.count; ++i) {
-        fit = x86_avx2__zzprivate_base_gemm_i8_fit(gate.d[i], columns) && gate.out_rows[i] != 0u;
-        total += gate.out_rows[i];
-        if (gate.pairs_at[i] + gate.pairs[i] > last) last = gate.pairs_at[i] + gate.pairs[i];
-    }
-    x86_avx2__base_gemm_i8_call c = {};
-    if (fit) x86_avx2__zzpackage_start();
-    if (!fit || !x86_avx2__zzprivate_base_quantise_pairs(&c, values, rows, last, columns)) {
-        nn_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16(out, gate, values, rows, columns, overflowed); return;
-    }
-    c.out = out; c.rows = rows; c.g = gate; c.total = total; c.over = overflowed;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_base_blocks_for(total), x86_avx2__zzprivate_base_expert_groups_i8, &c);
-}
-
-/* ── THE EXPERT-MAJOR GEMM IN int8 WITH ONE SCALE A VECTOR, SSSE3 — nn's A GEMM doors (`…_int8_tq4_…`) (NN-272's A, ▶
- *   src/docs/design/pending/integer_experts.md): each row of `x` the pairs name quantised once by its own largest (nn's
- *   functions — eight at a time through F16C where the processor has it), a matrix row's codes turned into int8 levels
- *   once for its pairs, each pair's products `pmaddubsw` then `pmaddwd` into int32s over the whole row, and nn's float step
- *   of that integer — a row the GEMV's bits. */
 static void x86_avx2__zzprivate_base_quantise_rows_vector(void* a) {
     const x86_avx2__base_gemm_i8_call* c = (const x86_avx2__base_gemm_i8_call*)a;
     const uint64_t b = nn__silicon__block(), n = nn__silicon__blocks();
@@ -1167,15 +986,11 @@ static inline void x86_avx2__override_base_doors(nn__dispatcher* nn) {
     const uint16_t* lev8 = nn_base__turboquant__levels(8u);
     for (int i = 0; i < 256; ++i) x86_avx2__zzprivate_base_levels8[i] = nn__silicon__half_to_float(lev8[i]);
     nn->nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16            = nn_x86_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16     = nn_x86_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16 = nn_x86_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16     = nn_x86_base__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16 = nn_x86_base__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16 = nn_x86_base__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16;
     nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq4_tqfp16_fp16 = nn_x86_base__matrix__matrix_multiply_grouped_pairs_int8_tq4_tqfp16_fp16;
     nn->nn__expert__rows_sum_int8_tq4 = nn_x86_base__expert__rows_sum_int8_tq4;
-    nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16              = nn_x86_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16;
-    nn->nn__expert__rows_sum_int8            = nn_x86_base__expert__rows_sum_int8;
     nn->nn__vector__hadamard_rotate                 = nn_x86_base__vector__hadamard_rotate;
     nn->nn__matrix__hadamard_ladder            = nn_x86_base__matrix__hadamard_ladder;
     nn->nn__vector__attention_hyper_connection_logits_fp32 = nn_x86_base__vector__attention_hyper_connection_logits_fp32;

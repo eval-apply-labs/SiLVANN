@@ -204,7 +204,7 @@ static inline long sys_os__cpu__l2_bytes(void) { return sysconf(_SC_LEVEL2_CACHE
  *   lists them. Loaded by name and left loaded for the family that opens next. The calls' types are OpenCL's, spelled
  *   here without its headers. */
 static inline SYS_OS__ZZPRIVATE_ALWAYS uint32_t sys_os__zzprivate_opencl_gpus(char* names, uint32_t name_bytes, uint32_t most,
-                                                                              uint32_t pci_vendor) {
+                                                                              uint32_t pci_vendor, bool discrete_only) {
     if (most == 0u) return 0u;
     typedef int32_t (*platforms_fn)(uint32_t, void**, uint32_t*);
     typedef int32_t (*devices_fn)(void*, uint64_t, uint32_t, void**, uint32_t*);
@@ -227,6 +227,9 @@ static inline SYS_OS__ZZPRIVATE_ALWAYS uint32_t sys_os__zzprivate_opencl_gpus(ch
             char name[256];
             /* 0x1001 is CL_DEVICE_VENDOR_ID, 0x102B CL_DEVICE_NAME */
             if (info(device[d], 0x1001u, sizeof vendor, &vendor, 0) != 0 || vendor != pci_vendor) continue;
+            /* 0x1035 is CL_DEVICE_HOST_UNIFIED_MEMORY: an integrated GPU's memory is the host's */
+            uint32_t unified = 1u;
+            if (discrete_only && (info(device[d], 0x1035u, sizeof unified, &unified, 0) != 0 || unified != 0u)) continue;
             memset(name, 0, sizeof name);
             if (info(device[d], 0x102Bu, sizeof name - 1u, name, 0) != 0 || name[0] == 0) continue;
             char* to = names + (size_t)(n++) * name_bytes;
@@ -235,6 +238,36 @@ static inline SYS_OS__ZZPRIVATE_ALWAYS uint32_t sys_os__zzprivate_opencl_gpus(ch
         }
     }
     return n;
+}
+
+/* ⛳ A DISCRETE INTEL GPU (an Arc), BY OPENCL'S LOADER — asked only where the system shows a display device of Intel's off
+ *   the processor's own bus (`/sys/class/drm/card<n>/device`, PCI vendor 0x8086 at a bus other than 00: an integrated GPU
+ *   sits at 0000:00:02.0), read before any library is loaded, and only where no AMD card was named — OpenCL's loader starts
+ *   every vendor's part it lists, and ROCm's beside an AMD card would be a second ROCm before its family opens (▶ the
+ *   silicon families' `choose.cuh`). The loader then names Intel's devices whose memory is not the host's: an integrated
+ *   GPU stays the experimental `SILVANN_IGPU_CPU`'s (▶ `cards__intel_names`). `MEASURED` an Arc Pro B70 (Battlemage, `xe`,
+ *   compute runtime 26.22) on a rented box: named only with that switch before (measurements/2026-12-19_intel_arc_b70_rental.md). */
+static inline SYS_OS__ZZPRIVATE_ALWAYS uint32_t sys_os__zzprivate_intel_discrete(char* names, uint32_t name_bytes, uint32_t most) {
+    bool discrete = false;
+    for (int card = 0; card < 16 && !discrete; ++card) {
+        char path[64], link[256];
+        snprintf(path, sizeof path, "/sys/class/drm/card%d/device/vendor", card);
+        FILE* f = fopen(path, "r");
+        if (f == 0) continue;
+        unsigned int vendor = 0u;
+        const bool intel = fscanf(f, "%x", &vendor) == 1 && vendor == 0x8086u;
+        fclose(f);
+        if (!intel) continue;
+        snprintf(path, sizeof path, "/sys/class/drm/card%d/device", card);
+        const ssize_t got = readlink(path, link, sizeof link - 1u);
+        if (got <= 0) continue;
+        link[got] = 0;
+        const char* pci = strrchr(link, '/');
+        pci = pci ? pci + 1 : link;                          /* domain:bus:device.function, e.g. 0000:03:00.0 */
+        const char* bus = strchr(pci, ':');
+        if (bus != 0 && strncmp(bus + 1, "00:", 3) != 0) discrete = true;
+    }
+    return discrete ? sys_os__zzprivate_opencl_gpus(names, name_bytes, most, 0x8086u, true) : 0u;
 }
 
 /* ⛳ THE KERNEL DRIVER'S TOPOLOGY, `/sys/class/kfd/kfd/topology/nodes/<n>/properties`: every GPU node carries
@@ -265,7 +298,8 @@ static inline __attribute__((always_inline)) uint32_t sys_os__cards__names(char*
         snprintf(names + (size_t)(n++) * name_bytes, name_bytes, "gfx%llu%llx%llx",
                  version / 10000ull, (version / 100ull) % 100ull, version % 100ull);
     }
-    if (n == 0u && access("/dev/dxg", F_OK) == 0) n = sys_os__zzprivate_opencl_gpus(names, name_bytes, most, 0x1002u);
+    if (n == 0u && access("/dev/dxg", F_OK) == 0) n = sys_os__zzprivate_opencl_gpus(names, name_bytes, most, 0x1002u, false);
+    if (n == 0u) n = sys_os__zzprivate_intel_discrete(names, name_bytes, most);
     FILE* kgsl = n < most ? fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r") : 0;
     if (kgsl != 0) {
         char model[64];
@@ -291,7 +325,7 @@ static inline __attribute__((always_inline)) uint32_t sys_os__cards__intel_names
         if (fscanf(f, "%x", &vendor) == 1 && vendor == 0x8086u) intel = true;
         fclose(f);
     }
-    return intel ? sys_os__zzprivate_opencl_gpus(names, name_bytes, most, 0x8086u) : 0u;
+    return intel ? sys_os__zzprivate_opencl_gpus(names, name_bytes, most, 0x8086u, false) : 0u;
 }
 
 #endif /* SILVANN__OPERATING_SYSTEMS_LINUX_OS_CUH */

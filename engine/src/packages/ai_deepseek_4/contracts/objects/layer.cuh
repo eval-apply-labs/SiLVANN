@@ -180,7 +180,7 @@
 #define AI_DEEPSEEK_4__EXP__D         12u
 #define AI_DEEPSEEK_4__EXP__FIRST     13u
 #define AI_DEEPSEEK_4__EXP__COUNT     14u
-#define AI_DEEPSEEK_4__EXP__INT8      15u     /* 1: the products in integers (nn's int8 gemvs), 0: exact */
+#define AI_DEEPSEEK_4__EXP__INT8      15u     /* 3: A's products — x in int8 with one scale a vector, a row one int32 (▶ src/docs/design/pending/integer_experts.md §1); 0: exact; any other a table fault */
 #define AI_DEEPSEEK_4__EXP__LIMIT     16u
 #define AI_DEEPSEEK_4__EXP__TABLE     17u
 /* ⭐ optional: WHERE THE EXPERTS ARE ON DISK — nn's backing (`nn/contracts/objects/expert.cuh`), or 0. With one, the

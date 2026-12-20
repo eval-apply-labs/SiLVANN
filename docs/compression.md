@@ -28,7 +28,7 @@ conversation's cache uses the same codec for its older positions — 8 bits, the
 
 | | granularity | why |
 |---|---|---|
-| the **width** — bits a weight: 4, 5 or 8, or 16 for lossless | a tensor | the rows inside a tensor are too alike for a per-row width to pay: measured on the 35B, a per-row allocation would save at most 0.06 bits a weight |
+| the **width** — bits a weight: 4 or 8 in the published packs (the format also defines 1, 2, 3 and 5), or 16 for lossless | a tensor | the rows inside a tensor are too alike for a per-row width to pay: measured on the 35B, a per-row allocation would save at most 0.06 bits a weight |
 | the **scale** | a row | it is what makes the fixed codebook fit the row at all; one scale for a whole tensor costs from a few percent to many times the error, and more at more bits |
 
 A model's widths are chosen by name when it is packed: the published models put their routed experts at 4 bits
@@ -36,6 +36,26 @@ and the rest at 8 (`D8E4`, the 35B) or at 4 (`D4`, the 27B) — ▶ the section 
 dense part is the one worth the bits. The embedding and the output
 head are at 8 bits; one-dimensional tensors — norms, biases — are kept at 16, and so are the router
 (`mlp.gate.weight`), the short convolutions' weights (`conv1d.weight`) and GLM 5.3 Flash's hyper-connection maps.
+
+## The error a width leaves
+
+Because the rotation makes every row look like the same Gaussian and each row has its own scale, the error a width
+leaves is the same on every tensor of every model: measured on Qwen 3.6 35B's raw weights and on every expert tensor of
+Inkling 2, the 4-bit error stays between 0.94% and 0.95% of the energy. Against the original bf16 weights:
+
+| width | bits a weight, the scale included | the error, relative to the row's rms | its share of the row's energy |
+|---|---|---|---|
+| 3 | 3.21 | 18.58% | 3.45% |
+| 4 | 4.01 | 9.74% | 0.95% |
+| 5 | 5.34 | 5.00% | 0.25% |
+| 8 | 8.01 | 0.64% | 0.004% |
+| 16 | 16 | none: lossless | — |
+
+At 4 bits this is the floor for any quantiser that rounds each value on its own: a 16-level Lloyd-Max quantiser on a
+Gaussian leaves 0.95% of the energy, and no codebook of 16 levels leaves less. A routed expert reads three matrices in
+turn — its gate, its up and its down — so its output carries about √3 times one matrix's error: 16 to 17% at 4 bits,
+about 1.1% at 8. What that does to the model, once the router's weighted sum and the layers have had their say, is the
+next section's table.
 
 ## Why the dense part gets more bits than the experts
 
@@ -70,6 +90,13 @@ experts are most of a model's bytes, so D8E4 keeps nearly all of the size saving
 0.15 points of perplexity over D8E4 for 25% more expert bytes, and the card's and the CPU's fast kernels take 4 and 8 bits
 only — at 5 bits the generic ones run, at half the speed. So no 5-bit pack is offered; the width stays in the format, and
 fast 5-bit kernels can be added if a model ever wants it.
+
+**3 bits are not published either.** The format defines the width (a 16-bit container holds five 3-bit codes, one bit
+unused), but the step down from 4 costs far more than it saves. It saves 20% of the bytes (3.21 bits a weight against
+4.01) and leaves 3.6 times the error energy (3.45% against 0.95%, the table above). With every tensor of the 35B at one
+width, perplexity on held-out text rises from 1.12 times the original's at 4 bits to 1.25 times at 3, and the next token
+agrees with the original's 72% of the time against 83%. That run put the dense part at 3 bits too, which the D4E4 row
+above shows is the costlier half; the experts alone at 3 bits were not measured.
 
 **Choosing a pack:** take D8E4. The D4E4 packs, for cards too small to hold D8E4's dense part, were retired in
 v0.18.0: the dense part at 4 bits saved the 122B 2.3 GB on the card, at the cost the table shows. The CPU's `experts_int8` arithmetic changes the 35B's

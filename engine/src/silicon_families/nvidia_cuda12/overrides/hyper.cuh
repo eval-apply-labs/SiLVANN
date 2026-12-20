@@ -75,87 +75,100 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_PRE_BOUNDS void nvidia_cuda12__zzpriv
     nvidia_cuda12__zzprivate_hyper_pre_fp32<4u>(out, mix, streams, base, scale, hidden, iters, epsilon);
 }
 
-/* ⭐ A SITE'S MAP'S LOGITS — nn's `nn__vector__attention_hyper_connection_logits`, a block a logit and a lane a stride of the streams, the same sums in the
- *   same order (a lane's squares and products element by element, then the block's fold), so the same bits. What is this
- *   family's own: a lane's elements read RUN at a time, all in flight together, where nn's body waits for each before
- *   the next. The streams are halves (GLM's) or floats (DeepSeek's, ▶ nn's THE STREAMS AS FLOATS): `T` is the type, read
- *   as nn's door for it reads it. */
-#define NVIDIA_CUDA12__ZZPRIVATE_HYPER_LANES 256u      /* nn's door's */
-#define NVIDIA_CUDA12__ZZPRIVATE_HYPER_RUN   16u
-#define NVIDIA_CUDA12__ZZPRIVATE_HYPER_BOUNDS __launch_bounds__(NVIDIA_CUDA12__ZZPRIVATE_HYPER_LANES)
+/* A stream's element as a float, read as nn's door for its type reads it: a half (GLM's streams) or a float (DeepSeek's). */
 template <typename T>
 static __device__ inline float nvidia_cuda12__zzprivate_hyper_value(T vector) {
     if constexpr (sizeof(T) == 2u) return nn__silicon__half_to_float(vector);
     else return vector;
 }
+
+/* ⭐ A SITE'S MAP'S LOGITS IN nn's ORDER, A WARP A LOGIT — nn's `nn__matrix__attention_hyper_connection_logits` (and `_fp32`),
+ *   row `t`'s logit `r` the streams' squares and the map's row against the streams, each nn's block's reduction to the bit
+ *   (▶ `nvidia_cuda12__zzpackage_order_sum`, its spread's fold), then nn's own `dot / √(sq / n + eps)`. Where nn's body gives
+ *   a logit a block of which eight lanes read, a warp reads 128 bytes a load and nothing waits for the block. `T` is the
+ *   streams' type: halves (units of two) or floats (units of one). One row is the vector door's. */
+#define NVIDIA_CUDA12__ZZPRIVATE_LOGITS_WARPS 8u
+#define NVIDIA_CUDA12__ZZPRIVATE_LOGITS_BOUNDS __launch_bounds__(256)
 template <typename T>
-static __device__ inline void nvidia_cuda12__zzprivate_hyper_logits_of(float* lg, const T* streams, const uint16_t* fn, uint64_t hidden,
-                                                                       uint64_t mult, float norm_eps) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), n = mult * hidden, rows = NN__HYPER__MIX(mult);
-    const uint32_t RUN = NVIDIA_CUDA12__ZZPRIVATE_HYPER_RUN;
-    for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
-        const uint16_t* row = fn + r * n;
-        float sq = 0.0f, dot = 0.0f;
-        uint64_t c = lane;
-        for (; c + (RUN - 1u) * lanes < n; c += RUN * lanes) {
-            float v[NVIDIA_CUDA12__ZZPRIVATE_HYPER_RUN], g[NVIDIA_CUDA12__ZZPRIVATE_HYPER_RUN];
-#pragma unroll
-            for (uint32_t u = 0u; u < RUN; ++u) {
-                v[u] = nvidia_cuda12__zzprivate_hyper_value<T>(streams[c + u * lanes]);
-                g[u] = nn__silicon__half_to_float(row[c + u * lanes]);
-            }
-#pragma unroll
-            for (uint32_t u = 0u; u < RUN; ++u) {
-                sq += v[u] * v[u];
-                dot += g[u] * v[u];
-            }
+static __device__ inline void nvidia_cuda12__zzprivate_hyper_logits_rows_of(float* lg, const T* streams, const uint16_t* fn, uint64_t hidden,
+                                                                            uint64_t mult, float norm_eps, uint64_t rows, uint64_t lg_stride) {
+    const uint32_t WARP = NVIDIA_CUDA12__ZZPACKAGE_WARP, WARPS = NVIDIA_CUDA12__ZZPRIVATE_LOGITS_WARPS;
+    const uint64_t n = mult * hidden, mix = NN__HYPER__MIX(mult);
+    for (uint64_t tr = (uint64_t)blockIdx.x * WARPS + threadIdx.x / WARP; tr < rows * mix; tr += (uint64_t)gridDim.x * WARPS) {
+        const uint64_t t = tr / mix, r = tr - t * mix;
+        const T* st = streams + t * n;
+        float sq, dot;
+        if constexpr (sizeof(T) == 2u) {
+            sq = nvidia_cuda12__zzpackage_order_sum<NVIDIA_CUDA12__ZZPACKAGE_ORDER_SQUARES, 1u>((const uint16_t*)st, 0, 0, 0, 0.0f, n);
+            dot = nvidia_cuda12__zzpackage_order_sum<NVIDIA_CUDA12__ZZPACKAGE_ORDER_DOT, 1u>(fn + r * n, 0, (const uint16_t*)st, 0, 0.0f, n);
+        } else {
+            sq = nvidia_cuda12__zzpackage_order_sum<NVIDIA_CUDA12__ZZPACKAGE_ORDER_SQUARES_FLOAT, 1u>(0, (const float*)st, 0, 0, 0.0f, n);
+            dot = nvidia_cuda12__zzpackage_order_sum<NVIDIA_CUDA12__ZZPACKAGE_ORDER_DOT_FLOAT, 1u>(fn + r * n, 0, 0, (const float*)st, 0.0f, n);
         }
-        for (; c < n; c += lanes) {
-            const float v = nvidia_cuda12__zzprivate_hyper_value<T>(streams[c]);
-            sq += v * v;
-            dot += nn__silicon__half_to_float(row[c]) * v;
-        }
-        const float inv = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(sq) / (float)n + norm_eps);
-        const float got = nn__silicon__lanes_sum(dot) * inv;
-        if (lane == 0ull) lg[r] = got;
+        const float inv = 1.0f / nn__silicon__sqrtf(sq / (float)n + norm_eps);
+        const float got = dot * inv;
+        if (threadIdx.x % WARP == 0u) lg[t * lg_stride + r] = got;
     }
 }
-static __global__ NVIDIA_CUDA12__ZZPRIVATE_HYPER_BOUNDS void nvidia_cuda12__zzprivate_hyper_logits(
-    float* lg, const uint16_t* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult, float norm_eps) {
-    nvidia_cuda12__zzprivate_hyper_logits_of<uint16_t>(lg, streams, fn, hidden, mult, norm_eps);
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_LOGITS_BOUNDS void nvidia_cuda12__zzprivate_hyper_logits_rows(float* lg, const uint16_t* streams, const uint16_t* fn,
+                                                                                         uint64_t hidden, uint64_t mult, float norm_eps,
+                                                                                         uint64_t rows, uint64_t lg_stride) {
+    nvidia_cuda12__zzprivate_hyper_logits_rows_of<uint16_t>(lg, streams, fn, hidden, mult, norm_eps, rows, lg_stride);
 }
-static __global__ NVIDIA_CUDA12__ZZPRIVATE_HYPER_BOUNDS void nvidia_cuda12__zzprivate_hyper_logits_fp32(
-    float* lg, const float* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult, float norm_eps) {
-    nvidia_cuda12__zzprivate_hyper_logits_of<float>(lg, streams, fn, hidden, mult, norm_eps);
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_LOGITS_BOUNDS void nvidia_cuda12__zzprivate_hyper_logits_rows_fp32(float* lg, const float* streams, const uint16_t* fn,
+                                                                                              uint64_t hidden, uint64_t mult, float norm_eps,
+                                                                                              uint64_t rows, uint64_t lg_stride) {
+    nvidia_cuda12__zzprivate_hyper_logits_rows_of<float>(lg, streams, fn, hidden, mult, norm_eps, rows, lg_stride);
 }
-/* nn's door's blocks and lanes, so a lane's stride and the fold are nn's; any count of streams. */
-static void nn_nvidia_cuda12__vector__attention_hyper_connection_logits(float* lg, const uint16_t* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult,
-                                                 float norm_eps) {
-    const uint64_t rows = NN__HYPER__MIX(mult);
-    if (rows == 0u || hidden == 0u) {
+static void nvidia_cuda12__zzprivate_hyper_logits_rows_launch(bool floats, float* lg, const void* streams, const uint16_t* fn, uint64_t hidden,
+                                                              uint64_t mult, float norm_eps, uint64_t rows, uint64_t lg_stride) {
+    const uint64_t want = (rows * NN__HYPER__MIX(mult) + NVIDIA_CUDA12__ZZPRIVATE_LOGITS_WARPS - 1u) / NVIDIA_CUDA12__ZZPRIVATE_LOGITS_WARPS;
+    const uint32_t blocks = want < 65535u ? (uint32_t)want : 65535u;
+    void* args[] = { &lg, &streams, &fn, &hidden, &mult, &norm_eps, &rows, &lg_stride };
+    const size_t sizes[] = { sizeof lg, sizeof streams, sizeof fn, sizeof hidden, sizeof mult, sizeof norm_eps, sizeof rows, sizeof lg_stride };
+    if (floats)
+        nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_hyper_logits_rows_fp32, "nvidia_cuda12__zzprivate_hyper_logits_rows_fp32",
+                            blocks, NVIDIA_CUDA12__ZZPRIVATE_LOGITS_WARPS * NVIDIA_CUDA12__ZZPACKAGE_WARP, args, sizes, 8u);
+    else
+        nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_hyper_logits_rows, "nvidia_cuda12__zzprivate_hyper_logits_rows",
+                            blocks, NVIDIA_CUDA12__ZZPRIVATE_LOGITS_WARPS * NVIDIA_CUDA12__ZZPACKAGE_WARP, args, sizes, 8u);
+}
+/* nn's order as P = 64 and no pairs rule it; anything else, or nothing to do, is nn's. */
+static bool nvidia_cuda12__zzprivate_hyper_logits_fit(uint64_t hidden, uint64_t mult, uint64_t rows) {
+    return NN__REDUCE__PARTIALS == 64ull && !NN__REDUCE__PAIRS && hidden != 0u && NN__HYPER__MIX(mult) != 0u && rows != 0u;
+}
+static void nn_nvidia_cuda12__matrix__attention_hyper_connection_logits(float* lg, const uint16_t* streams, const uint16_t* fn, uint64_t hidden,
+                                                                        uint64_t mult, float norm_eps, uint64_t rows, uint64_t lg_stride) {
+    if (!nvidia_cuda12__zzprivate_hyper_logits_fit(hidden, mult, rows)) {
+        nn_base__matrix__attention_hyper_connection_logits(lg, streams, fn, hidden, mult, norm_eps, rows, lg_stride);
+        return;
+    }
+    nvidia_cuda12__zzprivate_hyper_logits_rows_launch(false, lg, streams, fn, hidden, mult, norm_eps, rows, lg_stride);
+}
+static void nn_nvidia_cuda12__matrix__attention_hyper_connection_logits_fp32(float* lg, const float* streams, const uint16_t* fn, uint64_t hidden,
+                                                                             uint64_t mult, float norm_eps, uint64_t rows, uint64_t lg_stride) {
+    if (!nvidia_cuda12__zzprivate_hyper_logits_fit(hidden, mult, rows)) {
+        nn_base__matrix__attention_hyper_connection_logits_fp32(lg, streams, fn, hidden, mult, norm_eps, rows, lg_stride);
+        return;
+    }
+    nvidia_cuda12__zzprivate_hyper_logits_rows_launch(true, lg, streams, fn, hidden, mult, norm_eps, rows, lg_stride);
+}
+
+static void nn_nvidia_cuda12__vector__attention_hyper_connection_logits(float* lg, const uint16_t* streams, const uint16_t* fn, uint64_t hidden,
+                                                                        uint64_t mult, float norm_eps) {
+    if (!nvidia_cuda12__zzprivate_hyper_logits_fit(hidden, mult, 1u)) {
         nn_base__vector__attention_hyper_connection_logits(lg, streams, fn, hidden, mult, norm_eps);
         return;
     }
-    const uint32_t blocks = rows < NN__KERNELS__BLOCKS_MAX ? (uint32_t)rows : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &lg, &streams, &fn, &hidden, &mult, &norm_eps };
-    const size_t sizes[] = { sizeof lg, sizeof streams, sizeof fn, sizeof hidden, sizeof mult, sizeof norm_eps };
-    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_hyper_logits, "nvidia_cuda12__zzprivate_hyper_logits", blocks,
-                        NVIDIA_CUDA12__ZZPRIVATE_HYPER_LANES, args, sizes, 6u);
+    nvidia_cuda12__zzprivate_hyper_logits_rows_launch(false, lg, streams, fn, hidden, mult, norm_eps, 1u, 0u);
 }
-
-/* The same over streams of floats. */
-static void nn_nvidia_cuda12__vector__attention_hyper_connection_logits_fp32(float* lg, const float* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult,
-                                                      float norm_eps) {
-    const uint64_t rows = NN__HYPER__MIX(mult);
-    if (rows == 0u || hidden == 0u) {
+static void nn_nvidia_cuda12__vector__attention_hyper_connection_logits_fp32(float* lg, const float* streams, const uint16_t* fn, uint64_t hidden,
+                                                                             uint64_t mult, float norm_eps) {
+    if (!nvidia_cuda12__zzprivate_hyper_logits_fit(hidden, mult, 1u)) {
         nn_base__vector__attention_hyper_connection_logits_fp32(lg, streams, fn, hidden, mult, norm_eps);
         return;
     }
-    const uint32_t blocks = rows < NN__KERNELS__BLOCKS_MAX ? (uint32_t)rows : NN__KERNELS__BLOCKS_MAX;
-    void* args[] = { &lg, &streams, &fn, &hidden, &mult, &norm_eps };
-    const size_t sizes[] = { sizeof lg, sizeof streams, sizeof fn, sizeof hidden, sizeof mult, sizeof norm_eps };
-    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_hyper_logits_fp32, "nvidia_cuda12__zzprivate_hyper_logits_fp32", blocks,
-                        NVIDIA_CUDA12__ZZPRIVATE_HYPER_LANES, args, sizes, 6u);
+    nvidia_cuda12__zzprivate_hyper_logits_rows_launch(true, lg, streams, fn, hidden, mult, norm_eps, 1u, 0u);
 }
 
 /* A site's `pre` over streams of halves — GLM's — the same mix, and the collapse nn's sum in nn's order rounded to a half

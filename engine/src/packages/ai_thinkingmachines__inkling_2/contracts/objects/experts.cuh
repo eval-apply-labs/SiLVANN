@@ -34,7 +34,7 @@
 #define AI_THINKINGMACHINES__INKLING_2__EXP__EXPERTS        10u
 #define AI_THINKINGMACHINES__INKLING_2__EXP__TOP_K          11u
 #define AI_THINKINGMACHINES__INKLING_2__EXP__D              12u     /* the experts' width, 4 or 8 */
-#define AI_THINKINGMACHINES__INKLING_2__EXP__INT8           13u     /* 4: A with each pick's product kept apart, `routed` a slot a pick — nn's `apart` (▶ `experts_sum`); 1: the products in integers (nn's int8 gemvs), 2: in integers whole (the int16 doors), 3: x in int8 one scale a vector (A's doors (`…_int8_tq4_…`)), 0: exact */
+#define AI_THINKINGMACHINES__INKLING_2__EXP__INT8           13u     /* 4: A with each pick's product kept apart, `routed` a slot a pick — nn's `apart` (▶ `experts_sum`); 3: x in int8 one scale a vector (A's doors (`…_int8_tq4_…`)), 0: exact; any other a table fault */
 #define AI_THINKINGMACHINES__INKLING_2__EXP__GATE_CAP       14u     /* floats from here on: the activation's soft caps, each above zero —     */
 #define AI_THINKINGMACHINES__INKLING_2__EXP__UP_CAP         15u     /* gate_cap·tanh(g / gate_cap) · σ(g) · up_cap·tanh(u / up_cap)           */
 #define AI_THINKINGMACHINES__INKLING_2__EXP__TABLE          16u
@@ -44,8 +44,9 @@
 #define AI_THINKINGMACHINES__INKLING_2__EXP__BATCH          16u     /* a prompt's experts a batch where the slots are a cache */
 
 /* ⭐ A's PRODUCTS APART (the cell 4, src/docs/design/pending/integer_experts.md §2): beside a card's tier, with one socket,
- *   every worker keeps its picks' products apart — `routed` K·H floats for a position, a slot a pick in the hand's order;
- *   n·K·H for a chunk, a row's picks by expert index — and the card sums them all after, a position's by the verb
+ *   every worker keeps its picks apart — `routed` for a position K·H floats, a slot a pick's value before its weight in
+ *   the hand's order, then the K weights; n·K·H for a chunk, a row's picks' products by expert index — and the card
+ *   sums them all after, a position's by the verb
  *   `experts_sum` and a chunk's by `experts_rows_sum` (▶ `cpu/opcodes/experts__abi.cuh`): each the one-worker sum's bits
  *   (nn's `nn__routed__sum`, `nn__routed__rows_sum`). */
 

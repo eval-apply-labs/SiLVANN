@@ -548,9 +548,9 @@ static bool ai_baidu__ernie_5_5__layer__zzprivate_chunk(const ai_baidu__ernie_5_
 
 /* ⭐ THE CHUNK's ROWS AT ONCE. A site's collapse, its norms and turns, every map — a matrix times the chunk's rows in one
  * launch, nn's rows product over pairs of a row in and a row out — the activation and the streams' mix run over all `n`
- * rows; what reads the caches runs a row at a time in position order, a row attending what the rows before it left
- * there. ⛳ A ROWS PRODUCT SUMS IN ITS OWN ORDER: a chunk's answer is a position at a time's within the bound the
- * model's test holds a prompt read as rows to, not to the bit. The parts are taken from the scratch on 256-byte
+ * rows; what reads the caches runs a row, or a block of rows, at a time in position order, a row attending what the rows
+ * before it left there. ⛳ A ROWS PRODUCT SUMS IN ITS OWN ORDER: a chunk's answer is a position at a time's within the
+ * bound the model's test holds a prompt read as rows to, not to the bit. The parts are taken from the scratch on 256-byte
  * boundaries, where the families' rows kernels fit. */
 static inline uint64_t ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(ai_baidu__ernie_5_5__layer__site* s, uint64_t bytes) {
     const uint64_t at = (s->next + 255ull) & ~255ull;
@@ -825,16 +825,36 @@ static uint64_t ai_baidu__ernie_5_5__layer__zzprivate_sparse_rows(ai_baidu__erni
     const uint64_t absorbed = ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * n * heads * SL), attended = ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * n * heads * SL);
     const uint64_t expanded = ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * n * ON), mixed = ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * n * ON);
     const uint64_t mixed_rotated = ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * n * ON);
-    /* the indexer's: the chunk's keys before their norm; where a row chooses, every row's index heads and their weights,
-     * and one row's choice — the positions, a word each, their count after them — and those positions' rows of the cache
-     * and of the rotary keys */
+    /* the indexer's: the chunk's keys before their norm; where a row chooses, every row's index heads and their weights */
     const uint64_t index_key = indexed ? ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * n * ID) : 0u;
     const uint64_t index_query = chosen ? ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * n * IH * ID) : 0u;
     const uint64_t index_weights = chosen ? ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * n * IH) : 0u;
-    const uint64_t selection = chosen ? ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 4u * (K + WN + 2u)) : 0u;
-    const uint64_t gathered = chosen ? ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * (K + WN) * SL) : 0u;
-    const uint64_t gathered_rope = chosen ? ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * (K + WN) * RD) : 0u;
     if (s->short_of_scratch) return AI_BAIDU__ERNIE_5_5__LAYER__FAULT_ROOM;
+    /* ⭐ THE ROWS THAT CHOOSE, A BLOCK AT A TIME. A row up to WINDOW + SELECTED positions attends every position to its own;
+     * the rest — the chunk's last rows, as a row's positions only grow — choose theirs, `block` rows at once: for each its
+     * choice (SELECTED positions and its window, a word each) and its count, and those positions' rows of the cache and of
+     * the rotary keys. The block is as many rows as the scratch left and the two scores' buffers hold —
+     * each row's index scores over the positions older than its window, then its heads' scores over what it chose — and
+     * one row at least. */
+    const uint64_t attended_most = K + WN, plain_rows = (WN + K > first ? WN + K - first : 0u);
+    const uint64_t dense = plain_rows < n ? plain_rows : n;
+    uint64_t block = 0u, selection = 0u, counts = 0u, gathered = 0u, gathered_rope = 0u;
+    if (chosen) {
+        const uint64_t row_bytes = 4u * attended_most + 4u + 2u * attended_most * (SL + RD), parts_slack = 4u * 256u;
+        const uint64_t left = s->end - s->next > parts_slack ? s->end - s->next - parts_slack : 0u;
+        const uint64_t heads_bytes = 4u * heads * attended_most, index_bytes = 4u * (past - WN);
+        const uint64_t rope_bytes = heads_bytes > index_bytes ? heads_bytes : index_bytes;
+        block = n - dense;
+        if (left / row_bytes < block) block = left / row_bytes;
+        if (s->work_room[AI_BAIDU__ERNIE_5_5__WORK__SCORES] / heads_bytes < block) block = s->work_room[AI_BAIDU__ERNIE_5_5__WORK__SCORES] / heads_bytes;
+        if (s->work_room[AI_BAIDU__ERNIE_5_5__WORK__SCORES_ROPE] / rope_bytes < block) block = s->work_room[AI_BAIDU__ERNIE_5_5__WORK__SCORES_ROPE] / rope_bytes;
+        if (block == 0u) return AI_BAIDU__ERNIE_5_5__LAYER__FAULT_ROOM;
+        selection = ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 4u * block * attended_most);
+        counts = ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 4u * block);
+        gathered = ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * block * attended_most * SL);
+        gathered_rope = ai_baidu__ernie_5_5__layer__zzprivate_take_bytes(s, 2u * block * attended_most * RD);
+        if (s->short_of_scratch) return AI_BAIDU__ERNIE_5_5__LAYER__FAULT_ROOM;
+    }
 
     /* every row's rank, its latent and its rotary part; the ranks normed and turned; every row's heads' plain parts, their
      * rotary parts and its output gate's logits */
@@ -872,33 +892,46 @@ static uint64_t ai_baidu__ernie_5_5__layer__zzprivate_sparse_rows(ai_baidu__erni
                             (const float*)(uintptr_t)(turn), n, IH, ID, IH * ID, RD, s->over);
         ai_baidu__ernie_5_5__layer__zzprivate_rows_times_at(s, AI_BAIDU__ERNIE_5_5__LAYER__INDEX_WEIGHTS, s->layer_v[AI_BAIDU__ERNIE_5_5__LAYER__INDEX_BITS + 2u], hr, index_weights, pairs, n, IH, H);
     }
-    /* a row at a time: past WINDOW + SELECTED positions its index heads score every position older than its window (in
-     * the rotary scores' buffer, which is written after), the best SELECTED and the window's positions are its selection,
-     * and their rows of the cache and of the rotary keys are gathered; its heads over what it attends — the latent's
-     * scores at 1/√(plain + rotary) plus the rotary ones — with their sink, and a latent a head */
-    for (uint64_t t = 0u; t < n; ++t) {
-        const uint64_t positions = first + t + 1u;
-        uint64_t rows = cache, rows_rope = rope_keys, attend = positions;
-        if (positions > WN + K) {
-            const uint64_t older = positions - WN;
-            nn->nn__vector__attention_index_scores((float*)(uintptr_t)(scores_rope), (const uint16_t*)(uintptr_t)(index_query + 2u * t * IH * ID),
-                                         (const uint16_t*)(uintptr_t)(index_weights + 2u * t * IH), (const uint16_t*)(uintptr_t)(index_keys), IH, ID, older, 1.0f);
-            nn->nn__vector__attention_index_select((uint32_t*)(uintptr_t)(selection), (uint32_t*)(uintptr_t)(selection + 4u * (K + WN)),
-                                         (const float*)(uintptr_t)(scores_rope), older, K, 1u, older, WN);
-            nn->nn__vector__attention_index_gather((uint16_t*)(uintptr_t)(gathered), (const uint16_t*)(uintptr_t)(cache),
-                                         (const uint32_t*)(uintptr_t)(selection), K + WN, SL);
-            nn->nn__vector__attention_index_gather((uint16_t*)(uintptr_t)(gathered_rope), (const uint16_t*)(uintptr_t)(rope_keys),
-                                         (const uint32_t*)(uintptr_t)(selection), K + WN, RD);
-            rows = gathered; rows_rope = gathered_rope; attend = K + WN;
-        }
+    /* a row up to WINDOW + SELECTED positions at a time: its heads over every position to its own — the latent's scores at
+     * 1/√(plain + rotary) plus the rotary ones — with their sink, and a latent a head */
+    for (uint64_t t = 0u; t < dense; ++t) {
+        const uint64_t attend = first + t + 1u;
         nn->nn__vector__attention_score((float*)(uintptr_t)(scores), (uint16_t*)(uintptr_t)(absorbed + 2u * t * heads * SL),
-                              (uint16_t*)(uintptr_t)(rows), heads, 1u, SL, attend);
+                              (uint16_t*)(uintptr_t)(cache), heads, 1u, SL, attend);
         nn->nn__vector__attention_score((float*)(uintptr_t)(scores_rope), (uint16_t*)(uintptr_t)(up + 2u * (t * QW + heads * PD)),
-                              (uint16_t*)(uintptr_t)(rows_rope), heads, 1u, RD, attend);
+                              (uint16_t*)(uintptr_t)(rope_keys), heads, 1u, RD, attend);
         nn->nn__vector__add_fp32_fp32_fp32((float*)(uintptr_t)(scores), (float*)(uintptr_t)(scores), (float*)(uintptr_t)(scores_rope), heads * attend);
         nn->nn__vector__attention_softmax_sink((float*)(uintptr_t)(scores), (uint16_t*)(uintptr_t)(AI_BAIDU__ERNIE_5_5__LAYER__ZZPRIVATE_L(SINK)), heads, attend);
         nn->nn__vector__attention_mix((uint16_t*)(uintptr_t)(attended + 2u * t * heads * SL), (float*)(uintptr_t)(scores),
-                            (uint16_t*)(uintptr_t)(rows), heads, 1u, SL, attend, s->over);
+                            (uint16_t*)(uintptr_t)(cache), heads, 1u, SL, attend, s->over);
+    }
+    /* a block of the rows past them at a time, each row the one-row doors' bits: every row's index heads score the positions
+     * older than its window (in the rotary scores' buffer, which is written after); its best SELECTED and its window are its
+     * choice, and their rows of the cache and of the rotary keys are gathered; its heads over them as above */
+    for (uint64_t b0 = dense; b0 < n; b0 += block) {
+        const uint64_t rows = n - b0 < block ? n - b0 : block, older0 = first + b0 + 1u - WN, older_most = older0 + rows - 1u;
+        nn->nn__matrix__attention_index_scores((float*)(uintptr_t)(scores_rope), older_most, (const uint16_t*)(uintptr_t)(index_query + 2u * b0 * IH * ID),
+                                     (const uint16_t*)(uintptr_t)(index_weights + 2u * b0 * IH), (const uint16_t*)(uintptr_t)(index_keys), IH, ID,
+                                     older0, 1u, rows, 1.0f);
+        nn->nn__matrix__attention_index_select((uint32_t*)(uintptr_t)(selection), attended_most, (uint32_t*)(uintptr_t)(counts),
+                                     (const float*)(uintptr_t)(scores_rope), older_most, K, 1u, older0, rows, WN);
+        nn->nn__matrix__attention_index_gather((uint16_t*)(uintptr_t)(gathered), attended_most * SL, (const uint16_t*)(uintptr_t)(cache),
+                                     (const uint32_t*)(uintptr_t)(selection), attended_most, (const uint32_t*)(uintptr_t)(counts), attended_most, SL, rows);
+        nn->nn__matrix__attention_index_gather((uint16_t*)(uintptr_t)(gathered_rope), attended_most * RD, (const uint16_t*)(uintptr_t)(rope_keys),
+                                     (const uint32_t*)(uintptr_t)(selection), attended_most, (const uint32_t*)(uintptr_t)(counts), attended_most, RD, rows);
+        nn->nn__matrix__attention_score((float*)(uintptr_t)(scores), heads * attended_most, (const uint16_t*)(uintptr_t)(absorbed + 2u * b0 * heads * SL),
+                              heads * SL, (const uint16_t*)(uintptr_t)(gathered), attended_most * SL, (const uint32_t*)(uintptr_t)(counts), heads, 1u,
+                              SL, attended_most, rows);
+        nn->nn__matrix__attention_score((float*)(uintptr_t)(scores_rope), heads * attended_most, (const uint16_t*)(uintptr_t)(up + 2u * (b0 * QW + heads * PD)),
+                              QW, (const uint16_t*)(uintptr_t)(gathered_rope), attended_most * RD, (const uint32_t*)(uintptr_t)(counts), heads, 1u,
+                              RD, attended_most, rows);
+        nn->nn__vector__add_fp32_fp32_fp32((float*)(uintptr_t)(scores), (float*)(uintptr_t)(scores), (float*)(uintptr_t)(scores_rope),
+                              rows * heads * attended_most);
+        nn->nn__matrix__attention_softmax_sink((float*)(uintptr_t)(scores), heads * attended_most, (const uint32_t*)(uintptr_t)(counts),
+                              (const uint16_t*)(uintptr_t)(AI_BAIDU__ERNIE_5_5__LAYER__ZZPRIVATE_L(SINK)), heads, rows);
+        nn->nn__matrix__attention_mix((uint16_t*)(uintptr_t)(attended + 2u * b0 * heads * SL), heads * SL, (const float*)(uintptr_t)(scores),
+                            heads * attended_most, (const uint16_t*)(uintptr_t)(gathered), attended_most * SL, (const uint32_t*)(uintptr_t)(counts),
+                            heads, 1u, SL, rows, s->over);
     }
     /* every row's latents through their heads' value rows; every row's heads mixed at once, a row the one-row mix's bits
      * — its lengths all `heads`, written where the plain queries were; gated; the output's map */

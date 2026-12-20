@@ -310,11 +310,20 @@ class Qwen35(Generates):
         #   a number of rows needs, each expert then crossing once for that many positions
         self.STREAM_ON = bool(stream)
         self.SLICE_CHUNKS = 8 if stream is True or not stream else max(1, -(-int(stream) // max(1, min(chunk, max_context))))
-        # a position's experts on the CPU multiplied in integers (nn's int8 gemvs, as GLM's) rather than exactly — the
-        # prompt's rows there are in integers either way. Unnamed, in integers where the CPU multiplies with AVX or AVX2, and
-        # not where an integrated GPU takes the CPU worker's part (▶ `experts_file.int8`, below). ▶ AI_QWEN_3__EXP__INT8
-        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, self.CPU_EXPERTS, self.CARD_GB > 0)
-        if self.EXPERTS_INT8 and not self.CPU_EXPERTS:
+        # ⭐ THE ROUTED EXPERTS' ARITHMETIC, ONE FOR THE MACHINE (▶ `experts_file.arithmetic`, NN-272): A — x in int8 with one
+        #   scale a vector, a row one int32 (src/docs/design/pending/integer_experts.md §1, §3) — or exact, a position's
+        #   experts and a prompt's rows alike. The CPU computes experts where they are in RAM or read from the disk, and a
+        #   card beside it where it holds a tier (`card_experts_gb`): A where the two are mixed and the card's family answers
+        #   A's doors, A on the CPU alone where its family prefers it, exact elsewhere — and exact with every expert on the
+        #   card; `experts_int8` true A, false exact. The tables' cell (ai_qwen_3's AI_QWEN_3__EXP__INT8): 0 exact, 3 A — the
+        #   CPU's, and the card's tier's and its streamed slice's where the machine's is A and the card's family answers A's
+        #   doors. Not where an integrated GPU takes the CPU worker's part (▶ below).
+        a = self.CPU_EXPERTS and experts_file.arithmetic(experts_int8, machine, cpu=True, card=self.CARD_GB > 0) == "a"
+        self.CPU_CELL = 3 if a else 0
+        self.CARD_CELL = 3 if a and getattr(machine, "silicon", None) in experts_file.A_FAMILIES else 0
+        # whether any side's experts compute in integers — the two forms' bound reads it (▶ test/two_forms.py)
+        self.EXPERTS_INT8 = self.CPU_CELL != 0 or self.CARD_CELL != 0
+        if experts_int8 and not self.CPU_EXPERTS:
             raise Refused("experts_int8 is the CPU's arithmetic: experts_from 'ram' or 'disk', not 'card'")
         if self.CARD_GB and not self.CPU_EXPERTS:
             raise Refused("a card's tier of experts is beside the CPU's — experts_from 'ram' or 'disk', not 'card'")
@@ -435,6 +444,7 @@ class Qwen35(Generates):
             else:
                 self.EXPERTS_REGISTER = False
                 self.EXPERTS_INT8 = False           # the CPU's integers, where no config named them, the GPU's floats
+                self.CPU_CELL = self.CARD_CELL = 0
         # ⭐ FROM THE DISK, THE EXPERTS ARE A CACHE IN THE CPU WORKER'S OWN MEMORY — read from the file into a slot when a
         #   token picks one that is not there, straight from the drive, the layer's least recently used given up for it.
         #   ▶ glm5.py's, and nn's loader.
@@ -1346,13 +1356,11 @@ class Qwen35(Generates):
                 cells = [nm("c_signs"), nm("c_scratch"), nm("c_zero"), l, 0, e.at_up_lut, e.at_down_data, e.at_down_lut,
                          H, self.INTER, count, self.TOPK, int(self.b.record(l, GU).d),
                          backing.get((self.CPU, l), 0)] + self._masked(l, "moe", 16, 14)
-                if self.EXPERTS_INT8:                          # ▶ AI_QWEN_3__EXP__INT8, past the mask's cells
-                    cells += [0] * (19 - len(cells)) + [1]
-                m.table(nm("exc%d" % l), cells)
+                # the products' arithmetic past the mask's cells (▶ CPU_CELL, AI_QWEN_3__EXP__INT8), a prompt's always given
+                arithmetic = [0] * (19 - len(cells)) + [self.CPU_CELL]
+                m.table(nm("exc%d" % l), cells + (arithmetic if self.CPU_CELL else []))
                 # a prompt's: the chunk's scratch in place of a position's, and a closure form over the chunk
-                m.table(nm("exrc%d" % l), [nm("c_signs"), nm("c_rscratch"), nm("c_zero"), l, 0, e.at_up_lut, e.at_down_data,
-                                           e.at_down_lut, H, self.INTER, count, self.TOPK, int(self.b.record(l, GU).d),
-                                           backing.get((self.CPU, l), 0)] + self._masked(l, "moe", 16, 14))
+                m.table(nm("exrc%d" % l), [nm("c_rscratch") if c == nm("c_scratch") else c for c in cells] + arithmetic)
             m.array(nm("EXPERTS_CPU"), [nm("exc%d" % l) if l not in self.DENSE else 0 for l in layers])
             m.array(nm("EXPERTS_CPU_ROWS"), [nm("exrc%d" % l) if l not in self.DENSE else 0 for l in layers])
         if self.SOCKETS > 1:                       # a socket's names, the program's arrays indexed by its worker past CPU
@@ -1811,6 +1819,8 @@ class Qwen35(Generates):
             masked = self._masked(l, "tier", 16, 16) or [0, 0, 0]
             cells = [l, self.T_CEXP, e.at_up_lut, e.at_down_data, e.at_down_lut, self.H, self.INTER, self.EXPERTS, self.TOPK,
                      d, 0, 0, 0] + masked
+            if self.CARD_CELL:              # the card's arithmetic past them (▶ CARD_CELL): A where the machine's is A
+                cells += [self.CARD_CELL]
             m.table(nm("exk%d" % l), [nm("signs"), nm("kscratch"), nm("zero_h")] + cells)
             if card == 0:
                 m.table("exkr%d" % l, ["signs", "krscratch", "zero_h"] + cells)

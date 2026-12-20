@@ -9,29 +9,60 @@
 #include "kernels.cuh"      /* what the overrides share */
 #include "hadamard.cuh"     /* a warp's block of the rotation, the one `nn__vector__hadamard_rotate` runs */
 
-/* ══ ⭐ rmsnorm, A ROW A BLOCK, EIGHT HALVES A READ ═══════════════════════════════════════════════════════════════════
- * nn's body takes a row's squares one half at a time, `lane`, `lane + lanes`, …: at the 27B's 5120 twenty dependent reads
- * a lane. Here, as amd_rocm6_wave64's block form, each of the block's 256 lanes reads eight halves at once (16 bytes), so
- * the row is three reads deep, and the sum goes through the family's fold. The arithmetic is nn's — the mean of the squares
- * in fp32, `1 / sqrt(mean + eps)`, each element `(x · scale) · w` rounded once — with the squares grouped eight to a lane,
- * so the sum's last bits are this kernel's own. ⛳ BOTH DOORS TAKE IT, the one-row and the rows, so a prompt's rows and its
- * positions norm alike; and `nn__vector__rmsnorm_pair_hadamard_rotate` below takes the same sum. Rows whose width is not whole groups of eight, or
- * whose memory is not 16-byte aligned, are nn's. AMD's other form, a row cut across waves that each take the whole sum, is
- * gfx906's answer to a decoded token's one row on one block; here a row stays one block's (`REASONED`: a row of 5120 is
- * 10 KB, and the launch, not the block, sets its time — to be measured). A row normed in place is safe: every lane reads
- * the row for the sum before the fold's waits, and afterwards reads and writes only its own groups. */
+/* ══ ⭐ rmsnorm, A ROW A BLOCK, ITS SUM IN NN-290's ORDER ════════════════════════════════════════════════════════════
+ * ⚖ 2026-12-18 *"go with P=64"* (NN-290's 1a): a row's sum of squares in the GEMV's order — its 4-byte units (two halves,
+ * or one float) dealt round-robin to 64 partials, each an fma chain from +0 over its units in order, a unit's elements in
+ * order, then the halving tree — so every family that keeps the rule norms to the bit. A warp takes the sum, lane j partials
+ * 2j and 2j + 1 (one 8-byte read a lane a step, eight steps in flight, `up_squares`), and has the scale on every lane; then
+ * nn's arithmetic — `1 / sqrt(mean + eps)`, each element `(x · scale) · w` rounded once — eight halves a lane at a time.
+ *   · fewer than 8 rows (a decoded token's): a block a row — the block asks L2 for the row, every warp takes the whole sum
+ *     (its own lanes' scale, no exchange), one wait every lane reaches, and the block's 256 lanes write the row
+ *   · 8 rows and more (a prompt's): a warp a row, 8 a block — no wait
+ * A row normed in place is safe either way: no lane writes before every lane that reads the row for its sum has read it —
+ * the wait in a block; in a warp, the tree's shuffles, which take every lane's reads. ⛳ BOTH DOORS TAKE IT, the one-row and
+ * the rows, so a prompt's rows and its positions norm alike; and `nn__vector__rmsnorm_pair_hadamard_rotate` below takes the
+ * same sum. Rows whose width is not whole groups of eight, or whose memory is not 16-byte aligned, are nn's.
+ * `MEASURED` precision (RTX 5060 Ti; measurements/2026-12-19_nn290_p64_families_precision.md, norms_check): a warp alone on
+ *   a decoded token's row wrote it 20 reads deep — 16.0 µs at 5120 against a block's 8.1. */
 #define NVIDIA_CUDA12__ZZPRIVATE_NORM_LANES 256u       /* nn's door's */
 #define NVIDIA_CUDA12__ZZPRIVATE_NORM_BOUNDS __launch_bounds__(NVIDIA_CUDA12__ZZPRIVATE_NORM_LANES)
-/* A group's eight squares onto `part`, in order, each a fused multiply-add written as one, so every form sums alike. */
-static __device__ __forceinline__ float nvidia_cuda12__zzprivate_squares8(uint4 query, float part) {
-    const uint32_t words[4] = { query.x, query.y, query.z, query.w };
-#pragma unroll
-    for (uint32_t k = 0u; k < 4u; ++k) {
-        const float a = nn__silicon__half_to_float((uint16_t)(words[k] & 0xFFFFu)), b = nn__silicon__half_to_float((uint16_t)(words[k] >> 16));
-        part = __fmaf_rn(a, a, part);
-        part = __fmaf_rn(b, b, part);
+/* A row of halves' sum of squares in NN-290's order, by the calling warp, on every lane of it: a step the row's next 64
+ * units — lane j's two, one 8-byte read — onto partials 2j and 2j + 1 by fused multiply-adds, then the tree. `length` a
+ * multiple of 4 (a step's read is whole or absent). */
+static __device__ __forceinline__ float nvidia_cuda12__zzprivate_up_squares(const uint16_t* values, uint64_t length) {
+    const uint32_t j = (uint32_t)nn__silicon__lane() & 31u;
+    float a[2] = { 0.0f, 0.0f };
+#pragma unroll 8
+    for (uint64_t at = 4u * j; at < length; at += 128u) {
+        const uint2 v = *(const uint2*)(const void*)(values + at);
+        const float h0 = nn__silicon__half_to_float((uint16_t)(v.x & 0xFFFFu)), h1 = nn__silicon__half_to_float((uint16_t)(v.x >> 16));
+        const float h2 = nn__silicon__half_to_float((uint16_t)(v.y & 0xFFFFu)), h3 = nn__silicon__half_to_float((uint16_t)(v.y >> 16));
+        a[0] = __fmaf_rn(h0, h0, a[0]); a[0] = __fmaf_rn(h1, h1, a[0]);
+        a[1] = __fmaf_rn(h2, h2, a[1]); a[1] = __fmaf_rn(h3, h3, a[1]);
     }
-    return part;
+    return __shfl_sync(0xFFFFFFFFu, nvidia_cuda12__zzpackage_up_tree(a), 0);
+}
+/* The same of a row of floats, a unit one float: lane j's two floats a step — one 8-byte read where the row is 8-byte
+ * aligned and even, else each read alone (a row of any length). */
+static __device__ __forceinline__ float nvidia_cuda12__zzprivate_up_squares_fp32(const float* values, uint64_t length) {
+    const uint32_t j = (uint32_t)nn__silicon__lane() & 31u;
+    float a[2] = { 0.0f, 0.0f };
+    if (length % 2u == 0u && ((uint64_t)(uintptr_t)values) % 8u == 0u) {
+#pragma unroll 16
+        for (uint64_t at = 2u * j; at < length; at += 64u) {
+            const float2 v = *(const float2*)(const void*)(values + at);
+            a[0] = __fmaf_rn(v.x, v.x, a[0]);
+            a[1] = __fmaf_rn(v.y, v.y, a[1]);
+        }
+        return __shfl_sync(0xFFFFFFFFu, nvidia_cuda12__zzpackage_up_tree(a), 0);
+    }
+#pragma unroll 4
+    for (uint64_t at = 2u * j; at < length; at += 64u) {
+        const float v0 = values[at];
+        a[0] = __fmaf_rn(v0, v0, a[0]);
+        if (at + 1u < length) { const float v1 = values[at + 1u]; a[1] = __fmaf_rn(v1, v1, a[1]); }
+    }
+    return __shfl_sync(0xFFFFFFFFu, nvidia_cuda12__zzpackage_up_tree(a), 0);
 }
 /* One element normed, `(x · scale) · w` rounded once: the expression every form here writes with. */
 static __device__ __forceinline__ uint32_t nvidia_cuda12__zzprivate_normed(uint32_t values, uint32_t weight, float scale, unsigned int* overflowed) {
@@ -46,23 +77,41 @@ static __device__ __forceinline__ uint4 nvidia_cuda12__zzprivate_normed8(uint4 q
                | (nvidia_cuda12__zzprivate_normed(xs[k] >> 16, ws[k] >> 16, scale, overflowed) << 16);
     return make_uint4(out[0], out[1], out[2], out[3]);
 }
-/* A row's scale, `1 / sqrt(mean + eps)`, by the whole block: lane `L` of 256 sums its groups `L`, `L + 256`, … */
+/* A row's scale, `1 / sqrt(mean + eps)`, on every lane, each warp's own. */
 static __device__ __forceinline__ float nvidia_cuda12__zzprivate_norm_scale(const uint16_t* values, uint64_t length, float epsilon) {
-    const uint32_t lane = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
-    const uint64_t groups = length / 8u;
-    float part = 0.0f;
-    for (uint64_t g = lane; g < groups; g += lanes) part = nvidia_cuda12__zzprivate_squares8(((const uint4*)(const void*)values)[g], part);
-    return 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(part) / (float)length + epsilon);
+    return 1.0f / nn__silicon__sqrtf(nvidia_cuda12__zzprivate_up_squares(values, length) / (float)length + epsilon);
 }
-static __global__ NVIDIA_CUDA12__ZZPRIVATE_NORM_BOUNDS void nvidia_cuda12__zzprivate_norm_rows(uint16_t* out, const uint16_t* values,
+/* A row's `bytes` at `at` asked of L2 by the block, a line a lane: a warp's walk over the row then finds it there. */
+static __device__ __forceinline__ void nvidia_cuda12__zzprivate_norm_prefetch(const void* at, uint64_t bytes) {
+    for (uint64_t off = 128u * (uint64_t)nn__silicon__lane(); off < bytes; off += 128u * (uint64_t)nn__silicon__lanes())
+        asm volatile("prefetch.global.L2 [%0];" :: "l"((const uint8_t*)at + off));
+}
+/* fewer than 8 rows: a block a row, the wait between the sum's reads and the row's writes */
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_NORM_BOUNDS void nvidia_cuda12__zzprivate_norm_block(uint16_t* out, const uint16_t* values,
         const uint16_t* weight, uint64_t length, uint64_t rows, uint64_t x_stride, uint64_t o_stride, float epsilon, unsigned int* overflowed) {
     const uint32_t lane = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
     const uint64_t groups = length / 8u;
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
         const uint16_t* xr = values + r * x_stride;
         uint4* orow = (uint4*)(void*)(out + r * o_stride);
+        nvidia_cuda12__zzprivate_norm_prefetch(xr, length * 2u);
         const float scale = nvidia_cuda12__zzprivate_norm_scale(xr, length, epsilon);
+        __syncthreads();
         for (uint64_t g = lane; g < groups; g += lanes)
+            orow[g] = nvidia_cuda12__zzprivate_normed8(((const uint4*)(const void*)xr)[g], ((const uint4*)(const void*)weight)[g], scale, overflowed);
+    }
+}
+/* 8 rows and more: a warp a row */
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_NORM_BOUNDS void nvidia_cuda12__zzprivate_norm_rows(uint16_t* out, const uint16_t* values,
+        const uint16_t* weight, uint64_t length, uint64_t rows, uint64_t x_stride, uint64_t o_stride, float epsilon, unsigned int* overflowed) {
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % NVIDIA_CUDA12__ZZPACKAGE_WARP;
+    const uint64_t warps = NVIDIA_CUDA12__ZZPRIVATE_NORM_LANES / NVIDIA_CUDA12__ZZPACKAGE_WARP, groups = length / 8u;
+    for (uint64_t r = (uint64_t)nn__silicon__block() * warps + (uint64_t)nn__silicon__lane() / NVIDIA_CUDA12__ZZPACKAGE_WARP; r < rows;
+         r += (uint64_t)nn__silicon__blocks() * warps) {
+        const uint16_t* xr = values + r * x_stride;
+        uint4* orow = (uint4*)(void*)(out + r * o_stride);
+        const float scale = nvidia_cuda12__zzprivate_norm_scale(xr, length, epsilon);
+        for (uint64_t g = lane; g < groups; g += NVIDIA_CUDA12__ZZPACKAGE_WARP)
             orow[g] = nvidia_cuda12__zzprivate_normed8(((const uint4*)(const void*)xr)[g], ((const uint4*)(const void*)weight)[g], scale, overflowed);
     }
 }
@@ -77,11 +126,15 @@ static void nn_nvidia_cuda12__matrix__rmsnorm_fp16_fp16_fp16(uint16_t* out, cons
         nn_base__matrix__rmsnorm_fp16_fp16_fp16(out, values, weight, length, rows, x_stride, o_stride, epsilon, overflowed);
         return;
     }
-    const uint32_t blocks = rows < NN__KERNELS__BLOCKS_MAX ? (uint32_t)rows : NN__KERNELS__BLOCKS_MAX;
+    const bool few = rows < 8u;
+    const uint64_t want = few ? rows : (rows + 7u) / 8u;   /* a row a block, or a row a warp and eight a block */
+    const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
     void* args[] = { &out, &values, &weight, &length, &rows, &x_stride, &o_stride, &epsilon, &overflowed };
     const size_t sizes[] = { sizeof out, sizeof values, sizeof weight, sizeof length, sizeof rows, sizeof x_stride, sizeof o_stride, sizeof epsilon, sizeof overflowed };
-    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_norm_rows, "nvidia_cuda12__zzprivate_norm_rows", blocks,
-                        NVIDIA_CUDA12__ZZPRIVATE_NORM_LANES, args, sizes, 9u);
+    if (few) nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_norm_block, "nvidia_cuda12__zzprivate_norm_block", blocks,
+                                 NVIDIA_CUDA12__ZZPRIVATE_NORM_LANES, args, sizes, 9u);
+    else     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_norm_rows, "nvidia_cuda12__zzprivate_norm_rows", blocks,
+                                 NVIDIA_CUDA12__ZZPRIVATE_NORM_LANES, args, sizes, 9u);
 }
 static void nn_nvidia_cuda12__vector__rmsnorm_fp16_fp16_fp16(uint16_t* out, const uint16_t* values, const uint16_t* weight, uint64_t length, float epsilon, unsigned int* overflowed) {
     if (!nvidia_cuda12__zzprivate_norm_fit(out, values, weight, length, length, length)) { nn_base__vector__rmsnorm_fp16_fp16_fp16(out, values, weight, length, epsilon, overflowed); return; }
@@ -91,7 +144,7 @@ static void nn_nvidia_cuda12__vector__rmsnorm_fp16_fp16_fp16(uint16_t* out, cons
 /* ⭐ THE PAIR'S NORMS AND ROTATION IN ONE LAUNCH — `nn__vector__rmsnorm_pair_hadamard_rotate`: two rows `x` and `y` of `n` normed by one weight
  *   into `o` and `o + n`, each its own scale, and the rotation over the pair's `2n` — nn's definition is three doors (two
  *   norms and a rotation; Inkling 2's message gate, `nn/gpu/doors.cuh`). Here every block of 256 lanes takes both rows'
- *   scales as the norm above takes them — the same lanes, the same groups, the same fold, so the same scales — and then
+ *   scales as the norm above takes them — each warp the same sum, so the same scales — and then
  *   each of its warps a block of the rotation's ladder over `2n` (the 512s, then a 256 and a 128, as `nn__vector__hadamard_rotate`
  *   places them past 512, ▶ hadamard.cuh): a lane writes `o` at its elements `l, l + 32, …` as the norm writes them, an
  *   element `i` from `x` below `n` and from `y` past it, and the warp rotates them with `nn__vector__hadamard_rotate`'s own
@@ -168,27 +221,17 @@ static void nn_nvidia_cuda12__vector__rmsnorm_pair_hadamard_rotate(uint16_t* rot
 }
 
 /* ⭐ THE NORM OF A ROW OF FLOATS, INTO HALVES — nn's `nn__vector__rmsnorm_fp32_fp16_fp16`, a hyper-connection's collapse (DeepSeek's streams are
- *   floats): nn's block, lanes and fold, a lane's squares added element by element as nn's lane adds them, each element
- *   `(x · scale) · w` rounded once, its overflow in the fault word — so nn's bits. What is this family's own: a lane's
- *   elements read RUN at a time, all in flight together, where nn's body waits for each before the next, twice. */
+ *   floats): the sum of squares in NN-290's order, a unit a float, every warp its own (▶ rmsnorm above); each element
+ *   `(x · scale) · w` rounded once, its overflow in the fault word, a lane's elements read RUN at a time, all in flight
+ *   together. */
 #define NVIDIA_CUDA12__ZZPRIVATE_NORM_RUN   16u
 static __device__ __forceinline__ void nvidia_cuda12__zzprivate_norm_fp32_row(uint16_t* out, const float* values, const uint16_t* weight, uint64_t length,
                                                                               float epsilon, unsigned int* overflowed) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
     const uint32_t RUN = NVIDIA_CUDA12__ZZPRIVATE_NORM_RUN;
-    float part = 0.0f;
+    nvidia_cuda12__zzprivate_norm_prefetch(values, length * 4u);
+    const float scale = 1.0f / nn__silicon__sqrtf(nvidia_cuda12__zzprivate_up_squares_fp32(values, length) / (float)length + epsilon);
     uint64_t i = lane;
-    for (; i + (RUN - 1u) * lanes < length; i += RUN * lanes) {
-        float v[NVIDIA_CUDA12__ZZPRIVATE_NORM_RUN];
-#pragma unroll
-        for (uint32_t u = 0u; u < RUN; ++u) v[u] = values[i + u * lanes];
-#pragma unroll
-        for (uint32_t u = 0u; u < RUN; ++u) part += v[u] * v[u];
-    }
-    for (; i < length; i += lanes) part += values[i] * values[i];
-    const float mean  = nn__silicon__lanes_sum(part) / (float)length;
-    const float scale = 1.0f / nn__silicon__sqrtf(mean + epsilon);
-    i = lane;
     for (; i + (RUN - 1u) * lanes < length; i += RUN * lanes) {
         float v[NVIDIA_CUDA12__ZZPRIVATE_NORM_RUN], g[NVIDIA_CUDA12__ZZPRIVATE_NORM_RUN];
 #pragma unroll
@@ -205,8 +248,8 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_NORM_BOUNDS void nvidia_cuda12__zzpri
                                                                                                uint64_t length, float epsilon, unsigned int* overflowed) {
     nvidia_cuda12__zzprivate_norm_fp32_row(out, values, weight, length, epsilon, overflowed);
 }
-/* nn's door's one block of 256 lanes, so a lane's stride and the fold are nn's; a row written over its own floats is nn's
- * door's (a lane reads its elements again after the fold, and writes halves over another lane's floats). */
+/* One block of 256 lanes; a row written over its own floats is nn's door's (a lane reads its elements again after the sum,
+ * and writes halves over another lane's floats). */
 static void nn_nvidia_cuda12__vector__rmsnorm_fp32_fp16_fp16(uint16_t* out, const float* values, const uint16_t* weight, uint64_t length, float epsilon, unsigned int* overflowed) {
     const bool apart = (const char*)(out + length) <= (const char*)values || (const char*)(values + length) <= (const char*)out;
     if (length == 0u || !apart) {
@@ -220,8 +263,7 @@ static void nn_nvidia_cuda12__vector__rmsnorm_fp32_fp16_fp16(uint16_t* out, cons
 }
 
 /* ⭐ …AND `rows` OF THEM, nn's `nn__matrix__rmsnorm_fp32_fp16_fp16`: row `r` of `n` floats normed by the gain's row `r mod period`, a block
- *   a row, each the one-row kernel's body — so nn's bits, row by row, where nn's body launched the same block a row with
- *   an element at a time. Every row's floats apart from every row's halves and `period` not 0 (AMD's fit: nn's body takes
+ *   a row, each the one-row kernel's body, so a row norms alike in either door. Every row's floats apart from every row's halves and `period` not 0 (AMD's fit: nn's body takes
  *   the gain's first row there); anything else is nn's. */
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_NORM_BOUNDS void nvidia_cuda12__zzprivate_norm_fp32_rows(uint16_t* out, const float* values,
                                                                                                     const uint16_t* weight, uint64_t length,
@@ -242,6 +284,62 @@ static void nn_nvidia_cuda12__matrix__rmsnorm_fp32_fp16_fp16(uint16_t* out, cons
     const size_t sizes[] = { sizeof out, sizeof values, sizeof weight, sizeof length, sizeof rows, sizeof period, sizeof epsilon, sizeof overflowed };
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_norm_fp32_rows, "nvidia_cuda12__zzprivate_norm_fp32_rows", blocks,
                         NVIDIA_CUDA12__ZZPRIVATE_NORM_LANES, args, sizes, 8u);
+}
+
+/* ⭐ LAYERNORM IN nn's ORDER, A WARP A ROW — nn's `nn__vector__layernorm` and `nn__matrix__layernorm`: the mean nn's block's
+ *   sum of the row (units of two halves, its spread's fold), the squares of `x − mean` nn's block's close (a float term a unit,
+ *   every partial through the fold), each to the bit (▶ `nvidia_cuda12__zzpackage_order_sum`), then nn's own
+ *   `(x − mean) · inv · w + b` an element a lane. Where nn's body gives a row a block of which 64 lanes chain and 8 sum, a
+ *   warp does it and nothing waits for the block. */
+#define NVIDIA_CUDA12__ZZPRIVATE_LAYERNORM_WARPS 8u
+#define NVIDIA_CUDA12__ZZPRIVATE_LAYERNORM_BOUNDS __launch_bounds__(256)
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_LAYERNORM_BOUNDS void nvidia_cuda12__zzprivate_layernorm_rows(uint16_t* out, const uint16_t* values, const uint16_t* weight,
+                                                                                      const uint16_t* b, uint64_t length, uint64_t rows,
+                                                                                      uint64_t x_stride, uint64_t o_stride, float epsilon,
+                                                                                      unsigned int* overflowed) {
+    const uint32_t WARP = NVIDIA_CUDA12__ZZPACKAGE_WARP, WARPS = NVIDIA_CUDA12__ZZPRIVATE_LAYERNORM_WARPS;
+    const uint32_t l = (uint32_t)threadIdx.x % WARP;
+    for (uint64_t r = (uint64_t)blockIdx.x * WARPS + threadIdx.x / WARP; r < rows; r += (uint64_t)gridDim.x * WARPS) {
+        const uint16_t* xr = values + r * x_stride;
+        uint16_t* orow = out + r * o_stride;
+        const float total = nvidia_cuda12__zzpackage_order_sum<NVIDIA_CUDA12__ZZPACKAGE_ORDER_SUM, 1u>(xr, 0, 0, 0, 0.0f, length);
+        const float mean = __shfl_sync(0xFFFFFFFFu, total, 0) / (float)length;
+        const float sq = nvidia_cuda12__zzpackage_order_sum<NVIDIA_CUDA12__ZZPACKAGE_ORDER_DEVIATIONS, 2u>(xr, 0, 0, 0, mean, length);
+        const float inv = 1.0f / nn__silicon__sqrtf(__shfl_sync(0xFFFFFFFFu, sq, 0) / (float)length + epsilon);
+        for (uint64_t i = l; i < length; i += WARP) {
+            const float v = (nn__silicon__half_to_float(xr[i]) - mean) * inv * nn__silicon__half_to_float(weight[i])
+                          + nn__silicon__half_to_float(b[i]);
+            orow[i] = nn_base__half__from_float(v, overflowed);
+        }
+    }
+}
+static void nvidia_cuda12__zzprivate_layernorm_launch(uint16_t* out, const uint16_t* values, const uint16_t* weight, const uint16_t* b,
+                                                      uint64_t length, uint64_t rows, uint64_t x_stride, uint64_t o_stride, float epsilon,
+                                                      unsigned int* overflowed) {
+    const uint64_t want = (rows + NVIDIA_CUDA12__ZZPRIVATE_LAYERNORM_WARPS - 1u) / NVIDIA_CUDA12__ZZPRIVATE_LAYERNORM_WARPS;
+    const uint32_t blocks = want < 65535u ? (uint32_t)want : 65535u;
+    void* args[] = { &out, &values, &weight, &b, &length, &rows, &x_stride, &o_stride, &epsilon, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof values, sizeof weight, sizeof b, sizeof length, sizeof rows, sizeof x_stride, sizeof o_stride,
+                             sizeof epsilon, sizeof overflowed };
+    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_layernorm_rows, "nvidia_cuda12__zzprivate_layernorm_rows", blocks,
+                        NVIDIA_CUDA12__ZZPRIVATE_LAYERNORM_WARPS * NVIDIA_CUDA12__ZZPACKAGE_WARP, args, sizes, 10u);
+}
+/* nn's order as P = 64 and no pairs rule it; anything else, or nothing to do, is nn's. */
+static void nn_nvidia_cuda12__vector__layernorm(uint16_t* out, const uint16_t* values, const uint16_t* weight, const uint16_t* b, uint64_t length,
+                                                float epsilon, unsigned int* overflowed) {
+    if (NN__REDUCE__PARTIALS != 64ull || NN__REDUCE__PAIRS || length == 0u) {
+        nn_base__vector__layernorm(out, values, weight, b, length, epsilon, overflowed);
+        return;
+    }
+    nvidia_cuda12__zzprivate_layernorm_launch(out, values, weight, b, length, 1u, 0u, 0u, epsilon, overflowed);
+}
+static void nn_nvidia_cuda12__matrix__layernorm(uint16_t* out, const uint16_t* values, const uint16_t* weight, const uint16_t* b, uint64_t length,
+                                                uint64_t rows, uint64_t x_stride, uint64_t o_stride, float epsilon, unsigned int* overflowed) {
+    if (NN__REDUCE__PARTIALS != 64ull || NN__REDUCE__PAIRS || length == 0u || rows == 0u) {
+        nn_base__matrix__layernorm(out, values, weight, b, length, rows, x_stride, o_stride, epsilon, overflowed);
+        return;
+    }
+    nvidia_cuda12__zzprivate_layernorm_launch(out, values, weight, b, length, rows, x_stride, o_stride, epsilon, overflowed);
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_OVERRIDES_PRIMITIVES_CUH */

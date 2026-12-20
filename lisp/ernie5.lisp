@@ -128,7 +128,7 @@
                0)
            (while '(eq? (sys__answer__ready expert_sums) (< 1 0)) '(< 0 1))
            (if EXPERTS_APART
-               (nn__buffer__copy (sys__answer__wait expert_sums) routed_rows_others (* row_count PRODUCTS_BYTES))
+               (nn__buffer__copy (sys__answer__wait expert_sums) routed_rows_others (* row_count PRODUCTS_ROW_BYTES))
                (nn__buffer__copy (sys__answer__wait expert_sums) routed_rows (* row_count LATENT_BYTES))))
          (if EXPERTS_APART
              (ai_baidu__ernie_5_5__experts_rows_sum routed_rows_tier routed_rows_others row_count

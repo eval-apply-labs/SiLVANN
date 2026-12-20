@@ -211,14 +211,6 @@ def choose(experts_from, need, video=0):
     return experts_from
 
 
-# ⭐ THE CARD FAMILIES THAT MULTIPLY EXPERTS IN INTEGERS: amd_rocm_base's (the MI50's ROCm 6 and ROCm 7's) answer nn's
-#   integer expert doors — the grouped int8 GEMVs a position's experts run and the int8 expert-major GEMM a prompt's rows
-#   run (▶ its overrides' turboquant.cuh and expert.cuh, NN-265) — so a card's experts table there takes `experts_int8`
-#   as the CPU's does, and a position's experts and a prompt's rows are one arithmetic on either side. Every other card
-#   would run them on nn's generic bodies (an MI50's prompt 35× slower, measurements/2026-12-08_inkling_int8_card_node03.md):
-#   its tables stay exact.
-INT8_CARD_FAMILIES = ("amd_rocm6_wave64", "amd_rocm10")
-
 # ⭐ THE ROUTED EXPERTS' ARITHMETIC, ONE FOR THE MACHINE (NN-272, ▶ src/docs/design/pending/integer_experts.md §3): A — x
 #   in int8 with one scale a vector, a row's products one int32, nn's `int8_vector` doors — or exact, chosen for every
 #   worker at once from where the experts run and what each family declares: whether the CPU's family prefers A
@@ -240,10 +232,12 @@ def prefers_a(machine):
 #     sides where the card's family and the CPU's answer A's doors — one arithmetic for a position's experts and a prompt's
 #     rows on either side, and each pick's product kept apart and summed once in ascending expert index, the answer the
 #     CPU alone gives (▶ integer_experts.md §2). Beside a card without A's doors the CPU keeps its integers on x86_base (⚖
-#     12-08, ▶ `int8`), and both sides are exact elsewhere. `MEASURED` node03: Qwen 4 beside a 1 GB tier a token ~6 %
+#     12-08 *"it might be necessary for older setups like the ddr3 ones with ivy bridge"*: its floats are AVX without FMA
+#     where F16C is, nn's generic bodies where it is not, its integers SSSE3's — the faster), and both sides are exact
+#     elsewhere. `MEASURED` node03: Qwen 4 beside a 1 GB tier a token ~6 %
 #     faster in A than exact; A's perplexity within 0.23 % of exact's, Inkling 2 Mini's and Qwen 4's, on the CPU alone and
 #     beside a 2 GB tier (measurements/2026-12-10_nn272_a_quality_node03.md).
-#   · THE CPU ALONE — A where its family prefers it, in the per-32 int8's place: every x86 processor; exact on Arm. ⚖
+#   · THE CPU ALONE — A where its family prefers it: every x86 processor; exact on Arm. ⚖
 #     2026-12-14 (NN-292) *"if they are the same then yea we promote it, it is just a config change and the users can set
 #     experts_int8 = false manually"*, then A on every x86 CPU. `MEASURED` the DL380's Gold 6252 (AVX-512 with VNNI), four
 #     interleaved rounds an arm: the prompt within 1 % of exact's, the decode 2.6 % (GLM 5.3 Flash) and 9.0 % (Qwen 3.6
@@ -267,30 +261,6 @@ def arithmetic(experts_int8, machine, cpu=True, card=False):
     if cpu:
         return "a" if prefers_a(machine) else "exact"
     return "exact"
-
-
-def int8(experts_int8, machine, applies=True, tier=False):
-    """`experts_int8` as a config says it, or where it leaves it out (`None`) the CPU's own: the products in integers where
-    the experts are the CPU's (`applies`) and its family is x86's — x86_base, and x86_avx2 with AVX-512 or without (⚖
-    2026-12-14, NN-292: ▶ the rule above `arithmetic`) — and exact on Arm. ⛳ AND EXACT
-    BESIDE A CARD'S TIER (`tier`), unless a config names it (NN-265): the card computes its tier's experts, and a prompt's
-    streamed onto it, exactly where its family answers no integer doors (▶ INT8_CARD_FAMILIES: there a named int8 is the
-    card's tables' too) — so a position's experts on the CPU in integers
-    and the same expert in a prompt's rows on the card would be two arithmetics, and the prompt read as rows parts from it
-    read a position at a time (Qwen 4's check 0.266 against the model's own 0.263; Inkling 2's steps after the prompt
-    1.513 against 1.166 — measurements/2026-12-08_inkling_int8_card_node03.md). x86_base keeps its integers beside a tier
-    too (⚖ 12-08 *"it might be necessary for older setups like the ddr3 ones with ivy bridge"*): its floats are AVX without
-    FMA where F16C is, nn's generic bodies where it is not (Sandy Bridge), its integers SSSE3's — the faster, and the
-    two forms part there until a card multiplies its tier's experts in integers too. ⚖ 2026-12-03
-    *"it feels like i should make the int8 auto select as true with avx and avx2 but maybe as false with avx512/vnni"*,
-    2026-12-04 *"go with the int8 split"*. `MEASURED` a token's eight experts drawn from 8,000 MB on one Gold 6252 socket
-    (measurements/2026-12-03_nn223_gemm_peak_dl380.md ③): AVX2's integers 1.7× its exact, AVX-512's (VNNI) 1.17 – 1.29×;
-    node03's Broadwell ~2× (measurements/2026-12-03_nn252_x86_base_experts_node03.md ⑥); x86_base's integer bodies are
-    SSSE3's, nn's own bytes (NN-252)."""
-    if experts_int8 is None:
-        cpu = getattr(machine, "cpu", None)
-        return bool(applies) and (cpu == "x86_base" or cpu == "x86_avx2" and not tier)
-    return bool(experts_int8)
 
 
 def cpu_device(machine, need=0):

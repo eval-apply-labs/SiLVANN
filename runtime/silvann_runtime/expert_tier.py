@@ -101,7 +101,7 @@ NOTE_STREAM = 1 << 62                   # a note's line with this bit streams, i
 
 def tier(m, name, type_, experts, top_k, hidden, inter, plan, layers, sources=None, parts=1, part_plan=None, gate_row=0,
          down_row=0, landing=0, landing_line=3, ranks=1, shared=0, stream=None, stream_batch=STREAM_BATCH,
-         slots=None, backings=None, part_shapes=None):
+         slots=None, backings=None, part_shapes=None, down_by_rows=False):
     """A card's tier of routed experts as nn reads it (▶ NN__EXPERT_TIER__), bound by `name`: the card's collection, the
     card slot's `plan`, and — where the CPUs keep every expert — `sources`, {layer: the name of a node array of that layer's
     addresses, part p of expert x at x · parts + p}, with a part slot's `part_plan` and the row bytes the stitch splices
@@ -122,6 +122,8 @@ def tier(m, name, type_, experts, top_k, hidden, inter, plan, layers, sources=No
     the file, each part into its own worker's cache, before their copy to the ring (nn's BACKINGS, NN-165).
     `part_shapes`, [(inner width, part plan)] a part: parts of unequal widths, each slot its own plan (nn's PART_SHAPES,
     NN-167 — DeepSeek's 2,304 over two sockets, 1,024 and 1,280); an inclusive tier's, or a disk cache's (`slots`).
+    `down_by_rows`: a part's down its own `hidden / parts` whole rows and their scales, not its columns of every row (nn's
+    DOWN_BY_ROWS, NN-306 — Qwen 4's sockets split by output rows); the parts even.
     Made as the card's worker, it opens that card's landing pad, which every promotion is moved through (▶ `pad_bytes`)."""
     m.must("(sys__closure_bindings__add %d '%s %d)" % (m.env, LANDING_LINE, int(landing_line)), "the binding " + LANDING_LINE,
            "sys__value_true")
@@ -147,7 +149,7 @@ def tier(m, name, type_, experts, top_k, hidden, inter, plan, layers, sources=No
         m.table(name + "_parts", [c for w, q in part_shapes for c in [int(w)] + off(q)])
     m.table(name, [name + "_sources" if sources else 0, type_, experts, top_k, hidden, inter] + off(plan) + [parts] + off(pp)
             + [gate_row, down_row, landing]
-            + ([2, slots["worker"], slots["type"], 0] if slots else [0, 0, 0, 0])
+            + ([2, slots["worker"], slots["type"]] if slots else [0, 0, 0]) + [1 if down_by_rows else 0]
             + [LANDING_LINE] + ([int(ranks), int(shared)] if ranks > 1 or stream is not None or backings or part_shapes else [])
             + ([int(stream) + 1 if stream is not None else 0, int(stream_batch)] if stream is not None or backings or part_shapes
                else [])

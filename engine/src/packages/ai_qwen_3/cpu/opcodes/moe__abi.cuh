@@ -40,6 +40,18 @@ static uint64_t ai_qwen_3__moe__zzprivate_mask_shared(const nn__dispatcher* nn, 
     return 0u;
 }
 
+/* ⭐ A POSITION'S DOWNS IN ASCENDING EXPERT INDEX (NN-290, ⚖ 2026-12-18, as nn's routed path lays them): `order[k]` the
+ * pick whose expert is the `k`th smallest of the `K` in `ids`, and `place[j]` pick `j`'s `k` — where its gate-and-up,
+ * its activation and its down go, so the grouped sum reads each pick's activation at its own group. */
+static void ai_qwen_3__moe__zzprivate_ascending(const uint64_t* ids, uint64_t K, uint64_t* order, uint64_t* place) {
+    for (uint64_t j = 0u; j < K; ++j) {
+        uint64_t k = j;
+        while (k > 0u && ids[order[k - 1u]] > ids[j]) { order[k] = order[k - 1u]; --k; }
+        order[k] = j;
+    }
+    for (uint64_t k = 0u; k < K; ++k) place[order[k]] = k;
+}
+
 static sys__heap_node ai_qwen_3__moe__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
     if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     uint64_t h1_at = 0, h1_room = 0, out_at = 0, out_room = 0;
@@ -87,13 +99,16 @@ static sys__heap_node ai_qwen_3__moe__zzabi_apply(const sys__heap_node* argv, un
                            (const uint16_t*)(uintptr_t)normed, v[AI_QWEN_3__MOE__ROUTER_D], E, H, over);
     const uint64_t picks = sys__node_array__create(K);
     if (picks == 0ull) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_ROOM);
-    uint64_t chosen[AI_QWEN_3__TOP_K_MAX];
-    uint32_t ids[AI_QWEN_3__TOP_K_MAX];
+    uint64_t chosen[AI_QWEN_3__TOP_K_MAX], order[AI_QWEN_3__TOP_K_MAX], place[AI_QWEN_3__TOP_K_MAX];
+    uint32_t ids[AI_QWEN_3__TOP_K_MAX], weight_at[AI_QWEN_3__TOP_K_MAX];
     const uint64_t landed = nn__routed__top_k(ctx, nn, picks, w, logits, 0u, 1.0f, E, K, chosen);
     (void)sys__heap_object__release(picks);
     if (landed != 0u) return sys__engine__abi__error(landed);
+    for (uint64_t j = 0u; j < K; ++j) if (chosen[j] >= E) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_EXPERT);
+    ai_qwen_3__moe__zzprivate_ascending(chosen, K, order, place);
 
-    /* ③ the normed input rotated once, for every gate_up — by ①'s door, with the norm; ④ every gate_up in one launch */
+    /* ③ the normed input rotated once, for every gate_up — by ①'s door, with the norm; ④ every gate_up in one launch,
+     *   each pick's at its place */
     nn__matrix_groups up = {};
     for (uint64_t j = 0u; j < K; ++j) {
         sys__heap_node me;
@@ -102,8 +117,9 @@ static sys__heap_node ai_qwen_3__moe__zzabi_apply(const sys__heap_node* argv, un
         const uint64_t slot = me.args[NN__EXPERT__SLOT_AT];
         up.codes[j] = slot;
         up.luts[j] = slot + v[AI_QWEN_3__MOE__EXPERT_UP_LUT];
-        up.rows[j] = 2u * I; up.d[j] = v[AI_QWEN_3__MOE__EXPERT_D]; up.out_at[j] = j * 2u * I;
-        ids[j] = (uint32_t)chosen[j];
+        up.rows[j] = 2u * I; up.d[j] = v[AI_QWEN_3__MOE__EXPERT_D]; up.out_at[j] = place[j] * 2u * I;
+        ids[place[j]] = (uint32_t)chosen[j];
+        weight_at[place[j]] = (uint32_t)j;
         chosen[j] = slot;                              /* from here on, the slot: the downs need it too */
     }
     const uint64_t sd = v[AI_QWEN_3__MOE__SHARED_D];
@@ -121,28 +137,31 @@ static sys__heap_node ai_qwen_3__moe__zzabi_apply(const sys__heap_node* argv, un
     nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)signs, (K + 1u) * I, over);
     nn->nn__vector__sigmoid_fp16_fp16((uint16_t*)(uintptr_t)(w + 2u * K), (const uint16_t*)(uintptr_t)(gu + 2u * (K + 1u) * 2u * I), 1u, over);
 
-    /* ⑧ every down in one launch, weighted, onto h1 */
+    /* ⑧ every down in one launch, weighted, onto h1 — the picks in ascending expert index, the shared expert last */
     nn__matrix_groups down = {};
-    for (uint64_t j = 0u; j < K; ++j) {
-        down.codes[j] = chosen[j] + v[AI_QWEN_3__MOE__EXPERT_DOWN];
-        down.luts[j] = chosen[j] + v[AI_QWEN_3__MOE__EXPERT_DOWN_LUT];
-        down.rows[j] = H; down.d[j] = v[AI_QWEN_3__MOE__EXPERT_D]; down.out_at[j] = j;   /* its weight */
+    for (uint64_t k = 0u; k < K; ++k) {
+        const uint64_t j = order[k];
+        down.codes[k] = chosen[j] + v[AI_QWEN_3__MOE__EXPERT_DOWN];
+        down.luts[k] = chosen[j] + v[AI_QWEN_3__MOE__EXPERT_DOWN_LUT];
+        down.rows[k] = H; down.d[k] = v[AI_QWEN_3__MOE__EXPERT_D]; down.out_at[k] = j;   /* its weight, the router's `j`th */
     }
     down.codes[K] = at[AI_QWEN_3__MOE__SHARED_DOWN]; down.luts[K] = at[AI_QWEN_3__MOE__SHARED_DOWN_LUT];
     down.rows[K] = H; down.d[K] = sd; down.out_at[K] = K;
     down.count = K + 1u;
     nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16((uint16_t*)(uintptr_t)out_at, down, (const uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)w,
                                       (const uint16_t*)(uintptr_t)h1_at, H, I, over);
-    /* ⑨ the masks, when the table carries them: the routed experts' (one `r`, a `v` each), then the shared expert's */
+    /* ⑨ the masks, when the table carries them: the routed experts' (one `r`, a `v` each), then the shared expert's — the
+     *   picks at their places, each its expert and its weight's place (laid in the router's logits, read already) */
     uint64_t mk[3], mroom[3];
     bool masked = false;
     if (!ai_qwen_3__table__zzpackage_mask(table, AI_QWEN_3__MOE__MASK, mk, mroom, &masked)) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
     if (masked) {
-        if (!nn__primitives__fits(H, mroom[0]) || !nn__primitives__fits(E * I, mroom[1]) || mroom[2] < 8u * K)
+        if (!nn__primitives__fits(H, mroom[0]) || !nn__primitives__fits(E * I, mroom[1]) || mroom[2] < 8u * K || 2u * n_logits < 4u * K)
             return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
-        if (!sys__memory__write(ctx->family, (void*)(uintptr_t)mk[2], ids, 4u * K)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+        if (!sys__memory__write(ctx->family, (void*)(uintptr_t)mk[2], ids, 4u * K)
+         || !sys__memory__write(ctx->family, (void*)(uintptr_t)logits, weight_at, 4u * K)) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
         nn->nn__vector__rank_1_dots((float*)(uintptr_t)(mk[2] + 4u * K), (const uint16_t*)(uintptr_t)mk[1], (const uint32_t*)(uintptr_t)mk[2],
-                          (const uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)w, 0, K, I, I, 1u);
+                          (const uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)w, (const uint32_t*)(uintptr_t)logits, K, I, I, 1u);
         nn->nn__matrix__rank_1_add((uint16_t*)(uintptr_t)out_at, (const uint16_t*)(uintptr_t)mk[0], (const float*)(uintptr_t)(mk[2] + 4u * K),
                          1u, K, H, 0u, over);
     }
@@ -217,10 +236,14 @@ static sys__heap_node ai_qwen_3__moe_n__zzabi_apply(const sys__heap_node* argv, 
         return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
 
     if (!rotated && !each) nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)hmrot, (const uint16_t*)(uintptr_t)hm, (const uint16_t*)(uintptr_t)signs, T * n_hm, over);
-    /* each row's gate_ups: its experts and the shared gate and up into its K + 1 pairs, the shared logit into `lg` */
+    /* each row's gate_ups: its experts, each at its place (▶ `ai_qwen_3__moe__zzprivate_ascending`), and the shared gate
+     *   and up into its K + 1 pairs, the shared logit into `lg` */
+    uint64_t order[4u * AI_QWEN_3__TOP_K_MAX], place[AI_QWEN_3__TOP_K_MAX];
     for (uint64_t r = 0u; r < T; ++r) {
         nn__matrix_groups up = {};
         const uint64_t gu_r = gu + 2u * r * n_gu;
+        for (uint64_t j = 0u; j < K; ++j) if (chosen[r * K + j] >= E) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_EXPERT);
+        ai_qwen_3__moe__zzprivate_ascending(chosen + r * K, K, order + r * K, place);
         for (uint64_t j = 0u; j < K; ++j) {
             sys__heap_node me;
             const uint64_t e = chosen[r * K + j];
@@ -228,7 +251,7 @@ static sys__heap_node ai_qwen_3__moe_n__zzabi_apply(const sys__heap_node* argv, 
              || me.args[NN__EXPERT__SLOT_TYPE] != type) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_EXPERT);
             const uint64_t slot = me.args[NN__EXPERT__SLOT_AT];
             up.codes[j] = slot; up.luts[j] = slot + v[AI_QWEN_3__MOE__EXPERT_UP_LUT];
-            up.rows[j] = 2u * I; up.d[j] = v[AI_QWEN_3__MOE__EXPERT_D]; up.out_at[j] = j * 2u * I;
+            up.rows[j] = 2u * I; up.d[j] = v[AI_QWEN_3__MOE__EXPERT_D]; up.out_at[j] = place[j] * 2u * I;
             chosen[r * K + j] = slot;                    /* from here on, the slot: the downs need it too */
         }
         up.codes[K] = at[AI_QWEN_3__MOE__SHARED_GATE];      up.luts[K] = at[AI_QWEN_3__MOE__SHARED_GATE_LUT];
@@ -247,10 +270,11 @@ static sys__heap_node ai_qwen_3__moe_n__zzabi_apply(const sys__heap_node* argv, 
         nn->nn__vector__sigmoid_fp16_fp16((uint16_t*)(uintptr_t)(w + 2u * (r * n_w + K)), (const uint16_t*)(uintptr_t)(lg + 2u * r * 8u), 1u, over);
     for (uint64_t r = 0u; r < T; ++r) {
         nn__matrix_groups down = {};
-        for (uint64_t j = 0u; j < K; ++j) {
-            down.codes[j] = chosen[r * K + j] + v[AI_QWEN_3__MOE__EXPERT_DOWN];
-            down.luts[j] = chosen[r * K + j] + v[AI_QWEN_3__MOE__EXPERT_DOWN_LUT];
-            down.rows[j] = H; down.d[j] = v[AI_QWEN_3__MOE__EXPERT_D]; down.out_at[j] = j;
+        for (uint64_t k = 0u; k < K; ++k) {
+            const uint64_t j = order[r * K + k];
+            down.codes[k] = chosen[r * K + j] + v[AI_QWEN_3__MOE__EXPERT_DOWN];
+            down.luts[k] = chosen[r * K + j] + v[AI_QWEN_3__MOE__EXPERT_DOWN_LUT];
+            down.rows[k] = H; down.d[k] = v[AI_QWEN_3__MOE__EXPERT_D]; down.out_at[k] = j;
         }
         down.codes[K] = at[AI_QWEN_3__MOE__SHARED_DOWN]; down.luts[K] = at[AI_QWEN_3__MOE__SHARED_DOWN_LUT];
         down.rows[K] = H; down.d[K] = sd; down.out_at[K] = K;
@@ -423,7 +447,7 @@ static bool ai_qwen_3__moe__zzprivate_routed(uint64_t table, const uint64_t* at,
     r->hidden = H; r->inter = I; r->experts = v[AI_QWEN_3__EXP__EXPERTS]; r->top_k = K; r->bits = v[AI_QWEN_3__EXP__EXPERT_D];
     r->up_lut = v[AI_QWEN_3__EXP__UP_LUT]; r->down = v[AI_QWEN_3__EXP__DOWN]; r->down_lut = v[AI_QWEN_3__EXP__DOWN_LUT];
     r->first = 0u; r->count = r->experts; r->limit = 0.0f;                                /* every expert; SwiGLU as it is */
-    r->int8 = arithmetic == 1u; r->int8_vector = arithmetic == 3u || arithmetic == 4u; r->apart = arithmetic == 4u;
+    r->int8_vector = arithmetic == 3u || arithmetic == 4u; r->apart = arithmetic == 4u;
     r->signs = at[AI_QWEN_3__EXP__SIGNS]; r->zero = at[AI_QWEN_3__EXP__ZERO];
     r->scratch = at[AI_QWEN_3__EXP__SCRATCH]; r->scratch_room = room[AI_QWEN_3__EXP__SCRATCH];
     r->hand_bytes = AI_QWEN_3__HAND__ROW(H, I, K); r->picks_at = AI_QWEN_3__HAND__PICKS(H, I); r->batch = AI_QWEN_3__EXP__BATCH;
@@ -459,8 +483,9 @@ static uint64_t ai_qwen_3__moe__zzprivate_mask_picks(sys__engine__ctx* ctx, cons
  *   hand `pre_expert` queued is whole — and nothing computed; the next call without it computes the card's picks. In
  *   between the CPUs start on theirs, so they run beside the card's (▶ lisp/qwen3_5.lisp ⑤). It answers how many picks
  *   it left the CPUs, so a position whose every pick the card holds hands them nothing (▶ lisp/qwen4_exp.lisp `close`).
- * ⭐ WITH THE TABLE'S CELL 4, A's PRODUCTS APART (▶ AI_QWEN_3__EXP__INT8): `routed` K·H floats, each pick this worker
- *   computes its `w · down` in its own slot and every other slot 0 — summed once every worker's are in, by `experts_sum`. */
+ * ⭐ WITH THE TABLE'S CELL 4, A's VALUES APART (▶ AI_QWEN_3__EXP__INT8): `routed` K·H floats and K more, each pick this
+ *   worker computes its `down` in its own slot and its weight `w` beside the slots, every other slot and weight 0 —
+ *   summed once every worker's are in, by `experts_sum`. */
 static sys__heap_node ai_qwen_3__experts__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
     if (argc != 4u && argc != 5u && argc != 6u && argc != 8u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     const bool visit_only = argc == 6u;
@@ -493,16 +518,17 @@ static sys__heap_node ai_qwen_3__experts__zzabi_apply(const sys__heap_node* argv
     bool masked = false;
     if (!ai_qwen_3__table__zzpackage_mask(table, AI_QWEN_3__EXP__MASK, mk, mroom, &masked))
         return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
-    /* the products' arithmetic where the table says it (▶ AI_QWEN_3__EXP__INT8): exact, nn's int8 gemvs, A, or A with each
-     *   pick's product apart — `routed` then K·H floats, a slot a pick, and no mask (its terms are halves onto a sum) */
+    /* the products' arithmetic where the table says it (▶ AI_QWEN_3__EXP__INT8): exact, A, or A with each
+     *   pick's value apart — `routed` then K·H floats, a slot a pick, and the K weights after them, and no mask (its terms
+     *   are halves onto a sum) */
     uint64_t arithmetic = 0u;
     if (sys__node_array__length(table) > AI_QWEN_3__EXP__INT8) {
         const sys__heap_node f = sys__node_array__borrow(table, AI_QWEN_3__EXP__INT8);
-        if (f.dtype != SYS__KIND__VALUE_INT || (f.args[0] != 0u && f.args[0] != 1u && f.args[0] != 3u && f.args[0] != 4u))
+        if (f.dtype != SYS__KIND__VALUE_INT || (f.args[0] != 0u && f.args[0] != 3u && f.args[0] != 4u))
             return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
         arithmetic = f.args[0];
     }
-    if (!nn__primitives__fits(arithmetic == 4u ? 2u * K * H : H, routed_room) || (arithmetic == 4u && masked))
+    if (!nn__primitives__fits(arithmetic == 4u ? 2u * K * (H + 1u) : H, routed_room) || (arithmetic == 4u && masked))
         return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
     nn__routed r;
     if (!ai_qwen_3__moe__zzprivate_routed(table, at, room, v, arithmetic, &r)) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
@@ -547,9 +573,9 @@ static sys__heap_node ai_qwen_3__experts__zzabi_apply(const sys__heap_node* argv
     return nn_abi__answer__operand(&argv[3]);
 }
 
-/* `(ai_qwen_3__experts_sum products [others] picks planes routed)` -> `routed`: a position's picks' products, which each
- * worker computing them left apart (its experts table's cell 4), added once in ascending expert index into `routed` —
- * `others`, where it is handed, another worker's slots added in, each slot one worker's and the other's 0. The answer is
+/* `(ai_qwen_3__experts_sum products [others] picks planes routed)` -> `routed`: a position's picks' values and weights,
+ * which each worker computing them left apart (its experts table's cell 4), added once in ascending expert index into
+ * `routed` — `others`, where it is handed, another worker's slots added in, each slot one worker's and the other's 0. The answer is
  * the one a worker computing every pick gives with cell 3, to the bit (▶ nn's `nn__routed__sum`): where an expert ran
  * changes nothing. `planes` is an experts table of the worker that sums — its shape and its zeros; its products A's (cell 3
  * or 4), the only ones kept apart. */
@@ -571,7 +597,7 @@ static sys__heap_node ai_qwen_3__experts_sum__zzabi_apply(const sys__heap_node* 
     const uint64_t H = v[AI_QWEN_3__EXP__HIDDEN], K = v[AI_QWEN_3__EXP__TOP_K], E = v[AI_QWEN_3__EXP__EXPERTS];
     if (f.dtype != SYS__KIND__VALUE_INT || (f.args[0] != 3u && f.args[0] != 4u)
      || H == 0u || K == 0u || K > E || K > AI_QWEN_3__HAND__WEIGHTS || K > NN__ROUTED__PICKS_MAX || H > (1ull << 24)
-     || !nn__primitives__fits(2u * K * H, p_room) || (at == 1u && !nn__primitives__fits(2u * K * H, o_room))
+     || !nn__primitives__fits(2u * K * (H + 1u), p_room) || (at == 1u && !nn__primitives__fits(2u * K * (H + 1u), o_room))
      || !nn__primitives__fits(H, r_room) || !nn__primitives__fits(H, room[AI_QWEN_3__EXP__ZERO]))
         return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
     nn__routed r;
@@ -673,16 +699,26 @@ static sys__heap_node ai_qwen_3__post_expert__zzabi_apply(const sys__heap_node* 
  *   experts_up     `(ai_qwen_3__experts_up hand picks planes act)` -> `act`: K × I halves, this part's I/P of each
  *                  expert's activations in their places and ZERO everywhere else
  *   experts_down   `(ai_qwen_3__experts_down hand picks planes act other routed)` -> `routed`: H halves, this
- *                  part's H/P rows of Σ_j w[j] · down_j(rotate(act + other)) in their places and ZERO elsewhere
+ *                  part's H/P rows of Σ_j w[j] · down_j(rotate(act + other)) in their places and ZERO elsewhere — or,
+ *                  A's values apart (▶ AI_QWEN_3__EXP__PART_INT8's 4), K·H floats and K more, each pick's rows of
+ *                  its value in its slot and, from the part that holds the first row, its weight beside the slots
  * ⭐ THE ZEROS ARE THE GATHER: the parts' activations are added rather than interleaved, and the parts' routed sums
- *   too, so every crossing is a whole buffer and no door needs a stride. Adding a zero is exact, and every row is
- *   the row the one-worker verb computes, so the parts together give its answer bit for bit.
+ *   too, so every crossing is a whole buffer. Adding a zero is exact, and every row is the row the one-worker verb
+ *   computes, so the parts together give its answer bit for bit — each weight too, one part's and the others' 0.
+ * ⭐ A PICK A CARD'S TIER HOLDS — marked by its visit, numbered `experts` past its expert (▶ nn's `nn__routed__visit`)
+ *   — is the card's: both verbs leave it out, its activations zero and its rows of the sum not added, so the parts
+ *   together give the sum of the picks the tier left them, in their order.
  * ⛳ Every pick must be resident: the split is for experts held in memory (the loader's reads are one pool). */
 typedef struct ai_qwen_3__moe__part {
     uint64_t H, I, K, P, s, n, d;               /* n = I / P */
+    bool     a;                                 /* A's products (▶ AI_QWEN_3__EXP__PART_INT8), else exact */
+    bool     apart;                             /* ...each pick's kept apart, `routed` K·H floats (its 4) */
     uint64_t up_lut, down, down_lut;            /* offsets inside a part's slot */
     uint64_t scratch, scratch_room, signs, zero;
-    uint64_t slot[AI_QWEN_3__HAND__WEIGHTS];
+    uint64_t live;                              /* the picks no card's tier holds */
+    uint64_t pick[AI_QWEN_3__HAND__WEIGHTS];    /* ...each one's place among the K, in ascending expert index */
+    uint64_t slot[AI_QWEN_3__HAND__WEIGHTS];    /* ...and its slot */
+    uint64_t place[AI_QWEN_3__HAND__WEIGHTS];   /* pick `j`'s place among all K by expert index (▶ `ascending`) */
 } ai_qwen_3__moe__part;
 
 /* The part's table and picks read, and every pick's slot found. Zero when all is well, else the fault. */
@@ -705,17 +741,42 @@ static uint64_t ai_qwen_3__moe__zzprivate_part(const sys__heap_node* argv, ai_qw
      || sys__node_array__length(picks) < p->K || !nn__primitives__fits(p->H, room[AI_QWEN_3__EXP__ZERO]))
         return AI_QWEN_3__MOE__FAULT_TABLE;
     p->n = p->I / p->P;
+    p->a = p->apart = false;
+    if (sys__node_array__length(argv[2].args[0]) > AI_QWEN_3__EXP__PART_INT8) {
+        const sys__heap_node f = sys__node_array__borrow(argv[2].args[0], AI_QWEN_3__EXP__PART_INT8);
+        if (f.dtype != SYS__KIND__VALUE_INT || (f.args[0] != 0u && f.args[0] != 3u && f.args[0] != 4u)) return AI_QWEN_3__MOE__FAULT_TABLE;
+        p->a = f.args[0] == 3u || f.args[0] == 4u;
+        p->apart = f.args[0] == 4u;
+    }
+    /* A's doors take whole 32s of columns, at 4 or 8 bits */
+    if (p->a && ((p->d != 4u && p->d != 8u) || p->H % 32u != 0u || p->I % 32u != 0u)) return AI_QWEN_3__MOE__FAULT_TABLE;
     p->scratch = at[AI_QWEN_3__EXP__SCRATCH]; p->scratch_room = room[AI_QWEN_3__EXP__SCRATCH];
     p->signs = at[AI_QWEN_3__EXP__SIGNS]; p->zero = at[AI_QWEN_3__EXP__ZERO];
     sys__node_array_walk pw;
     if (!sys__node_array__walk(picks, 0ull, &pw)) return AI_QWEN_3__MOE__FAULT_EXPERT;
+    uint64_t ids[AI_QWEN_3__HAND__WEIGHTS], slot_of[AI_QWEN_3__HAND__WEIGHTS], order[AI_QWEN_3__HAND__WEIGHTS];
+    bool     held[AI_QWEN_3__HAND__WEIGHTS];
     for (uint64_t j = 0u; j < p->K; ++j, sys__node_array__next(&pw)) {
         const sys__heap_node* pick = sys__node_array__walk_cell(&pw);
+        if (pick == 0 || pick->dtype != SYS__KIND__VALUE_INT || pick->args[0] >= 2u * E) return AI_QWEN_3__MOE__FAULT_EXPERT;
+        held[j] = pick->args[0] >= E;                     /* a card's tier holds it (▶ the marks above) */
+        ids[j] = held[j] ? pick->args[0] - E : pick->args[0];
+        if (held[j]) continue;
         sys__heap_node me;
-        if (pick == 0 || pick->dtype != SYS__KIND__VALUE_INT || pick->args[0] >= E || !nn__expert__slot(layer, type, pick->args[0], &me)
+        if (!nn__expert__slot(layer, type, pick->args[0], &me)
          || me.args[NN__EXPERT__SLOT_AT] == 0ull || me.args[NN__EXPERT__SLOT_TYPE] != type)
             return AI_QWEN_3__MOE__FAULT_EXPERT;
-        p->slot[j] = me.args[NN__EXPERT__SLOT_AT];
+        slot_of[j] = me.args[NN__EXPERT__SLOT_AT];
+    }
+    /* every pick's place by its expert, the tier's among them, and the live picks in that order: so each part's sum, and
+     *   each pick's activation row, follow ascending expert index (NN-290) */
+    ai_qwen_3__moe__zzprivate_ascending(ids, p->K, order, p->place);
+    p->live = 0u;
+    for (uint64_t k = 0u; k < p->K; ++k) {
+        const uint64_t j = order[k];
+        if (held[j]) continue;
+        p->pick[p->live] = j;
+        p->slot[p->live++] = slot_of[j];
     }
     return 0ull;
 }
@@ -739,12 +800,19 @@ static sys__heap_node ai_qwen_3__experts_up__zzabi_apply(const sys__heap_node* a
     const uint64_t gu = p.scratch;
     nn->nn__vector__zero((uint16_t*)(uintptr_t)gu, p.K * 2u * p.I);
     nn__matrix_groups up = {};
-    for (uint64_t j = 0u; j < p.K; ++j) {
-        up.codes[j] = p.slot[j]; up.luts[j] = p.slot[j] + p.up_lut;
-        up.rows[j] = 2u * p.n; up.d[j] = p.d; up.out_at[j] = j * 2u * p.I + p.s * 2u * p.n;
+    for (uint64_t g = 0u; g < p.live; ++g) {             /* a pick a card's tier holds keeps its zeros */
+        up.codes[g] = p.slot[g]; up.luts[g] = p.slot[g] + p.up_lut;
+        up.rows[g] = 2u * p.n; up.d[g] = p.d; up.out_at[g] = p.place[p.pick[g]] * 2u * p.I + p.s * 2u * p.n;
     }
-    up.count = p.K;
-    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)hand, p.H, over);
+    up.count = p.live;
+    if (p.live == 0u)
+        ;
+    else if (p.a && p.d == 4u)
+        nn->nn__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)hand, p.H, over);
+    else if (p.a)
+        nn->nn__vector__matrix_multiply_vector_grouped_int8_tq8_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)hand, p.H, over);
+    else
+        nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)hand, p.H, over);
     nn->nn__matrix__silu_multiply((uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)gu, p.K * p.P, p.n, over);
     return nn_abi__answer__operand(&argv[3]);
 }
@@ -759,16 +827,25 @@ static sys__heap_node ai_qwen_3__experts_down__zzabi_apply(const sys__heap_node*
     const uint64_t fault_reason = ai_qwen_3__moe__zzprivate_part(argv, &p);
     if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
     if (!nn__primitives__fits(AI_QWEN_3__HAND__HALVES(p.H, p.I), hand_room) || !nn__primitives__fits(p.K * p.I, act_room)
-     || !nn__primitives__fits(p.K * p.I, other_room) || !nn__primitives__fits(p.H, routed_room))
+     || !nn__primitives__fits(p.K * p.I, other_room) || !nn__primitives__fits(p.apart ? 2u * p.K * (p.H + 1u) : p.H, routed_room))
         return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
     if (!nn__primitives__fits(2u * p.K * p.I, p.scratch_room)) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_ROOM);
     const nn__dispatcher* nn = nn__dispatcher__for(ctx);
     if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
     unsigned int* over = ctx->fault_word;
     const uint64_t whole = p.scratch, actr = whole + 2u * p.K * p.I, w = hand + 2u * p.H;
-    const uint64_t rows = p.H / p.P, first = p.s * rows;
-    /* ⛳ With more than two parts `other` is the others' activations already summed — the program adds them. */
-    nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)whole, (const uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)other, p.K * p.I, over);
+    const uint64_t rows = p.H / p.P, first = p.s * rows, L = p.live;
+    nn->nn__vector__zero((uint16_t*)(uintptr_t)routed, p.apart ? 2u * p.K * (p.H + 1u) : p.H);
+    if (L == 0u) return nn_abi__answer__operand(&argv[5]);
+    /* ⛳ With more than two parts `other` is the others' activations already summed — the program adds them. `act` and
+     *   `other` hold each pick's row at its place by expert index; the picks a card's tier holds left out, each live pick's
+     *   rows added into its place among the live picks, in the same order */
+    if (L == p.K)
+        nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)whole, (const uint16_t*)(uintptr_t)act, (const uint16_t*)(uintptr_t)other, p.K * p.I, over);
+    else
+        for (uint64_t g = 0u; g < L; ++g)
+            nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)(whole + 2u * g * p.I), (const uint16_t*)(uintptr_t)(act + 2u * p.place[p.pick[g]] * p.I),
+                                               (const uint16_t*)(uintptr_t)(other + 2u * p.place[p.pick[g]] * p.I), p.I, over);
     /* ⛔ each pick's activations are rotated as its own I, in the ladder of 512s, a 256 and a 128 that I alone makes: one
      *   launch over every pick where I is whole 512s, so no block straddles two picks, one launch of the ladder a row a
      *   pick where I is whole 128s, and a launch a pick otherwise — as nn's routed experts rotate theirs
@@ -777,24 +854,48 @@ static sys__heap_node ai_qwen_3__experts_down__zzabi_apply(const sys__heap_node*
      *   HF's is 11751 (measurements/2026-10-31_nn141_flash_next_node03.md). */
     if (p.I % 512u == 0u)
         nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)whole, (const uint16_t*)(uintptr_t)p.signs,
-                               p.K * p.I, over);
+                               L * p.I, over);
     else if (p.I % 128u == 0u)
         nn->nn__matrix__hadamard_ladder((uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)whole, (const uint16_t*)(uintptr_t)p.signs,
-                                    p.I, p.K, over);
+                                    p.I, L, over);
     else
-        for (uint64_t j = 0u; j < p.K; ++j)
+        for (uint64_t j = 0u; j < L; ++j)
             nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(actr + 2u * j * p.I), (const uint16_t*)(uintptr_t)(whole + 2u * j * p.I),
                                    (const uint16_t*)(uintptr_t)p.signs, p.I, over);
-    nn->nn__vector__zero((uint16_t*)(uintptr_t)routed, p.H);
-    nn__matrix_groups down = {};
-    for (uint64_t j = 0u; j < p.K; ++j) {
-        down.codes[j] = p.slot[j] + p.down; down.luts[j] = p.slot[j] + p.down_lut;
-        down.rows[j] = rows; down.d[j] = p.d; down.out_at[j] = j;   /* its pick's weight */
+    if (p.apart) {
+        /* ⭐ A's VALUES APART: each live pick's rows of its value into its own slot of H, at this part's rows, and its
+         *   weight beside the K slots from the part that holds the first row — the others' zero, so the parts' slots
+         *   added give each weight once (▶ AI_QWEN_3__EXP__PART_INT8's 4) */
+        nn__matrix_groups one = {};
+        for (uint64_t g = 0u; g < L; ++g) {
+            one.codes[g] = p.slot[g] + p.down; one.luts[g] = p.slot[g] + p.down_lut;
+            one.rows[g] = rows; one.d[g] = p.d; one.out_at[g] = p.pick[g];
+        }
+        one.count = L;
+        (p.d == 4u ? nn->nn__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16
+                   : nn->nn__vector__matrix_multiply_vector_grouped_products_int8_tq8_tqfp16_fp16)(
+            (float*)(uintptr_t)routed, one, (const uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)(p.s == 0u ? w : p.zero),
+            p.K, p.H, first, rows, p.I);
+        return nn_abi__answer__operand(&argv[5]);
     }
-    down.count = p.K;
-    nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16((uint16_t*)(uintptr_t)(routed + 2u * first), down, (const uint16_t*)(uintptr_t)actr,
-                                      (const uint16_t*)(uintptr_t)w, (const uint16_t*)(uintptr_t)(p.zero + 2u * first),
-                                      rows, p.I, over);
+    nn__matrix_groups down = {};
+    for (uint64_t g = 0u; g < L; ++g) {
+        down.codes[g] = p.slot[g] + p.down; down.luts[g] = p.slot[g] + p.down_lut;
+        down.rows[g] = rows; down.d[g] = p.d; down.out_at[g] = p.pick[g];   /* its pick's weight */
+    }
+    down.count = L;
+    if (p.a && p.d == 4u)
+        nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16((uint16_t*)(uintptr_t)(routed + 2u * first), down,
+                                      (const uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)w,
+                                      (const uint16_t*)(uintptr_t)(p.zero + 2u * first), rows, p.I, over);
+    else if (p.a)
+        nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq8_tqfp16_fp16((uint16_t*)(uintptr_t)(routed + 2u * first), down,
+                                      (const uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)w,
+                                      (const uint16_t*)(uintptr_t)(p.zero + 2u * first), rows, p.I, over);
+    else
+        nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16((uint16_t*)(uintptr_t)(routed + 2u * first), down,
+                                      (const uint16_t*)(uintptr_t)actr, (const uint16_t*)(uintptr_t)w,
+                                      (const uint16_t*)(uintptr_t)(p.zero + 2u * first), rows, p.I, over);
     return nn_abi__answer__operand(&argv[5]);
 }
 
@@ -1020,14 +1121,13 @@ static sys__heap_node ai_qwen_3__experts_rows__zzabi_apply(const sys__heap_node*
     bool tier_ok = true;
     const bool holds = ai_qwen_3__moe__zzprivate_tier(argv, argc, 4u, v[AI_QWEN_3__EXP__LAYER], &tier, &tier_ok);
     if (!tier_ok) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
-    /* a prompt's rows on the CPU in integers unless the table says exact, a card's tier's exactly — and A on either side
-     *   where the table says A (▶ AI_QWEN_3__EXP__INT8) */
-    uint64_t arithmetic = holds ? 0u : 1u;
+    /* a prompt's rows exact, or A on either side where the table says A (▶ AI_QWEN_3__EXP__INT8) */
+    uint64_t arithmetic = 0u;
     if (sys__node_array__length(table) > AI_QWEN_3__EXP__INT8) {
         const sys__heap_node f = sys__node_array__borrow(table, AI_QWEN_3__EXP__INT8);
-        if (f.dtype != SYS__KIND__VALUE_INT || (f.args[0] != 0u && f.args[0] != 1u && f.args[0] != 3u))
+        if (f.dtype != SYS__KIND__VALUE_INT || (f.args[0] != 0u && f.args[0] != 3u))
             return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
-        if (!holds || f.args[0] == 3u) arithmetic = f.args[0];
+        arithmetic = f.args[0];
     }
     nn__routed r;
     if (!ai_qwen_3__moe__zzprivate_routed(table, at, room, v, arithmetic, &r)) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);

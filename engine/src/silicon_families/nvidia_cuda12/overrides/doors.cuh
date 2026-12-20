@@ -67,6 +67,12 @@ static inline void nvidia_cuda12__override_doors(nn__dispatcher* nn) {
     nn->nn__vector__attention_kimi_delta_step                      = nn_nvidia_cuda12__vector__attention_kimi_delta_step;
     nn->nn__vector__attention_hyper_connection_logits                  = nn_nvidia_cuda12__vector__attention_hyper_connection_logits;
     nn->nn__vector__attention_hyper_connection_logits_fp32             = nn_nvidia_cuda12__vector__attention_hyper_connection_logits_fp32;
+    nn->nn__matrix__attention_hyper_connection_logits                  = nn_nvidia_cuda12__matrix__attention_hyper_connection_logits;
+    nn->nn__matrix__attention_hyper_connection_logits_fp32             = nn_nvidia_cuda12__matrix__attention_hyper_connection_logits_fp32;
+    nn->nn__expert__multiply_fp16                                      = nn_nvidia_cuda12__expert__multiply_fp16;
+    nn->nn__expert__multiply_fp16_rows                                 = nn_nvidia_cuda12__expert__multiply_fp16_rows;
+    nn->nn__vector__layernorm                                          = nn_nvidia_cuda12__vector__layernorm;
+    nn->nn__matrix__layernorm                                          = nn_nvidia_cuda12__matrix__layernorm;
     nn->nn__vector__attention_hyper_connection_pre                     = nn_nvidia_cuda12__vector__attention_hyper_connection_pre;
     nn->nn__vector__attention_hyper_connection_pre_fp32                = nn_nvidia_cuda12__vector__attention_hyper_connection_pre_fp32;
     nn->nn__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16      = nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16;

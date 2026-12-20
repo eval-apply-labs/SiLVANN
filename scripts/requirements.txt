@@ -3,7 +3,7 @@
 # stays inside what its release was tested with, and takes every fix below that.
 numpy>=2.0,<3
 pybind11>=3.0
-tokenizers>=0.22
+tokenizers>=0.22,<1
 huggingface_hub>=1.0,<3
 fastapi>=0.139,<1
 uvicorn>=0.51,<1

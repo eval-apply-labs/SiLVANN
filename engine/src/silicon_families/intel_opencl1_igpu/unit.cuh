@@ -25,8 +25,16 @@
  *   UHD P750 (measurements/2026-11-25_nn214_intel_opencl_phoenixnap.md): without them, Inkling 2 Mini's experts on the card
  *   refused at the boot — "would not allocate the pool" (its largest allocation 4 GiB). */
 #define KHRONOS_OPENCL1_BASE__LARGE_FLAG           (1u << 23)
-/* ⭐ AND THE PRODUCTS READ NARROW, a lane eight bytes of a row, a run eight lanes (▶ the base's kernels.cuh) */
-#define KHRONOS_OPENCL1_BASE__GEMV_NARROW          1
+/* ⭐ AND THE PRODUCTS READ WIDE, as NVIDIA's: a lane sixteen bytes of a row, a run sixteen lanes (▶ the base's kernels.cuh). In
+ *   nn's order the narrow read takes the general loop, and on the Arc Pro B70 it lost to the wide one's own: `MEASURED`
+ *   amtl-b70-01 (measurements/2026-12-19_nn290_opencl1_arc_b70.md), the 4B's decode GEMV 131.6 µs narrow, 108.7 wide — the
+ *   same bytes either way (the same 64 partials and tree). */
+#define KHRONOS_OPENCL1_BASE__GEMV_NARROW          0
+/* ⭐ AND A RUN TWO ROWS AT MOST: `MEASURED` amtl-b70-01 (measurements/2026-12-20_nn310_opencl1_decode_b70.md, `gemv_rows.sh`), the
+ *   Qwen 3.5 4B's decode with the GEMV's runs forced, profiled: 55.8 and 55.9 tokens/s at two rows a run, 51.5 and 51.7 at four,
+ *   53.3 and 53.4 as the base's door chose (four from 2,048 rows) — each row's sum the same bytes either way */
+#define KHRONOS_OPENCL1_BASE__GEMV_FOUR            0xFFFFFFFFu
+#define KHRONOS_OPENCL1_BASE__GEMV_SUM_FOUR        0xFFFFFFFFu
 #define KHRONOS_OPENCL1_BASE__BUILD_OPTIONS        " -D KHRONOS_OPENCL1_BASE__INLINE=__attribute__((always_inline))" \
                                                    " -D KHRONOS_OPENCL1_BASE__LEVELS_HELD"
 /* …the option for buffers past 4 GiB asked of the compiler first, and the program built without it where the compiler does

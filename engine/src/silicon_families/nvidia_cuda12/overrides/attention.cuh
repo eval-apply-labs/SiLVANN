@@ -368,6 +368,136 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_STREAM_BOUNDS void nvidia_cuda12__zzp
         __syncthreads();                                       /* this buffer read before the stage after next is copied into it */
     }
 }
+/* ⭐ …AND A ROW'S WHOLE LENGTH IN ONE BLOCK, WHERE NO CARD MEMORY HOLDS THE CHUNKS' SUMS: a block a (row, kv head, `CB`
+ *   columns), the stream's stages from the row's first position to its last — each chunk's chain the stream's, from 0 in
+ *   position order — and the chunks added as `chunk_add` adds them, chunk 0's the sum, then each next by `__fadd_rn`: the
+ *   same terms in the same order as the two launches and as `chunk_mix`'s thread a chain, so the same bits, written as
+ *   they write them. A row of no positions writes 0, as they do. The waits the stream's (`STAGING`'s `chunk_mix_walk`). */
+#define NVIDIA_CUDA12__ZZPRIVATE_CHUNK_WALK_G 8u   /* the most query heads a kv head the walk takes */
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_STREAM_BOUNDS void nvidia_cuda12__zzprivate_chunk_mix_walk(nvidia_cuda12__chunk_job j) {
+    __shared__ __align__(16) uint16_t vh[2][NVIDIA_CUDA12__ZZPRIVATE_CHUNK_SUB][NVIDIA_CUDA12__ZZPRIVATE_CHUNK_CB];
+    __shared__ __align__(16) float ws[2][NVIDIA_CUDA12__ZZPRIVATE_CHUNK_WALK_G][NVIDIA_CUDA12__ZZPRIVATE_CHUNK_SUB];
+    const uint32_t SUB = NVIDIA_CUDA12__ZZPRIVATE_CHUNK_SUB, CH = (uint32_t)NVIDIA_CUDA12__ZZPRIVATE_CHUNK;
+    const uint32_t tid = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
+    const uint64_t G = j.q_heads / j.kv_heads;
+    const uint32_t CB = (uint32_t)(lanes / G), tiles = (uint32_t)(j.D / CB);
+    const uint64_t b = nn__silicon__block(), ct = b % tiles, g = (b / tiles) % j.kv_heads, u = b / tiles / j.kv_heads;
+    const uint64_t len = nvidia_cuda12__zzprivate_chunk_len(&j, u), e0 = (uint64_t)ct * CB;
+    const uint32_t k = tid / CB, col = tid % CB;
+    if (len == 0u) {                                           /* the whole block alike */
+        if (k < G) nvidia_cuda12__zzprivate_chunk_write(&j, u, g * G + k, e0 + col, 0.0f);
+        return;
+    }
+    const uint64_t stages = (len + SUB - 1u) / SUB;
+    nvidia_cuda12__zzprivate_chunk_stage<NVIDIA_CUDA12__ZZPRIVATE_CHUNK_WALK_G>(vh[0], ws[0], &j, u, g, e0, CB, len, 0u,
+                                                                              (uint32_t)(len < SUB ? len : SUB), tid, lanes);
+    float part = 0.0f, sum = 0.0f;
+    for (uint64_t q = 0u; q < stages; ++q) {
+        const uint64_t t0 = q * SUB;
+        const uint32_t n = (uint32_t)(len - t0 < SUB ? len - t0 : SUB);
+        const bool ahead = q + 1u < stages;
+        if (ahead) {
+            const uint64_t t1 = t0 + SUB;
+            nvidia_cuda12__zzprivate_chunk_stage<NVIDIA_CUDA12__ZZPRIVATE_CHUNK_WALK_G>(vh[(q + 1u) % 2u], ws[(q + 1u) % 2u], &j, u, g, e0, CB, len, t1,
+                                                                                      (uint32_t)(len - t1 < SUB ? len - t1 : SUB), tid, lanes);
+        }
+        nvidia_cuda12__zzpackage_copies_landed(ahead ? 1u : 0u);
+        __syncthreads();
+        if (k < G) {
+            const uint16_t (*xv)[NVIDIA_CUDA12__ZZPRIVATE_CHUNK_CB] = vh[q % 2u];
+            const float* wk = ws[q % 2u][k];
+            uint32_t t = 0u;
+            for (; t + 8u <= n; t += 8u) {
+                float wv[8], x[8];
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) { wv[i] = wk[t + i]; x[i] = nn__silicon__half_to_float(xv[t + i][col]); }
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) part = __fmaf_rn(wv[i], x[i], part);
+            }
+            for (; t < n; ++t) part = __fmaf_rn(wk[t], nn__silicon__half_to_float(xv[t][col]), part);
+            const uint64_t end = t0 + n;
+            if (end % CH == 0u || end == len) {                /* a chunk's end: added to the sum, the next from 0 */
+                sum = end <= CH ? part : __fadd_rn(sum, part);
+                part = 0.0f;
+            }
+        }
+        __syncthreads();                                       /* this buffer read before the stage after next is copied into it */
+    }
+    if (k < G) nvidia_cuda12__zzprivate_chunk_write(&j, u, g * G + k, e0 + col, sum);
+}
+/* ⭐ …AND A GROUP OF 17 – 64 HEADS OVER ONE KV HEAD, ROWS OF THEIR OWN VALUES, A THREAD A COLUMN AND EVERY HEAD: a block a
+ *   (row, kv head, `CB` columns), a thread a column carrying each head's chain in a register — its value read once for every
+ *   head, straight from the card's memory, the block's threads its consecutive columns — and the group's weights staged as
+ *   floats `WIDE_S` positions at a time, read four at once, the same address in every thread. Each chain's terms the walk's,
+ *   from 0 in position order a chunk, the chunks added as `chunk_add` adds them: the same bits. A row of no positions writes
+ *   0, as the others do. Two waits a stage (`STAGING`'s `chunk_mix_wide`): the weights written, then read. */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIDE_G 64u        /* the most query heads a kv head */
+/* the most columns a block, a thread each: 128 — `MEASURED` (BENCH_ERNIE_ROWS_ONLY, the 5060 Ti, µs at 256 · 128 · 64): ERNIE's
+ * compressed attention, 128 rows from 95,000 in one block, 7,461 · 6,564 · 7,215; its head mix 512 wide over 37 rows 98.5 · 76.5 · 87.3 */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIDE_COLS 128u
+#define NVIDIA_CUDA12__ZZPRIVATE_WIDE_S 32u        /* positions a stage */
+/* blocks from which a job takes this kernel — fewer leave the card idle, where the chunks' sums spread one row's work */
+#define NVIDIA_CUDA12__ZZPRIVATE_WIDE_FROM 64u
+#define NVIDIA_CUDA12__ZZPRIVATE_WIDE_BOUNDS __launch_bounds__(NVIDIA_CUDA12__ZZPRIVATE_WIDE_COLS)
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_WIDE_BOUNDS void nvidia_cuda12__zzprivate_chunk_mix_wide(nvidia_cuda12__chunk_job j) {
+    const uint32_t S = NVIDIA_CUDA12__ZZPRIVATE_WIDE_S, GM = NVIDIA_CUDA12__ZZPRIVATE_WIDE_G, CH = (uint32_t)NVIDIA_CUDA12__ZZPRIVATE_CHUNK;
+    __shared__ __align__(16) float ws[NVIDIA_CUDA12__ZZPRIVATE_WIDE_G][NVIDIA_CUDA12__ZZPRIVATE_WIDE_S];
+    const uint32_t tid = (uint32_t)nn__silicon__lane(), CB = (uint32_t)nn__silicon__lanes();
+    const uint64_t G = j.q_heads / j.kv_heads, tiles = j.D / CB;
+    const uint64_t b = nn__silicon__block(), ct = b % tiles, g = (b / tiles) % j.kv_heads, u = b / tiles / j.kv_heads;
+    const uint64_t len = nvidia_cuda12__zzprivate_chunk_len(&j, u), e = ct * CB + tid, hs = j.p_hs ? j.p_hs : len;
+    const float* w = j.p + u * j.p_row + g * G * hs;
+    const uint16_t* vg = j.v + u * j.v_row + g * j.D + e;
+    const uint64_t stride = j.kv_heads * j.D;
+    float part[NVIDIA_CUDA12__ZZPRIVATE_WIDE_G], sum[NVIDIA_CUDA12__ZZPRIVATE_WIDE_G];
+#pragma unroll
+    for (uint32_t k = 0u; k < GM; ++k) { part[k] = 0.0f; sum[k] = 0.0f; }
+    for (uint64_t t0 = 0u; t0 < len; t0 += S) {                /* the stage loop's bounds the block's alike */
+        const uint32_t n = (uint32_t)(len - t0 < S ? len - t0 : S);
+        for (uint32_t i = tid; i < (uint32_t)G * S; i += CB) {
+            const uint32_t k = i / S, t = i % S;
+            ws[k][t] = t < n ? w[k * hs + t0 + t] : 0.0f;
+        }
+        __syncthreads();
+        uint32_t t = 0u;
+        for (; t + 4u <= n; t += 4u) {
+            float x[4];
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) x[i] = nn__silicon__half_to_float(vg[(t0 + t + i) * stride]);
+#pragma unroll
+            for (uint32_t k = 0u; k < GM; ++k) {
+                if (k >= G) break;
+                const float4 wv = *(const float4*)&ws[k][t];
+                part[k] = __fmaf_rn(wv.x, x[0], part[k]);
+                part[k] = __fmaf_rn(wv.y, x[1], part[k]);
+                part[k] = __fmaf_rn(wv.z, x[2], part[k]);
+                part[k] = __fmaf_rn(wv.w, x[3], part[k]);
+            }
+        }
+        for (; t < n; ++t) {
+            const float x = nn__silicon__half_to_float(vg[(t0 + t) * stride]);
+#pragma unroll
+            for (uint32_t k = 0u; k < GM; ++k) {
+                if (k >= G) break;
+                part[k] = __fmaf_rn(ws[k][t], x, part[k]);
+            }
+        }
+        const uint64_t end = t0 + n;
+        if (end % CH == 0u || end == len) {                    /* a chunk's end: added to the sum, the next from 0 */
+#pragma unroll
+            for (uint32_t k = 0u; k < GM; ++k) {
+                sum[k] = end <= CH ? part[k] : __fadd_rn(sum[k], part[k]);
+                part[k] = 0.0f;
+            }
+        }
+        __syncthreads();                                       /* the weights read before the next stage writes them */
+    }
+#pragma unroll
+    for (uint32_t k = 0u; k < GM; ++k) {
+        if (k >= G) break;
+        nvidia_cuda12__zzprivate_chunk_write(&j, u, g * G + k, e, sum[k]);
+    }
+}
 /* ⭐ …AND OVER A PROMPT'S ROWS, A STAGE OF VALUES FOR `RR` ROWS AT ONCE: a block a (run of `RR` rows, kv head, `CB` columns,
  *   chunk), the stream's two buffers of `RS` positions, each stage's values copied once and added into the chains of every
  *   row of the run — a thread a (head, column) carrying its `RR` rows' chains, each row's terms stopping at its own length.
@@ -514,16 +644,19 @@ static __global__ void nvidia_cuda12__zzprivate_chunk_add(nvidia_cuda12__chunk_j
     }
 }
 /* The card memory the two-launch form keeps its chunks' sums in, a card's: grown as a call needs more, never shrunk, the
- *   card waited for before an old one is released, since a launch still queued may read it. */
+ *   card waited for before an old one is released, since a launch still queued may read it. A size the card refused is
+ *   not asked for again, nor any larger: such a call has none (its job walks its chunks), and what is held is kept. */
 static float* nvidia_cuda12__zzprivate_chunk_room(uint64_t floats) {
     static void* at[64];
-    static uint64_t held[64];
+    static uint64_t held[64], refused[64];
     int d = 0;
     if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) return 0;
     if (held[d] < floats) {
+        if (refused[d] != 0u && floats >= refused[d]) return 0;
         if (at[d]) { (void)sys_nvidia_cuda12__device__completed(); sys_nvidia_cuda12__memory__free(at[d]); at[d] = 0; held[d] = 0u; }
         void* made = 0;
         if (sys_nvidia_cuda12__memory__allocate(&made, (size_t)floats * sizeof(float))) { at[d] = made; held[d] = floats; }
+        else refused[d] = floats;
     }
     return (float*)at[d];
 }
@@ -588,6 +721,12 @@ static inline void nvidia_cuda12__zzprivate_chunk_run(nvidia_cuda12__chunk_job j
     } else if (j.part && G <= NVIDIA_CUDA12__ZZPRIVATE_CHUNK_TILE_G && j.D % NVIDIA_CUDA12__ZZPRIVATE_CHUNK_COLS == 0u && tiles <= 0x7FFFFFFFull && aligned) {
         nn__silicon__launch(j.codes ? (const void*)nvidia_cuda12__zzprivate_chunk_mix_tile<true> : (const void*)nvidia_cuda12__zzprivate_chunk_mix_tile<false>,
                             "nvidia_cuda12__zzprivate_chunk_mix_tile", (uint32_t)tiles, (uint32_t)(G * NVIDIA_CUDA12__ZZPRIVATE_CHUNK_COLS), args, sizes, 1u);
+    } else if (!j.part && !j.codes && G <= NVIDIA_CUDA12__ZZPRIVATE_CHUNK_WALK_G && j.D % NVIDIA_CUDA12__ZZPRIVATE_CHUNK_COLS == 0u && aligned
+            && j.rows * j.kv_heads * (j.D / CB) <= 0x7FFFFFFFull) {
+        /* no memory for the chunks' sums (a row's weights shared by every row, or the card's room refused): a block walks a
+         * row's chunks — `MEASURED` in measurements/2026-12-16_nn303_ernie_100k_cuda_precision.md */
+        nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_chunk_mix_walk, "nvidia_cuda12__zzprivate_chunk_mix_walk",
+                            (uint32_t)(j.rows * j.kv_heads * (j.D / CB)), (uint32_t)(G * CB), args, sizes, 1u);
     } else {
         const uint64_t want = (items + 255u) / 256u;
         nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_chunk_mix, "nvidia_cuda12__zzprivate_chunk_mix",
@@ -606,8 +745,23 @@ static inline void nvidia_cuda12__zzprivate_chunk_run(nvidia_cuda12__chunk_job j
 static inline bool nvidia_cuda12__zzprivate_chunk_launch(nvidia_cuda12__chunk_job j) {
     if (j.rows == 0u || j.q_heads == 0u || j.kv_heads == 0u || j.q_heads % j.kv_heads != 0u || j.D == 0u) return false;
     if (j.q_heads / j.kv_heads > NVIDIA_CUDA12__ZZPRIVATE_CHUNK_G) {
-        /* a larger group of fp16 values (ERNIE 5.5's 64 heads over one): run as groups of `SPLIT`, each its kv head's values */
         const uint64_t G = j.q_heads / j.kv_heads;
+        if (!j.codes && G <= NVIDIA_CUDA12__ZZPRIVATE_WIDE_G && j.v_row != 0u && j.D % 32u == 0u) {
+            /* rows of their own values, enough blocks of them: a thread a column and every head (▶ `chunk_mix_wide`) —
+             * `MEASURED` in measurements/2026-12-16_nn303_ernie_100k_cuda_precision.md */
+            uint32_t CB = (uint32_t)(j.D <= NVIDIA_CUDA12__ZZPRIVATE_WIDE_COLS ? j.D : NVIDIA_CUDA12__ZZPRIVATE_WIDE_COLS);
+            while (j.D % CB != 0u) CB -= 32u;
+            const uint64_t blocks = j.rows * j.kv_heads * (j.D / CB);
+            if (blocks >= NVIDIA_CUDA12__ZZPRIVATE_WIDE_FROM && blocks <= 0x7FFFFFFFull) {
+                j.part = 0;
+                void* args[] = { &j };
+                const size_t sizes[] = { sizeof j };
+                nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_chunk_mix_wide, "nvidia_cuda12__zzprivate_chunk_mix_wide", (uint32_t)blocks, CB,
+                                    args, sizes, 1u);
+                return true;
+            }
+        }
+        /* a larger group of fp16 values (ERNIE 5.5's 64 heads over one): run as groups of `SPLIT`, each its kv head's values */
         if (j.codes || G > NVIDIA_CUDA12__ZZPRIVATE_CHUNK_SPLIT_G || G % NVIDIA_CUDA12__ZZPRIVATE_CHUNK_SPLIT != 0u) return false;
         j.vk = j.kv_heads;
         j.kv_heads = j.q_heads / NVIDIA_CUDA12__ZZPRIVATE_CHUNK_SPLIT;
@@ -2086,11 +2240,14 @@ static void nn_nvidia_cuda12__matrix__attention_mix(uint16_t* out, uint64_t o_ro
     nn_base__matrix__attention_mix(out, o_row, scores, p_row, values, v_row, lens, query_heads, key_value_heads, head_dimension, rows, overflowed);
 }
 
-/* ⭐ MLA's ABSORB, A WARP 32 OF A HEAD'S COLUMNS OVER 8 ROWS — nn's `absorb` and `absorb_rows`: each column's sum the same
- *   products added in the same order as nn's card body (`Σᵢ W[i][c] · q[i]`, `i` rising, a lane a column), so the two agree
- *   to the bit. nn's gives a block a (row, head) and walks a column's products one load at a time; here a warp takes 32
- *   columns of a head for 8 rows, so every weight it loads serves 8 rows, the rows' queries the same address in every
- *   lane. */
+/* ⭐ MLA's ABSORB, A WARP 32 OF A HEAD'S COLUMNS OVER 8 ROWS — nn's `absorb` and `absorb_rows`: each column's sum
+ *   `Σᵢ W[i][c] · q[i]` in nn's order (1a, ▶ nn's `nn__attention__zzprivate_absorb_head`): units of two halves, unit u
+ *   partial u mod 64, each a chain of fused multiply-adds from +0, then the halving tree — a lane a column, its own whole
+ *   sum. The lane makes its partials in the order the tree adds them, 0, 32, 16, 48 … (their index's six bits reversed), and
+ *   adds every whole pair as it comes, the lower first: the tree in seven floats a row, the loop unrolled so they stay in
+ *   registers. A warp takes 32 columns of a head for 8 rows, so every weight it loads serves 8 rows, the rows' queries the
+ *   same address in every lane. A partial's units are at most four (a query of at most 512, ▶ `absorb_fits`), their loop
+ *   unrolled with the rest, so every load's address is known ahead and the loads of several partials go out together. */
 #define NVIDIA_CUDA12__ZZPRIVATE_ABSORB_ROWS 8u
 static __device__ __forceinline__ void nvidia_cuda12__zzprivate_absorb_body(uint16_t* out, const uint16_t* query, const uint16_t* weights, uint64_t heads,
                                                                              uint64_t nope, uint64_t latent, uint64_t stride, float scale,
@@ -2103,25 +2260,44 @@ static __device__ __forceinline__ void nvidia_cuda12__zzprivate_absorb_body(uint
         const uint64_t hg = x % hg_all, t0 = (x / hg_all) * R, h = hg / groups, c = (hg % groups) * WARP + l;
         const uint16_t* w = weights + h * stride * latent + c;
         const uint16_t* qr[NVIDIA_CUDA12__ZZPRIVATE_ABSORB_ROWS];
-        float sum[NVIDIA_CUDA12__ZZPRIVATE_ABSORB_ROWS];
 #pragma unroll
         for (uint32_t r = 0u; r < NVIDIA_CUDA12__ZZPRIVATE_ABSORB_ROWS; ++r) {
             const uint64_t t = t0 + r < rows ? t0 + r : rows - 1u;   /* a block's last rows read the last row, unwritten */
             qr[r] = query + t * heads * nope + h * nope;
-            sum[r] = 0.0f;
         }
-        for (uint64_t i0 = 0u; i0 < nope; i0 += 8u) {
-            float wf[8];
+        float stack[NVIDIA_CUDA12__ZZPRIVATE_ABSORB_ROWS][7];
 #pragma unroll
-            for (uint32_t s = 0u; s < 8u; ++s) wf[s] = nn__silicon__half_to_float(w[(i0 + s) * latent]);
+        for (uint32_t n = 0u; n < 64u; ++n) {
+            const uint64_t p = __brev(n) >> 26;                       /* the partial the tree wants n-th */
+            float part[NVIDIA_CUDA12__ZZPRIVATE_ABSORB_ROWS];
 #pragma unroll
-            for (uint32_t r = 0u; r < R; ++r)
+            for (uint32_t r = 0u; r < R; ++r) part[r] = 0.0f;
 #pragma unroll
-                for (uint32_t s = 0u; s < 8u; ++s) sum[r] += wf[s] * nn__silicon__half_to_float(qr[r][i0 + s]);
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint64_t i = 2u * p + 128u * k;
+                if (i >= nope) break;
+                const float w0 = nn__silicon__half_to_float(w[i * latent]);
+                const bool two = i + 1u < nope;
+                const float w1 = two ? nn__silicon__half_to_float(w[(i + 1u) * latent]) : 0.0f;
+#pragma unroll
+                for (uint32_t r = 0u; r < R; ++r) {
+                    part[r] = __fmaf_rn(w0, nn__silicon__half_to_float(qr[r][i]), part[r]);
+                    if (two) part[r] = __fmaf_rn(w1, nn__silicon__half_to_float(qr[r][i + 1u]), part[r]);
+                }
+            }
+            uint32_t depth = (uint32_t)__popc(n);                     /* the stack's height before this partial */
+#pragma unroll
+            for (uint32_t m = n + 1u; (m & 1u) == 0u; m >>= 1) {
+                --depth;
+#pragma unroll
+                for (uint32_t r = 0u; r < R; ++r) part[r] = __fadd_rn(stack[r][depth], part[r]);
+            }
+#pragma unroll
+            for (uint32_t r = 0u; r < R; ++r) stack[r][depth] = part[r];
         }
 #pragma unroll
         for (uint32_t r = 0u; r < R; ++r)
-            if (t0 + r < rows) out[(t0 + r) * heads * latent + h * latent + c] = nn_base__half__from_float(sum[r] * scale, overflowed);
+            if (t0 + r < rows) out[(t0 + r) * heads * latent + h * latent + c] = nn_base__half__from_float(__fmul_rn(stack[r][0], scale), overflowed);
     }
 }
 /* Eight rows a warp over a prompt's rows; one for a decoded position, whose warp would otherwise add up its one row eight times. */
@@ -2137,13 +2313,13 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_ATT_BOUNDS void nvidia_cuda12__zzpriv
                                                                                               unsigned int* overflowed) {
     nvidia_cuda12__zzprivate_absorb_body(out, query, weights, heads, nope, latent, stride, scale, rows, overflowed, 1u);
 }
-/* Columns in whole warps, a query in whole groups of 8, and `out` apart from the queries; anything else is nn's. */
+/* Columns in whole warps, a query in whole groups of 8 and at most 512, and `out` apart from the queries; anything else is nn's. */
 static bool nvidia_cuda12__zzprivate_absorb_fits(const uint16_t* out, const uint16_t* query, uint64_t heads, uint64_t nope, uint64_t latent,
                                                  uint64_t rows) {
     const uint64_t q0 = (uint64_t)(uintptr_t)query, q1 = q0 + rows * heads * nope * 2u;
     const uint64_t o0 = (uint64_t)(uintptr_t)out, o1 = o0 + rows * heads * latent * 2u;
-    return heads != 0u && rows != 0u && nope != 0u && latent != 0u && latent % NVIDIA_CUDA12__ZZPACKAGE_WARP == 0u && nope % 8u == 0u
-        && (o1 <= q0 || q1 <= o0);
+    return heads != 0u && rows != 0u && nope != 0u && nope <= 512u && latent != 0u && latent % NVIDIA_CUDA12__ZZPACKAGE_WARP == 0u
+        && nope % 8u == 0u && (o1 <= q0 || q1 <= o0);
 }
 static void nvidia_cuda12__zzprivate_absorb_launch(uint16_t* out, const uint16_t* query, const uint16_t* weights, uint64_t heads, uint64_t nope,
                                                    uint64_t latent, uint64_t stride, float scale, uint64_t rows, unsigned int* overflowed) {
@@ -2175,13 +2351,12 @@ static void nn_nvidia_cuda12__matrix__attention_absorb(uint16_t* out, const uint
     nvidia_cuda12__zzprivate_absorb_launch(out, query, weights, heads, nope, latent, stride, scale, rows, overflowed);
 }
 
-/* ⭐ MLA's EXPAND AT A LATENT OF 512, A WARP 4 OF A HEAD'S OUTPUTS OVER 32 ROWS — nn's `expand` and `expand_rows`: nn's
- *   door gives an output a block of 256 lanes, lane `L` adding its columns `L` and `L + 256`, and the family's fold adds the
- *   256 parts in pairs — each warp's 32 first, then the eight warps' sums. Here one warp holds the eight warps' parts, lane
- *   `l` those of lanes `l + 32v`, makes each the same way, exchanges each 1, 2 … 16 apart as its warp's fold would and adds
- *   the eight sums in the fold's pairs, so every output is nn's to the bit. nn's reads an output's weight row again for
- *   every row and folds through shared memory; here a warp's four weight rows stay in its registers for its 32 rows, and
- *   nothing waits for the block. */
+/* ⭐ MLA's EXPAND AT A LATENT OF 512, A WARP 4 OF A HEAD'S OUTPUTS OVER 32 ROWS — nn's `expand` and `expand_rows`: an
+ *   output's sum over the latent in nn's order (1a, ▶ nn's `nn__attention__zzprivate_expand_one`): units of two halves, unit
+ *   u partial u mod 64, each a chain of fused multiply-adds from +0, then the halving tree. Lane `l` of the warp makes
+ *   partials l and l + 32 — units l + 64k and l + 32 + 64k, four each — and adds them as the tree's first step does; the
+ *   warp's shuffles 16, 8 … 1 apart are the tree's other five, lane 0 the sum. A warp's four weight rows stay in its
+ *   registers for its 32 rows, and nothing waits for the block. */
 #define NVIDIA_CUDA12__ZZPRIVATE_EXPAND_OUTS 4u
 #define NVIDIA_CUDA12__ZZPRIVATE_EXPAND_ROWS 32u
 static __global__ NVIDIA_CUDA12__ZZPRIVATE_ATT_BOUNDS void nvidia_cuda12__zzprivate_expand512(uint16_t* out, const uint16_t* o,
@@ -2189,45 +2364,49 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_ATT_BOUNDS void nvidia_cuda12__zzpriv
                                                                                              uint64_t stride, uint64_t offset, uint64_t rows,
                                                                                              unsigned int* overflowed) {
     const uint32_t J = NVIDIA_CUDA12__ZZPRIVATE_EXPAND_OUTS, R = NVIDIA_CUDA12__ZZPRIVATE_EXPAND_ROWS, WARP = NVIDIA_CUDA12__ZZPACKAGE_WARP;
-    const uint32_t LAT = 512u, V = 256u / WARP;                         /* nn's 256 lanes: eight warps' parts a lane */
+    const uint32_t LAT = 512u;
     const uint32_t l = (uint32_t)nn__silicon__lane() % WARP;
     const uint64_t per = width / J, outs = heads * per, items = outs * ((rows + R - 1u) / R);
     for (uint64_t x = (uint64_t)nn__silicon__block() * NVIDIA_CUDA12__ZZPRIVATE_ATT_WARPS + nn__silicon__lane() / WARP; x < items;
          x += (uint64_t)nn__silicon__blocks() * NVIDIA_CUDA12__ZZPRIVATE_ATT_WARPS) {
         const uint64_t hj = x % outs, t0 = (x / outs) * R, h = hj / per, j0 = (hj % per) * J;
         const uint64_t tn = rows - t0 < R ? rows - t0 : R;
-        float wv[NVIDIA_CUDA12__ZZPRIVATE_EXPAND_OUTS][8][2];
+        float wv[NVIDIA_CUDA12__ZZPRIVATE_EXPAND_OUTS][2][4][2];      /* partial l + 32q's unit k: columns 2(l + 32q + 64k), +1 */
 #pragma unroll
         for (uint32_t jj = 0u; jj < J; ++jj) {
             const uint16_t* row = weights + (h * stride + offset + j0 + jj) * LAT;
 #pragma unroll
-            for (uint32_t v = 0u; v < V; ++v)
+            for (uint32_t q = 0u; q < 2u; ++q)
 #pragma unroll
-                for (uint32_t c = 0u; c < 2u; ++c) wv[jj][v][c] = nn__silicon__half_to_float(row[v * WARP + l + c * 256u]);
+                for (uint32_t k = 0u; k < 4u; ++k)
+#pragma unroll
+                    for (uint32_t e = 0u; e < 2u; ++e) wv[jj][q][k][e] = nn__silicon__half_to_float(row[2u * (l + WARP * q + 64u * k) + e]);
         }
         for (uint64_t r = 0u; r < tn; ++r) {
             const uint16_t* xr = o + (t0 + r) * heads * LAT + h * LAT;
-            float ov[8][2];
+            float ov[2][4][2];
 #pragma unroll
-            for (uint32_t v = 0u; v < V; ++v)
+            for (uint32_t q = 0u; q < 2u; ++q)
 #pragma unroll
-                for (uint32_t c = 0u; c < 2u; ++c) ov[v][c] = nn__silicon__half_to_float(xr[v * WARP + l + c * 256u]);
+                for (uint32_t k = 0u; k < 4u; ++k)
+#pragma unroll
+                    for (uint32_t e = 0u; e < 2u; ++e) ov[q][k][e] = nn__silicon__half_to_float(xr[2u * (l + WARP * q + 64u * k) + e]);
 #pragma unroll
             for (uint32_t jj = 0u; jj < J; ++jj) {
-                float s[8];
+                float p[2];
 #pragma unroll
-                for (uint32_t v = 0u; v < V; ++v) {
+                for (uint32_t q = 0u; q < 2u; ++q) {
                     float part = 0.0f;
 #pragma unroll
-                    for (uint32_t c = 0u; c < 2u; ++c) part += wv[jj][v][c] * ov[v][c];
-                    s[v] = part;
+                    for (uint32_t k = 0u; k < 4u; ++k)
+#pragma unroll
+                        for (uint32_t e = 0u; e < 2u; ++e) part = __fmaf_rn(wv[jj][q][k][e], ov[q][k][e], part);
+                    p[q] = part;
                 }
+                float sum = __fadd_rn(p[0], p[1]);
 #pragma unroll
-                for (uint32_t m = 1u; m < WARP; m <<= 1)
-#pragma unroll
-                    for (uint32_t v = 0u; v < V; ++v) s[v] = s[v] + __shfl_xor_sync(0xFFFFFFFFu, s[v], (int)m);
-                const float sum = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
-                if (l == jj) out[(t0 + r) * heads * width + h * width + j0 + jj] = nn_base__half__from_float(sum, overflowed);
+                for (uint32_t m = WARP / 2u; m >= 1u; m >>= 1) sum = __fadd_rn(sum, __shfl_down_sync(0xFFFFFFFFu, sum, (int)m));
+                if (l == 0u) out[(t0 + r) * heads * width + h * width + j0 + jj] = nn_base__half__from_float(sum, overflowed);
             }
         }
     }

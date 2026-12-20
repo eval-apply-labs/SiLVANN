@@ -122,6 +122,14 @@
 #define AI_QWEN_3__EXP__PART             14u
 #define AI_QWEN_3__EXP__PARTS            15u
 #define AI_QWEN_3__EXP__PART_TABLE       16u
+/* ⭐ optional, past the part's cells: 3 where the part's products are A's — x in int8 with one scale a vector, a row one
+ * int32 (src/docs/design/pending/integer_experts.md §1) — through A's 4- and 8-bit grouped doors; 4 where they are A's and
+ * each pick's product is kept apart (as AI_QWEN_3__EXP__INT8's 4): `experts_down`'s `routed` K·H floats, a slot a pick in
+ * the hand's order, this part's rows of each pick it computes in their places and every other float 0 — for
+ * `ai_qwen_3__experts_sum` to add with a card's tier's (NN-306); 0 or absent, exact.
+ * Every part reads the whole vector — the hand for the gate_up, every part's activations for the down — so each part's
+ * rows are the one-worker verb's rows in A too. */
+#define AI_QWEN_3__EXP__PART_INT8        16u
 
 /* `(ai_qwen_3__post_expert h1 hand routed planes out)` — the shared down, the gate, the sums, the residual */
 #define AI_QWEN_3__POST__SHARED_DOWN     0u
@@ -144,12 +152,10 @@
 #define AI_QWEN_3__POST__SHARED_ONE    9u
 /* ⭐ optional, past the mask's cells: 3 where the routed experts' products are A's — x in int8 with one scale a vector, a row
  * one int32 (src/docs/design/pending/integer_experts.md §1), on the CPU and on a card's tier alike; 4 where they are A's
- * and each pick's product is kept apart — a position's `routed` K·H floats, a slot a pick in the hand's order, every slot
- * this worker does not compute 0 — for `ai_qwen_3__experts_sum` to add every worker's once, in ascending expert index
- * (§2: the one-worker sum's bits; a position's verb only, not with a mask); 1 where they are in integers — nn's int8 gemvs, the
- * activation quantised in blocks of 32 (`nn__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16` / `…_sum_int8`) — 0 where they are exact. A
- * position's experts on the CPU are exact where the cell is absent; a prompt's rows there (`experts_rows`, nn's expert-major
- * `nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16` / `nn__expert__rows_sum_int8`, in blocks of 256) are in integers where it is absent. */
+ * and each pick's value is kept apart — a position's `routed` K·H floats, a slot a pick in the hand's order, then the K
+ * weights, every slot and weight this worker does not compute 0 — for `ai_qwen_3__experts_sum` to add every worker's once, in ascending expert index
+ * (§2: the one-worker sum's bits; a position's verb only, not with a mask); 0 where they are exact, and exact where the cell
+ * is absent — a position's experts and a prompt's rows alike. Any other number is a table fault. */
 #define AI_QWEN_3__EXP__INT8           19u
 
 

@@ -32,10 +32,8 @@ Raspberry Pi 3) has no Arm family: the host family runs the language and answers
     time, each input that door's bytes;
   - the expert-major GEMM (`nn__expert__rows`, `nn__expert__rows_sum`, `nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16`) — a prompt's routed experts: rows decoded
     once to floats, three rows by four pairs in eight passes, each (row, pair) summed as the gemv sums it, so the gemv's bits;
-  - the expert-major GEMM in integers (`nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16`, `nn__expert__rows_sum_int8`, with `experts_int8`) — `x` quantised
-    once a call as nn's definition says, a block's products through Armv8.2's `sdot`: nn's int8 body's bytes. A family's
-    own rows go to the same bodies (`arm_base__int8_rows_fn`);
-  - the GEMVs in integers (`nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16`, `_groups_int8`, `_groups_sum_int8`), the same way: nn's bytes;
+  - the GEMV in integers (`nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16`) — `x` quantised once a call as nn's
+    definition says, a block's products through Armv8.2's `sdot`: nn's int8 body's bytes;
   - the rotations (`nn__vector__hadamard_rotate`, `nn__matrix__hadamard_ladder`, `nn__vector__hadamard_blocks`) — `x86_avx2`'s butterfly in floats where
     nn's body sums each output over its whole block;
   - the hyper-connections' logits (`nn__vector__attention_hyper_connection_logits_fp32`) summed in double, as `x86_avx2`'s;
@@ -51,8 +49,7 @@ Raspberry Pi 3) has no Arm family: the host family runs the language and answers
     - `primitives.cuh` — the norms (`rmsnorm`, `_rows`, `_fp32`, `_fp32_rows`), the squares summed in nn's order and the
       outputs eight at a time, one body a row: nn's bytes;
     - `vector.cuh` — the zero and the add (`nn__vector__zero`, `nn__vector__add_fp16_fp16_fp16`) as the memory's, `x86_avx2`'s: nn's bytes.
-- `../arm_gb10/overrides/nn.cuh` — the GB10's own: the int8 GEMM two rows by two pairs through i8mm's `smmla`, the same
-  integer sums, so the same bytes.
+- `../arm_gb10/overrides/nn.cuh` — the GB10's own doors, put in after arm_base's: none today.
 
 ## On an Arm machine
 

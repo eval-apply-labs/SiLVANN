@@ -3,7 +3,7 @@
 
 /* What this file needs, named where a reader — and an editor — can follow it. */
 #include "kernels.cuh"      /* what the overrides share */
-#include "turboquant.cuh"   /* the gemvs, on the tensor cores */
+#include "turboquant.cuh"   /* the gemvs, in NN-290's order */
 #include "hadamard.cuh"     /* the rotations */
 #include "deltanet.cuh"     /* a prompt's rows, either output gate; the gates over rows */
 #include "attention.cuh"    /* a prompt's causal attention: the scores on the tensor cores; a latent's; MLA's absorb and expand */

@@ -51,7 +51,7 @@ SPELLINGS = ('#define constexpr const\n#define static_assert _Static_assert\n'
 # the primitives this family answers on the card, every one: its answers are `nn_khronos_opencl2_base__silicon__<p>`, named to
 #   nn's doors by `NN__SILICON__<P>__ANSWER` before nn's `gpu/silicon.cuh` is read (▶ there)
 PRIMITIVES = ('expf', 'sqrtf', 'logf', 'cosf', 'sinf', 'lane', 'lanes', 'block', 'blocks', 'lanes_sum', 'lanes_max',
-              'lanes_sums', 'half_to_float', 'dot2', 'gemm_tile')
+              'lanes_sums', 'lanes_trees', 'half_to_float', 'dot2', 'gemm_tile')
 # ⛳ nn's arithmetic dial is read here the way a family reads it: its defaults file first, then one
 #   definition per function with the choice inside it. `SILVANN_NN_ARITHMETIC_FAST` overrides it, as it
 #   does for the other families' compilers.
@@ -71,6 +71,15 @@ ARITHMETIC = ('#include "%s"\n' % os.path.join(PK, 'nn', 'contracts', 'defaults.
               'static inline float nn_khronos_opencl2_base__silicon__lanes_max(float part) { return work_group_reduce_max(part); }\n'
               'static inline void nn_khronos_opencl2_base__silicon__lanes_sums(float* parts, uint n) {\n'
               '    for (uint k = 0u; k < n; ++k) parts[k] = work_group_reduce_add(parts[k]);\n}\n'
+              # nn's tree over the partials: each partial handed to every lane by a fold the others add zeros to, then the tree
+              'static inline void nn_khronos_opencl2_base__silicon__lanes_trees(float* parts, uint n) {\n'
+              '    const uint lane = (uint)get_local_id(0);\n'
+              '    for (uint k = 0u; k < n; ++k) {\n'
+              '        float t[64];\n'
+              '        for (uint i = 0u; i < 64u; ++i) t[i] = work_group_reduce_add(i == lane ? parts[k] : 0.0f);\n'
+              '        for (uint h = 32u; h >= 1u; h /= 2u) for (uint i = 0u; i < h; ++i) t[i] = t[i] + t[i + h];\n'
+              '        parts[k] = t[0];\n'
+              '    }\n}\n'
               'static inline float nn_khronos_opencl2_base__silicon__half_to_float(ushort h) { return vload_half(0, (const half*)&h); }\n'
               'static inline float nn_khronos_opencl2_base__silicon__dot2(uint a, uint b, float c) {\n'
               '    return (c + nn_khronos_opencl2_base__silicon__half_to_float((ushort)(a & 0xffffu)) * nn_khronos_opencl2_base__silicon__half_to_float((ushort)(b & 0xffffu)))\n'
@@ -93,6 +102,18 @@ ARITHMETIC = ('#include "%s"\n' % os.path.join(PK, 'nn', 'contracts', 'defaults.
 DOOR_NAMES = ''.join('#define nn__silicon__%s nn_khronos_opencl2_base__silicon__%s\n' % (p, p) for p in PRIMITIVES)
 
 DEVICE_PRELUDE = ('#ifdef cl_khr_fp64\n#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n#else\n#define double long\n#endif\n')
+
+
+# ⛔ C's `long long` IS OPENCL C's RESERVED 128-BIT TYPE: nn's C writes its 64-bit constants `256ull`, and an OpenCL compiler may
+#   read them so — Intel's (IGC, compute runtime 26.22) builds the arithmetic they touch as 128-bit, and on an Arc Pro B70
+#   the attention softmax's chunk sum (`(length + 256ull - 1u) / 256ull`) hung or faulted the card while the same kernel
+#   with `256ul` ran (`MEASURED` on a rented box, measurements/2026-12-19_intel_arc_b70_rental.md). Every integer constant's
+#   `ll` is written `l` — OpenCL C's `long` is 64 bits, as C's `long long` is where nn's C is compiled.
+LONG_LONG = re.compile(r'\b(0[xX][0-9A-Fa-f]+|[0-9]+)(?:([uU])(?:ll|LL)|(?:ll|LL)([uU])?)\b')
+
+
+def long_literals(text):
+    return LONG_LONG.sub(lambda m: m.group(1) + (m.group(2) or m.group(3) or '') + 'l', text)
 
 
 def packages():
@@ -123,7 +144,7 @@ def flatten(with_doors):
                        ['-I', tmp, tu], capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit('⛔ the card side would not preprocess as OpenCL C:\n' + r.stderr[:2000])
-    return r.stdout
+    return long_literals(r.stdout)
 
 
 def rows(p):

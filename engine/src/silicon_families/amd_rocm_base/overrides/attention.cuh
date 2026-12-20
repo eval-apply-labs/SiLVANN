@@ -1231,6 +1231,45 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
         }
     }
 }
+/* …and the same for `rows` queries, each over keys of its own — nn's `nn__matrix__attention_score` at heads of 8 to 64 halves
+ *   (ERNIE 5.5's rotary scores, 64 heads of 64 over each prompt row's chosen positions): a block a row's 64 positions of one
+ *   kv head, row `u`'s query at `query + u·q_row`, its `lens[u]` keys at `key + u·k_row`, its scores at `scores + u·p_row`, a
+ *   query head's `lens[u]` apart. Each dot the kernel above's, so every row's scores are its one-row call's bits. */
+template <uint32_t G>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_scores_small_rows(float* scores, uint64_t p_row, const uint16_t* query,
+                                                                                                         uint64_t q_row, const uint16_t* key, uint64_t k_row,
+                                                                                                         const uint32_t* lens, uint64_t query_heads,
+                                                                                                         uint64_t key_value_heads, uint64_t most,
+                                                                                                         uint64_t rows) {
+    const uint64_t D = 8u * G, group = query_heads / key_value_heads, row = key_value_heads * D;
+    const uint64_t waves = (most + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE;   /* a row's kv head's */
+    const uint64_t per = key_value_heads * waves;
+    const float scale = 1.0f / nn__silicon__sqrtf((float)D);
+    for (uint64_t b = nn__silicon__block(); b < rows * per; b += nn__silicon__blocks()) {
+        const uint64_t u = b / per, rest = b - u * per, g = rest / waves, length = (uint64_t)lens[u];
+        const uint64_t pos = (rest - g * waves) * AMD_ROCM_BASE__ZZPRIVATE_WAVE + nn__silicon__lane();
+        if ((rest - g * waves) * AMD_ROCM_BASE__ZZPRIVATE_WAVE >= length) continue;
+        const bool in = pos < length;
+        const uint4* kr = (const uint4*)(const void*)(key + u * k_row + (in ? pos : 0u) * row + g * D);
+        uint4 kv[G];
+#pragma unroll
+        for (uint32_t j = 0u; j < G; ++j) kv[j] = kr[j];
+        for (uint64_t hg = 0u; hg < group; ++hg) {
+            const uint64_t h = g * group + hg;
+            const __attribute__((address_space(4))) uint32_t* qr =
+                (const __attribute__((address_space(4))) uint32_t*)(const void*)(query + u * q_row + h * D);
+            float dot = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < G; ++j) {
+                dot = nn__silicon__dot2(qr[4u * j], kv[j].x, dot);
+                dot = nn__silicon__dot2(qr[4u * j + 1u], kv[j].y, dot);
+                dot = nn__silicon__dot2(qr[4u * j + 2u], kv[j].z, dot);
+                dot = nn__silicon__dot2(qr[4u * j + 3u], kv[j].w, dot);
+            }
+            if (in) scores[u * p_row + h * length + pos] = dot * scale;
+        }
+    }
+}
 static void nn_amd_rocm_base__vector__attention_score(float* scores, const uint16_t* query, const uint16_t* keys, uint64_t query_heads,
                                                                 uint64_t key_value_heads, uint64_t head_dimension, uint64_t length) {
     if (length >= AMD_ROCM_BASE__ZZPRIVATE_SCORES_TILE_FROM && amd_rocm_base__zzprivate_scores_tile_fit(query, keys, query_heads, key_value_heads, head_dimension)) {
@@ -1281,6 +1320,21 @@ static void nn_amd_rocm_base__matrix__attention_score(float* scores, uint64_t p_
                                  sizeof key_value_heads, sizeof head_dimension, sizeof most, sizeof rows };
         nn__silicon__launch((const void*)amd_rocm_base__zzprivate_scores_tile_rows, "amd_rocm_base__zzprivate_scores_tile_rows",
                             blocks, AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 12u);
+        return;
+    }
+    if ((head_dimension == 8u || head_dimension == 16u || head_dimension == 32u || head_dimension == 64u) && key_value_heads != 0u && query_heads != 0u
+     && query_heads % key_value_heads == 0u && rows != 0u && most != 0u && q_row % 8u == 0u && k_row % 8u == 0u
+     && ((uint64_t)(uintptr_t)query) % 16u == 0u && ((uint64_t)(uintptr_t)keys) % 16u == 0u) {
+        const void* kernel = head_dimension == 8u  ? (const void*)amd_rocm_base__zzprivate_scores_small_rows<1u>
+                           : head_dimension == 16u ? (const void*)amd_rocm_base__zzprivate_scores_small_rows<2u>
+                           : head_dimension == 32u ? (const void*)amd_rocm_base__zzprivate_scores_small_rows<4u>
+                           :                   (const void*)amd_rocm_base__zzprivate_scores_small_rows<8u>;
+        const uint64_t want = rows * key_value_heads * ((most + AMD_ROCM_BASE__ZZPRIVATE_WAVE - 1u) / AMD_ROCM_BASE__ZZPRIVATE_WAVE);
+        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+        void* args[] = { &scores, &p_row, &query, &q_row, &keys, &k_row, &lens, &query_heads, &key_value_heads, &most, &rows };
+        const size_t sizes[] = { sizeof scores, sizeof p_row, sizeof query, sizeof q_row, sizeof keys, sizeof k_row, sizeof lens, sizeof query_heads,
+                                 sizeof key_value_heads, sizeof most, sizeof rows };
+        nn__silicon__launch(kernel, "amd_rocm_base__zzprivate_scores_small_rows", blocks, AMD_ROCM_BASE__ZZPRIVATE_WAVE, args, sizes, 11u);
         return;
     }
     if (rows == 0u || q_row % 2u != 0u || k_row % 2u != 0u
@@ -2277,42 +2331,56 @@ static void nn_amd_rocm_base__matrix__attention_limits(uint16_t* out, const uint
     nn__silicon__launch(kernels[head_dimension / 8u - 1u], "amd_rocm_base__zzprivate_attention_limits", blocks, (uint32_t)lanes,
                         args, sizes, 10u);
 }
-/* ⭐ MLA's ABSORB, A WAVE 64 OF A HEAD'S COLUMNS OVER 8 ROWS — nn's `absorb` and `absorb_rows`: each column's sum the
- *   same products added in the same order as nn's card body (`Σᵢ W[i][c] · q[i]`, `i` rising, a lane a column), so the
- *   two agree to the bit. nn's gives a block a head and walks a column's 256 products one load at a time, 64 blocks on
- *   the card; here a wave takes 64 columns of a head for 8 rows, so every weight it loads serves 8 rows, and the rows'
- *   queries, the same for every lane, are read by the scalar unit. */
+/* ⭐ MLA's ABSORB, A WAVE 64 OF A HEAD'S COLUMNS OVER 8 ROWS — nn's `absorb` and `absorb_rows` in nn's order (NN-290's 1a, ▶ nn's
+ *   `nn__attention__zzprivate_absorb_head`): a column's sum over the query's `nope` halves, its units of two dealt to 64 partials
+ *   (unit `u` to partial `u mod 64`), each a fused chain from +0, then the halving tree. The partials are made in bit-reversed
+ *   order, so the tree is a left-to-right pairwise sum each row builds on a stack of seven as they come (▶ `absorb_push`) — the
+ *   tree's own additions, so nn's bits. Every weight a wave loads serves 8 rows; the rows' queries, the same for every lane, are
+ *   read by the scalar unit. */
 #define AMD_ROCM_BASE__ZZPRIVATE_ABSORB_ROWS  8u
+/* Partial `v` onto a pairwise tree built left to right, its `n`th leaf (counted from 0): each completed pair added as it closes. */
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_absorb_push(float* stack, uint32_t n, float v) {
+    uint32_t depth = (uint32_t)__builtin_popcount(n);
+#pragma unroll
+    for (uint32_t m = n + 1u; (m & 1u) == 0u; m >>= 1) v = nn_base__float__add(stack[--depth], v);
+    stack[depth] = v;
+}
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_absorb(
     uint16_t* out, const uint16_t* query, const uint16_t* weights, uint64_t heads, uint64_t nope, uint64_t latent, uint64_t stride,
     float scale, uint64_t rows, unsigned int* overflowed) {
     const uint32_t R = AMD_ROCM_BASE__ZZPRIVATE_ABSORB_ROWS, WAVE = AMD_ROCM_BASE__ZZPRIVATE_WAVE;
     const uint32_t l = (uint32_t)nn__silicon__lane() % WAVE, wave = (uint32_t)nn__silicon__lane() / WAVE;
     const uint64_t waves = nn__silicon__lanes() / WAVE, groups = latent / WAVE, hg_all = heads * groups;
-    const uint64_t items = hg_all * ((rows + R - 1u) / R);
+    const uint64_t items = hg_all * ((rows + R - 1u) / R), units = nope / 2u;
     for (uint64_t x = (uint64_t)nn__silicon__block() * waves + wave; x < items; x += (uint64_t)nn__silicon__blocks() * waves) {
         const uint64_t hg = x % hg_all, t0 = (x / hg_all) * R, h = hg / groups, c = (hg % groups) * WAVE + l;
         const uint16_t* w = weights + h * stride * latent + c;
         const uint16_t* qr[AMD_ROCM_BASE__ZZPRIVATE_ABSORB_ROWS];
-        float sum[AMD_ROCM_BASE__ZZPRIVATE_ABSORB_ROWS];
+        float stack[AMD_ROCM_BASE__ZZPRIVATE_ABSORB_ROWS][7];
 #pragma unroll
         for (uint32_t r = 0u; r < R; ++r) {
             const uint64_t t = t0 + r < rows ? t0 + r : rows - 1u;   /* a block's last rows read the last row, unwritten */
             qr[r] = query + t * heads * nope + h * nope;
-            sum[r] = 0.0f;
         }
-        for (uint64_t i0 = 0u; i0 < nope; i0 += 8u) {
-            float wf[8];
 #pragma unroll
-            for (uint32_t u = 0u; u < 8u; ++u) wf[u] = nn__silicon__half_to_float(w[(i0 + u) * latent]);
+        for (uint32_t n = 0u; n < 64u; ++n) {
+            const uint32_t p = __builtin_bitreverse32(n) >> 26;            /* the tree's nth leaf: partial p */
+            float part[AMD_ROCM_BASE__ZZPRIVATE_ABSORB_ROWS];
 #pragma unroll
-            for (uint32_t r = 0u; r < R; ++r)
+            for (uint32_t r = 0u; r < R; ++r) part[r] = 0.0f;
+            for (uint64_t u = p; u < units; u += 64u) {
+                const float w0 = nn__silicon__half_to_float(w[(2u * u) * latent]), w1 = nn__silicon__half_to_float(w[(2u * u + 1u) * latent]);
 #pragma unroll
-                for (uint32_t u = 0u; u < 8u; ++u) sum[r] += wf[u] * amd_rocm_base__zzpackage_scalar_half(qr[r], (uint32_t)(i0 + u));
+                for (uint32_t r = 0u; r < R; ++r)
+                    part[r] = nn_base__float__multiply_add(w1, amd_rocm_base__zzpackage_scalar_half(qr[r], (uint32_t)(2u * u + 1u)),
+                              nn_base__float__multiply_add(w0, amd_rocm_base__zzpackage_scalar_half(qr[r], (uint32_t)(2u * u)), part[r]));
+            }
+#pragma unroll
+            for (uint32_t r = 0u; r < R; ++r) amd_rocm_base__zzprivate_absorb_push(stack[r], n, part[r]);
         }
 #pragma unroll
         for (uint32_t r = 0u; r < R; ++r)
-            if (t0 + r < rows) out[(t0 + r) * heads * latent + h * latent + c] = amd_rocm_base__zzpackage_to_half(sum[r] * scale, overflowed);
+            if (t0 + r < rows) out[(t0 + r) * heads * latent + h * latent + c] = amd_rocm_base__zzpackage_to_half(stack[r][0] * scale, overflowed);
     }
 }
 /* Columns in whole waves, a query in whole groups of 8 on 4 bytes for the scalar reads, and `out` apart from the
@@ -2355,13 +2423,11 @@ static void nn_amd_rocm_base__matrix__attention_absorb(uint16_t* out, const uint
     amd_rocm_base__zzprivate_absorb_launch(out, query, weights, heads, nope, latent, stride, scale, rows, overflowed);
 }
 
-/* ⭐ MLA's EXPAND AT A LATENT OF 512, A WAVE 4 OF A HEAD'S OUTPUTS OVER 32 ROWS — nn's `expand` and `expand_rows`: nn's
- *   door gives an output a block of 256 lanes, lane `L` adding its columns `L` and `L + 256`, and the family's fold adds
- *   the 256 parts — each wave's by exchanges, then the four waves' sums in pairs. Here one wave holds the four waves'
- *   parts, lane `l` those of lanes `l`, `l + 64`, `l + 128` and `l + 192`, makes each the same way, exchanges each as
- *   its wave would and adds the four sums in the fold's pairs, so every output is nn's to the bit. nn's reads an
- *   output's weight row again for every row and folds through block-shared memory; here a wave's four weight rows stay
- *   in its registers for its 32 rows, and nothing waits for the block. */
+/* ⭐ MLA's EXPAND AT A LATENT OF 512, A WAVE 4 OF A HEAD'S OUTPUTS OVER 32 ROWS — nn's `expand` and `expand_rows` in nn's order
+ *   (NN-290's 1a, ▶ nn's `nn__attention__zzprivate_expand_one`): an output's sum over the latent's 512 halves, its 256 units of two
+ *   dealt to 64 partials — lane `l` of the wave partial `l`, its units `l`, `l + 64`, `l + 128`, `l + 192` a fused chain from +0 —
+ *   then the halving tree across the wave by exchanges, lane 0 the sum. A wave's four weight rows stay in its registers for its 32
+ *   rows, and nothing waits for the block. */
 #define AMD_ROCM_BASE__ZZPRIVATE_EXPAND_OUTS  4u
 #define AMD_ROCM_BASE__ZZPRIVATE_EXPAND_ROWS  32u
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_attention_expand512(
@@ -2375,38 +2441,31 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     for (uint64_t x = (uint64_t)nn__silicon__block() * waves + wave; x < items; x += (uint64_t)nn__silicon__blocks() * waves) {
         const uint64_t hj = x % outs, t0 = (x / outs) * R, h = hj / per, j0 = (hj % per) * J;
         const uint64_t tn = rows - t0 < R ? rows - t0 : R;
-        float wv[AMD_ROCM_BASE__ZZPRIVATE_EXPAND_OUTS][4][2];
+        float wv[AMD_ROCM_BASE__ZZPRIVATE_EXPAND_OUTS][8];               /* lane l's units l + 64k, their two halves each */
 #pragma unroll
         for (uint32_t jj = 0u; jj < J; ++jj) {
             const uint16_t* row = weights + (h * stride + offset + j0 + jj) * LAT;
 #pragma unroll
-            for (uint32_t v = 0u; v < 4u; ++v)
-#pragma unroll
-                for (uint32_t k = 0u; k < 2u; ++k) wv[jj][v][k] = nn__silicon__half_to_float(row[v * WAVE + l + k * 256u]);
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                wv[jj][2u * k] = nn__silicon__half_to_float(row[2u * (l + 64u * k)]);
+                wv[jj][2u * k + 1u] = nn__silicon__half_to_float(row[2u * (l + 64u * k) + 1u]);
+            }
         }
         for (uint64_t r = 0u; r < tn; ++r) {
             const uint16_t* xr = o + (t0 + r) * heads * LAT + h * LAT;
-            float ov[4][2];
+            float ov[8];
 #pragma unroll
-            for (uint32_t v = 0u; v < 4u; ++v)
-#pragma unroll
-                for (uint32_t k = 0u; k < 2u; ++k) ov[v][k] = nn__silicon__half_to_float(xr[v * WAVE + l + k * 256u]);
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                ov[2u * k] = nn__silicon__half_to_float(xr[2u * (l + 64u * k)]);
+                ov[2u * k + 1u] = nn__silicon__half_to_float(xr[2u * (l + 64u * k) + 1u]);
+            }
 #pragma unroll
             for (uint32_t jj = 0u; jj < J; ++jj) {
-                float s[4];
+                float part = 0.0f;
 #pragma unroll
-                for (uint32_t v = 0u; v < 4u; ++v) {
-                    float part = 0.0f;
-#pragma unroll
-                    for (uint32_t k = 0u; k < 2u; ++k) part += wv[jj][v][k] * ov[v][k];
-                    s[v] = part;
-                }
-#pragma unroll
-                for (uint32_t m = 1u; m < WAVE; m <<= 1)
-#pragma unroll
-                    for (uint32_t v = 0u; v < 4u; ++v) s[v] = s[v] + amd_rocm_base__zzpackage_xor(s[v], m);
-                const float sum = (s[0] + s[1]) + (s[2] + s[3]);
-                if (l == jj) out[(t0 + r) * heads * width + h * width + j0 + jj] = amd_rocm_base__zzpackage_to_half(sum, overflowed);
+                for (uint32_t e = 0u; e < 8u; ++e) part = nn_base__float__multiply_add(wv[jj][e], ov[e], part);
+                const float sum = amd_rocm_base__zzpackage_wave_tree(part);
+                if (l == 0u) out[(t0 + r) * heads * width + h * width + j0 + jj] = amd_rocm_base__zzpackage_to_half(sum, overflowed);
             }
         }
     }

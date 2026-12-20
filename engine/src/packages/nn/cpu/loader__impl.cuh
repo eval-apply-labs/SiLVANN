@@ -825,7 +825,7 @@ static __device__ inline bool nn__expert_tier__of(uint64_t binding, uint64_t lay
         if (sys__heap_node__carries_reference(at.dtype) && sys__node_array__is(at.args[0])) sources = at.args[0];
         else if (at.dtype != SYS__KIND__VALUE_INT || at.args[0] != 0ull) return false;
     }
-    uint64_t ex[4] = {0u, 0u, 0u, 0u};                      /* EXCLUSIVE, PART_WORKER, PART_TYPE, SPARE — absent: inclusive */
+    uint64_t ex[4] = {0u, 0u, 0u, 0u};                      /* EXCLUSIVE, PART_WORKER, PART_TYPE, DOWN_BY_ROWS — absent: inclusive */
     if (sys__node_array__length(entry.args[0]) >= NN__EXPERT_TIER__LENGTH_EXCLUSIVE)
         for (unsigned i = 0u; i < 4u; ++i) {
             const sys__heap_node n = sys__node_array__borrow(entry.args[0], NN__EXPERT_TIER__EXCLUSIVE + i);
@@ -838,8 +838,10 @@ static __device__ inline bool nn__expert_tier__of(uint64_t binding, uint64_t lay
         v[NN__EXPERT_TIER__DOWN_LUT], v[NN__EXPERT_TIER__PARTS], v[NN__EXPERT_TIER__P_UP_LUT], v[NN__EXPERT_TIER__P_DOWN],
         v[NN__EXPERT_TIER__P_DOWN_LUT], v[NN__EXPERT_TIER__GATE_ROW], v[NN__EXPERT_TIER__DOWN_ROW], v[NN__EXPERT_TIER__LANDING],
         ex[0], ex[1], ex[2], v[NN__EXPERT_TIER__TOP_K], 1u, 0u, 0u, 0u };
-    /* inclusive (0), fed from its sources; or fed from a disk's cache (2), one way (▶ EXCLUSIVE) — the spare cell 0 */
-    if ((t.exclusive != 0u && t.exclusive != 2u) || ex[3] != 0u) return false;
+    /* inclusive (0), fed from its sources; or fed from a disk's cache (2), one way (▶ EXCLUSIVE) — a part's down its
+     *   columns of every row (0) or its own rows (1, ▶ DOWN_BY_ROWS) */
+    if ((t.exclusive != 0u && t.exclusive != 2u) || ex[3] > 1u) return false;
+    t.down_by_rows = ex[3];
     if (t.exclusive == 2u && (sources != 0u || v[NN__EXPERT_TIER__SOURCES] != 0ull)) return false;   /* the slots' */
     /* parts of unequal widths (▶ PART_SHAPES): an inclusive tier's — or a disk's cache's (EXCLUSIVE 2), part p in worker
      *   `part_worker + p`'s — the widths summing to the inner width, each cutting a down row on a byte — read before the
@@ -851,7 +853,7 @@ static __device__ inline bool nn__expert_tier__of(uint64_t binding, uint64_t lay
         else if (n.dtype != SYS__KIND__VALUE_INT || n.args[0] != 0u) return false;
     }
     if (shapes != 0u) {
-        if (t.parts < 2u || sys__node_array__length(shapes) < 4u * t.parts || t.inter == 0u) return false;
+        if (t.down_by_rows != 0u || t.parts < 2u || sys__node_array__length(shapes) < 4u * t.parts || t.inter == 0u) return false;
         uint64_t sum = 0u;
         for (uint64_t p = 0u; p < t.parts; ++p) {
             const sys__heap_node w = sys__node_array__borrow(shapes, 4u * p);
@@ -864,7 +866,8 @@ static __device__ inline bool nn__expert_tier__of(uint64_t binding, uint64_t lay
         t.part_shapes = shapes;
     }
     if (t.experts == 0u || t.top_k == 0u || t.top_k > t.experts || t.top_k > NN__EXPERT__TIER_K_MAX || t.parts == 0u
-     || 5u * t.parts + 1u > NN__EXPERT__GATHER_RUNS || (shapes == 0u && (t.inter % t.parts != 0u || t.down_row % t.parts != 0u))
+     || (t.down_by_rows != 0u ? 6u * t.parts : 5u * t.parts + 1u) > NN__EXPERT__GATHER_RUNS
+     || (shapes == 0u && (t.inter % t.parts != 0u || (t.down_by_rows != 0u ? t.hidden : t.down_row) % t.parts != 0u))
      || (sources != 0u && sys__node_array__length(sources) < t.experts * t.parts))
         return false;
     if (sys__node_array__length(entry.args[0]) >= NN__EXPERT_TIER__LENGTH_LINE) {
@@ -949,8 +952,9 @@ static inline uint64_t nn__loader__zzpackage_host_of(uint64_t at) {
 }
 
 /* Part `p`'s runs, gathering it from `src` (the part's RAM slot) into a whole card slot — its gate rows, its up rows, their
- * scales, its columns of every down row and, with `scales`, every down row's scale (each part holds them whole). A part
- * that IS a card slot (one part, the same plan) is one run. Answers false when the runs would not fit. */
+ * scales, its columns of every down row and, with `scales`, every down row's scale (each part holds them whole); split by
+ * output rows (▶ DOWN_BY_ROWS) its own down rows and their scales, each part's. A part that IS a card slot (one part, the
+ * same plan) is one run. Answers false when the runs would not fit. */
 static __device__ inline bool nn__expert_tier__part_runs(const nn__expert_tier* t, uint64_t p, uint64_t src, bool scales,
                                                          nn__expert__gather* g) {
     const uint64_t P = t->parts, H = t->hidden, I = t->inter;
@@ -974,7 +978,25 @@ static __device__ inline bool nn__expert_tier__part_runs(const nn__expert_tier* 
         g->run[g->runs++] = whole;
         return true;
     }
-    if (g->runs + 5u + (scales ? 1u : 0u) > NN__EXPERT__GATHER_RUNS) return false;
+    const bool by_rows = t->down_by_rows != 0u;
+    if (g->runs + 5u + (scales || by_rows ? 1u : 0u) > NN__EXPERT__GATHER_RUNS) return false;
+    if (by_rows) {
+        /* part p's down rows from row p · H/P whole, and their scales: two runs of one piece each */
+        const uint64_t R = H / P;
+        const nn__expert__run rows[2] = {
+            { src + down,     0u, t->down + p * R * t->down_row, 0u, R * t->down_row, 1u },
+            { src + down_lut, 0u, t->down_lut + p * R * 2u,      0u, R * 2u,          1u },
+        };
+        const nn__expert__run ups[4] = {
+            { src,                    0u, O * t->gate_row,                   0u, PI * t->gate_row, 1u },
+            { src + PI * t->gate_row, 0u, I * t->gate_row + O * t->gate_row, 0u, PI * t->gate_row, 1u },
+            { src + up_lut,           0u, t->up_lut + O * 2u,                0u, PI * 2u,          1u },
+            { src + up_lut + PI * 2u, 0u, t->up_lut + I * 2u + O * 2u,       0u, PI * 2u,          1u },
+        };
+        for (unsigned r = 0u; r < 4u; ++r) g->run[g->runs++] = ups[r];
+        for (unsigned r = 0u; r < 2u; ++r) g->run[g->runs++] = rows[r];
+        return true;
+    }
     const nn__expert__run runs[5] = {
         { src,                           0u,   O * t->gate_row,                           0u,          PI * t->gate_row, 1u },
         { src + PI * t->gate_row,        0u,   I * t->gate_row + O * t->gate_row,         0u,          PI * t->gate_row, 1u },

@@ -158,4 +158,68 @@ static __device__ __forceinline__ void nvidia_cuda12__zzpackage_copies_landed(ui
 #endif
 }
 
+/* NN-290's tree over a warp's 64 partials, lane j holding partials 2j and 2j + 1: partial[i] += partial[i + h] for h = 32,
+ * 16, 8, 4, 2 by the shuffles, then partial 0 + partial 1 — the sum on lane 0 (the GEMV's dots, the norms' squares). */
+static __device__ __forceinline__ float nvidia_cuda12__zzpackage_up_tree(float a[2]) {
+#pragma unroll
+    for (uint32_t off = 16u; off >= 1u; off >>= 1) {
+        a[0] += __shfl_down_sync(0xFFFFFFFFu, a[0], (int)off);
+        a[1] += __shfl_down_sync(0xFFFFFFFFu, a[1], (int)off);
+    }
+    return a[0] + a[1];
+}
+
+/* ⭐ A WARP's SUM IN nn's ORDER (NN-290 1a, ▶ nn's `nn__reduce__zzpackage_stream` and `_partials`): units of `PER` elements
+ *   (two where every operand is a half, else one), unit u onto partial u mod 64, each partial a chain of fused multiply-adds
+ *   from +0 taking its units in order and a unit's elements in order, then the halving tree. Lane `l` chains partials l and
+ *   l + 32 — units l + 64k and l + 32 + 64k, the warp's loads side by side — adds them as the tree's first step does, and
+ *   the shuffles 16, 8 … 1 apart are the tree's other five; lane 0 holds the sum. `FOLD` is where nn's body passes values
+ *   through the block's fold, whose zeros make a −0 +0 and leave every other value as it is: 0 nowhere (a lone lane's
+ *   reduction, `stream`), 1 the tree's eight values after its step 8 (`partials` over eight lanes or more, its spread),
+ *   2 every partial before the tree (`close`). The terms (`KIND`): */
+#define NVIDIA_CUDA12__ZZPACKAGE_ORDER_DOT            0u   /* a · b, both halves: units of two */
+#define NVIDIA_CUDA12__ZZPACKAGE_ORDER_SQUARES        1u   /* a · a, a half: units of two */
+#define NVIDIA_CUDA12__ZZPACKAGE_ORDER_SUM            2u   /* a · 1, a half: units of two */
+#define NVIDIA_CUDA12__ZZPACKAGE_ORDER_DOT_FLOAT      3u   /* a half · b float: units of one */
+#define NVIDIA_CUDA12__ZZPACKAGE_ORDER_SQUARES_FLOAT  4u   /* a · a, a float: units of one */
+#define NVIDIA_CUDA12__ZZPACKAGE_ORDER_DEVIATIONS     5u   /* (a half − m)², the difference rounded: units of one */
+template <uint32_t KIND>
+static __device__ __forceinline__ float nvidia_cuda12__zzprivate_order_term(const uint16_t* a, const float* af, const uint16_t* b,
+                                                                             const float* bf, float m, uint64_t i, float chain) {
+    if (KIND == NVIDIA_CUDA12__ZZPACKAGE_ORDER_DOT) return __fmaf_rn(nn__silicon__half_to_float(a[i]), nn__silicon__half_to_float(b[i]), chain);
+    if (KIND == NVIDIA_CUDA12__ZZPACKAGE_ORDER_SQUARES) { const float v = nn__silicon__half_to_float(a[i]); return __fmaf_rn(v, v, chain); }
+    if (KIND == NVIDIA_CUDA12__ZZPACKAGE_ORDER_SUM) return __fmaf_rn(nn__silicon__half_to_float(a[i]), 1.0f, chain);
+    if (KIND == NVIDIA_CUDA12__ZZPACKAGE_ORDER_DOT_FLOAT) return __fmaf_rn(nn__silicon__half_to_float(a[i]), bf[i], chain);
+    if (KIND == NVIDIA_CUDA12__ZZPACKAGE_ORDER_SQUARES_FLOAT) { const float v = af[i]; return __fmaf_rn(v, v, chain); }
+    const float d = __fsub_rn(nn__silicon__half_to_float(a[i]), m);
+    return __fmaf_rn(d, d, chain);
+}
+template <uint32_t KIND, uint32_t FOLD>
+static __device__ __forceinline__ float nvidia_cuda12__zzpackage_order_sum(const uint16_t* a, const float* af, const uint16_t* b,
+                                                                            const float* bf, float m, uint64_t n) {
+    const uint64_t PER = KIND <= NVIDIA_CUDA12__ZZPACKAGE_ORDER_SUM ? 2u : 1u;
+    const uint32_t l = (uint32_t)threadIdx.x % NVIDIA_CUDA12__ZZPACKAGE_WARP;
+    float lo = 0.0f, hi = 0.0f;
+#pragma unroll 4
+    for (uint64_t u = 0u; u * PER < n; u += 64u) {
+        const uint64_t i0 = (u + l) * PER, i1 = (u + l + 32u) * PER;
+        if (i0 < n) {
+            lo = nvidia_cuda12__zzprivate_order_term<KIND>(a, af, b, bf, m, i0, lo);
+            if (PER == 2u && i0 + 1u < n) lo = nvidia_cuda12__zzprivate_order_term<KIND>(a, af, b, bf, m, i0 + 1u, lo);
+        }
+        if (i1 < n) {
+            hi = nvidia_cuda12__zzprivate_order_term<KIND>(a, af, b, bf, m, i1, hi);
+            if (PER == 2u && i1 + 1u < n) hi = nvidia_cuda12__zzprivate_order_term<KIND>(a, af, b, bf, m, i1 + 1u, hi);
+        }
+    }
+    if (FOLD == 2u) { lo = __fadd_rn(lo, 0.0f); hi = __fadd_rn(hi, 0.0f); }
+    float sum = __fadd_rn(lo, hi);
+#pragma unroll
+    for (uint32_t s = 16u; s >= 1u; s >>= 1) {
+        sum = __fadd_rn(sum, __shfl_down_sync(0xFFFFFFFFu, sum, (int)s));
+        if (FOLD == 1u && s == 8u) sum = __fadd_rn(sum, 0.0f);
+    }
+    return sum;
+}
+
 #endif /* SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_OVERRIDES_KERNELS_CUH */

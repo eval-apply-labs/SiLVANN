@@ -56,6 +56,268 @@ static __device__ inline uint64_t nn__kernels__zzprivate_stride(void) {
     return (uint64_t)nn__silicon__blocks() * nn__silicon__lanes();
 }
 
+/* ══ ⭐⭐ A REDUCTION IN nn's ORDER — UNIT PARTIALS (NN-290 ① and 1a) ════════════════════════════════════════════════════
+ * ⚖ 2026-12-18 *"yes, send it to both"* and *"yes, run P=64, same shape for 1a"*: every reduction — a GEMV row's dot with
+ * `x` (▶ `nn__turboquant__zzpackage_row_dot`), a sum of squares (the norms), a dot (the attention's and the indexer's
+ * scores, the hyper-connections' logits, DeltaNet's and KDA's dots), a plain sum — is its vector's 4-byte UNITS dealt
+ * round-robin to `NN__REDUCE__PARTIALS` partials, unit u to partial u mod P; each partial one chain of fused
+ * multiply-adds from +0 over its units in order, a unit's elements in element order (`nn_base__float__multiply_add`; a
+ * plain sum's term times 1, which is the add rounded once); then the partials folded by the fixed halving tree —
+ * partial[i] + partial[i + h] for every i < h, h = P/2, P/4, …, 1 — partial 0 the sum. A unit is 4 bytes of the vector:
+ * two elements where every operand is a half, one where any is a float; a GEMV row's, 4 bytes of its codes (8 columns at
+ * 4 bits, 4 at 8, 2 at 16).
+ * The order is the same whatever the lanes: a lane makes the partials p ≡ lane (mod lanes) and hands each to every lane
+ * by a fold the other lanes add zeros to (exact: a chain from +0 is never −0), and every lane folds the tree; on the
+ * host, one lane, the partials one after another.
+ * ⛳ HALVES' PRODUCTS ARE EXACT IN FLOATS (11 bits by 11), so for two half operands a fused multiply-add is the product
+ *   and the add rounded once either way, and only the order of the additions matters; for a float operand the fusing
+ *   matters too.
+ * The terms: element `i` of `a` is `a_half[i · a_stride]` (a half) or `a_float[i · a_stride]`, the other pointer 0;
+ * `b` the same, or both 0 for a plain sum (b = 1); `square` takes b = a.
+ * ⚖ 2026-12-18 *"go with P=64"*: `NN__REDUCE__PARTIALS` 64 (16 and 32 measured beside it, NN-290) — a power of two, so a unit's
+ *   partial is a mask (▶ `nn__reduce__zzpackage_take`). */
+#define NN__REDUCE__PARTIALS 64ull
+/* ⛳ A LOOP OVER THE PARTIALS IS UNROLLED WHOLE ON A CARD, so every index into them is a constant and they stay in registers
+ *   (the compiler left it rolled in `multiply_fp16`, its partials in lane memory, `MEASURED` gfx906 kernel-resource-usage 12-19). */
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define NN__REDUCE__UNROLL _Pragma("unroll")
+#define NN__REDUCE__TREE_UNROLL _Pragma("unroll")
+#else
+#define NN__REDUCE__UNROLL
+#define NN__REDUCE__TREE_UNROLL
+#endif
+/* P as a value, for a kernel written where nn's macros do not reach (an OpenCL program's own source). */
+static __device__ inline uint32_t nn_base__reduce__partials_count(void) { return (uint32_t)NN__REDUCE__PARTIALS; }
+/* ▶ `nn__reduce__zzpackage_take`: 1 takes a unit of two halves as a pair (withdrawn, off). */
+#ifndef NN__REDUCE__PAIRS
+#define NN__REDUCE__PAIRS 0
+#endif
+typedef struct nn__reduce__partials {
+    float part[NN__REDUCE__PARTIALS];                           /* each partial's chain */
+    float held[NN__REDUCE__PARTIALS];                           /* a pair's first product, where `NN__REDUCE__PAIRS` takes pairs */
+} nn__reduce__partials;
+static __device__ inline void nn__reduce__zzpackage_open(nn__reduce__partials* s) {
+    for (uint64_t p = 0ull; p < NN__REDUCE__PARTIALS; ++p) s->part[p] = 0.0f;
+    if (NN__REDUCE__PAIRS)
+        for (uint64_t p = 0ull; p < NN__REDUCE__PARTIALS; ++p) s->held[p] = 0.0f;
+}
+/* ⭐ THE ONE PLACE AN ELEMENT MEETS ITS CHAIN — element `i` of `length`, units of `per` elements: one fused multiply-add
+ *   onto its unit's partial. `NN__REDUCE__PAIRS` 1 would take a unit of two halves as a pair — its two exact products
+ *   summed and rounded once, then added to the chain, an odd last element alone — the re-ruling the user withdrew and may
+ *   take up again; a float operand (`halves` false) is always the plain chain. */
+static __device__ inline void nn__reduce__zzpackage_take(float a, float b, uint64_t i, uint64_t length, uint64_t per, bool halves,
+                                                         nn__reduce__partials* s) {
+    /* the unit's partial: P a power of two; a unit of one or two elements a shift, not a division */
+    const uint64_t unit = per == 1ull ? i : per == 2ull ? i >> 1 : i / per;
+    const uint64_t p = unit & (NN__REDUCE__PARTIALS - 1ull);
+    if (NN__REDUCE__PAIRS && halves && per == 2ull) {
+        if (i % 2ull == 1ull) { s->part[p] = nn_base__float__add(s->part[p], nn_base__float__add(s->held[p], nn_base__float__multiply(a, b))); return; }
+        if (i + 1ull < length) { s->held[p] = nn_base__float__multiply(a, b); return; }
+    }
+    s->part[p] = nn_base__float__multiply_add(a, b, s->part[p]);
+}
+/* The fixed halving tree over the partials; partial 0 the sum. */
+static __device__ inline float nn__reduce__zzpackage_tree(float* part) {
+    NN__REDUCE__TREE_UNROLL
+    for (uint64_t h = NN__REDUCE__PARTIALS / 2ull; h >= 1ull; h /= 2ull)
+        NN__REDUCE__TREE_UNROLL
+        for (uint64_t i = 0ull; i < h; ++i) part[i] = nn_base__float__add(part[i], part[i + h]);
+    return part[0];
+}
+/* A lone chain's end: the tree over this lane's partials. */
+static __device__ inline float nn__reduce__zzpackage_close_alone(nn__reduce__partials* s) { return nn__reduce__zzpackage_tree(s->part); }
+/* The block's end: each lane's partials (p ≡ lane mod lanes, the others +0) handed to every lane by one fold of all of
+ * them — each partial the bits its own `lanes_sum` gives (▶ `lanes_sums`), a partial and zeros summing to the partial
+ * exactly — then the tree; every lane calls it. */
+static __device__ inline float nn__reduce__zzpackage_close(nn__reduce__partials* s) {
+    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
+    if (NN__REDUCE__PARTIALS == 64ull && lanes >= NN__REDUCE__PARTIALS) {   /* lane p holds partial p alone */
+        float mine = lane < NN__REDUCE__PARTIALS ? s->part[lane] : 0.0f;
+        nn__silicon__lanes_trees(&mine, 1u);
+        return mine;
+    }
+    nn__silicon__lanes_sums(s->part, (uint32_t)NN__REDUCE__PARTIALS);
+    return nn__reduce__zzpackage_tree(s->part);
+}
+static __device__ inline float nn__reduce__zzprivate_value(const uint16_t* half_at, const float* float_at, uint64_t stride, uint64_t i) {
+    return half_at != 0 ? nn__silicon__half_to_float(half_at[i * stride]) : float_at[i * stride];
+}
+/* Two elements a unit where every operand is a half, else one. */
+static __device__ inline bool nn__reduce__zzpackage_halves(const uint16_t* a_half, const uint16_t* b_half, const float* b_float, bool square) {
+    return a_half != 0 && (square || b_half != 0 || b_float == 0);
+}
+/* Term `i` onto a chain: `a·b` (or `a·a`, or `a·1`) by one fused multiply-add. */
+static __device__ inline float nn__reduce__zzprivate_term(const uint16_t* a_half, const float* a_float, uint64_t a_stride,
+                                                          const uint16_t* b_half, const float* b_float, uint64_t b_stride,
+                                                          bool square, uint64_t i, float chain) {
+    const float a = nn__reduce__zzprivate_value(a_half, a_float, a_stride, i);
+    const float b = square ? a : (b_half == 0 && b_float == 0) ? 1.0f : nn__reduce__zzprivate_value(b_half, b_float, b_stride, i);
+    return nn_base__float__multiply_add(a, b, chain);
+}
+/* ⭐ A REDUCTION BY ONE LANE, IN REGISTERS AND IN ELEMENT ORDER: the vector read a stretch of `P` units at a time, unit `k`
+ *   of a stretch onto partial `k` — each partial takes its units in order and a unit its elements in order, so the same
+ *   chains as the partial-by-partial walk — then the tree. Every index into the partials is a constant once the loops
+ *   over them unroll, so they stay in registers (a 64-partial array indexed by a computed partial is lane memory on a
+ *   card: ERNIE's fp16 rows 63× slower on node-01's MI50, `MEASURED` 12-19). */
+/* ...and its plainest case, two rows of halves a stride of one apart (a row of `W` against `x`): the halves read as they lie,
+ *   a stretch of 128 at a time, the last one's elements past `length` left out. */
+static __device__ inline float nn__reduce__zzprivate_stream_halves(const uint16_t* a, const uint16_t* b, uint64_t length) {
+    float part[NN__REDUCE__PARTIALS];
+    NN__REDUCE__UNROLL
+    for (uint64_t k = 0ull; k < NN__REDUCE__PARTIALS; ++k) part[k] = 0.0f;
+    for (uint64_t first = 0ull; first < length; first += 2ull * NN__REDUCE__PARTIALS) {
+        const bool whole = first + 2ull * NN__REDUCE__PARTIALS <= length;
+        NN__REDUCE__UNROLL
+        for (uint64_t k = 0ull; k < NN__REDUCE__PARTIALS; ++k) {
+            const uint64_t i = first + 2ull * k;
+            if (whole || i < length)
+                part[k] = nn_base__float__multiply_add(nn__silicon__half_to_float(a[i]), nn__silicon__half_to_float(b[i]), part[k]);
+            if (whole || i + 1ull < length)
+                part[k] = nn_base__float__multiply_add(nn__silicon__half_to_float(a[i + 1ull]), nn__silicon__half_to_float(b[i + 1ull]), part[k]);
+        }
+    }
+    return nn__reduce__zzpackage_tree(part);
+}
+static __device__ inline float nn__reduce__zzpackage_stream(const uint16_t* a_half, const float* a_float, uint64_t a_stride,
+                                                            const uint16_t* b_half, const float* b_float, uint64_t b_stride,
+                                                            bool square, uint64_t length) {
+    if (a_half != 0 && b_half != 0 && !square && a_stride == 1ull && b_stride == 1ull)
+        return nn__reduce__zzprivate_stream_halves(a_half, b_half, length);
+    const uint64_t per = nn__reduce__zzpackage_halves(a_half, b_half, b_float, square) ? 2ull : 1ull;
+    float part[NN__REDUCE__PARTIALS];
+    NN__REDUCE__UNROLL
+    for (uint64_t k = 0ull; k < NN__REDUCE__PARTIALS; ++k) part[k] = 0.0f;
+    for (uint64_t first = 0ull; first < length; first += NN__REDUCE__PARTIALS * per) {
+        NN__REDUCE__UNROLL
+        for (uint64_t k = 0ull; k < NN__REDUCE__PARTIALS; ++k)
+            for (uint64_t e = 0ull; e < per; ++e) {
+                const uint64_t i = first + k * per + e;
+                if (i < length) part[k] = nn__reduce__zzprivate_term(a_half, a_float, a_stride, b_half, b_float, b_stride, square, i, part[k]);
+            }
+    }
+    return nn__reduce__zzpackage_tree(part);
+}
+/* ⭐ THE BLOCK'S REDUCTION, A PARTIAL A LANE: lane `p` (below P) makes partial `p` in a register, its units p, p + P, … — so a
+ *   step's P lanes read P neighbouring units — then nn's tree over the lanes' partials (`lanes_trees`), no partial in lane
+ *   memory (ERNIE's hyper-connection logits 69× main's on node-01's MI50 with a fold a partial and the partials in lane
+ *   memory, `MEASURED` 12-19). */
+static __device__ inline float nn__reduce__zzprivate_lanes(const uint16_t* a_half, const float* a_float, uint64_t a_stride,
+                                                           const uint16_t* b_half, const float* b_float, uint64_t b_stride,
+                                                           bool square, uint64_t length, uint64_t lane) {
+    const uint64_t per = nn__reduce__zzpackage_halves(a_half, b_half, b_float, square) ? 2ull : 1ull;
+    float chain = 0.0f;
+    if (lane < NN__REDUCE__PARTIALS)
+        for (uint64_t first = lane * per; first < length; first += NN__REDUCE__PARTIALS * per)
+            for (uint64_t e = 0ull; e < per && first + e < length; ++e)
+                chain = nn__reduce__zzprivate_term(a_half, a_float, a_stride, b_half, b_float, b_stride, square, first + e, chain);
+    nn__silicon__lanes_trees(&chain, 1u);
+    return chain;
+}
+/* Partial `p`'s units of a vector, onto `s`. */
+static __device__ inline void nn__reduce__zzprivate_partial(const uint16_t* a_half, const float* a_float, uint64_t a_stride,
+                                                            const uint16_t* b_half, const float* b_float, uint64_t b_stride,
+                                                            bool square, uint64_t length, uint64_t p, nn__reduce__partials* s) {
+    const bool halves = nn__reduce__zzpackage_halves(a_half, b_half, b_float, square);
+    const uint64_t per = halves ? 2ull : 1ull;
+    for (uint64_t first = p * per; first < length; first += NN__REDUCE__PARTIALS * per)
+        for (uint64_t i = first; i < first + per && i < length; ++i) {
+            const float a = nn__reduce__zzprivate_value(a_half, a_float, a_stride, i);
+            const float b = square ? a : (b_half == 0 && b_float == 0) ? 1.0f : nn__reduce__zzprivate_value(b_half, b_float, b_stride, i);
+            nn__reduce__zzpackage_take(a, b, i, length, per, halves, s);
+        }
+}
+/* The block's reduction: every lane calls it, a partial a lane, and every lane has the answer. */
+static __device__ inline float nn__reduce__zzpackage_partials(const uint16_t* a_half, const float* a_float, uint64_t a_stride,
+                                                              const uint16_t* b_half, const float* b_float, uint64_t b_stride,
+                                                              bool square, uint64_t length) {
+    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
+    if (NN__REDUCE__PARTIALS == 64ull && lanes >= NN__REDUCE__PARTIALS)
+        return nn__reduce__zzprivate_lanes(a_half, a_float, a_stride, b_half, b_float, b_stride, square, length, lane);
+    nn__reduce__partials s;
+    nn__reduce__zzpackage_open(&s);
+    for (uint64_t p = lane; p < NN__REDUCE__PARTIALS; p += lanes)
+        nn__reduce__zzprivate_partial(a_half, a_float, a_stride, b_half, b_float, b_stride, square, length, p, &s);
+    return nn__reduce__zzpackage_close(&s);
+}
+/* ⭐ TWO ROWS OF HALVES' DOT BY ONE LANE, IN REGISTERS — `partials_alone`'s own sum where both operands are halves a stride of
+ *   one apart (a query against a key: the scores): units of two elements, unit u to partial u mod 64, so partial i (below 32)
+ *   chains units i, i + 64, … and partial i + 32 units i + 32, i + 96, …, each element onto its unit's chain in order; the tree's
+ *   first step (i with i + 32) as they come, then its steps 16 … 1 — the same fused multiply-adds and adds in the same order,
+ *   with no 64-partial array in the lane's memory (a scores body on a card ran 29× slower with one: the B70, nn's grouped
+ *   causal scores 71 → 2,049 µs a call). */
+static __device__ inline float nn__reduce__zzprivate_dot_halves(const uint16_t* a, const uint16_t* b, uint64_t length) {
+    float p[32];
+    for (uint64_t i = 0ull; i < 32ull; ++i) {
+        float lo = 0.0f, hi = 0.0f;
+        for (uint64_t c = 2ull * i; c < length; c += 128ull) {
+            lo = nn_base__float__multiply_add(nn__silicon__half_to_float(a[c]), nn__silicon__half_to_float(b[c]), lo);
+            if (c + 1ull < length) lo = nn_base__float__multiply_add(nn__silicon__half_to_float(a[c + 1ull]), nn__silicon__half_to_float(b[c + 1ull]), lo);
+        }
+        for (uint64_t c = 2ull * i + 64ull; c < length; c += 128ull) {
+            hi = nn_base__float__multiply_add(nn__silicon__half_to_float(a[c]), nn__silicon__half_to_float(b[c]), hi);
+            if (c + 1ull < length) hi = nn_base__float__multiply_add(nn__silicon__half_to_float(a[c + 1ull]), nn__silicon__half_to_float(b[c + 1ull]), hi);
+        }
+        p[i] = nn_base__float__add(lo, hi);
+    }
+    for (uint64_t h = 16ull; h >= 1ull; h /= 2ull) {
+        for (uint64_t i = 0ull; i < h; ++i) p[i] = nn_base__float__add(p[i], p[i + h]);
+        if (h == 1ull) break;
+    }
+    return p[0];
+}
+/* The same reduction made by one lane alone — where a lane owns the answer (a column of a state, a position's score). */
+static __device__ inline float nn__reduce__zzpackage_partials_alone(const uint16_t* a_half, const float* a_float, uint64_t a_stride,
+                                                                    const uint16_t* b_half, const float* b_float, uint64_t b_stride,
+                                                                    bool square, uint64_t length) {
+    if (NN__REDUCE__PARTIALS == 64ull && !NN__REDUCE__PAIRS && a_half != 0 && b_half != 0 && !square && a_stride == 1ull && b_stride == 1ull)
+        return nn__reduce__zzprivate_dot_halves(a_half, b_half, length);
+    return nn__reduce__zzpackage_stream(a_half, a_float, a_stride, b_half, b_float, b_stride, square, length);
+}
+/* The Hadamard butterfly's order (NN-290 2a, ▶ THE HADAMARD ROTATION below). */
+#define NN__HADAMARD__DEPTH 10u                                 /* log2(512) + 1 partial sums */
+/* Term `c` of a block's output `r`: `v`, negated where `popcount(r & c)` is odd. */
+static __device__ inline float nn__hadamard__zzpackage_signed(uint64_t r, uint64_t c, float v) {
+    uint64_t p = r & c;
+    p ^= p >> 8; p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
+    return (p & 1ull) ? -v : v;
+}
+/* The butterfly's order, a term at a time: term `c` (counted from 0) onto the partial sums — each completed pair, quad, …
+ *   added as soon as it is whole, the lower first. After a block's `b` terms `partial[0]` is its sum. */
+static __device__ inline void nn__hadamard__zzpackage_push(float* partial, uint32_t* depth, uint64_t c, float v) {
+    for (uint64_t n = c + 1ull; (n & 1ull) == 0ull; n >>= 1) v = nn_base__float__add(partial[--*depth], v);
+    partial[(*depth)++] = v;
+}
+/* Output `r` of the block of `b` at `in`, before the constant: the signs first, or none (`sign` 0). */
+static __device__ inline float nn__hadamard__zzpackage_output(const uint16_t* in, const uint16_t* sign, uint64_t b, uint64_t r) {
+    float partial[NN__HADAMARD__DEPTH];
+    uint32_t depth = 0u;
+    for (uint64_t c = 0ull; c < b; ++c) {
+        const float v = sign != 0 ? nn__silicon__half_to_float(in[c]) * nn__silicon__half_to_float(sign[c]) : nn__silicon__half_to_float(in[c]);
+        nn__hadamard__zzpackage_push(partial, &depth, c, nn__hadamard__zzpackage_signed(r, c, v));
+    }
+    return partial[0];
+}
+/* One step of a lone chain in nn's order — element `i` (counted from 0) of `length`, units of `per` elements: its product
+ * onto its partial, and at the last element the tree into `sum`. `s` opened before the first. */
+static __device__ inline void nn__reduce__zzpackage_step(float a, float b, uint64_t i, uint64_t length, uint64_t per, nn__reduce__partials* s,
+                                                         float* sum) {
+    nn__reduce__zzpackage_take(a, b, i, length, per, false, s);
+    if (i + 1ull == length) *sum = nn__reduce__zzpackage_close_alone(s);
+}
+/* The sum of squares of halves the lanes wrote themselves — element `j` at `held[j]`, written and read by lane
+ * `j % lanes` alone — in nn's order: each element handed to every lane by a fold the others add zeros to, every lane
+ * making the same partials. */
+static __device__ inline float nn__reduce__zzpackage_owned_squares(const uint16_t* held, uint64_t length) {
+    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
+    nn__reduce__partials s;
+    nn__reduce__zzpackage_open(&s);
+    for (uint64_t j = 0ull; j < length; ++j) {
+        const float v = nn__silicon__lanes_sum(j % lanes == lane ? nn__silicon__half_to_float(held[j]) : 0.0f);
+        nn__reduce__zzpackage_take(v, v, j, length, 2ull, true, &s);
+    }
+    return nn__reduce__zzpackage_close_alone(&s);
+}
+
 /* ── ONE OPERAND IN, ONE OUT ────────────────────────────────────────────────────────────────────── */
 
 static __device__ inline void nn_base__vector__zero_body(uint16_t* vector, uint64_t length) {
@@ -185,12 +447,7 @@ static __device__ inline void nn_base__vector__rmsnorm_fp16_fp16_fp16_body(uint1
                                                        const uint16_t* weight, uint64_t length, float epsilon,
                                                        unsigned int* overflowed) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    float part = 0.0f;
-    for (uint64_t i = lane; i < length; i += lanes) {
-        const float v = nn__silicon__half_to_float(values[i]);
-        part += v * v;
-    }
-    const float mean  = nn__silicon__lanes_sum(part) / (float)length;
+    const float mean  = nn__reduce__zzpackage_partials(values, 0, 1ull, 0, 0, 0ull, true, length) / (float)length;   /* 1a */
     const float scale = 1.0f / nn__silicon__sqrtf(mean + epsilon);
     for (uint64_t i = lane; i < length; i += lanes) {
         bool hit = false;
@@ -206,9 +463,7 @@ static __device__ inline void nn_base__vector__rmsnorm_fp16_fp16_fp16_body(uint1
 static __device__ inline void nn_base__vector__rmsnorm_fp32_fp16_fp16_body(uint16_t* out, const float* values, const uint16_t* weight, uint64_t length, float epsilon,
                                                             unsigned int* overflowed) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    float part = 0.0f;
-    for (uint64_t i = lane; i < length; i += lanes) part += values[i] * values[i];
-    const float mean  = nn__silicon__lanes_sum(part) / (float)length;
+    const float mean  = nn__reduce__zzpackage_partials(0, values, 1ull, 0, 0, 0ull, true, length) / (float)length;   /* 1a */
     const float scale = 1.0f / nn__silicon__sqrtf(mean + epsilon);
     for (uint64_t i = lane; i < length; i += lanes) {
         bool hit = false;
@@ -253,18 +508,13 @@ static __device__ inline void nn_base__vector__scale_silu_hadamard_rotate_body(u
         bool hit = false;
         uint64_t b = 0ull;
         const uint64_t at = nn__gated__zzprivate_block(i, rank, &b), r = i - at;
-        float s0 = 0.0f, s1 = 0.0f;
-        for (uint64_t c = 0ull; c < b; c += 2ull) {
-            uint64_t p0 = r & c, p1 = r & (c + 1ull);
-            p0 ^= p0 >> 8; p0 ^= p0 >> 4; p0 ^= p0 >> 2; p0 ^= p0 >> 1;
-            p1 ^= p1 >> 8; p1 ^= p1 >> 4; p1 ^= p1 >> 2; p1 ^= p1 >> 1;
-            const float v0 = nn__silicon__half_to_float(nn_base__vector__scale_silu(a, at + c, scale, &hit)) * nn__silicon__half_to_float(sign[c]);
-            const float v1 = nn__silicon__half_to_float(nn_base__vector__scale_silu(a, at + c + 1ull, scale, &hit))
-                           * nn__silicon__half_to_float(sign[c + 1ull]);
-            s0 += (p0 & 1ull) ? -v0 : v0;
-            s1 += (p1 & 1ull) ? -v1 : v1;
+        float partial[NN__HADAMARD__DEPTH];                            /* the butterfly's sums (▶ THE HADAMARD ROTATION) */
+        uint32_t depth = 0u;
+        for (uint64_t c = 0ull; c < b; ++c) {
+            const float v = nn__silicon__half_to_float(nn_base__vector__scale_silu(a, at + c, scale, &hit)) * nn__silicon__half_to_float(sign[c]);
+            nn__hadamard__zzpackage_push(partial, &depth, c, nn__hadamard__zzpackage_signed(r, c, v));
         }
-        rotated[i] = nn__primitives__zzpackage_float_to_half((s0 + s1) * (1.0f / nn__silicon__sqrtf((float)(uint32_t)b)), &hit);
+        rotated[i] = nn__primitives__zzpackage_float_to_half(partial[0] * (1.0f / nn__silicon__sqrtf((float)(uint32_t)b)), &hit);
         act[i] = nn_base__vector__scale_silu(a, i, scale, &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
     }
@@ -302,12 +552,7 @@ static __device__ inline void nn_base__vector__gate_sigmoid_mean_body(uint16_t* 
 static __device__ inline void nn_base__vector__l2_normalize_fp16_fp16_body(uint16_t* out, const uint16_t* values,
                                                              uint64_t length, unsigned int* overflowed) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    float part = 0.0f;
-    for (uint64_t i = lane; i < length; i += lanes) {
-        const float v = nn__silicon__half_to_float(values[i]);
-        part += v * v;
-    }
-    const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(part) + 1e-6f);
+    const float scale = 1.0f / nn__silicon__sqrtf(nn__reduce__zzpackage_partials(values, 0, 1ull, 0, 0, 0ull, true, length) + 1e-6f);
     for (uint64_t i = lane; i < length; i += lanes) {
         bool hit = false;
         out[i] = nn__primitives__zzpackage_float_to_half(
@@ -324,12 +569,7 @@ static __device__ inline void nn_base__matrix__l2_clip_body(uint16_t* out, const
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
         const uint16_t* xr = values + r * length;
-        float part = 0.0f;
-        for (uint64_t i = lane; i < length; i += lanes) {
-            const float v = nn__silicon__half_to_float(xr[i]);
-            part += v * v;
-        }
-        const float ratio = limit / (nn__silicon__sqrtf(nn__silicon__lanes_sum(part)) + 1e-6f);
+        const float ratio = limit / (nn__silicon__sqrtf(nn__reduce__zzpackage_partials(xr, 0, 1ull, 0, 0, 0ull, true, length)) + 1e-6f);
         const float scale = ratio < 1.0f ? ratio : 1.0f;
         for (uint64_t i = lane; i < length; i += lanes) {
             bool hit = false;
@@ -351,10 +591,13 @@ static __device__ inline void nn_base__vector__softmax_fp16_fp16_body(uint16_t* 
         if (v > part) part = v;
     }
     const float top = nn__silicon__lanes_max(part);
-    part = 0.0f;
-    for (uint64_t i = lane; i < length; i += lanes)
-        part += nn__silicon__expf(nn__silicon__half_to_float(values[i]) - top);
-    const float inv = 1.0f / nn__silicon__lanes_sum(part);
+    nn__reduce__partials sums;                                            /* 1a: the exponentials (floats) as partials */
+    nn__reduce__zzpackage_open(&sums);
+    for (uint64_t p = lane; p < NN__REDUCE__PARTIALS; p += lanes)
+        for (uint64_t i = p; i < length; i += NN__REDUCE__PARTIALS)
+            nn__reduce__zzpackage_take(nn__silicon__expf(nn__silicon__half_to_float(values[i]) - top), 1.0f, i, length, 1ull, false, &sums);
+    const float total = nn__reduce__zzpackage_close(&sums);
+    const float inv = 1.0f / total;
     for (uint64_t i = lane; i < length; i += lanes) {
         bool hit = false;
         out[i] = nn__primitives__zzpackage_float_to_half(
@@ -472,10 +715,7 @@ static __device__ inline void nn_base__vector__matrix_transpose_multiply_vector_
                                                                         uint64_t rows, uint64_t columns,
                                                                         unsigned int* overflowed) {
     for (uint64_t c = nn__kernels__zzprivate_first(); c < columns; c += nn__kernels__zzprivate_stride()) {
-        float sum = 0.0f;
-        for (uint64_t r = 0ull; r < rows; ++r)
-            sum += nn__silicon__half_to_float(weights[r * columns + c])
-                 * nn__silicon__half_to_float(values[r]);
+        const float sum = nn__reduce__zzpackage_partials_alone(weights + c, 0, columns, values, 0, 1ull, false, rows);   /* 1a */
         bool hit = false;
         out[c] = nn__primitives__zzpackage_float_to_half(sum, &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -497,15 +737,18 @@ static __device__ inline void nn_base__vector__matrix_transpose_multiply_vector_
     const uint32_t mask = nn__turboquant__zzpackage_mask(bits);
     for (uint64_t c = nn__kernels__zzprivate_first(); c < columns; c += nn__kernels__zzprivate_stride()) {
         const uint64_t u = c / per, shift = bits * (c - u * per);
-        float sum = 0.0f;
-        for (uint64_t r = 0ull; r < rows; ++r) {
-            if (r >= rows_held || (bits != 16ull && r >= scales_held)) break;
+        uint64_t n = rows < rows_held ? rows : rows_held;                 /* the rows the rooms hold */
+        if (bits != 16ull && scales_held < n) n = scales_held;
+        float sum = 0.0f;                                                /* nn's order (1a) over the rows, a float term a unit */
+        nn__reduce__partials partials;
+        nn__reduce__zzpackage_open(&partials);
+        for (uint64_t r = 0ull; r < n; ++r) {
             const uint8_t* row_base = weights + r * row_bytes;
             const uint32_t unit = (uint32_t)row_base[u * 2ull] | ((uint32_t)row_base[u * 2ull + 1ull] << 8);
             const float scale = bits == 16ull ? 1.0f : nn__silicon__half_to_float(
                                     (uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)));
-            sum += nn__turboquant__zzpackage_level(bits, (unit >> (uint32_t)shift) & mask) * scale
-                 * nn__silicon__half_to_float(values[r]);
+            nn__reduce__zzpackage_step(nn_base__float__multiply(nn__turboquant__zzpackage_level(bits, (unit >> (uint32_t)shift) & mask), scale),
+                                       nn__silicon__half_to_float(values[r]), r, n, 1ull, &partials, &sum);
         }
         bool hit = false;
         out[c] = nn__primitives__zzpackage_float_to_half(sum, &hit);
@@ -684,12 +927,7 @@ static __device__ inline uint64_t nn_base__result__draw_body(const uint16_t* wei
 
 static __device__ inline float nn_base__result__dot_product_fp16_fp16_body(const uint16_t* first,
                                                                    const uint16_t* second, uint64_t length) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    float part = 0.0f;
-    for (uint64_t i = lane; i < length; i += lanes)
-        part += nn__silicon__half_to_float(first[i])
-              * nn__silicon__half_to_float(second[i]);
-    return nn__silicon__lanes_sum(part);
+    return nn__reduce__zzpackage_partials(first, 0, 1ull, second, 0, 1ull, false, length);   /* 1a */
 }
 
 static __device__ inline float nn_base__result__element_at_body(const uint16_t* values, uint64_t index) {
@@ -753,9 +991,11 @@ static __device__ inline void nn_base__vector__matrix_transpose_multiply_vector_
                                                                 const uint16_t* values, uint64_t key_dimension,
                                                                 uint64_t value_dimension, unsigned int* overflowed) {
     for (uint64_t j = nn__kernels__zzprivate_first(); j < value_dimension; j += nn__kernels__zzprivate_stride()) {
-        float sum = 0.0f;
+        float sum = 0.0f;                                                /* nn's order (1a) over the keys, a float term a unit */
+        nn__reduce__partials partials;
+        nn__reduce__zzpackage_open(&partials);
         for (uint64_t i = 0ull; i < key_dimension; ++i)
-            sum += state[i * value_dimension + j] * nn__silicon__half_to_float(values[i]);
+            nn__reduce__zzpackage_step(state[i * value_dimension + j], nn__silicon__half_to_float(values[i]), i, key_dimension, 1ull, &partials, &sum);
         bool hit = false;
         out[j] = nn__primitives__zzpackage_float_to_half(sum, &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -771,11 +1011,10 @@ static __device__ inline void nn_base__deltanet__conv_step_body(uint16_t* out, u
         const uint16_t* wc = weight + c * NN__DELTANET__CONV_TAPS;
         uint16_t*       sc = window + c * NN__DELTANET__CONV_WINDOW;
         const float xc = nn__silicon__half_to_float(values[c]);
-        float acc = 0.0f;
+        float acc = 0.0f;                                                /* one chain in the taps' order */
         for (unsigned t = 0u; t < NN__DELTANET__CONV_WINDOW; ++t)
-            acc += nn__silicon__half_to_float(wc[t])
-                 * nn__silicon__half_to_float(sc[t]);
-        acc += nn__silicon__half_to_float(wc[NN__DELTANET__CONV_WINDOW]) * xc;
+            acc = nn_base__float__multiply_add(nn__silicon__half_to_float(wc[t]), nn__silicon__half_to_float(sc[t]), acc);
+        acc = nn_base__float__multiply_add(nn__silicon__half_to_float(wc[NN__DELTANET__CONV_WINDOW]), xc, acc);
         bool hit = false;
         out[c] = nn__primitives__zzpackage_float_to_half(acc / (1.0f + nn__silicon__expf(-acc)), &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -792,33 +1031,34 @@ static __device__ inline void nn__deltanet__zzprivate_step_head(float* Sh, const
                                                                 float g_h, const uint16_t* weight, uint16_t* oh,
                                                                 uint64_t d, unsigned int gate, bool* hit_out) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    float qq = 0.0f, kk = 0.0f;
-    for (uint64_t i = lane; i < d; i += lanes) {
-        const float qi = nn__silicon__half_to_float(query[i]), ki = nn__silicon__half_to_float(key[i]);
-        qq += qi * qi;
-        kk += ki * ki;
-    }
-    const float inv_q = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(qq) + 1e-6f) / nn__silicon__sqrtf((float)d);
-    const float inv_k = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(kk) + 1e-6f);
+    /* ⭐ nn's ORDER (NN-290, ⚖ 2026-12-18 "the deltanet fma form"): the norms and every dot over the head in nn's order
+     *   (1a, ▶ `nn__reduce__zzpackage_partials`) — q·q and k·k by the block, a column's Sᵀk and Sᵀq by its lane alone, the
+     *   readout's squares in the columns' order — and the step's products and sums written as they round:
+     *     kv_j = Σ_i S_ij · k_i                                  (S as it stands, before its decay)
+     *     δ_j  = (v_j − (e^g · kv_j) · inv_k) · β                (each product rounded, left to right)
+     *     S_ij ← fma(k_i · inv_k, δ_j, e^g · S_ij)               (kn_i = k_i · inv_k and e^g · S_ij each rounded first)
+     *     o_j  = Σ_i S_ij · q_i over the new state, · inv_q, rounded to a half */
+    const float inv_q = 1.0f / nn__silicon__sqrtf(nn__reduce__zzpackage_partials(query, 0, 1ull, 0, 0, 0ull, true, d) + 1e-6f) / nn__silicon__sqrtf((float)d);
+    const float inv_k = 1.0f / nn__silicon__sqrtf(nn__reduce__zzpackage_partials(key, 0, 1ull, 0, 0, 0ull, true, d) + 1e-6f);
     const float decay = nn__silicon__expf(g_h);
     const float b = beta_h;
-    float oo = 0.0f;
     bool hit = false;
     for (uint64_t j = lane; j < d; j += lanes) {
-        float kv = 0.0f;
-        for (uint64_t i = 0ull; i < d; ++i) kv += Sh[i * d + j] * nn__silicon__half_to_float(key[i]);
-        const float delta = (nn__silicon__half_to_float(vector[j]) - decay * kv * inv_k) * b;
+        const float kv = nn__reduce__zzpackage_partials_alone(0, Sh + j, d, key, 0, 1ull, false, d);
+        const float delta = nn_base__float__multiply(nn_base__float__add(nn__silicon__half_to_float(vector[j]),
+                                -nn_base__float__multiply(nn_base__float__multiply(decay, kv), inv_k)), b);
         float o = 0.0f;
+        nn__reduce__partials partials;
+        nn__reduce__zzpackage_open(&partials);
         for (uint64_t i = 0ull; i < d; ++i) {
-            const float s = decay * Sh[i * d + j] + nn__silicon__half_to_float(key[i]) * inv_k * delta;
+            const float s = nn_base__float__multiply_add(nn_base__float__multiply(nn__silicon__half_to_float(key[i]), inv_k), delta,
+                                                         nn_base__float__multiply(decay, Sh[i * d + j]));
             Sh[i * d + j] = s;
-            o += s * nn__silicon__half_to_float(query[i]);
+            nn__reduce__zzpackage_step(s, nn__silicon__half_to_float(query[i]), i, d, 1ull, &partials, &o);
         }
         oh[j] = nn__primitives__zzpackage_float_to_half(o * inv_q, &hit);
-        const float oj = nn__silicon__half_to_float(oh[j]);
-        oo += oj * oj;
     }
-    const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(oo) / (float)d + 1e-6f);
+    const float scale = 1.0f / nn__silicon__sqrtf(nn__reduce__zzpackage_owned_squares(oh, d) / (float)d + 1e-6f);
     for (uint64_t j = lane; j < d; j += lanes) {
         const float zr = nn__silicon__half_to_float(zh[j]);
         const float zc = (zr < -88.0f) ? -88.0f : ((zr > 88.0f) ? 88.0f : zr);
@@ -858,19 +1098,11 @@ static __device__ inline void nn_base__vector__delta_update_readout_rmsnorm_gate
 }
 
 /* ── THE EXPERT MATVEC ───────────────────────────────────────────────────────────────────────────── */
-/* ⭐⭐ WIDE: ONE BLOCK PER ROW, LANES ALONG THE ROW — ⚖ *"maintain the source locality and
- * scope the sizing against the holdable origin activation, so only the weights move"*. Neighbouring lanes
- * read neighbouring weights, so a row is read once and in order; `x`, which every block reads, stays where
- * it is. A row's answer is its lanes' parts added, and lane 0 writes it.
+/* ⭐⭐ WIDE: ONE BLOCK PER ROW, LANES ALONG THE ROW — a lane a partial of the row's units of two halves, the row's answer the
+ * partials' halving tree (NN-290 ①, ▶ `nn__reduce__zzpackage_partials`), and lane 0 writes it.
  * ⛳ THE ROW LOOP IS STRIDED BY BLOCKS, so fewer blocks than rows still covers every row, and the host's one
  * lane of one block is the serial loop this body was. Every lane of a block runs the same number of rows,
  * which is what lets the combine step wait for all of them. */
-/* ⛳ HOW MUCH OF `x` A LANE HOLDS IN REGISTERS: its columns are the same for every row, so a lane reads its
- *   slice once and every row after that moves only weights. A row wider than `lanes` times this reads `x`
- *   from memory as it goes. */
-#ifndef NN__KERNELS__X_HELD
-#define NN__KERNELS__X_HELD 16u
-#endif
 /* ⛳ AND THE MOST BLOCKS A WIDE DOOR STARTS: few enough that each of the matvec's blocks serves many rows
  *   with its slice of `x`, enough to keep every compute unit busy. `MEASURED` on gfx906 at the 7B's gate/up
  *   shape, 60..3840 blocks: rising to a plateau at 960-1920. */
@@ -878,123 +1110,96 @@ static __device__ inline void nn_base__vector__delta_update_readout_rmsnorm_gate
 #define NN__KERNELS__BLOCKS_MAX 960u
 #endif
 
-/* ⛳ EIGHT HALVES AT A TIME: 16 bytes in two 8-byte loads, so a lane reads a run of the row rather than
- *   one weight per load. Needs the run to start on a 16-byte boundary, which a row does when the matrix
- *   does and its width is a multiple of eight. */
-#define NN__KERNELS__RUN 8u
-static __device__ inline void nn__kernels__zzprivate_run(const uint16_t* at, float* into) {
-    const uint64_t* words = (const uint64_t*)at;
-    const uint64_t lo = words[0], hi = words[1];
-    for (unsigned e = 0u; e < 4u; ++e) {
-        into[e]      = nn__silicon__half_to_float((uint16_t)(lo >> (16u * e)));
-        into[e + 4u] = nn__silicon__half_to_float((uint16_t)(hi >> (16u * e)));
-    }
+/* A row of `W` against the input in nn's order (NN-290 ①: the row's units of two halves dealt to the partials, each a chain
+ * from +0, the halving tree), by one lane alone, reading the row in order (▶ `nn__reduce__zzpackage_stream`). */
+static __device__ inline float nn__expert__zzprivate_fp16_dot(const uint16_t* row, const uint16_t* values, uint64_t columns) {
+    return nn__reduce__zzpackage_stream(row, 0, 1ull, values, 0, 1ull, false, columns);
 }
-
-/* A router's input row `x`, the runs of it a lane holds in `xs` where it fits (▶ `multiply_fp16`). */
-static __device__ inline void nn__expert__zzprivate_fp16_hold(const uint16_t* values, float* xs, bool held, uint64_t count,
-                                                              uint64_t held_runs, uint64_t lane, uint64_t lanes) {
-    for (uint64_t k = 0ull; k < held_runs; ++k) {
-        const uint64_t j = lane + k * lanes;
-        if (held && j < count) nn__kernels__zzprivate_run(values + j * NN__KERNELS__RUN, xs + k * NN__KERNELS__RUN);
-        else for (unsigned e = 0u; e < NN__KERNELS__RUN; ++e) xs[k * NN__KERNELS__RUN + e] = 0.0f;
-    }
-}
-
-/* One row of `W` against the input, a lane's share: from the held runs, the runs read, or a column at a time. */
-static __device__ inline float nn__expert__zzprivate_fp16_part(const uint16_t* row, const uint16_t* values, const float* xs,
-                                                              bool held, bool runs, uint64_t count, uint64_t held_runs,
-                                                              uint64_t columns, uint64_t lane, uint64_t lanes) {
-    float part = 0.0f, w[NN__KERNELS__RUN], v[NN__KERNELS__RUN];
-    if (held) {
-        for (uint64_t k = 0ull; k < held_runs; ++k) {
-            const uint64_t j = lane + k * lanes;
-            if (j >= count) break;
-            nn__kernels__zzprivate_run(row + j * NN__KERNELS__RUN, w);
-            for (unsigned e = 0u; e < NN__KERNELS__RUN; ++e) part += w[e] * xs[k * NN__KERNELS__RUN + e];
+/* ⭐ THE ROWS OF `W` A BLOCK TAKES AT ONCE: on a block of at least 64 lanes, lane `p` makes partial `p` of each of eight rows'
+ *   dots with one input row — its units p, p + 64, …, so a step's lanes read neighbouring units of a row — and nn's tree over
+ *   the lanes (`lanes_trees`) ends the eight at once; on fewer lanes (the host's one), a lane a dot. */
+#define NN__KERNELS__ROWS_AT_ONCE 8u
+#define NN__KERNELS__STEPS_AHEAD 4u
+static __device__ inline void nn__expert__zzprivate_fp16_rows(uint16_t* out, const uint16_t* weights, const uint16_t* xt, uint64_t r0,
+                                                              uint32_t m, uint64_t columns, unsigned int* overflowed) {
+    const uint64_t lane = nn__silicon__lane();
+    float chain[NN__KERNELS__ROWS_AT_ONCE];
+    for (uint32_t k = 0u; k < NN__KERNELS__ROWS_AT_ONCE; ++k) chain[k] = 0.0f;
+    /* four steps' halves loaded before the first is added, so the loads wait together; then each step's, in order */
+    if (lane < NN__REDUCE__PARTIALS)
+        for (uint64_t i0 = 2ull * lane; i0 < columns; i0 += 2ull * NN__REDUCE__PARTIALS * NN__KERNELS__STEPS_AHEAD) {
+            uint16_t xh[NN__KERNELS__STEPS_AHEAD][2], wh[NN__KERNELS__STEPS_AHEAD][NN__KERNELS__ROWS_AT_ONCE][2];
+            NN__REDUCE__UNROLL
+            for (uint32_t a = 0u; a < NN__KERNELS__STEPS_AHEAD; ++a) {
+                const uint64_t i = i0 + 2ull * NN__REDUCE__PARTIALS * a;
+                NN__REDUCE__UNROLL
+                for (uint32_t e = 0u; e < 2u; ++e) {
+                    xh[a][e] = i + e < columns ? xt[i + e] : (uint16_t)0u;
+                    NN__REDUCE__UNROLL
+                    for (uint32_t k = 0u; k < NN__KERNELS__ROWS_AT_ONCE; ++k)
+                        wh[a][k][e] = k < m && i + e < columns ? weights[(r0 + k) * columns + i + e] : (uint16_t)0u;
+                }
+            }
+            NN__REDUCE__UNROLL
+            for (uint32_t a = 0u; a < NN__KERNELS__STEPS_AHEAD; ++a) {
+                const uint64_t i = i0 + 2ull * NN__REDUCE__PARTIALS * a;
+                NN__REDUCE__UNROLL
+                for (uint32_t e = 0u; e < 2u; ++e)
+                    if (i + e < columns) {
+                        const float x = nn__silicon__half_to_float(xh[a][e]);
+                        NN__REDUCE__UNROLL
+                        for (uint32_t k = 0u; k < NN__KERNELS__ROWS_AT_ONCE; ++k)
+                            if (k < m) chain[k] = nn_base__float__multiply_add(nn__silicon__half_to_float(wh[a][k][e]), x, chain[k]);
+                    }
+            }
         }
-    } else if (runs) {
-        for (uint64_t j = lane; j < count; j += lanes) {
-            nn__kernels__zzprivate_run(row + j * NN__KERNELS__RUN, w);
-            nn__kernels__zzprivate_run(values + j * NN__KERNELS__RUN, v);
-            for (unsigned e = 0u; e < NN__KERNELS__RUN; ++e) part += w[e] * v[e];
+    nn__silicon__lanes_trees(chain, m);
+    if (lane == 0ull)
+        for (uint32_t k = 0u; k < m; ++k) {
+            bool hit = false;
+            out[k] = nn__primitives__zzpackage_float_to_half(chain[k], &hit);
+            if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
         }
-    } else {
-        for (uint64_t c = lane; c < columns; c += lanes)
-            part += nn__silicon__half_to_float(row[c])
-                  * nn__silicon__half_to_float(values[c]);
-    }
-    return part;
-}
-
-/* The same, every lane's share summed. */
-static __device__ inline float nn__expert__zzprivate_fp16_dot(const uint16_t* row, const uint16_t* values, const float* xs,
-                                                             bool held, bool runs, uint64_t count, uint64_t held_runs,
-                                                             uint64_t columns, uint64_t lane, uint64_t lanes) {
-    return nn__silicon__lanes_sum(nn__expert__zzprivate_fp16_part(row, values, xs, held, runs, count, held_runs, columns, lane, lanes));
 }
 
 static __device__ inline void nn_base__expert__multiply_fp16_body(uint16_t* out, const uint16_t* weights,
                                                                     const uint16_t* values, uint64_t rows,
                                                                     uint64_t columns, unsigned int* overflowed) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    /* ⛳ A LANE OWNS RUNS OF EIGHT COLUMNS — run `lane`, `lane + lanes`, … — the same runs on every row. */
-    const bool runs = columns % NN__KERNELS__RUN == 0ull && ((uint64_t)(uintptr_t)weights) % 16ull == 0ull
-                   && ((uint64_t)(uintptr_t)values) % 16ull == 0ull;
-    const uint64_t count = columns / NN__KERNELS__RUN, held_runs = NN__KERNELS__X_HELD / NN__KERNELS__RUN;
-    const bool held = runs && count <= lanes * held_runs;
-    float xs[NN__KERNELS__X_HELD];
-    nn__expert__zzprivate_fp16_hold(values, xs, held, count, held_runs, lane, lanes);
-    for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
-        const float sum = nn__expert__zzprivate_fp16_dot(weights + r * columns, values, xs, held, runs, count, held_runs, columns, lane, lanes);
-        if (lane == 0ull) {
+    if (NN__REDUCE__PARTIALS != 64ull || nn__silicon__lanes() < NN__REDUCE__PARTIALS) {
+        for (uint64_t r = nn__kernels__zzprivate_first(); r < rows; r += nn__kernels__zzprivate_stride()) {   /* a lane a row */
             bool hit = false;
-            out[r] = nn__primitives__zzpackage_float_to_half(sum, &hit);
+            out[r] = nn__primitives__zzpackage_float_to_half(nn__expert__zzprivate_fp16_dot(weights + r * columns, values, columns), &hit);
             if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
         }
+        return;
+    }
+    for (uint64_t g = nn__silicon__block(); g * NN__KERNELS__ROWS_AT_ONCE < rows; g += nn__silicon__blocks()) {
+        const uint64_t r0 = g * NN__KERNELS__ROWS_AT_ONCE;
+        const uint32_t m = rows - r0 < NN__KERNELS__ROWS_AT_ONCE ? (uint32_t)(rows - r0) : NN__KERNELS__ROWS_AT_ONCE;
+        nn__expert__zzprivate_fp16_rows(out + r0, weights, values, r0, m, columns, overflowed);
     }
 }
 
-/* ⛳ THE ROWS OF `W` A BLOCK OF THE MANY-ROW PRODUCT TAKES AT A TIME, FOR ONE INPUT ROW; AND HOW MANY OF THEIR SUMS IT
- *   FOLDS AT ONCE. */
-#define NN__KERNELS__ROWS_OF_W 32ull
-#define NN__KERNELS__SUMS_AT_ONCE 8u
-
 /* ⭐ THE SAME OVER `length` INPUT ROWS AT ONCE (NN-115 ③): `out[t · rows + r] = W[r] · x[t]`, each dot the one-row
- * door's to the bit. A block takes an input row, held as `multiply_fp16` holds its one, against a run of
- * `NN__KERNELS__ROWS_OF_W` rows of `W` — the runs outermost, so the blocks at work at once read the same rows of `W` —
- * and folds their sums `NN__KERNELS__SUMS_AT_ONCE` at a time, each as `lanes_sum` folds it alone (`lanes_sums`): a
- * prompt's router a launch a chunk. `MEASURED` (test/src_gemv_27b_bench.cpp, node-01's MI50): ERNIE 5.5's two routers,
- * 1,024 rows of 4,096 over 128 rows, 1,385 µs, where a block an input row took 2,696 µs (rocprof, its prompt); four input
- * rows a block, each run of `W` read once for the four, took 2,247 µs. */
+ * door's to the bit — a block eight rows of `W` against one input row, the blocks at work at once on the same rows. */
 static __device__ inline void nn_base__expert__multiply_fp16_rows_body(uint16_t* out, const uint16_t* weights,
                                                                          const uint16_t* values, uint64_t rows,
                                                                          uint64_t columns, uint64_t length, unsigned int* overflowed) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    const bool runs = columns % NN__KERNELS__RUN == 0ull && ((uint64_t)(uintptr_t)weights) % 16ull == 0ull
-                   && ((uint64_t)(uintptr_t)values) % 16ull == 0ull;
-    const uint64_t count = columns / NN__KERNELS__RUN, held_runs = NN__KERNELS__X_HELD / NN__KERNELS__RUN;
-    const bool held = runs && count <= lanes * held_runs;
-    const uint64_t parts = (rows + NN__KERNELS__ROWS_OF_W - 1ull) / NN__KERNELS__ROWS_OF_W;
-    float xs[NN__KERNELS__X_HELD];
-    for (uint64_t b = nn__silicon__block(); b < parts * length; b += nn__silicon__blocks()) {
-        const uint64_t part = b / length, t = b - part * length, first = part * NN__KERNELS__ROWS_OF_W;
-        const uint64_t last = first + NN__KERNELS__ROWS_OF_W < rows ? first + NN__KERNELS__ROWS_OF_W : rows;
-        const uint16_t* xt = values + t * columns;
-        nn__expert__zzprivate_fp16_hold(xt, xs, held, count, held_runs, lane, lanes);
-        for (uint64_t r = first; r < last; r += NN__KERNELS__SUMS_AT_ONCE) {
-            const uint32_t m = last - r < (uint64_t)NN__KERNELS__SUMS_AT_ONCE ? (uint32_t)(last - r) : NN__KERNELS__SUMS_AT_ONCE;
-            float sums[NN__KERNELS__SUMS_AT_ONCE];
-            for (uint32_t k = 0u; k < m; ++k)
-                sums[k] = nn__expert__zzprivate_fp16_part(weights + (r + k) * columns, xt, xs, held, runs, count, held_runs, columns, lane, lanes);
-            nn__silicon__lanes_sums(sums, m);
-            if (lane == 0ull)
-                for (uint32_t k = 0u; k < m; ++k) {
-                    bool hit = false;
-                    out[t * rows + r + k] = nn__primitives__zzpackage_float_to_half(sums[k], &hit);
-                    if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
-                }
+    if (NN__REDUCE__PARTIALS != 64ull || nn__silicon__lanes() < NN__REDUCE__PARTIALS) {
+        for (uint64_t d = nn__kernels__zzprivate_first(); d < rows * length; d += nn__kernels__zzprivate_stride()) {
+            const uint64_t r = d / length, t = d - r * length;
+            bool hit = false;
+            out[t * rows + r] = nn__primitives__zzpackage_float_to_half(
+                nn__expert__zzprivate_fp16_dot(weights + r * columns, values + t * columns, columns), &hit);
+            if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
         }
+        return;
+    }
+    const uint64_t groups = (rows + NN__KERNELS__ROWS_AT_ONCE - 1ull) / NN__KERNELS__ROWS_AT_ONCE;
+    for (uint64_t b = nn__silicon__block(); b < groups * length; b += nn__silicon__blocks()) {
+        const uint64_t g = b / length, t = b - g * length, r0 = g * NN__KERNELS__ROWS_AT_ONCE;
+        const uint32_t m = rows - r0 < NN__KERNELS__ROWS_AT_ONCE ? (uint32_t)(rows - r0) : NN__KERNELS__ROWS_AT_ONCE;
+        nn__expert__zzprivate_fp16_rows(out + t * rows + r0, weights, values + t * columns, r0, m, columns, overflowed);
     }
 }
 
@@ -1055,8 +1260,8 @@ static __device__ inline void nn_base__vector__rope_angles_body(float* angles, u
  *   a block calls the combine step together. */
 /* One query head's weights over `length` positions, into `ph`: its scores, their largest, and the softmax. Every
  * lane of the block runs it, and reaches its folds.
- * ⛳ A WIDE HEAD — `NN__ATTENTION__WIDE_HEAD` elements or more — is scored a lane a slice of the head: a lane sums its
- *   own elements of a position's dot, and the lanes' sums are folded `NN__ATTENTION__WIDE_SPAN` positions at a time.
+ * ⛳ A WIDE HEAD — `NN__ATTENTION__WIDE_HEAD` elements or more — is scored by the block a position at a time, a lane a leaf
+ *   of the head (nn's order, ▶ `nn__reduce__zzpackage_partials`).
  *   A narrow head is scored a lane a position, the whole dot on that lane: with fewer positions than lanes most of the
  *   block waits, which costs a head of 128 nothing and a head of thousands its whole time. `MEASURED` on the MI50 (node03,
  *   gfx906) at one head of 2,304 over five positions — a learned query's mix over a model's block states: 312 µs a lane
@@ -1104,7 +1309,6 @@ static __device__ inline float nn__attention__zzprivate_chunks_sum(const float* 
     }
     return total;
 }
-#define NN__ATTENTION__WIDE_SPAN 8u
 static __device__ inline void nn__attention__zzprivate_scores_head(float* ph, const uint16_t* qh, const uint16_t* kh,
                                                                    uint64_t row, uint64_t head_dimension, uint64_t length,
                                                                    float scale) {
@@ -1112,28 +1316,15 @@ static __device__ inline void nn__attention__zzprivate_scores_head(float* ph, co
     /* a position's score is kept by one lane — in `p`, where only it reads it again */
     float top = -NN__KERNELS__INFINITY;
     if (head_dimension >= NN__ATTENTION__WIDE_HEAD) {
-        for (uint64_t t0 = 0ull; t0 < length; t0 += NN__ATTENTION__WIDE_SPAN) {
-            const uint32_t span = (uint32_t)(length - t0 < NN__ATTENTION__WIDE_SPAN ? length - t0 : NN__ATTENTION__WIDE_SPAN);
-            float part[NN__ATTENTION__WIDE_SPAN];
-            for (uint32_t s = 0u; s < span; ++s) part[s] = 0.0f;
-            for (uint64_t e = lane; e < head_dimension; e += lanes) {
-                const float qe = nn__silicon__half_to_float(qh[e]);
-                for (uint32_t s = 0u; s < span; ++s) part[s] += qe * nn__silicon__half_to_float(kh[(t0 + s) * row + e]);
-            }
-            nn__silicon__lanes_sums(part, span);
-            for (uint32_t s = 0u; s < span; ++s) {
-                const uint64_t t = t0 + s;
-                if ((t / NN__ATTENTION__SUM_CHUNK) % lanes != lane) continue;   /* its chunk's lane's */
-                ph[t] = part[s] * scale;
-                if (ph[t] > top) top = ph[t];
-            }
+        for (uint64_t t = 0ull; t < length; ++t) {                     /* a wide head's dot by the block (1a) */
+            const float dot = nn__reduce__zzpackage_partials(qh, 0, 1ull, kh + t * row, 0, 1ull, false, head_dimension);
+            if ((t / NN__ATTENTION__SUM_CHUNK) % lanes != lane) continue;   /* its chunk's lane's */
+            ph[t] = dot * scale;
+            if (ph[t] > top) top = ph[t];
         }
     } else {
         for (uint64_t c0 = lane * NN__ATTENTION__SUM_CHUNK; c0 < length; c0 += lanes * NN__ATTENTION__SUM_CHUNK) for (uint64_t t = c0; t < c0 + NN__ATTENTION__SUM_CHUNK && t < length; ++t) {
-            float dot = 0.0f;
-            for (uint64_t e = 0ull; e < head_dimension; ++e)
-                dot += nn__silicon__half_to_float(qh[e]) * nn__silicon__half_to_float(kh[t * row + e]);
-            ph[t] = dot * scale;
+            ph[t] = nn__reduce__zzpackage_partials_alone(qh, 0, 1ull, kh + t * row, 0, 1ull, false, head_dimension) * scale;   /* 1a */
             if (ph[t] > top) top = ph[t];
         }
     }
@@ -1150,9 +1341,7 @@ static __device__ inline void nn__attention__zzprivate_scores_head(float* ph, co
  *   (64 heads, one kv head of 512), 4,096 positions: 12.1 ms, the cache read at ~22 GB/s. ▶ the commit.
  * Here a lane is a query head, and the lanes beside it the other heads of its kv head: every lane of a wave reads the
  * same key element at once, so a key is read once for the group, and each lane keeps its query's row in its cache. A
- * lane scores `NN__ATTENTION__GROUP_SPAN` positions, two halves a step through `dot2`: on a family whose `dot2` keeps
- * the column order the scores are `nn__vector__attention_scores`' bit for bit; a card's two-way dot instruction may round the pair
- * once rather than twice. `nn__matrix__attention_softmax` then makes each head's row its softmax. Into `p` a row a query head,
+ * lane scores `NN__ATTENTION__GROUP_SPAN` positions, each dot in nn's order (▶ `nn__attention__zzprivate_dots`). `nn__matrix__attention_softmax` then makes each head's row its softmax. Into `p` a row a query head,
  * `length` apart. */
 #define NN__ATTENTION__GROUP_SPAN 8u
 static __device__ inline void nn__attention__zzprivate_dots(float* dot, const uint16_t* qh, const uint16_t* kh, uint64_t row,
@@ -1200,54 +1389,24 @@ static __device__ inline void nn_base__matrix__attention_score_body(float* score
     }
 }
 
-/* The dot of one query head with `span` consecutive key rows from `t0`, two halves a step through `dot2` where it can be
- * — `nn__vector__attention_score`'s inner work, which the causal one shares. */
+/* The dot of one query head with `span` consecutive key rows from `t0` — `nn__vector__attention_score`'s inner work, which the
+ * causal one shares — each in nn's order (NN-290 1a, ▶ `nn__reduce__zzpackage_partials_alone`): the head's units of two
+ * halves dealt to the partials, each a chain of fused multiply-adds from +0, the halving tree. */
 static __device__ inline void nn__attention__zzprivate_dots(float* dot, const uint16_t* qh, const uint16_t* kh, uint64_t row,
                                                             uint64_t head_dimension, uint64_t t0, uint64_t span) {
-    for (uint64_t j = 0ull; j < span; ++j) dot[j] = 0.0f;
-    if (head_dimension % 2ull == 0ull && row % 2ull == 0ull && ((uintptr_t)qh) % 4u == 0u && ((uintptr_t)kh) % 4u == 0u) {
-        const uint32_t* q2 = (const uint32_t*)qh;
-        const uint32_t* k2 = (const uint32_t*)kh;
-        for (uint64_t e = 0ull; e < head_dimension / 2ull; ++e) {
-            const uint32_t qe = q2[e];
-            for (uint64_t j = 0ull; j < span; ++j) dot[j] = nn__silicon__dot2(qe, k2[((t0 + j) * row) / 2ull + e], dot[j]);
-        }
-    } else {
-        for (uint64_t e = 0ull; e < head_dimension; ++e) {
-            const float qe = nn__silicon__half_to_float(qh[e]);
-            for (uint64_t j = 0ull; j < span; ++j) dot[j] += qe * nn__silicon__half_to_float(kh[(t0 + j) * row + e]);
-        }
-    }
+    for (uint64_t j = 0ull; j < span; ++j)
+        dot[j] = nn__reduce__zzpackage_partials_alone(qh, 0, 1ull, kh + (t0 + j) * row, 0, 1ull, false, head_dimension);
 }
 
 #define NN__ATTENTION__CAUSAL_ROWS 4u
 /* The dots of `NN__ATTENTION__CAUSAL_ROWS` query rows of one head with `span` consecutive key rows from `t0` — each dot the sum
- * `nn__attention__zzprivate_dots` makes, in the same order, a key's pair read once for the rows. */
+ * `nn__attention__zzprivate_dots` makes, in the same order. */
 static __device__ inline void nn__attention__zzprivate_dots_rows(float dot[NN__ATTENTION__CAUSAL_ROWS][NN__ATTENTION__GROUP_SPAN],
                                                                  const uint16_t* const* qs, const uint16_t* kh, uint64_t row,
                                                                  uint64_t head_dimension, uint64_t t0, uint64_t span) {
-    for (uint64_t a = 0ull; a < NN__ATTENTION__CAUSAL_ROWS; ++a) for (uint64_t j = 0ull; j < NN__ATTENTION__GROUP_SPAN; ++j) dot[a][j] = 0.0f;
-    bool pairs = head_dimension % 2ull == 0ull && row % 2ull == 0ull && ((uintptr_t)kh) % 4u == 0u;
-    for (uint64_t a = 0ull; a < NN__ATTENTION__CAUSAL_ROWS; ++a) pairs = pairs && ((uintptr_t)qs[a]) % 4u == 0u;
-    if (pairs) {
-        const uint32_t* k2 = (const uint32_t*)kh;
-        for (uint64_t e = 0ull; e < head_dimension / 2ull; ++e) {
-            uint32_t qe[NN__ATTENTION__CAUSAL_ROWS];
-            for (uint64_t a = 0ull; a < NN__ATTENTION__CAUSAL_ROWS; ++a) qe[a] = ((const uint32_t*)qs[a])[e];
-            for (uint64_t j = 0ull; j < NN__ATTENTION__GROUP_SPAN; ++j) {
-                if (j >= span) continue;
-                const uint32_t ke = k2[((t0 + j) * row) / 2ull + e];
-                for (uint64_t a = 0ull; a < NN__ATTENTION__CAUSAL_ROWS; ++a) dot[a][j] = nn__silicon__dot2(qe[a], ke, dot[a][j]);
-            }
-        }
-    } else {
-        for (uint64_t e = 0ull; e < head_dimension; ++e)
-            for (uint64_t j = 0ull; j < NN__ATTENTION__GROUP_SPAN; ++j) {
-                if (j >= span) continue;
-                const float ke = nn__silicon__half_to_float(kh[(t0 + j) * row + e]);
-                for (uint64_t a = 0ull; a < NN__ATTENTION__CAUSAL_ROWS; ++a) dot[a][j] += nn__silicon__half_to_float(qs[a][e]) * ke;
-            }
-    }
+    for (uint64_t a = 0ull; a < NN__ATTENTION__CAUSAL_ROWS; ++a)
+        for (uint64_t j = 0ull; j < NN__ATTENTION__GROUP_SPAN; ++j)
+            dot[a][j] = j < span ? nn__reduce__zzpackage_partials_alone(qs[a], 0, 1ull, kh + (t0 + j) * row, 0, 1ull, false, head_dimension) : 0.0f;
 }
 
 /* ⭐ THE CAUSAL SCORES GROUPED — `nn__matrix__attention_causal_scores` without its softmax, a prompt's `rows` queries at positions
@@ -1434,10 +1593,7 @@ static __device__ inline void nn_base__vector__attention_weights_body(float* sco
         float* ph = scores + h * length;
         float top = -NN__KERNELS__INFINITY;
         for (uint64_t c0 = lane * NN__ATTENTION__SUM_CHUNK; c0 < length; c0 += lanes * NN__ATTENTION__SUM_CHUNK) for (uint64_t t = c0; t < c0 + NN__ATTENTION__SUM_CHUNK && t < length; ++t) {
-            float dot = 0.0f;
-            for (uint64_t e = 0ull; e < head_dimension; ++e)
-                dot += nn__silicon__half_to_float(qh[e]) * nn__silicon__half_to_float(kh[t * row + e]);
-            ph[t] = dot * scale;
+            ph[t] = nn__reduce__zzpackage_partials_alone(qh, 0, 1ull, kh + t * row, 0, 1ull, false, head_dimension) * scale;   /* 1a */
             if (ph[t] > top) top = ph[t];
         }
         top = nn__silicon__lanes_max(top);
@@ -1532,146 +1688,60 @@ static __device__ inline bool nn_base__matrix__convert_tq_tqfp16_body(uint16_t* 
     return true;
 }
 
-/* ⭐⭐ WIDE, THE SHAPE OF THE fp16 MATVEC: one block per row, blocks striding the rows, lanes along the row,
- *   the block's combine step summing the lanes' parts and lane 0 writing the row. The matrix is never
- *   expanded: a code is decoded into a register and multiplied by its `x` in the same expression.
- * ⛳ A LANE TAKES THE ROW EIGHT BYTES AT A TIME — four containers, run `lane`, `lane + lanes`, … — when a
- *   row starts on an eight-byte boundary, which it does when the matrix does and a row is a multiple of
- *   eight bytes; otherwise two bytes at a time. And it holds the `x` of its first runs in registers,
- *   because its columns are the same on every row: after the first row only weights move.
- * ⛳ A ROW THAT FAILS ITS BOUND IS SKIPPED BY THE WHOLE BLOCK, before the combine step, so every lane
- *   still reaches it together; the verb refused such a matrix on the CPU before launching. */
-/* ⛳ THE ROW LOOP, CALLED WITH ITS WIDTH AS A LITERAL, SO THE WIDTH IS A CONSTANT: every inner loop unrolls,
- *   every shift is fixed, and every index into the held `x` is known when the kernel is compiled.
- *   `MEASURED` on the 1024 x 2048 expert at 4 bits: with the width a variable the eight-byte
- *   loop was SLOWER than the two-byte one, 53 -> 131 us — a division a code, and an array indexed by a
- *   variable, which the compiler moves to memory.
- * ⛳ A RUN IS EIGHT BYTES — four containers — AND A LANE TAKES RUN `lane`, `lane + lanes`, … of every row.
- * ⛳ ITS `x` IS HELD AS HALVES, TWO TO A REGISTER: sixteen registers hold 32 codes' worth, the first
- *   `32 / codes-a-run` runs, which covers a whole row at the 35B's hidden width at every width it uses.
- *   Its columns are the same on every row, so after the first row only weights move; a run past the
- *   held ones reads its `x` from memory. Registers are the price: `MEASURED`, the kernel at 85 VGPRs
- *   (two float arrays held) ran 551 us at 18944 x 3584 x 4 bits, at 54 (one) 389 us. */
-#define NN__TURBOQUANT__HELD_WORDS 16u
-/* ⭐⭐ WIDE, THE SHAPE OF THE fp16 MATVEC: one block per row, blocks striding the rows, lanes along the row,
- *   the block's combine step summing the lanes' parts and lane 0 writing the row. The matrix is never
- *   expanded: a code is decoded into a register and multiplied by its `x` in the same expression.
- * ⛳ A LANE TAKES THE ROW EIGHT BYTES AT A TIME — four containers, run `lane`, `lane + lanes`, … — when a
- *   row starts on an eight-byte boundary, which it does when the matrix does and a row is a multiple of
- *   eight bytes; otherwise two bytes at a time. And it holds the `x` of its first runs in registers,
- *   because its columns are the same on every row: after the first row only weights move.
- * ⛳ A ROW THAT FAILS ITS BOUND IS SKIPPED BY THE WHOLE BLOCK, before the combine step, so every lane
- *   still reaches it together; the verb refused such a matrix on the CPU before launching. */
-/* ⛳ THE ROW LOOP, CALLED WITH ITS WIDTH AS A LITERAL, SO THE WIDTH IS A CONSTANT: every inner loop unrolls,
- *   every shift is fixed, and every index into the held `x` is known when the kernel is compiled.
- *   `MEASURED` on the 1024 x 2048 expert at 4 bits: with the width a variable the eight-byte
- *   loop was SLOWER than the two-byte one, 53 -> 131 us — a division a code, and an array indexed by a
- *   variable, which the compiler moves to memory.
- * ⛳ A RUN IS EIGHT BYTES — four containers — AND A LANE TAKES RUN `lane`, `lane + lanes`, … of every row.
- * ⛳ ITS `x` IS HELD AS HALVES, TWO TO A REGISTER: sixteen registers hold 32 codes' worth, the first
- *   `32 / codes-a-run` runs, which covers a whole row at the 35B's hidden width at every width it uses.
- *   Its columns are the same on every row, so after the first row only weights move; a run past the
- *   held ones reads its `x` from memory. Registers are the price: `MEASURED`, the kernel at 85 VGPRs
- *   (two float arrays held) ran 551 us at 18944 x 3584 x 4 bits, at 54 (one) 389 us. */
-#define NN__TURBOQUANT__HELD_WORDS 16u
-static __device__ inline void nn__turboquant__zzprivate_rows(const uint32_t D, uint16_t* out, const uint8_t* weights,
-        const uint8_t* scales, const uint16_t* values, uint64_t rows, uint64_t columns, uint64_t rows_held,
-        uint64_t scales_held, unsigned int* overflowed) {
-    const uint32_t per = 16u / D, run_codes = 4u * per, held = 2u * NN__TURBOQUANT__HELD_WORDS / run_codes;
+/* ══ ⭐⭐ A GEMV ROW'S SUM IN nn's ORDER (NN-290 ①) ═══════════════════════════════════════════════════════════════════
+ * ⚖ 2026-12-18 *"yes, send it to both"*: a row's dot with `x` is its 4-byte units of codes (two 16-bit containers: 8
+ * columns at 4 bits, 4 at 8, 2 at 16) dealt round-robin to `NN__REDUCE__PARTIALS` partials, unit u to partial u mod P;
+ * each partial one chain of fused multiply-adds from +0 over its units in order, a unit's columns in column order
+ * (`nn_base__float__multiply_add`, never a compiler's contraction); the fixed halving tree; then times the row's scale
+ * (none at 16 bits) and rounded to a half once (▶ the reduction's order above). Every family's GEMV door answers with
+ * these bytes; x86_base and the processors without FMA within the bench's tolerance (⚖ 2026-12-17). The many-row form
+ * (the expert GEMM, `nn__expert__zzprivate_rows`) is an operation of its own (⚖ 2026-12-15).
+ * ⭐ THE REFERENCE SHAPE, NOT THE FAST ONE (⚖ 2026-10-26 *"keep nn as is"*): a lane's work is its partials, so a card
+ *   that runs this body — a family not yet written for a shape — runs it slowly. */
+/* A row's dot with `x` before its scale, nn's order. Every lane of the block calls it and every lane has the answer. */
+static __device__ inline float nn__turboquant__zzpackage_row_dot(uint64_t bits, const uint8_t* row_base, const uint16_t* values,
+                                                                  uint64_t columns) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    const uint64_t row_bytes = nn__turboquant__zzpackage_units(columns, per) * 2ull, runs = row_bytes / 8ull;
-    uint32_t xh[NN__TURBOQUANT__HELD_WORDS];
-    for (uint32_t w = 0u; w < NN__TURBOQUANT__HELD_WORDS; ++w) {
-        uint32_t pair = 0u;
-        for (uint32_t h = 0u; h < 2u; ++h) {
-            const uint32_t i = 2u * w + h, k = i / run_codes, e = i % run_codes;
-            const uint64_t c = (lane + k * lanes) * run_codes + e;
-            if (k < held && c < columns) pair |= (uint32_t)values[c] << (16u * h);
-        }
-        xh[w] = pair;
-    }
-    for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
-        if (r >= rows_held || (D != 16u && r >= scales_held)) continue;
-        const uint64_t* words = (const uint64_t*)(weights + r * row_bytes);
-        float part = 0.0f;
-        for (uint32_t k = 0u; k < held; ++k) {
-            const uint64_t j = lane + k * lanes;
-            if (j >= runs) break;
-            const uint64_t word = words[j];
-            for (uint32_t e = 0u; e < run_codes; ++e) {
-                const uint32_t i = k * run_codes + e;
-                const uint32_t code = (uint32_t)(word >> (16u * (e / per) + D * (e % per))) & ((1u << D) - 1u);
-                part += nn__turboquant__zzpackage_level(D, code)
-                      * nn__silicon__half_to_float((uint16_t)(xh[i / 2u] >> (16u * (i % 2u))));
+    const uint64_t in_container = nn__turboquant__values_per_container(bits), per = 2ull * in_container;   /* columns a unit */
+    const uint32_t mask = nn__turboquant__zzpackage_mask(bits);
+    const bool halves = bits == 16ull;                             /* a unit of two halves (a level times its x, exact either way) */
+    nn__reduce__partials s;
+    nn__reduce__zzpackage_open(&s);
+    for (uint64_t p = lane; p < NN__REDUCE__PARTIALS; p += lanes)
+        for (uint64_t first = p * per; first < columns; first += NN__REDUCE__PARTIALS * per)
+            for (uint64_t c = first; c < first + per && c < columns; ++c) {
+                const uint64_t u = c / in_container, sh = c - u * in_container;
+                const uint32_t container = (uint32_t)row_base[u * 2ull] | ((uint32_t)row_base[u * 2ull + 1ull] << 8);
+                nn__reduce__zzpackage_take(nn__turboquant__zzpackage_level(bits, (container >> (uint32_t)(bits * sh)) & mask),
+                                           nn__silicon__half_to_float(values[c]), c, columns, halves ? 2ull : per, halves, &s);
             }
-        }
-        for (uint64_t j = lane + (uint64_t)held * lanes; j < runs; j += lanes) {
-            const uint64_t word = words[j];
-            for (uint32_t e = 0u; e < run_codes; ++e) {
-                const uint64_t c = j * run_codes + e;
-                const uint32_t code = (uint32_t)(word >> (16u * (e / per) + D * (e % per))) & ((1u << D) - 1u);
-                if (c < columns) part += nn__turboquant__zzpackage_level(D, code) * nn__silicon__half_to_float(values[c]);
-            }
-        }
-        const float scale = D == 16u ? 1.0f : nn__silicon__half_to_float(
-                                (uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)));
-        const float sum = nn__silicon__lanes_sum(part) * scale;
-        if (lane == 0ull) {
-            bool hit = false;
-            out[r] = nn__primitives__zzpackage_float_to_half(sum, &hit);
-            if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
-        }
-    }
+    return nn__reduce__zzpackage_close(&s);
 }
 
-/* ⭐⭐ WIDE, THE SHAPE OF THE fp16 MATVEC: one block per row, blocks striding the rows, lanes along the row,
- *   the block's combine step summing the lanes' parts and lane 0 writing the row. The matrix is never
- *   expanded: a code is decoded into a register and multiplied by its `x` in the same expression.
- * ⛳ AT FOUR BITS AND UP, WITH EIGHT-BYTE ROWS, THE WIDTH'S OWN LOOP ABOVE; otherwise two bytes at a time.
- * ⛳ THE ROW BOUND IS SETTLED ONCE, NOT ONCE A ROW: how many rows the room holds is one division, and a
- *   row is then a multiply — a 64-bit division is a routine of hundreds of instructions on this card.
- * ⛳ A ROW PAST THE BOUND IS SKIPPED BY THE WHOLE BLOCK, before the combine step, so every lane still
- *   reaches it together; the verb refused such a matrix on the CPU before launching.
- * ⭐ THE REFERENCE SHAPE, NOT THE FAST ONE (⚖ 2026-10-26 *"keep nn as is"*): written for clarity and the portable fold,
- *   it folds a whole block for each output — on the RTX 5060 Ti through OpenCL 1.2 ~30 GB/s against the card's 448
- *   (`MEASURED`, measurements/2026-10-26_nn96_opencl1_gemv_precision.md). Every family answers this door, its groups and
- *   its weighted sum with a kernel of its own, checked against this body by the door bench; a family that runs this one
- *   on a model is a family not yet written for it. */
+/* ⭐⭐ THE GEMV — `out[r] = half(scale_r · dot_r)`, the dot nn's order (▶ above): one block per row, blocks striding the
+ *   rows, the row's leaves over the block's lanes, lane 0 writing the row. The matrix is never expanded: a code is
+ *   decoded into a register and multiplied into its leaf.
+ * ⛳ THE ROW BOUND IS SETTLED ONCE, NOT ONCE A ROW: how many rows the room holds is one division, and a row is then a
+ *   multiply — a 64-bit division is a routine of hundreds of instructions on a card.
+ * ⛳ A ROW PAST THE BOUND IS SKIPPED BY THE WHOLE BLOCK, before the folds, so every lane still reaches them together; the
+ *   verb refused such a matrix on the CPU before launching.
+ * Every family answers this door, its groups and its weighted sum with a kernel of its own, checked against this body by
+ * the door bench; a family that runs this one on a model is a family not yet written for it. */
 static __device__ inline bool nn_base__vector__matrix_multiply_vector_tq_tqfp16_fp16_body(uint16_t* out, const uint8_t* weights,
                                                                uint64_t weights_room, const uint8_t* scales,
                                                                uint64_t scales_room, const uint16_t* values,
                                                                uint64_t bits, uint64_t rows,
                                                                uint64_t columns, unsigned int* overflowed) {
-    const uint64_t per = nn__turboquant__values_per_container(bits), row_bytes = nn__turboquant__row_bytes(bits, columns);
+    const uint64_t row_bytes = nn__turboquant__row_bytes(bits, columns);
     const uint64_t rows_held = row_bytes == 0ull ? 0ull : weights_room / row_bytes, scales_held = scales_room / 2ull;
-    const bool eights = row_bytes % 8ull == 0ull && ((uint64_t)(uintptr_t)weights) % 8ull == 0ull;
-    if (eights && (bits == 4ull || bits == 5ull || bits == 8ull || bits == 16ull)) {
-        /* each call names its width as a literal, and the compiler folds it into its own copy of the loop */
-        if (bits == 4ull)       nn__turboquant__zzprivate_rows(4u, out, weights, scales, values, rows, columns, rows_held, scales_held, overflowed);
-        else if (bits == 5ull)  nn__turboquant__zzprivate_rows(5u, out, weights, scales, values, rows, columns, rows_held, scales_held, overflowed);
-        else if (bits == 8ull)  nn__turboquant__zzprivate_rows(8u, out, weights, scales, values, rows, columns, rows_held, scales_held, overflowed);
-        else                 nn__turboquant__zzprivate_rows(16u, out, weights, scales, values, rows, columns, rows_held, scales_held, overflowed);
-        return true;
-    }
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), units = nn__turboquant__zzpackage_units(columns, per);
-    const uint32_t mask = nn__turboquant__zzpackage_mask(bits);
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
         if (r >= rows_held || (bits != 16ull && r >= scales_held)) continue;
-        const uint8_t* row_base = weights + r * row_bytes;
-        float part = 0.0f;
-        for (uint64_t u = lane; u < units; u += lanes) {
-            const uint32_t unit = (uint32_t)row_base[u * 2ull] | ((uint32_t)row_base[u * 2ull + 1ull] << 8);
-            const uint64_t c0 = u * per;
-            for (uint64_t s = 0ull; s < per && c0 + s < columns; ++s)
-                part += nn__turboquant__zzpackage_level(bits, (unit >> (uint32_t)(bits * s)) & mask)
-                      * nn__silicon__half_to_float(values[c0 + s]);
-        }
+        const float dot = nn__turboquant__zzpackage_row_dot(bits, weights + r * row_bytes, values, columns);
         const float scale = bits == 16ull ? 1.0f : nn__silicon__half_to_float(
                                 (uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)));
-        const float sum = nn__silicon__lanes_sum(part) * scale;
-        if (lane == 0ull) {
+        if (nn__silicon__lane() == 0ull) {
             bool hit = false;
-            out[r] = nn__primitives__zzpackage_float_to_half(sum, &hit);
+            out[r] = nn__primitives__zzpackage_float_to_half(nn_base__float__multiply(dot, scale), &hit);
             if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
         }
     }
@@ -1679,8 +1749,8 @@ static __device__ inline bool nn_base__vector__matrix_multiply_vector_tq_tqfp16_
 }
 
 /* ⭐ A·Bᵀ OVER A TURBOQUANT TABLE — `out[r][j] = scale_r · Σ_c level(code_r,c) · values[j][c]`, ⚖ 2026-12-08 NN-262's
- *   scores: each of the table's rows a block, its codes read through their levels against every row of `values`, the
- *   lanes' parts summed and the row's scale applied once a sum — the product's loop above, a row of `values` at a time,
+ *   scores: each of the table's rows a block, its codes read through their levels against every row of `values`, each
+ *   dot the GEMV's (nn's order) and the row's scale applied once a sum — the product's loop above, a row of `values` at a time,
  *   out a row of the table's with a column a row of `values`. At 16 bits the code is the half and there is no scale. Both
  *   sides in the pack's basis: the dot product cancels the rotation (⟨R·a, R·b⟩ = ⟨a, b⟩).
  * ⭐ THE REFERENCE SHAPE: it reads a row's codes once for each row of `values`; a family's own kernel reads them once. */
@@ -1689,26 +1759,17 @@ static __device__ inline bool nn_base__matrix__multiply_transpose_tq_tqfp16_fp16
                                                                  uint64_t scales_room, const uint16_t* values,
                                                                  uint64_t bits, uint64_t rows, uint64_t values_rows,
                                                                  uint64_t columns, unsigned int* overflowed) {
-    const uint64_t per = nn__turboquant__values_per_container(bits), row_bytes = nn__turboquant__row_bytes(bits, columns);
+    const uint64_t row_bytes = nn__turboquant__row_bytes(bits, columns);
     const uint64_t rows_held = row_bytes == 0ull ? 0ull : weights_room / row_bytes, scales_held = scales_room / 2ull;
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), units = nn__turboquant__zzpackage_units(columns, per);
-    const uint32_t mask = nn__turboquant__zzpackage_mask(bits);
+    const uint64_t lane = nn__silicon__lane();
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
         if (r >= rows_held || (bits != 16ull && r >= scales_held)) continue;
         const uint8_t* row_base = weights + r * row_bytes;
         const float scale = bits == 16ull ? 1.0f : nn__silicon__half_to_float(
                                 (uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)));
         for (uint64_t j = 0ull; j < values_rows; ++j) {
-            const uint16_t* row_values = values + j * columns;
-            float part = 0.0f;
-            for (uint64_t u = lane; u < units; u += lanes) {
-                const uint32_t unit = (uint32_t)row_base[u * 2ull] | ((uint32_t)row_base[u * 2ull + 1ull] << 8);
-                const uint64_t c0 = u * per;
-                for (uint64_t s = 0ull; s < per && c0 + s < columns; ++s)
-                    part += nn__turboquant__zzpackage_level(bits, (unit >> (uint32_t)(bits * s)) & mask)
-                          * nn__silicon__half_to_float(row_values[c0 + s]);
-            }
-            const float sum = nn__silicon__lanes_sum(part) * scale;
+            /* the GEMV's row dot (nn's order, NN-290), then the scale */
+            const float sum = nn_base__float__multiply(nn__turboquant__zzpackage_row_dot(bits, row_base, values + j * columns, columns), scale);
             if (lane == 0ull) {
                 bool hit = false;
                 out[r * values_rows + j] = nn__primitives__zzpackage_float_to_half(sum, &hit);
@@ -1749,39 +1810,31 @@ static __device__ inline void nn_base__matrix__matrix_multiply_grouped_tq_tqfp16
 }
 
 /* ⭐ AND THE WEIGHTED SUM: `out[r] = residual[r] + Σ_i w[out_at[i]] · (W_i[r] · x_i)`, `x_i` at `x + i·cols` — a block a
- *   row, every group's part for that row added before the one fold, so the sum needs no second pass and no
- *   atomics. `residual` may be `out` itself: a row reads its own element before writing it, and no other row
- *   touches it. Every group has the given `rows`; each its own width.
- * ⭐ ONE ROW OF IT, the definition both doors run: the block's lanes over every group's codes, then the one fold. `width` is
- *   the door's own (the rows door's, a door a width) or 0, each group's `d` (the one-input door's). */
+ *   row, every group's part for that row added before the one rounding, so the sum needs no second pass and no atomics.
+ *   `residual` may be `out` itself: a row reads its own element before writing it, and no other row touches it. Every
+ *   group has the given `rows`; each its own width.
+ * ⭐ THE DOWN'S ORDER (NN-290, ⚖ 2026-12-17 and 12-18): each group's dot (nn's GEMV order, ▶ `nn__turboquant__zzpackage_row_dot`)
+ *   times its row's scale, rounded; onto a sum from +0, one fused multiply-add a group with its weight —
+ *   `fma(dot·scale, w, sum)` — in the groups' order; then the residual plus the sum, rounded to a half once. The routed
+ *   path hands a position's picks in ascending expert index, so a position's down is one order on every side.
+ * ⭐ ONE ROW OF IT, the definition both doors run: every group's dot over the block's lanes, then the row's sum. `width`
+ *   is the door's own (the rows door's, a door a width) or 0, each group's `d` (the one-input door's). */
 static __device__ inline void nn__matrix__zzprivate_grouped_sum_row(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
                                                                      const uint16_t* weight, const uint16_t* residual, uint64_t r,
                                                                      uint64_t columns, uint64_t width, unsigned int* overflowed) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    float part = 0.0f;
+    float sum = 0.0f;
     for (uint64_t i = 0ull; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
-        const uint64_t d = width != 0ull ? width : gate.d[i], per = nn__turboquant__values_per_container(d);
-        const uint64_t units = nn__turboquant__zzpackage_units(columns, per);
-        const uint32_t mask = nn__turboquant__zzpackage_mask(d);
+        const uint64_t d = width != 0ull ? width : gate.d[i];
         const uint8_t* row_base = (const uint8_t*)(uintptr_t)gate.codes[i] + r * nn__turboquant__row_bytes(d, columns);
-        const uint16_t* xi = values + i * columns;
-        float mine = 0.0f;
-        for (uint64_t u = lane; u < units; u += lanes) {
-            const uint32_t unit = (uint32_t)row_base[u * 2ull] | ((uint32_t)row_base[u * 2ull + 1ull] << 8);
-            const uint64_t c0 = u * per;
-            for (uint64_t s = 0ull; s < per && c0 + s < columns; ++s)
-                mine += nn__turboquant__zzpackage_level(d, (unit >> (uint32_t)(d * s)) & mask)
-                      * nn__silicon__half_to_float(xi[c0 + s]);
-        }
+        const float dot = nn__turboquant__zzpackage_row_dot(d, row_base, values + i * columns, columns);
         const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
         const float scale = d == 16ull ? 1.0f
                           : nn__silicon__half_to_float((uint16_t)((uint32_t)lut[r * 2ull] | ((uint32_t)lut[r * 2ull + 1ull] << 8)));
-        part += mine * scale * nn__silicon__half_to_float(weight[gate.out_at[i]]);
+        sum = nn_base__float__multiply_add(nn_base__float__multiply(dot, scale), nn__silicon__half_to_float(weight[gate.out_at[i]]), sum);
     }
-    const float sum = nn__silicon__lanes_sum(part);
-    if (lane == 0ull) {
+    if (nn__silicon__lane() == 0ull) {
         bool hit = false;
-        out[r] = nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(residual[r]) + sum, &hit);
+        out[r] = nn__primitives__zzpackage_float_to_half(nn_base__float__add(nn__silicon__half_to_float(residual[r]), sum), &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
     }
 }
@@ -1844,8 +1897,8 @@ static __device__ inline void nn_base__matrix__matrix_multiply_grouped_sum_tq4_t
  *   block's, not the lane's — the tile's sums folded together, `lanes_sums`, so the block waits once a tile.
  * ⛳ A ROW PAST WHAT `w_room` AND `l_room` HOLD IS COMPUTED AND NOT WRITTEN, so every lane still reaches every
  *   fold; the caller refuses such a matrix before launching, as it does for the gemv.
- * ⛳ WITH ONE LANE, EACH SUM RUNS OVER THE COLUMNS IN ORDER, as the gemv's does, so on the host the two agree
- *   to the bit. */
+ * ⛳ ITS SUMS ARE ITS OWN ORDER, NOT THE GEMV's: with one lane each sum runs over the columns in order, a product and
+ *   a sum each rounded, where the GEMV's leaves fuse them (⚖ 2026-12-15 *"i am ok at gemv vs gemm being different"*). */
 static __device__ inline const uint16_t* nn_base__turboquant__levels(uint64_t d);   /* a width's levels — below */
 static __device__ inline void nn__expert__zzprivate_rows(uint16_t* out, float* acc, const uint8_t* weights,
                                                          uint64_t weights_room, const uint8_t* scales, uint64_t scales_room,
@@ -2148,15 +2201,16 @@ static __device__ inline void nn_base__matrix__layernorm_body(uint16_t* out, con
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
         const uint16_t* xr = values + r * x_stride;
         uint16_t* orow = out + r * o_stride;
-        float sum = 0.0f;
-        for (uint64_t i = lane; i < length; i += lanes) sum += nn__silicon__half_to_float(xr[i]);
-        const float mean = nn__silicon__lanes_sum(sum) / (float)length;
-        float sq = 0.0f;
-        for (uint64_t i = lane; i < length; i += lanes) {
-            const float d = nn__silicon__half_to_float(xr[i]) - mean;
-            sq += d * d;
-        }
-        const float inv = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(sq) / (float)length + epsilon);
+        const float mean = nn__reduce__zzpackage_partials(xr, 0, 1ull, 0, 0, 0ull, false, length) / (float)length;   /* 1a */
+        nn__reduce__partials squares;                                    /* 1a: (x − mean)², a float term a unit */
+        nn__reduce__zzpackage_open(&squares);
+        for (uint64_t p = lane; p < NN__REDUCE__PARTIALS; p += lanes)
+            for (uint64_t i = p; i < length; i += NN__REDUCE__PARTIALS) {
+                const float d = nn__silicon__half_to_float(xr[i]) - mean;
+                nn__reduce__zzpackage_take(d, d, i, length, 1ull, false, &squares);
+            }
+        const float sq = nn__reduce__zzpackage_close(&squares);
+        const float inv = 1.0f / nn__silicon__sqrtf(sq / (float)length + epsilon);
         for (uint64_t i = lane; i < length; i += lanes) {
             const float v = (nn__silicon__half_to_float(xr[i]) - mean) * inv * nn__silicon__half_to_float(weight[i])
                           + nn__silicon__half_to_float(b[i]);
@@ -2278,8 +2332,7 @@ static __device__ inline void nn_base__matrix__attention_set_body(uint16_t* out,
         float m = none, s = 0.0f;
         for (uint64_t j = lane; j < rows; j += lanes) {
             const uint16_t* k = qkv + j * stride + H + e * head_dimension;
-            float dot = 0.0f;
-            for (uint64_t d = 0ull; d < head_dimension; ++d) dot += nn__silicon__half_to_float(q[d]) * nn__silicon__half_to_float(k[d]);
+            float dot = nn__reduce__zzpackage_partials_alone(q, 0, 1ull, k, 0, 1ull, false, head_dimension);   /* 1a */
             dot *= scale;
             if (dot > m) {
                 const float f = nn__silicon__expf(m - dot);
@@ -2328,8 +2381,7 @@ static __device__ inline void nn_base__matrix__attention_limits_body(uint16_t* o
         float m = none, s = 0.0f;
         for (uint64_t j = lane; j < keys; j += lanes) {
             const uint16_t* kr = k + j * kv_stride + e * head_dimension;
-            float dot = 0.0f;
-            for (uint64_t d = 0ull; d < head_dimension; ++d) dot += nn__silicon__half_to_float(qr[d]) * nn__silicon__half_to_float(kr[d]);
+            float dot = nn__reduce__zzpackage_partials_alone(qr, 0, 1ull, kr, 0, 1ull, false, head_dimension);   /* 1a */
             dot *= scale;
             if (dot > m) {
                 const float f = nn__silicon__expf(m - dot);
@@ -2448,10 +2500,10 @@ static __device__ inline void nn_base__deltanet__conv_step_rows_body(uint16_t* o
         uint16_t*       sc = window + c * NN__DELTANET__CONV_WINDOW;
         for (uint64_t t = 0ull; t < rows; ++t) {
             const uint16_t xt = values[t * channels + c];
-            float acc = 0.0f;
+            float acc = 0.0f;                                            /* one chain in the taps' order */
             for (unsigned k = 0u; k < NN__DELTANET__CONV_WINDOW; ++k)
-                acc += nn__silicon__half_to_float(wc[k]) * nn__silicon__half_to_float(sc[k]);
-            acc += nn__silicon__half_to_float(wc[NN__DELTANET__CONV_WINDOW]) * nn__silicon__half_to_float(xt);
+                acc = nn_base__float__multiply_add(nn__silicon__half_to_float(wc[k]), nn__silicon__half_to_float(sc[k]), acc);
+            acc = nn_base__float__multiply_add(nn__silicon__half_to_float(wc[NN__DELTANET__CONV_WINDOW]), nn__silicon__half_to_float(xt), acc);
             bool hit = false;
             out[t * channels + c] = nn__primitives__zzpackage_float_to_half(acc / (1.0f + nn__silicon__expf(-acc)), &hit);
             if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -2502,27 +2554,19 @@ static __device__ inline void nn_base__matrix__delta_update_readout_rmsnorm_gate
 }
 
 /* ── THE HADAMARD ROTATION ──────────────────────────────────────────────────────────────────────── */
-/* ⭐ WIDE: A LANE PER OUTPUT, AND NO BUTTERFLY. The butterfly's stages each need every lane's previous
- *   stage, which is a barrier per stage, and a card barrier belongs only in a fold. So each output is its
- *   own row of the Hadamard matrix applied directly — `out[r] = (1/√b) · Σ_c (−1)^popcount(r & c) · s[c] ·
- *   in[c]` over its block of at most 512 — summed in fp32 and rounded to a half once, where the butterfly
- *   rounded after every stage. The block ladder (512s, then a 256, then a 128) and the sign vector
- *   starting afresh at each block are the butterfly's.
- * ⛔ WHEN `out` OVERLAPS `x` — rotating in place, which the verb allows — a lane would read an input another
- *   lane had already overwritten, so one lane runs the butterfly instead, which reaches `out` first and
- *   works there. Correct either way; wide only when the two are apart.
- * ⭐ THE REFERENCE SHAPE, NOT THE FAST ONE (⚖ 2026-10-26 *"keep nn as is"*): `b` terms an output, a lane an output, so a
- *   hidden row's lanes wait on their own chains — 27-45 µs a call through OpenCL 1.2 on the RTX 5060 Ti, where a
- *   family's butterfly takes 4 (`MEASURED`, measurements/2026-10-26_nn96_opencl1_gemv_precision.md). Every family answers
- *   this door with the butterfly of its own, its stages through the block's shared memory, checked against this body by
- *   the door bench. */
-/* One term of an output's direct sum: `(−1)^popcount(r & c) · s[c] · in[c]`, for a block of at most 512. */
-static __device__ inline float nn__hadamard__zzprivate_term(const uint16_t* in, const uint16_t* sign, uint64_t r, uint64_t c) {
-    uint64_t p = r & c;
-    p ^= p >> 8; p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
-    const float v = nn__silicon__half_to_float(in[c]) * nn__silicon__half_to_float(sign[c]);
-    return (p & 1ull) ? -v : v;
-}
+/* ⭐⭐ nn's ORDER: THE BUTTERFLY (NN-290 2a, ⚖ 2026-12-18 *"go with … 2a"*). A block of `b` (a power of two, at most 512):
+ *   the signs applied first (`x_c · s_c`, two halves' product, exact); then log2(b) stages in floats, STRIDE 1 FIRST,
+ *   then 2, 4, … b/2, each stage's pair `(x, y)` becoming `(x + y, x − y)` — x the lower element; then the one constant
+ *   `1.0f / sqrtf(b)` (both correctly rounded) multiplied once, and the half rounded once. The inverse (`inverse`,
+ *   Rᵀ = S ⊙ H·u) takes no signs first and multiplies its output by its sign after, as before.
+ * ⭐ WIDE: A LANE PER OUTPUT, AND STILL THE BUTTERFLY'S SUMS. Output `r`'s value is the butterfly's tree over its block's
+ *   terms, each presigned by `(−1)^popcount(r & c)` — a negation, exact, so a stage's `x − y` is the same `x + (−y)` —
+ *   and summed pairwise in index order, adjacent pairs first (`nn__hadamard__zzpackage_push`): the tree the stages
+ *   make, with no barrier between them. `out` overlapping `x` — rotating in place, which the verb allows — runs the
+ *   stages themselves on one lane, which reaches `out` first and works there: the same sums.
+ * ⭐ THE REFERENCE SHAPE, NOT THE FAST ONE (⚖ 2026-10-26 *"keep nn as is"*): `b` terms an output, a lane an output. Every
+ *   family answers this door with the butterfly of its own, its stages through the block's shared memory, checked
+ *   against this body by the door bench. */
 static __device__ inline void nn_base__vector__hadamard_rotate_body(uint16_t* out, const uint16_t* in,
                                                                const uint16_t* sign, uint64_t length,
                                                                unsigned int* overflowed) {
@@ -2547,21 +2591,9 @@ static __device__ inline void nn_base__vector__hadamard_rotate_body(uint16_t* ou
             if (rest >= 256ull && i < whole + 256ull) { a = whole; b = 256ull; }
             else { a = whole + (rest >= 256ull ? 256ull : 0ull); b = 128ull; }
         }
-        const uint64_t r = i - a;
-        /* ⛳ FOUR SUMS, NOT ONE: a single chain waits on each term's loads before the next can add, and a
-         *   lane walks up to 512 of them — four independent chains keep four terms' loads in flight. */
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        uint64_t c = 0ull;
-        for (; c + 4ull <= b; c += 4ull) {
-            s0 += nn__hadamard__zzprivate_term(in + a, sign, r, c);
-            s1 += nn__hadamard__zzprivate_term(in + a, sign, r, c + 1ull);
-            s2 += nn__hadamard__zzprivate_term(in + a, sign, r, c + 2ull);
-            s3 += nn__hadamard__zzprivate_term(in + a, sign, r, c + 3ull);
-        }
-        for (; c < b; ++c) s0 += nn__hadamard__zzprivate_term(in + a, sign, r, c);
-        const float sum = (s0 + s1) + (s2 + s3);
+        const float sum = nn__hadamard__zzpackage_output(in + a, sign, b, i - a);
         bool hit = false;
-        out[i] = nn__primitives__zzpackage_float_to_half(sum / nn__silicon__sqrtf((float)b), &hit);
+        out[i] = nn__primitives__zzpackage_float_to_half(sum * (1.0f / nn__silicon__sqrtf((float)b)), &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
     }
 }
@@ -2810,168 +2842,27 @@ static __device__ inline bool nn_base__vector__matrix_multiply_vector_int8_tq_tq
     return true;
 }
 
-
-/* ⭐ THE GROUPED GEMVS IN INTEGERS — the grouped gemvs' shapes with the int8 gemv's arithmetic, for a caller that chose
- *   it at boot (⚖ *"two different instructions"*). Every width must have an int8 table and `cols` be whole blocks of 32. */
-static __device__ inline void nn_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16_body(uint16_t* out, nn__matrix_groups gate,
-                                                                          const uint16_t* values, uint64_t columns, unsigned int* overflowed) {
-    for (uint64_t i = 0ull; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
-        const uint64_t row_bytes = nn__turboquant__row_bytes(gate.d[i], columns);
-        (void)nn_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16_body(out + gate.out_at[i], (const uint8_t*)(uintptr_t)gate.codes[i], gate.rows[i] * row_bytes,
-                                                   (const uint8_t*)(uintptr_t)gate.luts[i], gate.rows[i] * 2ull, values, gate.d[i], gate.rows[i],
-                                                   columns, overflowed);
-    }
-}
-
-/* `out[r] = residual[r] + Σ_i w[out_at[i]] · (W_i[r] · x_i)` in integers — `x_i` at `x + i·cols`, each quantised in
- *   blocks of 32 as the int8 gemv says, a block a lane; the weighted sum as the grouped gemv's. */
-static __device__ inline void nn_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16_body(uint16_t* out, nn__matrix_groups gate,
-                                                                              const uint16_t* values, const uint16_t* weight,
-                                                                              const uint16_t* residual, uint64_t rows,
-                                                                              uint64_t columns, unsigned int* overflowed) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), blocks = columns / NN__TURBOQUANT__INT8_BLOCK;
-    for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
-        float part = 0.0f;
-        for (uint64_t i = 0ull; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
-            const uint32_t D = (uint32_t)gate.d[i];
-            const uint8_t* row = (const uint8_t*)(uintptr_t)gate.codes[i] + r * nn__turboquant__row_bytes(D, columns);
-            float mine = 0.0f;
-            for (uint64_t b = lane; b < blocks; b += lanes) {
-                uint32_t q[NN__TURBOQUANT__INT8_BLOCK / 4u];
-                const float s = nn__turboquant__zzprivate_quantise(values + i * columns, b * NN__TURBOQUANT__INT8_BLOCK, q);
-                mine += (float)nn__turboquant__zzprivate_block_i8(D, row, b * NN__TURBOQUANT__INT8_BLOCK, q) * s;
-            }
-            const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
-            const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)lut[r * 2ull] | ((uint32_t)lut[r * 2ull + 1ull] << 8)));
-            part += mine * scale / 127.0f * nn__silicon__half_to_float(weight[gate.out_at[i]]);
-        }
-        const float sum = nn__silicon__lanes_sum(part);
-        if (lane == 0ull) {
-            bool hit = false;
-            out[r] = nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(residual[r]) + sum, &hit);
-            if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
-        }
-    }
-}
-
-/* ══ ⭐⭐ THE EXPERT-MAJOR GEMM IN INTEGERS — `nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16`, `nn__expert__rows_sum_int8` ═════════════════════════════
- * The same shapes as the two exact doors above, in the int8 gemv's arithmetic with a wider block: each row of `x` cut
- * into blocks of `NN__EXPERT__INT8_BLOCK`, a block quantised to int8 by its largest magnitude (127 to it, rounded half away
- * from zero), the weights as the width's int8 levels, a block's products summed in integers and scaled once, the row's
- * scale and 1/127 last. ⛳ WHY 256 AND NOT THE GEMV'S 32 — `MEASURED` on the R730's Xeons (the family's override, 28
- * threads, 7 and 28 rows an expert): a block of 32 needs a float step every 32 products and ran 68-300 GMAC/s, a block of
- * 256 ran 300-545, the exact fp32 GEMM 100-132. A block of 256 of a rotated row still spans its values' spread.
- * Widths with an int8 table only (4, 5, 8 bits), `cols` whole blocks. */
-#define NN__EXPERT__INT8_BLOCK 256u
-
-/* Block `c0` of a row of `x` quantised into `q`; its scale answered. */
-static __device__ inline float nn__expert__zzprivate_quantise(const uint16_t* values, uint64_t c0, int8_t* query) {
-    float mx = 0.0f;
-    for (uint32_t i = 0u; i < NN__EXPERT__INT8_BLOCK; ++i) {
-        const float v = nn__silicon__half_to_float(values[c0 + i]);
-        const float a = v < 0.0f ? -v : v;
-        if (a > mx) mx = a;
-    }
-    const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
-    for (uint32_t i = 0u; i < NN__EXPERT__INT8_BLOCK; ++i) {
-        const float t = nn__silicon__half_to_float(values[c0 + i]) * inv;
-        query[i] = (int8_t)(t >= 0.0f ? (int32_t)(t + 0.5f) : -(int32_t)(-t + 0.5f));
-    }
-    return mx / 127.0f;
-}
-static __device__ inline void nn__expert__zzprivate_rows_int8(uint16_t* out, float* acc, const uint8_t* weights,
-                                                              uint64_t weights_room, const uint8_t* scales, uint64_t scales_room,
-                                                              const uint16_t* values, const uint32_t* rows, const uint16_t* weight,
-                                                              uint64_t count, uint64_t d, uint64_t out_rows,
-                                                              uint64_t columns, unsigned int* overflowed) {
-    const uint32_t D = (uint32_t)d, per = 16u / D, mask = (1u << D) - 1u;
-    const uint64_t row_bytes = nn__turboquant__row_bytes(d, columns), blocks = columns / NN__EXPERT__INT8_BLOCK;
-    const uint64_t rows_held = row_bytes == 0ull ? 0ull : weights_room / row_bytes, held = rows_held < scales_room / 2ull ? rows_held : scales_room / 2ull;
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), table = nn__turboquant__zzprivate_gaussian_at(D);
-    for (uint64_t r = nn__silicon__block(); r < out_rows; r += nn__silicon__blocks()) {
-        const uint8_t* row = r < held ? weights + r * row_bytes : 0;
-        for (uint64_t j = 0ull; j < count; ++j) {
-            const uint16_t* xr = values + (uint64_t)rows[2ull * j] * columns;
-            float part = 0.0f;
-            for (uint64_t b = lane; row != 0 && b < blocks; b += lanes) {
-                int8_t q[NN__EXPERT__INT8_BLOCK];
-                const float s = nn__expert__zzprivate_quantise(xr, b * NN__EXPERT__INT8_BLOCK, q);
-                int32_t dot = 0;
-                for (uint32_t i = 0u; i < NN__EXPERT__INT8_BLOCK; ++i) {
-                    const uint64_t c = b * NN__EXPERT__INT8_BLOCK + i, u = nn__turboquant__zzpackage_unit_of(c, per);
-                    const uint32_t unit = (uint32_t)row[2ull * u] | ((uint32_t)row[2ull * u + 1ull] << 8);
-                    dot += (int32_t)q[i] * (int32_t)nn__turboquant__zzprivate_gaussian_i8[table + ((unit >> (D * ((uint32_t)c % (uint32_t)per))) & mask)];
-                }
-                part += (float)dot * s;
-            }
-            const float sum = nn__silicon__lanes_sum(part);
-            if (lane != 0ull || row == 0) continue;
-            const float v = sum * nn__silicon__half_to_float((uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)))
-                          / 127.0f;
-            const uint64_t at = (uint64_t)rows[2ull * j + 1ull] * out_rows + r;
-            if (out) {
-                bool hit = false;
-                out[at] = nn__primitives__zzpackage_float_to_half(v, &hit);
-                if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
-            } else {
-                acc[at] += v * nn__silicon__half_to_float(weight[rows[2ull * j]]);
-            }
-        }
-    }
-}
-static __device__ inline void nn_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16_body(uint16_t* out, nn__expert_groups gate, const uint16_t* values,
-                                                                 const uint32_t* rows, uint64_t columns, unsigned int* overflowed) {
-    for (uint64_t i = 0ull; i < gate.count && i < NN__EXPERT_GROUPS__MAX; ++i) {
-        const uint64_t row_bytes = nn__turboquant__row_bytes(gate.d[i], columns);
-        nn__expert__zzprivate_rows_int8(out + gate.out_at[i], 0, (const uint8_t*)(uintptr_t)gate.codes[i], gate.out_rows[i] * row_bytes,
-                                        (const uint8_t*)(uintptr_t)gate.luts[i], gate.out_rows[i] * 2ull, values, rows + 2ull * gate.pairs_at[i],
-                                        0, gate.pairs[i], gate.d[i], gate.out_rows[i], columns, overflowed);
-    }
-}
-/* The same in integers: a call's pairs name distinct out rows (the contract above). */
-static __device__ inline void nn_base__expert__rows_sum_int8_body(float* acc, const uint8_t* weights, uint64_t weights_room,
-                                                                   const uint8_t* scales, uint64_t scales_room, const uint16_t* values,
-                                                                   const uint32_t* rows, const uint16_t* weight, uint64_t count,
-                                                                   uint64_t d, uint64_t out_rows, uint64_t columns) {
-    nn__expert__zzprivate_rows_int8(0, acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns, 0);
-}
-
-/* ══ ⭐⭐ THE EXPERTS' PRODUCTS IN INTEGERS WHOLE — the int16 doors (NN-272, a prototype) ═══════════════════════════════════
- * The grouped GEMVs and the expert-major GEMM again, in one arithmetic whose every row is one integer, so a row's answer
- * is the same bits whichever door, family or order computes it. What every body must agree on:
- *   x        a vector's ONE scale, a power of two: `e` the binary exponent of its largest magnitude less 14, each value
- *            `x · 2^-e` rounded half away from zero — |q| < 32,768. A power of two so that quantising divides nothing and
- *            rounds only below 2^e: a half within 32× of the vector's largest is its integer exactly (`REASONED`: its
- *            11 bits sit at or above 2^e). A vector of zeros is `e` 0, every `q` 0.
- *   levels   the width's int8 levels, `nn__turboquant__zzprivate_gaussian_i8`, as the int8 doors'.
- *   a row    `Σ q · level` over every column, one integer (`int64_t`; a family may sum it in `int32_t` a run of columns
- *            at a time — 256 columns stay under 2^31 at the most), then `nn_base__expert__int16_value`'s float steps:
- *            (float)(double)sum, · 2^e, · the row's scale, · (1/127).
- *   the downs' weighted sum   `fmaf(v, w, acc)` from 0 in the groups' order (the GEMV) or into the caller's floats (the
- *            GEMM), then the residual added (the GEMV).
- * Widths with an int8 table (4, 5, 8 bits); `columns` a multiple of 32. */
-#define NN__EXPERT__INT16_TOP 14
-/* The vector's scale exponent from its largest magnitude, a half's bits less its sign: the exponent less 14. */
-static __device__ inline int32_t nn_base__expert__int16_exponent(uint32_t largest) {
-    if (largest == 0u) return 0;
-    int32_t k = (int32_t)(largest >> 10) - 15;                       /* a normal half: its exponent */
-    if ((largest >> 10) == 0u) {                                     /* a subnormal: its top bit's place, 2^-24 the least */
-        k = -24;
-        for (uint32_t m = largest; m > 1u; m >>= 1) ++k;
-    }
-    return k - NN__EXPERT__INT16_TOP;
-}
-/* 2^n as a float, built from its bits: exact for the exponents a half's vector gives (n from -38 to 1). */
-static __device__ inline float nn_base__expert__int16_power(int32_t n) {
-    union { uint32_t u; float f; } b;
-    b.u = (uint32_t)(n + 127) << 23;
-    return b.f;
-}
-/* One value of a vector of scale exponent `e`, as its integer. */
-static __device__ inline int32_t nn_base__expert__int16_quantise(uint16_t value, int32_t e) {
-    const float t = nn__silicon__half_to_float(value) * nn_base__expert__int16_power(-e);
-    return t >= 0.0f ? (int32_t)(t + 0.5f) : -(int32_t)(-t + 0.5f);
-}
+/* ══ ⭐⭐ THE EXPERTS' PRODUCTS IN INTEGERS WHOLE, IN int8 — A's doors (`…_int8_tq4_…`) (NN-272's variant A, a prototype) ═════════
+ * Every row one integer from ONE scale a vector, in int8 — a row's answer the same bits whichever door, family or order
+ *   computes it: the int8 gemv's arithmetic with its block the whole vector.
+ *   x        one scale a vector: its largest magnitude `m`, each value `x · (127 / m)` rounded half away from zero — the
+ *            int8 gemv's expression over the whole vector (`MEASURED` that expression's integers the same on the card and
+ *            the CPU: the int8 doors' bench). A vector of zeros: every `q` 0.
+ *   levels   the width's int8 levels, `nn__turboquant__zzprivate_gaussian_i8`, as the int8 gemv's.
+ *   a row    `Σ q · level` over every column, one int32: |q · level| ≤ 127 · 127 = 16,129, so 133,143 columns stay under
+ *            2^31 — every row a model here has. Then `nn_base__expert__int8_vector_value`'s float steps: the combined
+ *            scale first, `c = m / 127`, `k = (c · the row's scale) · (1/127)`, then `(float)sum · k`
+ *            (src/docs/design/pending/integer_experts.md §1).
+ *   the downs' weighted sum   a position's: each pick's value `v` onto a sum from +0, one fused multiply-add with its
+ *            weight, `fma(v, w, sum)`, in the groups' order, then the residual — the exact down's steps (NN-290, ▶
+ *            `nn__matrix__zzprivate_grouped_sum_row`). The same steps whether one worker sums a position's picks or each
+ *            worker keeps its picks' values apart, a slot a pick with its weight beside, and one sum takes them all after
+ *            (the products door and `nn__expert__products_sum` below): the routed path hands the picks in ascending
+ *            expert index, so a position's sum is one order on every side (src/docs/design/pending/integer_experts.md
+ *            §2). A chunk's rows (the GEMM form, an operation of its own) add each pick's product `v · w`, rounded, into
+ *            its own slot, and the slots in order after (`nn__expert__rows_reduce`).
+ * `REASONED` the error: after the rotation a vector's largest is about four times its typical value, so its quantising
+ * noise is ~41 dB under it, where the 4-bit weights' is ~20 dB — the claim the prototype tests against HF. */
 /* The largest magnitude of `n` halves from `at`, a lane's share then the lanes' — as a half's bits less its sign. */
 static __device__ inline uint32_t nn__expert__zzprivate_largest(const uint16_t* at, uint64_t n) {
     uint32_t mx = 0u;
@@ -2981,13 +2872,6 @@ static __device__ inline uint32_t nn__expert__zzprivate_largest(const uint16_t* 
     }
     return (uint32_t)nn__silicon__lanes_max((float)mx);              /* the bits as a float: exact under 2^24 */
 }
-/* A row's answer from its integer: the same float steps in every body. */
-static __device__ inline float nn_base__expert__int16_value(int64_t sum, int32_t e, uint16_t row_scale) {
-    float v = (float)(double)sum;
-    v = v * nn_base__expert__int16_power(e);
-    v = v * nn__silicon__half_to_float(row_scale);
-    return v * (1.0f / 127.0f);
-}
 /* The lanes' integers summed exactly: each lane's split at 2^15 into two floats whose sums over the lanes stay exact
  *   integers under 2^24 (a lane's low part under 2^15, 256 lanes at the most; the high parts' sum under 2^24 for rows of up
  *   to 16,384 columns), then joined. */
@@ -2996,126 +2880,9 @@ static __device__ inline int64_t nn__expert__zzprivate_lanes_sum_int(int64_t par
     const float h = nn__silicon__lanes_sum((float)high), l = nn__silicon__lanes_sum((float)low);
     return (int64_t)h * 32768 + (int64_t)l;
 }
-/* Row `r` of a `D`-bit matrix against a vector of exponent `e`, the lane's columns: `lane`, `lane + lanes`, … */
-static __device__ inline int64_t nn__expert__zzprivate_row_int16(const uint32_t D, const uint8_t* row, const uint16_t* x, int32_t e,
-                                                                 uint64_t columns) {
-    const uint32_t per = 16u / D, mask = (1u << D) - 1u;
-    const uint64_t table = nn__turboquant__zzprivate_gaussian_at(D);
-    int64_t sum = 0;
-    for (uint64_t c = nn__silicon__lane(); c < columns; c += nn__silicon__lanes()) {
-        const uint64_t u = nn__turboquant__zzpackage_unit_of(c, per);
-        const uint32_t unit = (uint32_t)row[2ull * u] | ((uint32_t)row[2ull * u + 1ull] << 8);
-        const int32_t level = (int32_t)nn__turboquant__zzprivate_gaussian_i8[table + ((unit >> (D * ((uint32_t)c % per))) & mask)];
-        sum += (int64_t)(nn_base__expert__int16_quantise(x[c], e) * level);
-    }
-    return nn__expert__zzprivate_lanes_sum_int(sum);
-}
 static __device__ inline uint16_t nn__expert__zzprivate_row_scale(const uint8_t* lut, uint64_t r) {
     return (uint16_t)((uint32_t)lut[r * 2ull] | ((uint32_t)lut[r * 2ull + 1ull] << 8));
 }
-static __device__ inline void nn_base__vector__matrix_multiply_vector_grouped_int16_tq_tqfp16_fp16_body(uint16_t* out, nn__matrix_groups gate,
-                                                                           const uint16_t* values, uint64_t columns, unsigned int* overflowed) {
-    const int32_t e = nn_base__expert__int16_exponent(nn__expert__zzprivate_largest(values, columns));
-    for (uint64_t i = 0ull; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
-        const uint32_t D = (uint32_t)gate.d[i];
-        const uint64_t row_bytes = nn__turboquant__row_bytes(D, columns);
-        for (uint64_t r = nn__silicon__block(); r < gate.rows[i]; r += nn__silicon__blocks()) {
-            const int64_t sum = nn__expert__zzprivate_row_int16(D, (const uint8_t*)(uintptr_t)gate.codes[i] + r * row_bytes, values, e, columns);
-            if (nn__silicon__lane() != 0ull) continue;
-            bool hit = false;
-            out[gate.out_at[i] + r] = nn__primitives__zzpackage_float_to_half(
-                nn_base__expert__int16_value(sum, e, nn__expert__zzprivate_row_scale((const uint8_t*)(uintptr_t)gate.luts[i], r)), &hit);
-            if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
-        }
-    }
-}
-/* `out[r] = residual[r] + Σ_i w[out_at[i]] · (W_i[r] · x_i)`, `x_i` at `x + i·columns` each its own scale; the sum
- *   `fmaf` from 0 in the groups' order. */
-static __device__ inline void nn_base__vector__matrix_multiply_vector_grouped_sum_int16_tq_tqfp16_fp16_body(uint16_t* out, nn__matrix_groups gate,
-                                                                               const uint16_t* values, const uint16_t* weight,
-                                                                               const uint16_t* residual, uint64_t rows,
-                                                                               uint64_t columns, unsigned int* overflowed) {
-    int32_t e[NN__MATRIX_GROUPS__MAX];
-    for (uint64_t i = 0ull; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i)
-        e[i] = nn_base__expert__int16_exponent(nn__expert__zzprivate_largest(values + i * columns, columns));
-    for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
-        float acc = 0.0f;
-        for (uint64_t i = 0ull; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
-            const uint32_t D = (uint32_t)gate.d[i];
-            const uint8_t* row = (const uint8_t*)(uintptr_t)gate.codes[i] + r * nn__turboquant__row_bytes(D, columns);
-            const int64_t sum = nn__expert__zzprivate_row_int16(D, row, values + i * columns, e[i], columns);
-            const float v = nn_base__expert__int16_value(sum, e[i], nn__expert__zzprivate_row_scale((const uint8_t*)(uintptr_t)gate.luts[i], r));
-            acc = nn_base__float__multiply_add(v, nn__silicon__half_to_float(weight[gate.out_at[i]]), acc);
-        }
-        if (nn__silicon__lane() != 0ull) continue;
-        bool hit = false;
-        out[r] = nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(residual[r]) + acc, &hit);
-        if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
-    }
-}
-/* The expert-major GEMM in the same arithmetic: each pair's row of `x` its own scale, a row's answer the GEMV's. */
-static __device__ inline void nn__expert__zzprivate_rows_int16(uint16_t* out, float* acc, const uint8_t* weights,
-                                                               uint64_t weights_room, const uint8_t* scales, uint64_t scales_room,
-                                                               const uint16_t* values, const uint32_t* rows, const uint16_t* weight,
-                                                               uint64_t count, uint64_t d, uint64_t out_rows,
-                                                               uint64_t columns, unsigned int* overflowed) {
-    const uint32_t D = (uint32_t)d;
-    const uint64_t row_bytes = nn__turboquant__row_bytes(d, columns);
-    const uint64_t rows_held = row_bytes == 0ull ? 0ull : weights_room / row_bytes, held = rows_held < scales_room / 2ull ? rows_held : scales_room / 2ull;
-    for (uint64_t r = nn__silicon__block(); r < out_rows; r += nn__silicon__blocks()) {
-        if (r >= held) continue;
-        const uint8_t* row = weights + r * row_bytes;
-        for (uint64_t j = 0ull; j < count; ++j) {
-            const uint16_t* xr = values + (uint64_t)rows[2ull * j] * columns;
-            const int32_t e = nn_base__expert__int16_exponent(nn__expert__zzprivate_largest(xr, columns));
-            const int64_t sum = nn__expert__zzprivate_row_int16(D, row, xr, e, columns);
-            if (nn__silicon__lane() != 0ull) continue;
-            const float v = nn_base__expert__int16_value(sum, e, nn__expert__zzprivate_row_scale(scales, r));
-            const uint64_t at = (uint64_t)rows[2ull * j + 1ull] * out_rows + r;
-            if (out) {
-                bool hit = false;
-                out[at] = nn__primitives__zzpackage_float_to_half(v, &hit);
-                if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
-            } else {
-                acc[at] = nn_base__float__multiply_add(v, nn__silicon__half_to_float(weight[rows[2ull * j]]), acc[at]);
-            }
-        }
-    }
-}
-static __device__ inline void nn_base__matrix__matrix_multiply_grouped_pairs_int16_tq_tqfp16_fp16_body(uint16_t* out, nn__expert_groups gate, const uint16_t* values,
-                                                                  const uint32_t* rows, uint64_t columns, unsigned int* overflowed) {
-    for (uint64_t i = 0ull; i < gate.count && i < NN__EXPERT_GROUPS__MAX; ++i) {
-        const uint64_t row_bytes = nn__turboquant__row_bytes(gate.d[i], columns);
-        nn__expert__zzprivate_rows_int16(out + gate.out_at[i], 0, (const uint8_t*)(uintptr_t)gate.codes[i], gate.out_rows[i] * row_bytes,
-                                         (const uint8_t*)(uintptr_t)gate.luts[i], gate.out_rows[i] * 2ull, values, rows + 2ull * gate.pairs_at[i],
-                                         0, gate.pairs[i], gate.d[i], gate.out_rows[i], columns, overflowed);
-    }
-}
-static __device__ inline void nn_base__expert__rows_sum_int16_body(float* acc, const uint8_t* weights, uint64_t weights_room,
-                                                                    const uint8_t* scales, uint64_t scales_room, const uint16_t* values,
-                                                                    const uint32_t* rows, const uint16_t* weight, uint64_t count,
-                                                                    uint64_t d, uint64_t out_rows, uint64_t columns) {
-    nn__expert__zzprivate_rows_int16(0, acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns, 0);
-}
-
-/* ══ ⭐⭐ THE EXPERTS' PRODUCTS IN INTEGERS WHOLE, IN int8 — A's doors (`…_int8_tq4_…`) (NN-272's variant A, a prototype) ═════════
- * The int16 doors' consistency from ONE scale a vector, in int8: the int8 gemv's arithmetic with its block the whole vector.
- *   x        one scale a vector: its largest magnitude `m`, each value `x · (127 / m)` rounded half away from zero — the
- *            int8 gemv's expression over the whole vector (`MEASURED` that expression's integers the same on the card and
- *            the CPU: the int8 doors' bench). A vector of zeros: every `q` 0.
- *   levels   the width's int8 levels, as the int8 doors'.
- *   a row    `Σ q · level` over every column, one int32: |q · level| ≤ 127 · 127 = 16,129, so 133,143 columns stay under
- *            2^31 — every row a model here has. Then `nn_base__expert__int8_vector_value`'s float steps: the combined
- *            scale first, `c = m / 127`, `k = (c · the row's scale) · (1/127)`, then `(float)sum · k`
- *            (src/docs/design/pending/integer_experts.md §1).
- *   the downs' weighted sum   each pick's product `v · w` rounded, then the products added from 0 in the groups' order,
- *            then the residual — every product and sum rounded by itself (▶ `float.cuh`). The same steps whether one
- *            worker sums a position's picks or each worker keeps its picks' products apart, a slot a pick, and one
- *            sum takes them all after (the products door and `nn__expert__products_sum` below): the routed path hands
- *            the picks in ascending expert index, so a position's sum is one order on every side
- *            (src/docs/design/pending/integer_experts.md §2).
- * `REASONED` the error: after the rotation a vector's largest is about four times its typical value, so its quantising
- * noise is ~41 dB under it, where the 4-bit weights' is ~20 dB — the claim the prototype tests against HF. */
 static __device__ inline float nn_base__expert__int8_vector_largest(uint32_t largest) {
     return nn__silicon__half_to_float((uint16_t)largest);
 }
@@ -3178,11 +2945,11 @@ static __device__ inline void nn__expert__zzprivate_groups_sum_int8(const uint32
             const uint8_t* row = (const uint8_t*)(uintptr_t)gate.codes[i] + r * nn__turboquant__row_bytes(D, columns);
             const int32_t sum = nn__expert__zzprivate_row_int8_vector(D, row, values + i * columns, m[i], columns);
             const float v = nn_base__expert__int8_vector_value(sum, m[i], nn__expert__zzprivate_row_scale((const uint8_t*)(uintptr_t)gate.luts[i], r));
-            acc = nn_base__float__add(acc, nn_base__float__multiply(v, nn__silicon__half_to_float(weight[gate.out_at[i]])));
+            acc = nn_base__float__multiply_add(v, nn__silicon__half_to_float(weight[gate.out_at[i]]), acc);
         }
         if (nn__silicon__lane() != 0ull) continue;
         bool hit = false;
-        out[r] = nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(residual[r]) + acc, &hit);
+        out[r] = nn__primitives__zzpackage_float_to_half(nn_base__float__add(nn__silicon__half_to_float(residual[r]), acc), &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
     }
 }
@@ -3214,41 +2981,51 @@ static __device__ inline void nn__expert__zzprivate_rows_int8_vector(uint16_t* o
         }
     }
 }
-/* ⭐ EACH PICK'S PRODUCT APART — `out[out_at[i]·rows + r] = w[out_at[i]] · (W_i[r] · x_i)`, rounded, a slot a pick: the
- *   grouped sum's steps up to its sum, which `nn__expert__products_sum` takes once every worker's slots are in. */
+/* ⭐ EACH PICK'S VALUE APART — `out[out_at[i]·stride + first + r] = W_i[r] · x_i` for the `rows` rows of the pick's
+ *   down from `first` (the integer dot times its scales, rounded, before its weight), a slot of `stride` floats a pick,
+ *   and the pick's weight beside the slots, `out[slots·stride + out_at[i]] = w[out_at[i]]` (NN-290, ⚖ 2026-12-18): what
+ *   `nn__expert__products_sum` takes once every worker's slots are in, so the weighted sum is one fused multiply-add a pick
+ *   wherever the pick was computed. A worker computing every row passes `stride` = `rows` and `first` 0; one of several
+ *   holding a part of every expert's rows passes its own, and zeros for `w` unless it holds the first row, so the parts'
+ *   slots added give each weight once. */
 static __device__ inline void nn__expert__zzprivate_groups_products_int8(const uint32_t D, float* out, nn__matrix_groups gate,
                                                                           const uint16_t* values, const uint16_t* weight,
+                                                                          uint64_t slots, uint64_t stride, uint64_t first,
                                                                           uint64_t rows, uint64_t columns) {
     float m[NN__MATRIX_GROUPS__MAX];
     for (uint64_t i = 0ull; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i)
         m[i] = nn_base__expert__int8_vector_largest(nn__expert__zzprivate_largest(values + i * columns, columns));
+    if (nn__silicon__block() == 0ull && nn__silicon__lane() == 0ull)
+        for (uint64_t i = 0ull; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i)
+            out[slots * stride + gate.out_at[i]] = nn__silicon__half_to_float(weight[gate.out_at[i]]);
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
         for (uint64_t i = 0ull; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
             const uint8_t* row = (const uint8_t*)(uintptr_t)gate.codes[i] + r * nn__turboquant__row_bytes(D, columns);
             const int32_t sum = nn__expert__zzprivate_row_int8_vector(D, row, values + i * columns, m[i], columns);
             if (nn__silicon__lane() != 0ull) continue;
-            const float v = nn_base__expert__int8_vector_value(sum, m[i], nn__expert__zzprivate_row_scale((const uint8_t*)(uintptr_t)gate.luts[i], r));
-            out[gate.out_at[i] * rows + r] = nn_base__float__multiply(v, nn__silicon__half_to_float(weight[gate.out_at[i]]));
+            out[gate.out_at[i] * stride + first + r] = nn_base__expert__int8_vector_value(sum, m[i], nn__expert__zzprivate_row_scale((const uint8_t*)(uintptr_t)gate.luts[i], r));
         }
     }
 }
-/* ⭐ THE PICKS' PRODUCTS, SUMMED — `out[r] = residual[r] + Σ_k p_k[r]`, `p_k` the products in the slot the `k`th of `count`
- *   four-bit fields of `order` names (the first in the lowest), added from 0 in that order, the residual once; a slot's
- *   product `products`' plus `others`' where another worker filled its own slots apart (one of the two is 0 — each pick
- *   a worker's — so their sum is the product exactly). Every sum rounded by itself (▶ `float.cuh`): the grouped sum's
- *   steps over the same products in the same order, so a position summed in one place and one whose picks two workers
- *   made are the same bits. */
+/* ⭐ THE PICKS' VALUES, SUMMED — `out[r] = residual[r] + Σ_k w_k · v_k[r]`, `v_k` the value in the slot the `k`th of
+ *   `count` four-bit fields of `order` names (the first in the lowest) and `w_k` that slot's weight, `count·rows` floats
+ *   on: onto a sum from +0, one fused multiply-add a slot in that order, then the residual, rounded to a half once — the
+ *   grouped sum's steps over the same values, so a position summed in one place and one whose picks two workers made are
+ *   the same bits. A slot's value and weight are `products`' plus `others`' where another worker filled its own slots
+ *   apart: one of the two is 0 — each pick a worker's, every slot zeroed first — so their sum is the value exactly. */
 static __device__ inline void nn_base__expert__products_sum_body(uint16_t* out, const float* products, const float* others, uint64_t order,
                                                                   uint64_t count, const uint16_t* residual, uint64_t rows,
                                                                   unsigned int* overflowed) {
     for (uint64_t r = nn__kernels__zzprivate_first(); r < rows; r += nn__kernels__zzprivate_stride()) {
         float acc = 0.0f;
         for (uint64_t k = 0ull; k < count && k < 16ull; ++k) {
-            const uint64_t at = ((order >> (4ull * k)) & 15ull) * rows + r;
-            acc = nn_base__float__add(acc, others != 0 ? nn_base__float__add(products[at], others[at]) : products[at]);
+            const uint64_t slot = (order >> (4ull * k)) & 15ull, at = slot * rows + r, w_at = count * rows + slot;
+            const float v = others != 0 ? nn_base__float__add(products[at], others[at]) : products[at];
+            const float w = others != 0 ? nn_base__float__add(products[w_at], others[w_at]) : products[w_at];
+            acc = nn_base__float__multiply_add(v, w, acc);
         }
         bool hit = false;
-        out[r] = nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(residual[r]) + acc, &hit);
+        out[r] = nn__primitives__zzpackage_float_to_half(nn_base__float__add(nn__silicon__half_to_float(residual[r]), acc), &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
     }
 }
@@ -3276,13 +3053,15 @@ static __device__ inline void nn_base__vector__matrix_multiply_vector_grouped_su
 }
 static __device__ inline void nn_base__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16_body(float* out, nn__matrix_groups gate,
                                                                                           const uint16_t* values, const uint16_t* weight,
+                                                                                          uint64_t slots, uint64_t stride, uint64_t first,
                                                                                           uint64_t rows, uint64_t columns) {
-    nn__expert__zzprivate_groups_products_int8(4u, out, gate, values, weight, rows, columns);
+    nn__expert__zzprivate_groups_products_int8(4u, out, gate, values, weight, slots, stride, first, rows, columns);
 }
 static __device__ inline void nn_base__vector__matrix_multiply_vector_grouped_products_int8_tq8_tqfp16_fp16_body(float* out, nn__matrix_groups gate,
                                                                                           const uint16_t* values, const uint16_t* weight,
+                                                                                          uint64_t slots, uint64_t stride, uint64_t first,
                                                                                           uint64_t rows, uint64_t columns) {
-    nn__expert__zzprivate_groups_products_int8(8u, out, gate, values, weight, rows, columns);
+    nn__expert__zzprivate_groups_products_int8(8u, out, gate, values, weight, slots, stride, first, rows, columns);
 }
 static __device__ inline void nn__expert__zzprivate_pairs_int8(const uint32_t D, uint16_t* out, nn__expert_groups gate, const uint16_t* values,
                                                                 const uint32_t* rows, uint64_t columns, unsigned int* overflowed) {
@@ -3337,26 +3116,19 @@ static __device__ inline uint32_t nn__turboquant__zzprivate_unit(const uint8_t* 
 static __device__ inline void nn__hadamard__zzpackage_one_block(uint16_t* out, const uint16_t* in,
                                                                 const uint16_t* sign, uint64_t b,
                                                                 bool* overflowed) {
-    for (uint64_t i = 0ull; i < b; ++i) {
-        out[i] = nn__primitives__zzpackage_float_to_half(
-                     nn__silicon__half_to_float(in[i])
-                   * nn__silicon__half_to_float(sign[i]), overflowed);
-    }
+    float v[NN__HADAMARD__WHOLE_BELOW];                               /* the stages in floats (b ≤ 512) */
+    for (uint64_t i = 0ull; i < b; ++i) v[i] = nn__silicon__half_to_float(in[i]) * nn__silicon__half_to_float(sign[i]);
     for (uint64_t h = 1ull; h < b; h <<= 1) {
         for (uint64_t i = 0ull; i < b; i += (h << 1)) {
             for (uint64_t j = i; j < i + h; ++j) {
-                const float a = nn__silicon__half_to_float(out[j]);
-                const float c = nn__silicon__half_to_float(out[j + h]);
-                out[j]     = nn__primitives__zzpackage_float_to_half(a + c, overflowed);
-                out[j + h] = nn__primitives__zzpackage_float_to_half(a - c, overflowed);
+                const float a = v[j], c = v[j + h];
+                v[j]     = nn_base__float__add(a, c);
+                v[j + h] = nn_base__float__add(a, -c);
             }
         }
     }
     const float inv = 1.0f / nn__silicon__sqrtf((float)b);
-    for (uint64_t i = 0ull; i < b; ++i) {
-        out[i] = nn__primitives__zzpackage_float_to_half(
-                     nn__silicon__half_to_float(out[i]) * inv, overflowed);
-    }
+    for (uint64_t i = 0ull; i < b; ++i) out[i] = nn__primitives__zzpackage_float_to_half(v[i] * inv, overflowed);
 }
 
 /* What a code means before the row's scale: an entry of width `d`'s block of the Gaussian table, the code
@@ -3566,20 +3338,7 @@ static __device__ inline void nn_base__vector__hadamard_blocks_body(uint16_t* ou
     const float norm = 1.0f / nn__silicon__sqrtf((float)(uint32_t)block);
     for (uint64_t i = nn__kernels__zzprivate_first(); i < length; i += nn__kernels__zzprivate_stride()) {
         const uint64_t a = i - i % block, r = i - a;
-        float s0 = 0.0f, s1 = 0.0f;
-        for (uint64_t c = 0ull; c < block; c += 2ull) {
-            uint64_t p0 = r & c, p1 = r & (c + 1ull);
-            p0 ^= p0 >> 8; p0 ^= p0 >> 4; p0 ^= p0 >> 2; p0 ^= p0 >> 1;
-            p1 ^= p1 >> 8; p1 ^= p1 >> 4; p1 ^= p1 >> 2; p1 ^= p1 >> 1;
-            float v0 = nn__silicon__half_to_float(in[a + c]), v1 = nn__silicon__half_to_float(in[a + c + 1ull]);
-            if (inverse == 0ull) {
-                v0 *= nn__silicon__half_to_float(sign[c]);
-                v1 *= nn__silicon__half_to_float(sign[c + 1ull]);
-            }
-            s0 += (p0 & 1ull) ? -v0 : v0;
-            s1 += (p1 & 1ull) ? -v1 : v1;
-        }
-        float sum = (s0 + s1) * norm;
+        float sum = nn__hadamard__zzpackage_output(in + a, inverse == 0ull ? sign : 0, block, r) * norm;
         if (inverse != 0ull) sum *= nn__silicon__half_to_float(sign[r]);
         bool hit = false;
         out[i] = nn__primitives__zzpackage_float_to_half(sum, &hit);
@@ -3600,20 +3359,9 @@ static __device__ inline void nn_base__matrix__hadamard_ladder_body(uint16_t* ou
         if (c < whole) { start = c - c % 512ull; block = 512ull; }
         else if (rest >= 256ull && c < whole + 256ull) { start = whole; block = 256ull; }
         else { start = whole + (rest >= 256ull ? 256ull : 0ull); block = 128ull; }
-        const uint16_t* a = in + row * columns + start;
-        const uint64_t at = c - start;
-        float s0 = 0.0f, s1 = 0.0f;
-        for (uint64_t k = 0ull; k < block; k += 2ull) {
-            uint64_t p0 = at & k, p1 = at & (k + 1ull);
-            p0 ^= p0 >> 8; p0 ^= p0 >> 4; p0 ^= p0 >> 2; p0 ^= p0 >> 1;
-            p1 ^= p1 >> 8; p1 ^= p1 >> 4; p1 ^= p1 >> 2; p1 ^= p1 >> 1;
-            const float v0 = nn__silicon__half_to_float(a[k]) * nn__silicon__half_to_float(sign[k]);
-            const float v1 = nn__silicon__half_to_float(a[k + 1ull]) * nn__silicon__half_to_float(sign[k + 1ull]);
-            s0 += (p0 & 1ull) ? -v0 : v0;
-            s1 += (p1 & 1ull) ? -v1 : v1;
-        }
+        const float sum = nn__hadamard__zzpackage_output(in + row * columns + start, sign, block, c - start);
         bool hit = false;
-        out[i] = nn__primitives__zzpackage_float_to_half((s0 + s1) / nn__silicon__sqrtf((float)(uint32_t)block), &hit);
+        out[i] = nn__primitives__zzpackage_float_to_half(sum * (1.0f / nn__silicon__sqrtf((float)(uint32_t)block)), &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
     }
 }
@@ -3646,12 +3394,7 @@ static __device__ inline void nn_base__matrix__convert_tqfp16_tq_body(uint8_t* c
     const float clip = bits == 4ull ? NN__TURBOQUANT__CLIP_4 : NN__TURBOQUANT__CLIP_8;
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
         const uint16_t* xr = values + r * columns;
-        float part = 0.0f;
-        for (uint64_t c = lane; c < columns; c += lanes) {
-            const float v = nn__silicon__half_to_float(xr[c]);
-            part += v * v;
-        }
-        const float rms = nn__silicon__sqrtf(nn__silicon__lanes_sum(part) / (float)columns);
+        const float rms = nn__silicon__sqrtf(nn__reduce__zzpackage_partials(xr, 0, 1ull, 0, 0, 0ull, true, columns) / (float)columns);
         bool hit = false;
         uint16_t sh = nn__primitives__zzpackage_float_to_half(clip * rms, &hit);
         float scale = nn__silicon__half_to_float(sh);
@@ -3702,7 +3445,9 @@ static __device__ inline void nn_base__vector__attention_weights_tq_body(float* 
             const uint64_t row = t * key_value_heads + g;
             const uint8_t* kr = codes + row * row_bytes;
             const float scale = nn__silicon__half_to_float(scales[row]);
-            float dot = 0.0f;
+            float dot = 0.0f;                                            /* nn's order (1a) over the head, a float term a unit */
+            nn__reduce__partials partials;
+            nn__reduce__zzpackage_open(&partials);
             if (words) {
                 /* ⛳ EIGHT BYTES OF THE KEY A LOAD, each container's codes taken once: the same products in the same order */
                 const uint64_t* kw = (const uint64_t*)kr;
@@ -3711,13 +3456,15 @@ static __device__ inline void nn_base__vector__attention_weights_tq_body(float* 
                     for (uint64_t k = 0ull; k < 4ull; ++k) {
                         const uint32_t unit = (uint32_t)(word >> (16ull * k)) & 0xffffu;
                         for (uint64_t s = 0ull; s < per; ++s)
-                            dot += nn__silicon__half_to_float(qh[(w * 4ull + k) * per + s])
-                                 * (scale * nn__turboquant__zzpackage_level(d, (unit >> (uint32_t)(d * s)) & mask));
+                            nn__reduce__zzpackage_step(nn__silicon__half_to_float(qh[(w * 4ull + k) * per + s]),
+                                                       nn_base__float__multiply(scale, nn__turboquant__zzpackage_level(d, (unit >> (uint32_t)(d * s)) & mask)),
+                                                       (w * 4ull + k) * per + s, head_dimension, 1ull, &partials, &dot);
                     }
                 }
             } else {
                 for (uint64_t e = 0ull; e < head_dimension; ++e)
-                    dot += nn__silicon__half_to_float(qh[e]) * nn__turboquant__zzprivate_element(kr, scale, d, e);
+                    nn__reduce__zzpackage_step(nn__silicon__half_to_float(qh[e]), nn__turboquant__zzprivate_element(kr, scale, d, e),
+                                               e, head_dimension, 1ull, &partials, &dot);
             }
             ph[t] = dot * inv;
             if (ph[t] > top) top = ph[t];
@@ -3777,16 +3524,12 @@ static __device__ inline void nn_base__vector__attention_residual_mix_tq_body(fl
  * takes the rms itself, which is one more read of the streams, rather than waiting on another launch for it. */
 static __device__ inline void nn_base__vector__attention_hyper_connection_logits_body(float* lg, const uint16_t* streams, const uint16_t* fn,
                                                             uint64_t hidden, uint64_t mult, float norm_eps) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), n = mult * hidden, rows = NN__HYPER__MIX(mult);
+    const uint64_t lane = nn__silicon__lane(), n = mult * hidden, rows = NN__HYPER__MIX(mult);
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
-        float sq = 0.0f, dot = 0.0f;
-        for (uint64_t c = lane; c < n; c += lanes) {
-            const float v = nn__silicon__half_to_float(streams[c]);
-            sq += v * v;
-            dot += nn__silicon__half_to_float(fn[r * n + c]) * v;
-        }
-        const float inv = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(sq) / (float)n + norm_eps);
-        const float got = nn__silicon__lanes_sum(dot) * inv;
+        const float sq = nn__reduce__zzpackage_partials(streams, 0, 1ull, 0, 0, 0ull, true, n);   /* 1a */
+        const float dot = nn__reduce__zzpackage_partials(fn + r * n, 0, 1ull, streams, 0, 1ull, false, n);
+        const float inv = 1.0f / nn__silicon__sqrtf(sq / (float)n + norm_eps);
+        const float got = dot * inv;
         if (lane == 0ull) lg[r] = got;
     }
 }
@@ -3846,7 +3589,7 @@ static __device__ inline void nn_base__vector__attention_hyper_connection_pre_bo
     if (first == 0ull) nn__hyper__zzprivate_weights(mix, lg, pre, base, s1, s2, mult, iters, epsilon);
     for (uint64_t e = first; e < hidden; e += nn__kernels__zzprivate_stride()) {
         float sum = 0.0f;
-        for (uint64_t i = 0ull; i < mult; ++i) sum += pre[i] * nn__silicon__half_to_float(streams[i * hidden + e]);
+        for (uint64_t i = 0ull; i < mult; ++i) sum = nn_base__float__multiply_add(pre[i], nn__silicon__half_to_float(streams[i * hidden + e]), sum);
         bool hit = false;
         out[e] = nn__primitives__zzpackage_float_to_half(sum, &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -3863,7 +3606,7 @@ static __device__ inline void nn_base__vector__attention_hyper_connection_post_b
         const float ye = nn__silicon__half_to_float(y[e]);
         for (uint64_t j = 0ull; j < mult; ++j) {
             float sum = mix[mult + j] * ye;
-            for (uint64_t i = 0ull; i < mult; ++i) sum += mix[2ull * mult + i * mult + j] * s[i];
+            for (uint64_t i = 0ull; i < mult; ++i) sum = nn_base__float__multiply_add(mix[2ull * mult + i * mult + j], s[i], sum);
             bool hit = false;
             out[j * hidden + e] = nn__primitives__zzpackage_float_to_half(sum, &hit);
             if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -3879,16 +3622,12 @@ static __device__ inline void nn_base__vector__attention_hyper_connection_post_b
  * normed (`nn_base__vector__rmsnorm_fp32_fp16_fp16_body`). Nothing here rounds to a half, so nothing here overflows one. */
 static __device__ inline void nn_base__vector__attention_hyper_connection_logits_fp32_body(float* lg, const float* streams, const uint16_t* fn,
                                                                  uint64_t hidden, uint64_t mult, float norm_eps) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), n = mult * hidden, rows = NN__HYPER__MIX(mult);
+    const uint64_t lane = nn__silicon__lane(), n = mult * hidden, rows = NN__HYPER__MIX(mult);
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
-        float sq = 0.0f, dot = 0.0f;
-        for (uint64_t c = lane; c < n; c += lanes) {
-            const float v = streams[c];
-            sq += v * v;
-            dot += nn__silicon__half_to_float(fn[r * n + c]) * v;
-        }
-        const float inv = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(sq) / (float)n + norm_eps);
-        const float got = nn__silicon__lanes_sum(dot) * inv;
+        const float sq = nn__reduce__zzpackage_partials(0, streams, 1ull, 0, 0, 0ull, true, n);   /* 1a */
+        const float dot = nn__reduce__zzpackage_partials(fn + r * n, 0, 1ull, 0, streams, 1ull, false, n);
+        const float inv = 1.0f / nn__silicon__sqrtf(sq / (float)n + norm_eps);
+        const float got = dot * inv;
         if (lane == 0ull) lg[r] = got;
     }
 }
@@ -3905,7 +3644,7 @@ static __device__ inline void nn_base__vector__attention_hyper_connection_pre_fp
     if (first == 0ull) nn__hyper__zzprivate_weights(mix, lg, pre, base, s1, s2, mult, iters, epsilon);
     for (uint64_t e = first; e < hidden; e += nn__kernels__zzprivate_stride()) {
         float sum = 0.0f;
-        for (uint64_t i = 0ull; i < mult; ++i) sum += pre[i] * streams[i * hidden + e];
+        for (uint64_t i = 0ull; i < mult; ++i) sum = nn_base__float__multiply_add(pre[i], streams[i * hidden + e], sum);
         out[e] = sum;
     }
 }
@@ -3920,7 +3659,7 @@ static __device__ inline void nn_base__vector__attention_hyper_connection_post_f
         const float ye = nn__silicon__half_to_float(y[e]);
         for (uint64_t j = 0ull; j < mult; ++j) {
             float sum = mix[mult + j] * ye;
-            for (uint64_t i = 0ull; i < mult; ++i) sum += mix[2ull * mult + i * mult + j] * s[i];
+            for (uint64_t i = 0ull; i < mult; ++i) sum = nn_base__float__multiply_add(mix[2ull * mult + i * mult + j], s[i], sum);
             out[j * hidden + e] = sum;
         }
     }
@@ -3946,7 +3685,7 @@ static __device__ inline void nn_base__matrix__attention_hyper_connection_post_f
         const float ye = nn__silicon__half_to_float(y[ie]);
         for (uint64_t j = 0ull; j < mult; ++j) {
             float sum = pt[j] * ye;
-            for (uint64_t i = 0ull; i < mult; ++i) sum += ct[i * mult + j] * s[i];
+            for (uint64_t i = 0ull; i < mult; ++i) sum = nn_base__float__multiply_add(ct[i * mult + j], s[i], sum);
             ot[j * hidden + e] = sum;
         }
     }
@@ -3955,21 +3694,63 @@ static __device__ inline void nn_base__matrix__attention_hyper_connection_post_f
 /* ⭐ THE LOGITS AND THE COLLAPSE FOR `rows` ROWS AT ONCE, the streams floats: row `t`'s streams at `streams +
  * t·mult·hidden`, its logits at `lg + t·lg_stride`, its weights a record at `mix + t·mix_stride` — `pre · post · comb`,
  * then the logits the map gave — and its collapse at `out + t·hidden`: each the one-row door's to the bit. */
+/* ⭐ A ROW'S STREAMS AGAINST SEVEN ROWS OF `fn` AT ONCE, ON A BLOCK OF AT LEAST 64 LANES: lane `p` makes partial `p` of the
+ *   streams' sum of squares and of each of the seven dots — element i onto partial i mod 64, the same chains as
+ *   `nn__reduce__zzpackage_partials` makes them one at a time — reading the row's streams once for all eight sums, and nn's
+ *   tree over the lanes ends the eight at once (`lanes_trees`); then each logit as the one-at-a-time body computes it. */
+#define NN__HYPER__DOTS_AT_ONCE 7u
+static __device__ inline void nn__hyper__zzprivate_logits_group(float* lg_t, const float* st, const uint16_t* fn, uint64_t n, uint64_t r0,
+                                                                uint32_t m, float norm_eps) {
+    const uint64_t lane = nn__silicon__lane();
+    float acc[NN__HYPER__DOTS_AT_ONCE + 1u];
+    for (uint32_t k = 0u; k <= NN__HYPER__DOTS_AT_ONCE; ++k) acc[k] = 0.0f;
+    /* four steps' values loaded before the first is added, so the loads wait together; then each step's, in order */
+    if (lane < NN__REDUCE__PARTIALS)
+        for (uint64_t i0 = lane; i0 < n; i0 += NN__REDUCE__PARTIALS * NN__KERNELS__STEPS_AHEAD) {
+            float xs[NN__KERNELS__STEPS_AHEAD];
+            uint16_t fh[NN__KERNELS__STEPS_AHEAD][NN__HYPER__DOTS_AT_ONCE];
+            NN__REDUCE__UNROLL
+            for (uint32_t a = 0u; a < NN__KERNELS__STEPS_AHEAD; ++a) {
+                const uint64_t i = i0 + NN__REDUCE__PARTIALS * a;
+                xs[a] = i < n ? st[i] : 0.0f;
+                NN__REDUCE__UNROLL
+                for (uint32_t k = 0u; k < NN__HYPER__DOTS_AT_ONCE; ++k) fh[a][k] = k < m && i < n ? fn[(r0 + k) * n + i] : (uint16_t)0u;
+            }
+            NN__REDUCE__UNROLL
+            for (uint32_t a = 0u; a < NN__KERNELS__STEPS_AHEAD; ++a) {
+                if (i0 + NN__REDUCE__PARTIALS * a >= n) break;
+                const float x = xs[a];
+                acc[0] = nn_base__float__multiply_add(x, x, acc[0]);
+                NN__REDUCE__UNROLL
+                for (uint32_t k = 0u; k < NN__HYPER__DOTS_AT_ONCE; ++k)
+                    if (k < m) acc[1u + k] = nn_base__float__multiply_add(nn__silicon__half_to_float(fh[a][k]), x, acc[1u + k]);
+            }
+        }
+    nn__silicon__lanes_trees(acc, m + 1u);
+    const float inv = 1.0f / nn__silicon__sqrtf(acc[0] / (float)n + norm_eps);
+    if (lane == 0ull)
+        for (uint32_t k = 0u; k < m; ++k) lg_t[r0 + k] = acc[1u + k] * inv;
+}
 static __device__ inline void nn_base__matrix__attention_hyper_connection_logits_fp32_body(float* lg, const float* streams, const uint16_t* fn,
                                                                       uint64_t hidden, uint64_t mult, float norm_eps, uint64_t rows,
                                                                       uint64_t lg_stride) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), n = mult * hidden, mix = NN__HYPER__MIX(mult);
+    const uint64_t lane = nn__silicon__lane(), n = mult * hidden, mix = NN__HYPER__MIX(mult);
+    if (NN__REDUCE__PARTIALS == 64ull && nn__silicon__lanes() >= NN__REDUCE__PARTIALS) {
+        const uint64_t groups = (mix + NN__HYPER__DOTS_AT_ONCE - 1ull) / NN__HYPER__DOTS_AT_ONCE;
+        for (uint64_t b = nn__silicon__block(); b < rows * groups; b += nn__silicon__blocks()) {
+            const uint64_t t = b / groups, r0 = (b - t * groups) * NN__HYPER__DOTS_AT_ONCE;
+            const uint32_t m = mix - r0 < NN__HYPER__DOTS_AT_ONCE ? (uint32_t)(mix - r0) : NN__HYPER__DOTS_AT_ONCE;
+            nn__hyper__zzprivate_logits_group(lg + t * lg_stride, streams + t * n, fn, n, r0, m, norm_eps);
+        }
+        return;
+    }
     for (uint64_t tr = nn__silicon__block(); tr < rows * mix; tr += nn__silicon__blocks()) {
         const uint64_t t = tr / mix, r = tr - t * mix;
         const float* st = streams + t * n;
-        float sq = 0.0f, dot = 0.0f;
-        for (uint64_t c = lane; c < n; c += lanes) {
-            const float v = st[c];
-            sq += v * v;
-            dot += nn__silicon__half_to_float(fn[r * n + c]) * v;
-        }
-        const float inv = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(sq) / (float)n + norm_eps);
-        const float got = nn__silicon__lanes_sum(dot) * inv;
+        const float sq = nn__reduce__zzpackage_partials(0, st, 1ull, 0, 0, 0ull, true, n);   /* 1a */
+        const float dot = nn__reduce__zzpackage_partials(fn + r * n, 0, 1ull, 0, st, 1ull, false, n);
+        const float inv = 1.0f / nn__silicon__sqrtf(sq / (float)n + norm_eps);
+        const float got = dot * inv;
         if (lane == 0ull) lg[t * lg_stride + r] = got;
     }
 }
@@ -3989,7 +3770,7 @@ static __device__ inline void nn_base__matrix__attention_hyper_connection_pre_fp
         if (e == 0ull) nn__hyper__zzprivate_weights(mt, lg, pre, base, s1, s2, mult, iters, epsilon);
         const float* st = streams + t * mult * hidden;
         float sum = 0.0f;
-        for (uint64_t k = 0ull; k < mult; ++k) sum += pre[k] * st[k * hidden + e];
+        for (uint64_t k = 0ull; k < mult; ++k) sum = nn_base__float__multiply_add(pre[k], st[k * hidden + e], sum);
         out[i] = sum;
     }
 }
@@ -4000,7 +3781,7 @@ static __device__ inline void nn_base__vector__attention_hyper_connection_collap
                                                                    uint64_t mult) {
     for (uint64_t e = nn__kernels__zzprivate_first(); e < hidden; e += nn__kernels__zzprivate_stride()) {
         float sum = 0.0f;
-        for (uint64_t i = 0ull; i < mult; ++i) sum += mix[i] * streams[i * hidden + e];
+        for (uint64_t i = 0ull; i < mult; ++i) sum = nn_base__float__multiply_add(mix[i], streams[i * hidden + e], sum);
         out[e] = sum;
     }
 }
@@ -4019,16 +3800,15 @@ static __device__ inline void nn_base__vector__engram_gate_fp32_body(float* stre
         float* s = streams + j * hidden;
         const uint16_t* key = kv + j * hidden;
         const uint16_t* wj = weight + j * hidden;
-        float hh = 0.0f, kk = 0.0f, dot = 0.0f;
-        for (uint64_t c = lane; c < hidden; c += lanes) {
-            const float h = s[c], k = nn__silicon__half_to_float(key[c]);
-            hh += h * h;
-            kk += k * k;
-            dot += h * nn__silicon__half_to_float(wj[c]) * k;
-        }
-        hh = nn__silicon__lanes_sum(hh);
-        kk = nn__silicon__lanes_sum(kk);
-        dot = nn__silicon__lanes_sum(dot);
+        const float hh = nn__reduce__zzpackage_partials(0, s, 1ull, 0, 0, 0ull, true, hidden);   /* 1a */
+        const float kk = nn__reduce__zzpackage_partials(key, 0, 1ull, 0, 0, 0ull, true, hidden);
+        nn__reduce__partials dots;                                       /* the term h · w (rounded) times k, a float term a unit */
+        nn__reduce__zzpackage_open(&dots);
+        for (uint64_t p = lane; p < NN__REDUCE__PARTIALS; p += lanes)
+            for (uint64_t c = p; c < hidden; c += NN__REDUCE__PARTIALS)
+                nn__reduce__zzpackage_take(nn_base__float__multiply(s[c], nn__silicon__half_to_float(wj[c])), nn__silicon__half_to_float(key[c]),
+                                           c, hidden, 1ull, false, &dots);
+        const float dot = nn__reduce__zzpackage_close(&dots);
         const float n = (float)(uint32_t)hidden;
         const float d = dot / nn__silicon__sqrtf(hh / n + epsilon) / nn__silicon__sqrtf(kk / n + epsilon) / nn__silicon__sqrtf(n);
         const float a = d < 0.0f ? -d : d;
@@ -4043,18 +3823,14 @@ static __device__ inline void nn_base__vector__engram_gate_fp32_body(float* stre
 static __device__ inline void nn_base__matrix__attention_hyper_connection_logits_body(float* lg, const uint16_t* streams, const uint16_t* fn,
                                                                  uint64_t hidden, uint64_t mult, float norm_eps, uint64_t rows,
                                                                  uint64_t lg_stride) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), n = mult * hidden, mix = NN__HYPER__MIX(mult);
+    const uint64_t lane = nn__silicon__lane(), n = mult * hidden, mix = NN__HYPER__MIX(mult);
     for (uint64_t tr = nn__silicon__block(); tr < rows * mix; tr += nn__silicon__blocks()) {
         const uint64_t t = tr / mix, r = tr - t * mix;
         const uint16_t* st = streams + t * n;
-        float sq = 0.0f, dot = 0.0f;
-        for (uint64_t c = lane; c < n; c += lanes) {
-            const float v = nn__silicon__half_to_float(st[c]);
-            sq += v * v;
-            dot += nn__silicon__half_to_float(fn[r * n + c]) * v;
-        }
-        const float inv = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(sq) / (float)n + norm_eps);
-        const float got = nn__silicon__lanes_sum(dot) * inv;
+        const float sq = nn__reduce__zzpackage_partials(st, 0, 1ull, 0, 0, 0ull, true, n);   /* 1a */
+        const float dot = nn__reduce__zzpackage_partials(fn + r * n, 0, 1ull, st, 0, 1ull, false, n);
+        const float inv = 1.0f / nn__silicon__sqrtf(sq / (float)n + norm_eps);
+        const float got = dot * inv;
         if (lane == 0ull) lg[t * lg_stride + r] = got;
     }
 }
@@ -4074,7 +3850,7 @@ static __device__ inline void nn_base__matrix__attention_hyper_connection_pre_bo
         if (e == 0ull) nn__hyper__zzprivate_weights(mt, lg, pre, base, s1, s2, mult, iters, epsilon);
         const uint16_t* st = streams + t * mult * hidden;
         float sum = 0.0f;
-        for (uint64_t k = 0ull; k < mult; ++k) sum += pre[k] * nn__silicon__half_to_float(st[k * hidden + e]);
+        for (uint64_t k = 0ull; k < mult; ++k) sum = nn_base__float__multiply_add(pre[k], nn__silicon__half_to_float(st[k * hidden + e]), sum);
         bool hit = false;
         out[i] = nn__primitives__zzpackage_float_to_half(sum, &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -4094,7 +3870,7 @@ static __device__ inline void nn_base__matrix__attention_hyper_connection_post_b
         const float ye = nn__silicon__half_to_float(y[ie]);
         for (uint64_t j = 0ull; j < mult; ++j) {
             float sum = mt[mult + j] * ye;
-            for (uint64_t i = 0ull; i < mult; ++i) sum += mt[2ull * mult + i * mult + j] * s[i];
+            for (uint64_t i = 0ull; i < mult; ++i) sum = nn_base__float__multiply_add(mt[2ull * mult + i * mult + j], s[i], sum);
             bool hit = false;
             ot[j * hidden + e] = nn__primitives__zzpackage_float_to_half(sum, &hit);
             if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -4109,6 +3885,10 @@ static __device__ inline void nn_base__matrix__attention_hyper_connection_post_b
  *   β   = σ(b[h])
  *   kn  = k / |k| · qs = q / |q| / √d                  (eps 1e-6 under the root)
  *   S   ← diag(e^g) · S · δ = (v − Sᵀkn) · β · S ← S + kn δᵀ          (the model's order: decay first)
+ *   ⭐ nn's ORDER (NN-290, ⚖ 2026-12-18 "the deltanet fma form"): the norms and dots by 1a (▶ `nn__reduce__zzpackage_partials`),
+ *     a column's sums by its lane alone, the readout's squares in the columns' order; (Sᵀkn)_j = Σ_i fma(S_ij · k_i, inv_k, ·)
+ *     with S_ij · k_i rounded first; δ_j = (v_j − (Sᵀkn)_j) · β; S_ij ← fma(k_i · inv_k, δ_j, S_ij) with k_i · inv_k rounded
+ *     first; o_j = Σ_i S_ij · q_i over the new state.
  *   o   = rmsnorm(Sᵀqs) · w · σ(gate)                   (eps `eps` in the mean — the gated norm's sigmoid, not SiLU)
  * A block a head and a lane a column `j` of its state, as `nn__vector__delta_update_readout_rmsnorm_gate`: a lane reads and writes its columns alone. */
 static __device__ inline void nn__kda__zzprivate_out(uint16_t* oh, const uint16_t* gate, const uint16_t* w, uint64_t d, float eps,
@@ -4118,43 +3898,37 @@ static __device__ inline void nn__kda__zzprivate_step_head(float* Sh, const uint
                                                            const uint16_t* gate, const uint16_t* weight, uint16_t* oh, uint64_t d,
                                                            float lower, float epsilon, bool* hit_out) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    float qq = 0.0f, kk = 0.0f;
-    for (uint64_t i = lane; i < d; i += lanes) {
-        const float qi = nn__silicon__half_to_float(query[i]), ki = nn__silicon__half_to_float(key[i]);
-        qq += qi * qi;
-        kk += ki * ki;
-    }
-    const float inv_q = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(qq) + 1e-6f) / nn__silicon__sqrtf((float)d);
-    const float inv_k = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(kk) + 1e-6f);
-    float oo = 0.0f;
+    const float inv_q = 1.0f / nn__silicon__sqrtf(nn__reduce__zzpackage_partials(query, 0, 1ull, 0, 0, 0ull, true, d) + 1e-6f) / nn__silicon__sqrtf((float)d);
+    const float inv_k = 1.0f / nn__silicon__sqrtf(nn__reduce__zzpackage_partials(key, 0, 1ull, 0, 0, 0ull, true, d) + 1e-6f);
     bool hit = false;
     for (uint64_t j = lane; j < d; j += lanes) {
-        float kv = 0.0f;
+        float kv = 0.0f;                                                 /* 1a over the keys, a float term a unit */
+        nn__reduce__partials partials;
+        nn__reduce__zzpackage_open(&partials);
         for (uint64_t i = 0ull; i < d; ++i) {
             const float gi = lower / (1.0f + nn__silicon__expf(-a * (nn__silicon__half_to_float(f[i]) + nn__silicon__half_to_float(dt[i]))));
             Sh[i * d + j] *= nn__silicon__expf(gi);
-            kv += Sh[i * d + j] * nn__silicon__half_to_float(key[i]) * inv_k;
+            nn__reduce__zzpackage_step(nn_base__float__multiply(Sh[i * d + j], nn__silicon__half_to_float(key[i])), inv_k, i, d, 1ull, &partials, &kv);
         }
-        const float delta = (nn__silicon__half_to_float(vector[j]) - kv) * beta;
+        const float delta = nn_base__float__multiply(nn_base__float__add(nn__silicon__half_to_float(vector[j]), -kv), beta);
         float o = 0.0f;
+        nn__reduce__zzpackage_open(&partials);
         for (uint64_t i = 0ull; i < d; ++i) {
-            const float s = Sh[i * d + j] + nn__silicon__half_to_float(key[i]) * inv_k * delta;
+            const float s = nn_base__float__multiply_add(nn_base__float__multiply(nn__silicon__half_to_float(key[i]), inv_k), delta, Sh[i * d + j]);
             Sh[i * d + j] = s;
-            o += s * nn__silicon__half_to_float(query[i]);
+            nn__reduce__zzpackage_step(s, nn__silicon__half_to_float(query[i]), i, d, 1ull, &partials, &o);
         }
         oh[j] = nn__primitives__zzpackage_float_to_half(o * inv_q, &hit);
-        const float oj = nn__silicon__half_to_float(oh[j]);
-        oo += oj * oj;
     }
-    nn__kda__zzprivate_out(oh, gate, weight, d, epsilon, oo, &hit);
+    nn__kda__zzprivate_out(oh, gate, weight, d, epsilon, nn__reduce__zzpackage_owned_squares(oh, d), &hit);
     if (hit) *hit_out = true;
 }
 
-/* A head's output normed — `oo` this lane's share of its squares — and gated, in place. */
+/* A head's output normed — `oo` its sum of squares, nn's order — and gated, in place. */
 static __device__ inline void nn__kda__zzprivate_out(uint16_t* oh, const uint16_t* gate, const uint16_t* weight, uint64_t d, float epsilon,
                                                      float oo, bool* hit) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(oo) / (float)d + epsilon);
+    const float scale = 1.0f / nn__silicon__sqrtf(oo / (float)d + epsilon);
     for (uint64_t j = lane; j < d; j += lanes) {
         const float gz = nn__silicon__half_to_float(gate[j]);
         oh[j] = nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(oh[j]) * scale * nn__silicon__half_to_float(weight[j])
@@ -4168,34 +3942,28 @@ static __device__ inline void nn__kda__zzprivate_step_head_decayed(float* Sh, co
                                                                    const float* eg, float beta, const uint16_t* gate, const uint16_t* weight,
                                                                    uint16_t* oh, uint64_t d, float epsilon, bool* hit_out) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    float qq = 0.0f, kk = 0.0f;
-    for (uint64_t i = lane; i < d; i += lanes) {
-        const float qi = nn__silicon__half_to_float(query[i]), ki = nn__silicon__half_to_float(key[i]);
-        qq += qi * qi;
-        kk += ki * ki;
-    }
-    const float inv_q = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(qq) + 1e-6f) / nn__silicon__sqrtf((float)d);
-    const float inv_k = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(kk) + 1e-6f);
-    float oo = 0.0f;
+    const float inv_q = 1.0f / nn__silicon__sqrtf(nn__reduce__zzpackage_partials(query, 0, 1ull, 0, 0, 0ull, true, d) + 1e-6f) / nn__silicon__sqrtf((float)d);
+    const float inv_k = 1.0f / nn__silicon__sqrtf(nn__reduce__zzpackage_partials(key, 0, 1ull, 0, 0, 0ull, true, d) + 1e-6f);
     bool hit = false;
     for (uint64_t j = lane; j < d; j += lanes) {
-        float kv = 0.0f;
+        float kv = 0.0f;                                                 /* 1a over the keys, a float term a unit */
+        nn__reduce__partials partials;
+        nn__reduce__zzpackage_open(&partials);
         for (uint64_t i = 0ull; i < d; ++i) {
             Sh[i * d + j] *= eg[i];
-            kv += Sh[i * d + j] * nn__silicon__half_to_float(key[i]) * inv_k;
+            nn__reduce__zzpackage_step(nn_base__float__multiply(Sh[i * d + j], nn__silicon__half_to_float(key[i])), inv_k, i, d, 1ull, &partials, &kv);
         }
-        const float delta = (nn__silicon__half_to_float(vector[j]) - kv) * beta;
+        const float delta = nn_base__float__multiply(nn_base__float__add(nn__silicon__half_to_float(vector[j]), -kv), beta);
         float o = 0.0f;
+        nn__reduce__zzpackage_open(&partials);
         for (uint64_t i = 0ull; i < d; ++i) {
-            const float s = Sh[i * d + j] + nn__silicon__half_to_float(key[i]) * inv_k * delta;
+            const float s = nn_base__float__multiply_add(nn_base__float__multiply(nn__silicon__half_to_float(key[i]), inv_k), delta, Sh[i * d + j]);
             Sh[i * d + j] = s;
-            o += s * nn__silicon__half_to_float(query[i]);
+            nn__reduce__zzpackage_step(s, nn__silicon__half_to_float(query[i]), i, d, 1ull, &partials, &o);
         }
         oh[j] = nn__primitives__zzpackage_float_to_half(o * inv_q, &hit);
-        const float oj = nn__silicon__half_to_float(oh[j]);
-        oo += oj * oj;
     }
-    nn__kda__zzprivate_out(oh, gate, weight, d, epsilon, oo, &hit);
+    nn__kda__zzprivate_out(oh, gate, weight, d, epsilon, nn__reduce__zzpackage_owned_squares(oh, d), &hit);
     if (hit) *hit_out = true;
 }
 
@@ -4512,9 +4280,7 @@ static __device__ inline void nn__attention__zzprivate_absorb_head(uint16_t* out
     const uint16_t* qh = query + h * nope;
     for (uint64_t c = nn__silicon__lane(); c < latent; c += nn__silicon__lanes()) {
         const uint16_t* w = weights + h * stride * latent + c;
-        float sum = 0.0f;
-        for (uint64_t i = 0ull; i < nope; ++i)
-            sum += nn__silicon__half_to_float(w[i * latent]) * nn__silicon__half_to_float(qh[i]);
+        const float sum = nn__reduce__zzpackage_partials_alone(w, 0, latent, qh, 0, 1ull, false, nope);   /* 1a */
         bool hit = false;
         out[h * latent + c] = nn__primitives__zzpackage_float_to_half(sum * scale, &hit);
         if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -4547,10 +4313,7 @@ static __device__ inline void nn__attention__zzprivate_expand_one(uint16_t* out,
     const uint64_t h = r / width;
     const uint16_t* row = weights + (h * stride + offset + r % width) * latent;
     const uint16_t* x = o + h * latent;
-    float part = 0.0f;
-    for (uint64_t c = nn__silicon__lane(); c < latent; c += nn__silicon__lanes())
-        part += nn__silicon__half_to_float(row[c]) * nn__silicon__half_to_float(x[c]);
-    const float sum = nn__silicon__lanes_sum(part);
+    const float sum = nn__reduce__zzpackage_partials(row, 0, 1ull, x, 0, 1ull, false, latent);   /* 1a */
     if (nn__silicon__lane() == 0ull) {
         bool hit = false;
         out[r] = nn__primitives__zzpackage_float_to_half(sum, &hit);
@@ -4587,15 +4350,16 @@ static __device__ inline void nn_base__vector__layernorm_body(uint16_t* out, con
                                                               uint64_t length, float epsilon, unsigned int* overflowed) {
     if (nn__silicon__block() != 0ull) return;
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
-    float sum = 0.0f;
-    for (uint64_t i = lane; i < length; i += lanes) sum += nn__silicon__half_to_float(values[i]);
-    const float mean = nn__silicon__lanes_sum(sum) / (float)length;
-    float sq = 0.0f;
-    for (uint64_t i = lane; i < length; i += lanes) {
-        const float d = nn__silicon__half_to_float(values[i]) - mean;
-        sq += d * d;
-    }
-    const float inv = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(sq) / (float)length + epsilon);
+    const float mean = nn__reduce__zzpackage_partials(values, 0, 1ull, 0, 0, 0ull, false, length) / (float)length;   /* 1a */
+    nn__reduce__partials squares;                                        /* 1a: (x − mean)², a float term a unit */
+    nn__reduce__zzpackage_open(&squares);
+    for (uint64_t p = lane; p < NN__REDUCE__PARTIALS; p += lanes)
+        for (uint64_t i = p; i < length; i += NN__REDUCE__PARTIALS) {
+            const float d = nn__silicon__half_to_float(values[i]) - mean;
+            nn__reduce__zzpackage_take(d, d, i, length, 1ull, false, &squares);
+        }
+    const float sq = nn__reduce__zzpackage_close(&squares);
+    const float inv = 1.0f / nn__silicon__sqrtf(sq / (float)length + epsilon);
     for (uint64_t i = lane; i < length; i += lanes) {
         bool hit = false;
         out[i] = nn__primitives__zzpackage_float_to_half((nn__silicon__half_to_float(values[i]) - mean) * inv * nn__silicon__half_to_float(weight[i])
@@ -4634,15 +4398,15 @@ static __device__ inline void nn__index__zzprivate_score(float* scores, const ui
                                                          uint64_t heads, uint64_t dim, uint64_t p, float scale) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
     const float per_head = 1.0f / nn__silicon__sqrtf((float)heads);
-    float part = 0.0f;
-    for (uint64_t h = lane; h < heads; h += lanes) {
-        float dot = 0.0f;
-        for (uint64_t c = 0ull; c < dim; ++c)
-            dot += nn__silicon__half_to_float(query[h * dim + c]) * nn__silicon__half_to_float(pooled[p * dim + c]);
-        dot *= scale;
-        part += (dot > 0.0f ? dot : 0.0f) * nn__silicon__half_to_float(weight[h]) * per_head;
-    }
-    const float got = nn__silicon__lanes_sum(part);
+    nn__reduce__partials terms;                                           /* 1a: the heads' terms (floats), each head's dot too */
+    nn__reduce__zzpackage_open(&terms);
+    for (uint64_t q = lane; q < NN__REDUCE__PARTIALS; q += lanes)
+        for (uint64_t h = q; h < heads; h += NN__REDUCE__PARTIALS) {
+            const float dot = nn__reduce__zzpackage_partials_alone(query + h * dim, 0, 1ull, pooled + p * dim, 0, 1ull, false, dim) * scale;
+            nn__reduce__zzpackage_take(nn_base__float__multiply(nn_base__float__multiply(dot > 0.0f ? dot : 0.0f, nn__silicon__half_to_float(weight[h])),
+                                                                per_head), 1.0f, h, heads, 1ull, false, &terms);
+        }
+    const float got = nn__reduce__zzpackage_close(&terms);
     if (lane == 0ull) scores[p] = got;
 }
 
@@ -4687,16 +4451,18 @@ static __device__ inline void nn_base__vector__attention_index_select_body(uint3
     nn__index__zzprivate_select(index, count, scores, pools, keys, kpool, tail_first, tail);
 }
 
-/* ⭐ THE SAME FOR `rows` ROWS AT ONCE (NN-115 ③): row `u`, position `len0 + u − 1`, chooses among its `(len0 + u) / kpool`
- * finished pools' scores at `scores + u·scores_row`, then its unfinished pool's positions; its positions into `index +
- * u·index_row` and their count into `counts[u]` — a block a row, each the one-row door's to the bit. */
+/* ⭐ THE SAME FOR `rows` ROWS AT ONCE (NN-115 ③): row `u` scores `len0 + u` positions — its `(len0 + u) / kpool` finished
+ * pools' scores at `scores + u·scores_row` — and chooses among them, then takes its unfinished pool's positions and the
+ * `tail` positions after its scored ones (a window, ERNIE 5.5's; GLM's none); its positions into `index + u·index_row` and
+ * their count into `counts[u]` — a block a row, each the one-row door's to the bit, the one-row tail running from the
+ * row's first unfinished position through `len0 + u + tail − 1`. */
 static __device__ inline void nn_base__matrix__attention_index_select_body(uint32_t* index, uint64_t index_row, uint32_t* counts, const float* scores,
                                                                 uint64_t scores_row, uint64_t keys, uint64_t kpool, uint64_t len0,
-                                                                uint64_t rows) {
+                                                                uint64_t rows, uint64_t tail) {
     for (uint64_t u = nn__silicon__block(); u < rows; u += nn__silicon__blocks()) {
         const uint64_t len = len0 + u, pools = len / kpool;
         nn__index__zzprivate_select(index + u * index_row, counts + u, scores + u * scores_row, pools, keys, kpool, pools * kpool,
-                                    len - pools * kpool);
+                                    len - pools * kpool + tail);
     }
 }
 
@@ -4824,11 +4590,11 @@ static __device__ inline void nn_base__convolution__step_body(uint16_t* out, uin
         const float xc = nn__silicon__half_to_float(values[c]);
         float tap = nn__silicon__half_to_float(weight[c]);
         if (group != 0ull) tap += nn__silicon__half_to_float(made[run]);
-        float sum = tap * xc;
+        float sum = nn_base__float__multiply(tap, xc);                    /* one chain in the lags' order */
         for (uint64_t lag = 1ull; lag < count; ++lag) {
             tap = nn__silicon__half_to_float(weight[lag * width + c]);
             if (group != 0ull) tap += nn__silicon__half_to_float(made[run + lag]);
-            sum += tap * nn__silicon__half_to_float(window[(lag - 1ull) * width + c]);
+            sum = nn_base__float__multiply_add(tap, nn__silicon__half_to_float(window[(lag - 1ull) * width + c]), sum);
         }
         bool hit = false;
         out[c] = nn__primitives__zzpackage_float_to_half((sum + xc) * scale, &hit);
@@ -4929,35 +4695,41 @@ static __device__ inline void nn_base__vector__gate_tanh_body(uint16_t* out, con
  * `MEASURED` on the MI50 (node03) at four states and the current one of 2,304: the norm, the scores and the mix as
  * three launches 7 + 28 + 15 µs (▶ measurements/2026-11-24_nn207_inkling2_rates_node03.md). `o` is none of the others. */
 #define NN__ATTENTION__STATES_MAX 8u
+/* A query's weights over its states (1a): each stored state's dot with the query, and the current state's — its half
+ *   as the norm rounds it, `half(current · gain)` — each over the width in nn's order; and the gain, the current's
+ *   sum of squares in nn's order. */
+static __device__ inline float nn__attention__zzprivate_states_gain(const uint16_t* current, uint64_t width, float epsilon) {
+    return 1.0f / nn__silicon__sqrtf(nn__reduce__zzpackage_partials(current, 0, 1ull, 0, 0, 0ull, true, width) / (float)width + epsilon);
+}
+static __device__ inline void nn__attention__zzprivate_states_weights(float* weight, const uint16_t* qh, const uint16_t* states,
+                                                                      const uint16_t* current, uint32_t stored, uint64_t with_current,
+                                                                      float gain, uint64_t width) {
+    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
+    for (uint32_t t = 0u; t < stored; ++t)
+        weight[t] = nn__reduce__zzpackage_partials(qh, 0, 1ull, states + t * width, 0, 1ull, false, width);
+    if (with_current == 0ull) return;
+    nn__reduce__partials dots;                                            /* 1a: halves both, two a unit */
+    nn__reduce__zzpackage_open(&dots);
+    for (uint64_t p = lane; p < NN__REDUCE__PARTIALS; p += lanes)
+        for (uint64_t first = p * 2ull; first < width; first += NN__REDUCE__PARTIALS * 2ull)
+            for (uint64_t e = first; e < first + 2ull && e < width; ++e) {
+                bool hit = false;
+                nn__reduce__zzpackage_take(nn__silicon__half_to_float(qh[e]), nn__silicon__half_to_float(
+                           nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(current[e]) * gain, &hit)), e, width, 2ull, true, &dots);
+            }
+    weight[stored] = nn__reduce__zzpackage_close(&dots);
+}
 static __device__ inline void nn_base__vector__attention_states_body(uint16_t* out, const uint16_t* query, const uint16_t* states, const uint16_t* current,
                                                                uint64_t queries, uint64_t width, uint64_t rows, uint64_t with_current,
                                                                float epsilon, unsigned int* overflowed) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes();
     const uint32_t stored = (uint32_t)rows, count = stored + (with_current != 0ull ? 1u : 0u);
-    float gain = 0.0f;
-    if (with_current != 0ull) {
-        float squares = 0.0f;
-        for (uint64_t e = lane; e < width; e += lanes) {
-            const float v = nn__silicon__half_to_float(current[e]);
-            squares += v * v;
-        }
-        gain = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(squares) / (float)width + epsilon);
-    }
+    const float gain = with_current != 0ull ? nn__attention__zzprivate_states_gain(current, width, epsilon) : 0.0f;
     const float scale = 1.0f / nn__silicon__sqrtf((float)width);
     for (uint64_t h = nn__silicon__block(); h < queries; h += nn__silicon__blocks()) {
         const uint16_t* qh = query + h * width;
         float weight[NN__ATTENTION__STATES_MAX];
-        for (uint32_t t = 0u; t < count; ++t) weight[t] = 0.0f;
-        for (uint64_t e = lane; e < width; e += lanes) {
-            const float qe = nn__silicon__half_to_float(qh[e]);
-            for (uint32_t t = 0u; t < stored; ++t) weight[t] += qe * nn__silicon__half_to_float(states[t * width + e]);
-            if (with_current != 0ull) {
-                bool hit = false;
-                weight[stored] += qe * nn__silicon__half_to_float(
-                    nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(current[e]) * gain, &hit));
-            }
-        }
-        nn__silicon__lanes_sums(weight, count);
+        nn__attention__zzprivate_states_weights(weight, qh, states, current, stored, with_current, gain, width);
         float top = -NN__KERNELS__INFINITY, total = 0.0f;
         for (uint32_t t = 0u; t < count; ++t) {
             weight[t] *= scale;
@@ -4969,11 +4741,11 @@ static __device__ inline void nn_base__vector__attention_states_body(uint16_t* o
         }
         for (uint64_t e = lane; e < width; e += lanes) {
             float sum = 0.0f;
-            for (uint32_t t = 0u; t < stored; ++t) sum += weight[t] * nn__silicon__half_to_float(states[t * width + e]);
+            for (uint32_t t = 0u; t < stored; ++t) sum = nn_base__float__multiply_add(weight[t], nn__silicon__half_to_float(states[t * width + e]), sum);
             bool hit = false;
             if (with_current != 0ull)
-                sum += weight[stored] * nn__silicon__half_to_float(
-                    nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(current[e]) * gain, &hit));
+                sum = nn_base__float__multiply_add(weight[stored], nn__silicon__half_to_float(
+                    nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(current[e]) * gain, &hit)), sum);
             hit = false;
             out[h * width + e] = nn__primitives__zzpackage_float_to_half(sum / total, &hit);
             if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -4998,28 +4770,10 @@ static __device__ inline void nn_base__matrix__attention_states_body(uint16_t* o
         const uint16_t* sp = states + (uint64_t)p * states_stride;
         const uint16_t* cp = current + (uint64_t)p * current_stride;
         uint16_t* op = out + (uint64_t)p * o_stride + (uint64_t)h * width;
-        float gain = 0.0f;
-        if (with_current != 0ull) {
-            float squares = 0.0f;
-            for (uint64_t e = lane; e < width; e += lanes) {
-                const float v = nn__silicon__half_to_float(cp[e]);
-                squares += v * v;
-            }
-            gain = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(squares) / (float)width + epsilon);
-        }
+        const float gain = with_current != 0ull ? nn__attention__zzprivate_states_gain(cp, width, epsilon) : 0.0f;
         const uint16_t* qh = query + (uint64_t)h * width;
         float weight[NN__ATTENTION__STATES_MAX];
-        for (uint32_t t = 0u; t < count; ++t) weight[t] = 0.0f;
-        for (uint64_t e = lane; e < width; e += lanes) {
-            const float qe = nn__silicon__half_to_float(qh[e]);
-            for (uint32_t t = 0u; t < stored; ++t) weight[t] += qe * nn__silicon__half_to_float(sp[t * width + e]);
-            if (with_current != 0ull) {
-                bool hit = false;
-                weight[stored] += qe * nn__silicon__half_to_float(
-                    nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(cp[e]) * gain, &hit));
-            }
-        }
-        nn__silicon__lanes_sums(weight, count);
+        nn__attention__zzprivate_states_weights(weight, qh, sp, cp, stored, with_current, gain, width);
         float top = -NN__KERNELS__INFINITY, total = 0.0f;
         for (uint32_t t = 0u; t < count; ++t) {
             weight[t] *= scale;
@@ -5031,11 +4785,11 @@ static __device__ inline void nn_base__matrix__attention_states_body(uint16_t* o
         }
         for (uint64_t e = lane; e < width; e += lanes) {
             float sum = 0.0f;
-            for (uint32_t t = 0u; t < stored; ++t) sum += weight[t] * nn__silicon__half_to_float(sp[t * width + e]);
+            for (uint32_t t = 0u; t < stored; ++t) sum = nn_base__float__multiply_add(weight[t], nn__silicon__half_to_float(sp[t * width + e]), sum);
             bool hit = false;
             if (with_current != 0ull)
-                sum += weight[stored] * nn__silicon__half_to_float(
-                    nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(cp[e]) * gain, &hit));
+                sum = nn_base__float__multiply_add(weight[stored], nn__silicon__half_to_float(
+                    nn__primitives__zzpackage_float_to_half(nn__silicon__half_to_float(cp[e]) * gain, &hit)), sum);
             hit = false;
             op[e] = nn__primitives__zzpackage_float_to_half(sum / total, &hit);
             if (hit) *overflowed = NN__KERNELS__OVERFLOWED;
@@ -5056,14 +4810,18 @@ static __device__ inline void nn_base__matrix__pointwise_multiply_l2_clip_scale_
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
         const uint16_t* xr = values + r * length;
         const uint16_t* sr = scale + r * length;
-        float part = 0.0f;
-        for (uint64_t i = lane; i < length; i += lanes) {
-            bool hit = false;
-            const float v = nn__silicon__half_to_float(nn__primitives__zzpackage_float_to_half(
-                                nn__silicon__half_to_float(xr[i]) * nn__silicon__half_to_float(sr[i]), &hit));
-            part += v * v;
-        }
-        const float ratio = limit / (nn__silicon__sqrtf(nn__silicon__lanes_sum(part)) + 1e-6f);
+        nn__reduce__partials squares;                                     /* 1a: halves, two a unit */
+        nn__reduce__zzpackage_open(&squares);
+        for (uint64_t p = lane; p < NN__REDUCE__PARTIALS; p += lanes)
+            for (uint64_t first = p * 2ull; first < length; first += NN__REDUCE__PARTIALS * 2ull)
+                for (uint64_t i = first; i < first + 2ull && i < length; ++i) {
+                    bool hit = false;
+                    const float v = nn__silicon__half_to_float(nn__primitives__zzpackage_float_to_half(
+                                        nn__silicon__half_to_float(xr[i]) * nn__silicon__half_to_float(sr[i]), &hit));
+                    nn__reduce__zzpackage_take(v, v, i, length, 2ull, true, &squares);
+                }
+        const float total = nn__reduce__zzpackage_close(&squares);
+        const float ratio = limit / (nn__silicon__sqrtf(total) + 1e-6f);
         const float clip = ratio < 1.0f ? ratio : 1.0f;
         for (uint64_t i = lane; i < length; i += lanes) {
             bool hit = false;
@@ -5249,10 +5007,7 @@ static __device__ inline void nn_base__vector__rank_1_dots_body(float* s, const 
     for (uint64_t j = nn__silicon__block(); j < length; j += nn__silicon__blocks()) {
         const uint16_t* vj = vector + (element != 0 ? (uint64_t)element[j] : 0ull) * columns;
         const uint16_t* xj = values + j * x_stride;
-        float part = 0.0f;
-        for (uint64_t c = nn__silicon__lane(); c < columns; c += nn__silicon__lanes())
-            part += nn__silicon__half_to_float(vj[c]) * nn__silicon__half_to_float(xj[c]);
-        const float dot = nn__silicon__lanes_sum(part);
+        const float dot = nn__reduce__zzpackage_partials(vj, 0, 1ull, xj, 0, 1ull, false, columns);   /* 1a */
         if (nn__silicon__lane() == 0ull) {
             const float wj = weight == 0 ? 1.0f : nn__silicon__half_to_float(weight[w_at != 0 ? (uint64_t)w_at[j] : j * w_stride]);
             s[j] = wj * dot;

@@ -104,10 +104,21 @@ lanes ask for different ones), the runs folded at once (`khronos_opencl1_base__z
 overrides alone). The weighted sum onto the residual (the MoE's downs) is the same shape; the two-input GEMV runs the
 one-input kernel an input at a time. nn's Hadamard rotation applies each output's row of the matrix directly, a lane an
 output and 512 terms a lane; here it is the butterfly, a block of the ladder a block of 256 lanes, its stages through the
-fold's scratch (`khronos_opencl1_base__zzpackage_lanes_hadamard`). These outputs are within the bench's bound of nn's, not its bytes, as
-CUDA's and AMD's are. `MEASURED` on the RTX 5060 Ti: the 35B's head 1.32 ms (385 GB/s), its MoE down onto the residual
+fold's scratch (`khronos_opencl1_base__zzpackage_lanes_hadamard`). `MEASURED` on the RTX 5060 Ti then: the 35B's head 1.32 ms (385 GB/s), its MoE down onto the residual
 310 µs → 29, a rotation 27-58 µs → 4.1 at every width; the 35B D8E4 against HF 6/0 at 37.7 ms a token, against 83.0 with
 nn's bodies (▶ `measurements/2026-10-26_nn96_opencl1_gemv_precision.md`).
+
+**nn's order (NN-290, 2026-12-19).** Every sum where nn rules the order is nn's to the bit: its 4-byte units dealt to 64
+partials, each an fma chain from +0, then the halving tree (⚖ 2026-12-18 *"go with P=64"*) — the GEMVs and their weighted
+sums, the router's halves, the norms, the hyper-connections' logits, the attention's and the tier's scores, MLA's absorb
+and expand, the indexer's scores, KDA's steps — and the rotations the butterfly with its spans rising. A partial's chain
+is one lane's; the tree is a lane's own steps and a fold over lanes whose spans are its last ones, or the partials pushed
+as they come and every whole pair added (a dot one lane makes). The GEMVs keep their reads, sixteen bytes a lane a step (eight
+narrow), a lane's four units each its own partial and each folded over the run. `MEASURED` on the RTX 5060 Ti (the door
+bench, one run each): the 27B's head 3264 us against 3291 in the family's own order, most shapes within 3 %; the 4-bit
+downs of 5120 × 17408 181–187 us against 149–154, the 35B's MoE gate and up 60 against 50 — eight bytes in runs of
+thirty-two lanes and the partials gathered to one lane were each slower (▶
+`measurements/2026-12-19_nn290_opencl1_precision.md`).
 
 **GLM's small doors and the sampler's top k (NN-137, 2026-10-28),** each nn's card body to the bit. A site's `pre` at four
 streams (halves and floats), its mix's Sinkhorn steps in the first lane's registers where nn's body sizes its arrays by

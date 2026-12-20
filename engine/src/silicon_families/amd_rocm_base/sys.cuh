@@ -23,7 +23,54 @@ static inline bool sys_amd_rocm_base__memory__allocate(void** at, size_t bytes) 
     if (hipMalloc(at, bytes) != hipSuccess) return false;
     return true;
 }
-static inline void sys_amd_rocm_base__memory__free(void* at)           { if (at) (void)hipFree(at); }
+/* ⭐ NN-290's MEASUREMENT OF THE 64-ROW BLOCKS (`SILVANN_NN290_BLOCKED=1`, ⚖ 2026-12-18 *"go with 64-row blocks and L=64,
+ *   do the measurement branch"*): a matrix the GEMV doors read is re-laid on the card the first time they read it — its
+ *   codes in blocks of 64 rows, unit by unit (▶ overrides/turboquant.cuh) — and the copy kept beside the row-major one,
+ *   which every other door goes on reading. A copy is the matrix's while its codes are: one whose bytes are freed or
+ *   written again is dropped (`…_blocked_drop`), so an address handed out again is re-laid afresh. The table is guarded
+ *   by a lock taken with atomics: the side channels write from the loader's threads. */
+typedef struct amd_rocm_base__blocked_copy {
+    uint64_t codes, bytes, rows, columns, d;            /* the row-major matrix: its codes, their bytes, its shape */
+    int device;
+    void* blocked;                                      /* its copy in blocks of 64 rows */
+    uint64_t blocked_bytes;
+} amd_rocm_base__blocked_copy;
+#define AMD_ROCM_BASE__ZZPACKAGE_BLOCKED_MOST 8192u
+static amd_rocm_base__blocked_copy amd_rocm_base__zzpackage_blocked[AMD_ROCM_BASE__ZZPACKAGE_BLOCKED_MOST];
+static uint32_t amd_rocm_base__zzpackage_blocked_count = 0u;
+static uint64_t amd_rocm_base__zzpackage_blocked_bytes = 0u;      /* the copies' bytes on the cards, all told */
+static volatile int amd_rocm_base__zzpackage_blocked_lock = 0;
+static inline void amd_rocm_base__zzpackage_blocked_take(void) {
+    while (__atomic_exchange_n(&amd_rocm_base__zzpackage_blocked_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+}
+static inline void amd_rocm_base__zzpackage_blocked_give(void) { __atomic_store_n(&amd_rocm_base__zzpackage_blocked_lock, 0, __ATOMIC_RELEASE); }
+/* Every copy whose codes meet the bytes `from … from + bytes` dropped, its card memory freed. */
+static inline void amd_rocm_base__zzpackage_blocked_drop(uint64_t from, uint64_t bytes) {
+    if (amd_rocm_base__zzpackage_blocked_count == 0u) return;
+    amd_rocm_base__zzpackage_blocked_take();
+    uint32_t kept = 0u;
+    for (uint32_t i = 0u; i < amd_rocm_base__zzpackage_blocked_count; ++i) {
+        const amd_rocm_base__blocked_copy c = amd_rocm_base__zzpackage_blocked[i];
+        if (c.codes < from + bytes && from < c.codes + c.bytes) {
+            (void)hipFree(c.blocked);
+            amd_rocm_base__zzpackage_blocked_bytes -= c.blocked_bytes;
+        } else {
+            amd_rocm_base__zzpackage_blocked[kept++] = c;
+        }
+    }
+    amd_rocm_base__zzpackage_blocked_count = kept;
+    amd_rocm_base__zzpackage_blocked_give();
+}
+static inline void sys_amd_rocm_base__memory__free(void* at) {
+    if (!at) return;
+    if (amd_rocm_base__zzpackage_blocked_count != 0u) {
+        hipDeviceptr_t base = 0;
+        size_t size = 0u;
+        if (hipMemGetAddressRange(&base, &size, (hipDeviceptr_t)at) == hipSuccess)
+            amd_rocm_base__zzpackage_blocked_drop((uint64_t)(uintptr_t)base, (uint64_t)size);
+    }
+    (void)hipFree(at);
+}
 static inline bool sys_amd_rocm_base__memory__zero(void* at, size_t bytes) { return hipMemset(at, 0, bytes) == hipSuccess; }
 
 static inline bool sys_amd_rocm_base__memory__read(void* to, const void* from, size_t bytes) {
@@ -31,6 +78,7 @@ static inline bool sys_amd_rocm_base__memory__read(void* to, const void* from, s
 }
 
 static inline bool sys_amd_rocm_base__memory__write(void* to, const void* from, size_t bytes) {
+    amd_rocm_base__zzpackage_blocked_drop((uint64_t)(uintptr_t)to, (uint64_t)bytes);
     return hipMemcpy(to, from, bytes, hipMemcpyHostToDevice) == hipSuccess;
 }
 
@@ -74,6 +122,7 @@ static inline bool sys_amd_rocm_base__side_channel__read(void* to, const void* f
 }
 
 static inline bool sys_amd_rocm_base__side_channel__write(void* to, const void* from, size_t bytes, void* channel) {
+    amd_rocm_base__zzpackage_blocked_drop((uint64_t)(uintptr_t)to, (uint64_t)bytes);
     return hipMemcpyAsync(to, from, bytes, hipMemcpyHostToDevice, (hipStream_t)channel) == hipSuccess
         && hipStreamSynchronize((hipStream_t)channel) == hipSuccess;
 }
@@ -183,6 +232,7 @@ static inline void sys_amd_rocm_base__mark__close(void* mark) { if (mark) (void)
 static inline bool sys_amd_rocm_base__mark__record(void* mark) { return hipEventRecord((hipEvent_t)mark, 0) == hipSuccess; }
 static inline bool sys_amd_rocm_base__mark__wait(void* mark) { return hipStreamWaitEvent(0, (hipEvent_t)mark, 0) == hipSuccess; }
 static inline bool sys_amd_rocm_base__side_channel__write_queued(void* to, const void* from, size_t bytes, void* channel) {
+    amd_rocm_base__zzpackage_blocked_drop((uint64_t)(uintptr_t)to, (uint64_t)bytes);
     return hipMemcpyAsync(to, from, bytes, hipMemcpyHostToDevice, (hipStream_t)channel) == hipSuccess;
 }
 static inline bool sys_amd_rocm_base__side_channel__read_queued(void* to, const void* from, size_t bytes, void* channel) {

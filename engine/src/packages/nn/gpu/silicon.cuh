@@ -127,6 +127,9 @@ static inline void nn_base__silicon__launch(const void* kernel, const char* name
 #ifndef NN__SILICON__LANES_SUMS__ANSWER
 #define NN__SILICON__LANES_SUMS__ANSWER     nn_base__silicon__lanes_sums
 #endif
+#ifndef NN__SILICON__LANES_TREES__ANSWER
+#define NN__SILICON__LANES_TREES__ANSWER    nn_base__silicon__lanes_trees
+#endif
 #ifndef NN__SILICON__HALF_TO_FLOAT__ANSWER
 #define NN__SILICON__HALF_TO_FLOAT__ANSWER  nn_base__silicon__half_to_float
 #endif
@@ -151,6 +154,7 @@ static inline void nn_base__silicon__launch(const void* kernel, const char* name
 #define nn__silicon__lanes_sum      NN__SILICON__LANES_SUM__ANSWER
 #define nn__silicon__lanes_max      NN__SILICON__LANES_MAX__ANSWER
 #define nn__silicon__lanes_sums     NN__SILICON__LANES_SUMS__ANSWER
+#define nn__silicon__lanes_trees    NN__SILICON__LANES_TREES__ANSWER
 #define nn__silicon__half_to_float  NN__SILICON__HALF_TO_FLOAT__ANSWER
 #define nn__silicon__dot2           NN__SILICON__DOT2__ANSWER
 #define nn__silicon__gemm_tile      NN__SILICON__GEMM_TILE__ANSWER
@@ -164,6 +168,23 @@ static inline void nn_base__silicon__launch(const void* kernel, const char* name
 static __device__ inline float nn_base__silicon__dot2(uint32_t a, uint32_t b, float c) {
     return (c + nn__silicon__half_to_float((uint16_t)(a & 0xffffu)) * nn__silicon__half_to_float((uint16_t)(b & 0xffffu)))
          + nn__silicon__half_to_float((uint16_t)(a >> 16)) * nn__silicon__half_to_float((uint16_t)(b >> 16));
+}
+#endif
+
+#ifndef __OPENCL_C_VERSION__
+/* nn's answer for any family: each partial handed to every lane by a fold the other lanes add zeros to (a partial and zeros
+ * sum to the partial exactly), then the tree — correct wherever `lanes_sums` is, a fold a partial; a family with its block's
+ * shared memory answers it in two waits. */
+static __device__ inline void nn_base__silicon__lanes_trees(float* parts, uint32_t n) {
+    const uint32_t lane = nn__silicon__lane();
+    for (uint32_t k = 0u; k < n; ++k) {
+        float t[NN__SILICON__TREE_PARTIALS];
+        for (uint32_t i = 0u; i < NN__SILICON__TREE_PARTIALS; ++i) t[i] = i == lane ? parts[k] : 0.0f;
+        nn__silicon__lanes_sums(t, NN__SILICON__TREE_PARTIALS);
+        for (uint32_t h = NN__SILICON__TREE_PARTIALS / 2u; h >= 1u; h /= 2u)
+            for (uint32_t i = 0u; i < h; ++i) t[i] = t[i] + t[i + h];
+        parts[k] = t[0];
+    }
 }
 #endif
 

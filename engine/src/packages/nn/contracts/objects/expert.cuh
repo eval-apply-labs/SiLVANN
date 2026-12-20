@@ -344,7 +344,8 @@ typedef struct nn__expert__gather { nn__expert__run run[NN__EXPERT__GATHER_RUNS]
  *               x at x · parts + p), or 0 where nothing feeds that layer, which then stays what boot made it
  *   a slot's plan, a part's plan: the gate rows then the up rows, their scales likewise, then the down codes and the
  *               down scales. A part holds `inter / parts` of the gate and up rows (or its own width, ▶ PART_SHAPES)
- *               and its columns of every down row; the down scales are whole in each part.
+ *               and its columns of every down row; the down scales are whole in each part — or, split by output rows
+ *               (▶ DOWN_BY_ROWS), its own `hidden / parts` whole down rows and their scales.
  *   GATE_ROW, DOWN_ROW   the bytes of one gate (or up) row, and of one whole down row
  *   LANDING     the most promotions one visit of a layer may start */
 #define NN__EXPERT_TIER__SOURCES     0u
@@ -377,8 +378,11 @@ typedef struct nn__expert__gather { nn__expert__run run[NN__EXPERT__GATHER_RUNS]
 #define NN__EXPERT_TIER__EXCLUSIVE   16u
 #define NN__EXPERT_TIER__PART_WORKER 17u
 #define NN__EXPERT_TIER__PART_TYPE   18u
-/*   SPARE         0: a cell no tier reads, kept so that the cells after keep their places */
-#define NN__EXPERT_TIER__SPARE       19u
+/*   DOWN_BY_ROWS  0: a part holds its columns of every down row and every down row's scale (the inner width split, GLM's
+ *                 and DeepSeek's sockets); 1: part p holds the down rows p · hidden / parts onward, `hidden / parts` of
+ *                 them whole, and their scales (the output rows split, ai_qwen_3's `experts_up` / `experts_down` over
+ *                 Qwen 4's sockets) — the stitch puts each part's rows in their place. The parts even (no PART_SHAPES). */
+#define NN__EXPERT_TIER__DOWN_BY_ROWS 19u
 #define NN__EXPERT_TIER__LENGTH_EXCLUSIVE 20u
 /*   LANDING_LINE  the hits of a visit above which it starts one promotion, at or below it `LANDING` — ⚖ 2026-10-06: *"1 if
  *                 the hits are more than 3/8 … two if it is below that (the compute on cpu masks the loading)"*: with few
@@ -448,6 +452,7 @@ typedef struct nn__expert_tier {
     uint64_t stream, stream_batch;                                /* a streamed prompt's ring and batch (▶ STREAM) */
     uint64_t backings;                                            /* a disk tier's files on the layers, 0 none (▶ BACKINGS) */
     uint64_t part_shapes;                                         /* parts of unequal widths, 0 even (▶ PART_SHAPES) */
+    uint64_t down_by_rows;                                        /* a part's down its own whole rows (▶ DOWN_BY_ROWS) */
 } nn__expert_tier;
 /* What a request found: the expert in memory, its read on the way, or no way to have it. */
 #define NN__EXPERT__RESIDENT   0

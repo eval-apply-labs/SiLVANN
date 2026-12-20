@@ -145,19 +145,16 @@ static void nn__routed__zzprivate_up(const nn__dispatcher* nn, unsigned int* ove
             up.rows[i] = 2u * r->inter; up.d[i] = r->bits; up.out_at[i] = at[c + i] * 2u * r->inter;
         }
         up.count = m;
-        /* in integers where the columns are whole blocks of the int8 gemv's (▶ `nn__routed__rows` on why) */
         /* A at the experts' width — its door the width's (▶ src/docs/design/pending/integer_experts.md §4) */
         if (r->int8_vector && r->bits == 4u && r->hidden % 32u == 0u) nn->nn__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
         else if (r->int8_vector && r->bits == 8u && r->hidden % 32u == 0u) nn->nn__vector__matrix_multiply_vector_grouped_int8_tq8_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
-        else if (r->int16 && r->hidden % 32u == 0u) nn->nn__vector__matrix_multiply_vector_grouped_int16_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
-        else if (r->int8 && r->hidden % NN__TURBOQUANT__INT8_BLOCK == 0u) nn->nn__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
         else         nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, up, (const uint16_t*)(uintptr_t)values, r->hidden, overflowed);
     }
 }
 
 /* `routed = zero + Σ w · down(rotate(act(gu)))` over the `n` picks whose gate-and-up rows are `gu`'s first `n` — pick
  * `which[i]` in the slot at `slot[i]`, its weight the hand's `which[i]`-th — summed in that order; with `apart` each
- * pick's product into its own slot of `routed`, the hand's `which[i]`-th. */
+ * pick's value into its own slot of `routed`, the hand's `which[i]`-th, and its weight beside the `top_k` slots. */
 static void nn__routed__zzprivate_down(const nn__dispatcher* nn, unsigned int* overflowed, const nn__routed* r, uint64_t hand, uint64_t routed,
                                        uint64_t gu, uint64_t act, uint64_t actr, const uint64_t* slot, const uint64_t* element, uint64_t length) {
     const uint64_t H = r->hidden, I = r->inter;
@@ -175,16 +172,10 @@ static void nn__routed__zzprivate_down(const nn__dispatcher* nn, unsigned int* o
         const uint64_t onto = c == 0u ? r->zero : routed, x = actr + 2u * c * I;
         if (r->apart)                                                /* A's products, a slot a pick (▶ the header) */
             (r->bits == 4u ? nn->nn__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16 : nn->nn__vector__matrix_multiply_vector_grouped_products_int8_tq8_tqfp16_fp16)(
-                (float*)(uintptr_t)routed, down, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)(hand + 2u * H), H, I);
+                (float*)(uintptr_t)routed, down, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)(hand + 2u * H), r->top_k, H, 0u, H, I);
         else if (r->int8_vector && (r->bits == 4u || r->bits == 8u) && I % 32u == 0u)
             (r->bits == 4u ? nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16 : nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq8_tqfp16_fp16)(
                 (uint16_t*)(uintptr_t)routed, down, (const uint16_t*)(uintptr_t)x, (const uint16_t*)(uintptr_t)(hand + 2u * H), (const uint16_t*)(uintptr_t)onto, H, I, overflowed);
-        else if (r->int16 && I % 32u == 0u)
-            nn->nn__vector__matrix_multiply_vector_grouped_sum_int16_tq_tqfp16_fp16((uint16_t*)(uintptr_t)routed, down, (const uint16_t*)(uintptr_t)x,
-                                                   (const uint16_t*)(uintptr_t)(hand + 2u * H), (const uint16_t*)(uintptr_t)onto, H, I, overflowed);
-        else if (r->int8 && I % NN__TURBOQUANT__INT8_BLOCK == 0u)
-            nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16((uint16_t*)(uintptr_t)routed, down, (const uint16_t*)(uintptr_t)x,
-                                                   (const uint16_t*)(uintptr_t)(hand + 2u * H), (const uint16_t*)(uintptr_t)onto, H, I, overflowed);
         else
             nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16((uint16_t*)(uintptr_t)routed, down, (const uint16_t*)(uintptr_t)x,
                                               (const uint16_t*)(uintptr_t)(hand + 2u * H), (const uint16_t*)(uintptr_t)onto, H, I, overflowed);
@@ -466,8 +457,9 @@ static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__dispatcher
         return NN__ROUTED__FAULT_SHAPE;
     if (r->scratch_room < 8u * K * I) return NN__ROUTED__FAULT_ROOM;
     if (r->apart && !(r->int8_vector && (r->bits == 4u || r->bits == 8u) && I % 32u == 0u && H % 32u == 0u)) return NN__ROUTED__FAULT_SHAPE;
-    /* A's products apart: every slot 0 first, each pick's then written by the worker that computes it */
-    if (r->apart && !sys__memory__zero(ctx->family, (void*)(uintptr_t)routed, (size_t)(4u * K * H))) return NN__PRIMITIVES__FAULT_NO_DEVICE;
+    /* A's values apart: every slot and every weight beside them 0 first, each pick's then written by the worker that
+     *   computes it */
+    if (r->apart && !sys__memory__zero(ctx->family, (void*)(uintptr_t)routed, (size_t)(4u * K * (H + 1u)))) return NN__PRIMITIVES__FAULT_NO_DEVICE;
     unsigned int* over = ctx->fault_word;
     /* every pick read once — or, where this worker's tier was visited just before (▶ `nn__routed__visit`), as that visit
      *   read them — and the ones this worker holds, as its collection numbers them */
@@ -527,17 +519,10 @@ static uint64_t nn__routed__position(sys__engine__ctx* ctx, const nn__dispatcher
     }
     /* ② the gate-and-up of the ones in memory while the rest arrive; ③ the layer's reads settled — the picks' and any a
      *   prediction queued — and the rest's; then every pick's down summed in that order. A pick's place is its rank
-     *   among this worker's picks: in pick order, or A's by expert index (▶ the header). */
+     *   among this worker's picks by expert index, exact's and A's alike (▶ the header). */
     uint64_t at_ready[NN__ROUTED__PICKS_MAX], at_away[NN__ROUTED__PICKS_MAX];
-    if (r->int8_vector) {
-        for (uint64_t a = 0u; a < ready; ++a) at_ready[a] = nn__routed__zzprivate_rank(ids, which, ready, away, n_away, ids[which[a]]);
-        for (uint64_t b = 0u; b < n_away; ++b) at_away[b] = nn__routed__zzprivate_rank(ids, which, ready, away, n_away, ids[away[b]]);
-    } else {
-        for (uint64_t a = 0u, b = 0u; a < ready || b < n_away; ) {
-            if (b == n_away || (a < ready && which[a] < away[b])) { at_ready[a] = a + b; ++a; }
-            else { at_away[b] = a + b; ++b; }
-        }
-    }
+    for (uint64_t a = 0u; a < ready; ++a) at_ready[a] = nn__routed__zzprivate_rank(ids, which, ready, away, n_away, ids[which[a]]);
+    for (uint64_t b = 0u; b < n_away; ++b) at_away[b] = nn__routed__zzprivate_rank(ids, which, ready, away, n_away, ids[away[b]]);
     uint64_t all_slot[NN__ROUTED__PICKS_MAX], all_which[NN__ROUTED__PICKS_MAX];
     if (ready != 0u) nn__routed__zzprivate_up(nn, over, r, hand, gu, slot, at_ready, ready);
     for (uint64_t k = 0u; k < ready; ++k) { all_slot[at_ready[k]] = slot[k]; all_which[at_ready[k]] = which[k]; }
@@ -581,12 +566,6 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
      || (r->backing.file != 0ull && (r->batch == 0u || r->batch > NN__ROUTED__BATCH_MAX)))
         return NN__ROUTED__FAULT_SHAPE;
     unsigned int* over = ctx->fault_word;
-    /* ⛔ THE PRODUCTS IN INTEGERS ONLY WHERE THEIR COLUMNS ARE WHOLE BLOCKS of the int8 GEMM's: nn's definition sums whole
-     *   blocks and no part block, so a matrix of 1,152 columns — Inkling 2's downs, four and a half blocks — is exact here.
-     *   `MEASURED` (measurements/2026-12-03_nn252_x86_base_experts_node03.md): handed 1,152 columns, the int8 body answered
-     *   its sum over the first 1,024 to the byte, 0.35 of the largest off the exact body. */
-    const bool up8 = r->int8 && H % NN__EXPERT__INT8_BLOCK == 0u, down8 = r->int8 && I % NN__EXPERT__INT8_BLOCK == 0u;
-    const bool up16 = r->int16 && H % 32u == 0u, down16 = r->int16 && I % 32u == 0u;   /* a row one integer: any whole words */
     /* A at the experts' width (4 or 8 bits): its doors the width's (▶ src/docs/design/pending/integer_experts.md §4) */
     const bool a_width = r->int8_vector && (D == 4u || D == 8u);
     const bool up8v = a_width && H % 32u == 0u, down8v = a_width && I % 32u == 0u;
@@ -636,13 +615,10 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
             if (marked != holds) continue;
             const uint64_t id = marked ? chosen[j] - E : chosen[j];
             if (id < first || id >= first + count) continue;                       /* another worker's */
-            /* its sum's slot: its place among the row's picks — A's by expert index, so every worker lays a row's sums
-             *   out alike and the rows' sum adds them in that order (▶ the header) */
-            uint64_t place = j;
-            if (a_width) {
-                place = 0u;
-                for (uint64_t q = 0u; q < K; ++q) place += nn__routed__zzprivate_expert(chosen[q], E) < id ? 1u : 0u;
-            }
+            /* its sum's slot: its place among the row's picks by expert index, so every worker lays a row's sums out
+             *   alike and the rows' sum adds them in that order (▶ the header) */
+            uint64_t place = 0u;
+            for (uint64_t q = 0u; q < K; ++q) place += nn__routed__zzprivate_expert(chosen[q], E) < id ? 1u : 0u;
             rows_of[P] = (uint32_t)t; slot_of[P] = (uint32_t)(t * K + place); w_of[P] = weight[j]; expert_of[P] = (uint32_t)(id - first);
             ++picked[expert_of[P]];
             ++P;
@@ -775,8 +751,6 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
             g.count = k;
             if (k > 0u && fault == 0u) {
                 if (up8v) (D == 4u ? nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq4_tqfp16_fp16 : nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq8_tqfp16_fp16)((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xs, (const uint32_t*)(uintptr_t)pairs_at, H, over);
-                else if (up16) nn->nn__matrix__matrix_multiply_grouped_pairs_int16_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xs, (const uint32_t*)(uintptr_t)pairs_at, H, over);
-                else if (up8) nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xs, (const uint32_t*)(uintptr_t)pairs_at, H, over);
                 else         nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16((uint16_t*)(uintptr_t)gu, g, (const uint16_t*)(uintptr_t)xs, (const uint32_t*)(uintptr_t)pairs_at, H, over);
             }
         }
@@ -789,7 +763,7 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
             const uint64_t e = order[o];
             const uint64_t at = nn__routed__zzprivate_slot_in(r, ring, e);
             if (at == 0ull) { fault = NN__ROUTED__FAULT_EXPERT; break; }
-            (down8v ? (D == 4u ? nn->nn__expert__rows_sum_int8_tq4 : nn->nn__expert__rows_sum_int8_tq8) : down16 ? nn->nn__expert__rows_sum_int16 : down8 ? nn->nn__expert__rows_sum_int8 : nn->nn__expert__rows_sum)((float*)(uintptr_t)acc, (const uint8_t*)(uintptr_t)(at + r->down),
+            (down8v ? (D == 4u ? nn->nn__expert__rows_sum_int8_tq4 : nn->nn__expert__rows_sum_int8_tq8) : nn->nn__expert__rows_sum)((float*)(uintptr_t)acc, (const uint8_t*)(uintptr_t)(at + r->down),
                                    r->down_lut - r->down, (const uint8_t*)(uintptr_t)(at + r->down_lut), 2u * H,
                                    (const uint16_t*)(uintptr_t)actr, (const uint32_t*)(uintptr_t)(pairs_at + 8u * (P + begin[e])),
                                    (const uint16_t*)(uintptr_t)wj_at, picked[e], D, H, I);
@@ -831,7 +805,7 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
         nn__routed__zzprivate_settle_parts(tier);
         sys_os__lock__give(&nn__routed__zzprivate_disk_lock);
     }
-    /* ③ a model's own addition to the picks' sums, then the rows: each its picks' sums added in pick order */
+    /* ③ a model's own addition to the picks' sums, then the rows: each its picks' sums added by expert index */
     if (fault == 0u && mask != 0 && P != 0u) fault = mask(model, ctx, P, laid, actr, wj_at, pairs_at + 8u * P, acc);
     if (fault == 0u && !r->apart) {
         if (!sys__memory__zero(ctx->family, (void*)(uintptr_t)routed, 2u * n * H)) fault = NN__PRIMITIVES__FAULT_NO_DEVICE;
@@ -845,8 +819,9 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
     return fault;
 }
 
-/* ⭐ A POSITION'S SLOTS SUMMED (▶ the header): `products` — what `position` left apart — and `others`, another worker's or 0,
- *   into `routed`, the picks in ascending expert index: the grouped sum's steps over the same products, so its bits. */
+/* ⭐ A POSITION'S SLOTS SUMMED (▶ the header): `products` — what `position` left apart, the values and their weights — and
+ *   `others`, another worker's or 0, into `routed`, the picks in ascending expert index: the grouped sum's steps over the
+ *   same values and weights, so its bits. */
 static uint64_t nn__routed__sum(sys__engine__ctx* ctx, const nn__dispatcher* nn, const nn__routed* r, uint64_t products, uint64_t others,
                                 uint64_t picks, uint64_t routed) {
     const uint64_t K = r->top_k, E = r->experts;

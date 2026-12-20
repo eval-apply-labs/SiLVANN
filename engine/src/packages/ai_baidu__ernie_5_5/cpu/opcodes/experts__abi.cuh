@@ -28,7 +28,7 @@ static uint64_t ai_baidu__ernie_5_5__experts__zzprivate_read(uint64_t table, nn_
         return AI_BAIDU__ERNIE_5_5__EXPERTS__FAULT_TABLE;
     const uint64_t H = v[AI_BAIDU__ERNIE_5_5__EXP__HIDDEN], I = v[AI_BAIDU__ERNIE_5_5__EXP__INTER], K = v[AI_BAIDU__ERNIE_5_5__EXP__TOP_K], E = v[AI_BAIDU__ERNIE_5_5__EXP__EXPERTS];
     if (H == 0u || I == 0u || K == 0u || K > E || K > AI_BAIDU__ERNIE_5_5__HAND__WEIGHTS || K > NN__MATRIX_GROUPS__MAX
-     || H > (1ull << 24) || I > (1ull << 24) || v[AI_BAIDU__ERNIE_5_5__EXP__INT8] > 4u || v[AI_BAIDU__ERNIE_5_5__EXP__INT8] == 2u
+     || H > (1ull << 24) || I > (1ull << 24) || v[AI_BAIDU__ERNIE_5_5__EXP__INT8] > 4u || v[AI_BAIDU__ERNIE_5_5__EXP__INT8] == 1u || v[AI_BAIDU__ERNIE_5_5__EXP__INT8] == 2u
      || !(r[AI_BAIDU__ERNIE_5_5__EXP__GATE_CAP] > 0.0f) || !(r[AI_BAIDU__ERNIE_5_5__EXP__UP_CAP] > 0.0f)
      || !nn__primitives__fits(512u, room[AI_BAIDU__ERNIE_5_5__EXP__SIGNS]) || !nn__primitives__fits(H, room[AI_BAIDU__ERNIE_5_5__EXP__ZERO]))
         return AI_BAIDU__ERNIE_5_5__EXPERTS__FAULT_TABLE;
@@ -37,7 +37,7 @@ static uint64_t ai_baidu__ernie_5_5__experts__zzprivate_read(uint64_t table, nn_
     rt->layer = v[AI_BAIDU__ERNIE_5_5__EXP__LAYER]; rt->type = v[AI_BAIDU__ERNIE_5_5__EXP__TYPE];
     rt->hidden = H; rt->inter = I; rt->experts = E; rt->top_k = K; rt->bits = v[AI_BAIDU__ERNIE_5_5__EXP__D];
     rt->up_lut = v[AI_BAIDU__ERNIE_5_5__EXP__UP_LUT]; rt->down = v[AI_BAIDU__ERNIE_5_5__EXP__DOWN]; rt->down_lut = v[AI_BAIDU__ERNIE_5_5__EXP__DOWN_LUT];
-    rt->first = 0u; rt->count = E; rt->int8 = v[AI_BAIDU__ERNIE_5_5__EXP__INT8] == 1u;
+    rt->first = 0u; rt->count = E;
     rt->int8_vector = v[AI_BAIDU__ERNIE_5_5__EXP__INT8] == 3u || v[AI_BAIDU__ERNIE_5_5__EXP__INT8] == 4u;
     rt->apart = v[AI_BAIDU__ERNIE_5_5__EXP__INT8] == 4u;
     rt->gate_cap = r[AI_BAIDU__ERNIE_5_5__EXP__GATE_CAP]; rt->up_cap = r[AI_BAIDU__ERNIE_5_5__EXP__UP_CAP];
@@ -90,7 +90,7 @@ static sys__heap_node ai_baidu__ernie_5_5__experts__zzabi_apply(const sys__heap_
     if (read != 0u) return sys__engine__abi__error(read);
     if (sys__node_array__length(argv[1].args[0]) < rt.top_k
      || !nn__primitives__fits(AI_BAIDU__ERNIE_5_5__HAND__HALVES(rt.hidden), h_room)
-     || !nn__primitives__fits(rt.apart ? 2u * rt.top_k * rt.hidden : rt.hidden, r_room))
+     || !nn__primitives__fits(rt.apart ? 2u * rt.top_k * (rt.hidden + 1u) : rt.hidden, r_room))
         return sys__engine__abi__error(AI_BAIDU__ERNIE_5_5__EXPERTS__FAULT_TABLE);
     nn__expert_tier tier;
     bool tier_ok = true;
@@ -161,7 +161,7 @@ static sys__heap_node ai_baidu__ernie_5_5__experts_sum__zzabi_apply(const sys__h
     nn__routed rt;
     const uint64_t read = ai_baidu__ernie_5_5__experts__zzprivate_read(argv[2u + at].args[0], &rt);
     if (read != 0u) return sys__engine__abi__error(read);
-    if (!rt.apart || !nn__primitives__fits(2u * rt.top_k * rt.hidden, p_room) || (at == 1u && !nn__primitives__fits(2u * rt.top_k * rt.hidden, o_room))
+    if (!rt.apart || !nn__primitives__fits(2u * rt.top_k * (rt.hidden + 1u), p_room) || (at == 1u && !nn__primitives__fits(2u * rt.top_k * (rt.hidden + 1u), o_room))
      || !nn__primitives__fits(rt.hidden, r_room))
         return sys__engine__abi__error(AI_BAIDU__ERNIE_5_5__EXPERTS__FAULT_TABLE);
     const nn__dispatcher* nn = nn__dispatcher__for(ctx);

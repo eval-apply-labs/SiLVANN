@@ -238,11 +238,11 @@ class Qwen4Exp(Generates):
         #   scale a vector, a row one int32 (src/docs/design/pending/integer_experts.md §1, §3) — or exact. The CPU computes
         #   experts in every setup, and a card beside it where it holds a tier (`card_experts_gb`): A where the two are mixed
         #   and the card's family answers A's doors, A on the CPU alone where its family prefers it, exact elsewhere;
-        #   `experts_int8` true A, false exact. The experts split over the sockets by rows (`sockets` 2) have no integer
-        #   form: exact. The tables' cell (ai_qwen_3's AI_QWEN_3__EXP__INT8): 0 exact, 3 A — a card's, its tier's and a
+        #   `experts_int8` true A, false exact. The experts split over the sockets by rows (`sockets` 2) take it too: every
+        #   part reads the whole vector, so its rows are one worker's (ai_qwen_3's AI_QWEN_3__EXP__PART_INT8). The tables' cell (ai_qwen_3's AI_QWEN_3__EXP__INT8): 0 exact, 3 A — a card's, its tier's and a
         #   prompt's rows it computes (`prompt_on`), 3 where the machine's is A and its family answers A's doors.
         tier_gb = float(card_experts_gb or 0)
-        a = sockets == 1 and experts_file.arithmetic(experts_int8, machine, cpu=True, card=tier_gb > 0) == "a"
+        a = experts_file.arithmetic(experts_int8, machine, cpu=True, card=tier_gb > 0) == "a"
         self.CPU_CELL = 3 if a else 0
         self.CARD_CELL = 3 if a and getattr(machine, "silicon", None) in experts_file.A_FAMILIES else 0
         # whether any side's experts compute in integers — the two forms' bound reads it (▶ test/two_forms.py)
@@ -386,9 +386,12 @@ class Qwen4Exp(Generates):
         # ⭐ THE FULL LAYERS' ROWS NO CONVERSATION HAS REACHED, LENT TO THE TIER (NN-250, as Inkling's and Qwen's — ▶ `_lend`):
         #   `lend_cache` false keeps the tier to its own slots
         self.LEND_ON = bool(lend_cache)
-        #   Two cards keep a tier each, a seat a card (▶ qwen4_exp.lisp's tiered cards).
-        if self.CARD_GB and (seats > 1 or sockets > 1 or not verbs):
-            raise Refused("a card's tier of experts is its one seat's: a seat a card, one CPU worker and the verbs")
+        #   Two cards keep a tier each, a seat a card (▶ qwen4_exp.lisp's tiered cards). ⭐ BESIDE TWO SOCKETS (`sockets` 2,
+        #   NN-306): a promotion stitched whole from both sockets' parts — each socket's I/2 gate and up rows and its H/2
+        #   down rows, put in their places (nn's DOWN_BY_ROWS) — and the picks the tier holds marked for both sockets,
+        #   which leave them out of their halves (ai_qwen_3's `experts_up` / `experts_down`).
+        if self.CARD_GB and (seats > 1 or not verbs):
+            raise Refused("a card's tier of experts is its one seat's: a seat a card and the verbs")
         self._plan()
         # a card's experts come from the CPU's memory: a prompt's streamed from their places in RAM, or from the disk tier's
         #   cache, an expert it does not hold read into it first (NN-165, nn's BACKINGS); the tier's promoted from their
@@ -414,8 +417,6 @@ class Qwen4Exp(Generates):
             if self.EXPERTS_FROM != "ram":
                 raise Refused("the experts split over the sockets are held in their memory whole — experts_from 'ram', "
                               "not %r" % self.EXPERTS_FROM)
-            if experts_int8:
-                raise Refused("the experts split over the sockets are exact: experts_up and experts_down have no integer form")
             if machine is not None and machine.e.devices(machine.cpu) < 3:
                 raise Refused("sockets 2 needs two NUMA nodes, a CPU worker each — this machine's x86 family has %d device(s)"
                               % machine.e.devices(machine.cpu))
@@ -446,17 +447,22 @@ class Qwen4Exp(Generates):
         #   One card of one seat. A prompt's rows are one worker's already — the CPU's, or the card's through its ring — and
         #   keep cell 3. ⛳ A group's cards add their routed sums as halves (the group's reduce), and so does exact: its
         #   products have no door that keeps them apart, and its sums follow each family's lanes.
+        #   Beside two sockets (`sockets` 2) a card's tier keeps them apart too (NN-306): each socket's values of its rows
+        #   of every pick it computes, the first socket's the weights too (ai_qwen_3's AI_QWEN_3__EXP__PART_INT8 4), the two
+        #   sockets' added — each float one socket's, the other's 0 — then every pick's once with the card's.
         split = self.CARD_GB > 0 or self.EXPERT_SOCKETS > 1
-        self.EXPERTS_APART = (split and self.CARDS == 1 and not self.GROUPED and self.CARD_SEATS == 1 and self.SOCKETS == 1
-                              and self.CPU_CELL == 3 and self.CARD_CELL == 3)
-        # a position's products, a float a pick: what a CPU worker answers, and the card's copies of them and its own
-        self.PRODUCTS_BYTES = 4 * self.TOPK * self.H
+        self.EXPERTS_APART = (split and self.CARDS == 1 and not self.GROUPED and self.CARD_SEATS == 1
+                              and (self.SOCKETS == 1 or self.CARD_GB > 0) and self.CPU_CELL == 3 and self.CARD_CELL == 3)
+        # a position's products, a float a pick: what a CPU worker answers, and the card's copies of them and its own — each
+        #   pick's value before its weight a slot of H floats, then the TOPK weights (NN-290)
+        self.PRODUCTS_FLOATS = self.TOPK * (self.H + 1)
+        self.PRODUCTS_BYTES = 4 * self.PRODUCTS_FLOATS
         self.ROUTED_BYTES = self.PRODUCTS_BYTES if self.EXPERTS_APART else 2 * self.H
         if self.EXPERTS_APART:
             self.BUFS.update(cpu_products=self.PRODUCTS_BYTES)
             if self.CARD_GB:
                 self.BUFS.update(card_products=self.PRODUCTS_BYTES)
-            if self.EXPERT_SOCKETS > 1:
+            if self.EXPERT_SOCKETS > 1 or self.SOCKETS > 1:
                 self.BUFS.update(second_socket_products=self.PRODUCTS_BYTES)
         # ⭐ THE SITES AS ai_qwen_4's VERBS (`verbs`, the default): the gated residual's before-step, the attention, the
         #   DeltaNet and the shared expert each one apply, launching the doors their nn words launch in the same order —
@@ -827,7 +833,7 @@ class Qwen4Exp(Generates):
             cpu_asks = [1024, H * 2, 2 * (H + 16), self.ROUTED_BYTES, 131072, self.CHUNK * self.HANDED_INPUT_ROW,
                         self.CHUNK * H * 2, self.RSCRATCH]
         else:                                      # a socket's: the handed input, its activations and the other's, its half sum
-            cpu_asks = [1024, H * 2, 2 * (H + 16 + I), self.ACT_BYTES, self.ACT_BYTES, H * 2, 131072]
+            cpu_asks = [1024, H * 2, 2 * (H + 16 + I), self.ACT_BYTES, self.ACT_BYTES, self.ROUTED_BYTES, 131072]
         cpu_asks += [2 * (H + 16), H * 2] * (self.CARD_SEATS - 1)     # a seat's own handed input and routed sum past the first
         cpu_asks += [2 * (H + 16), H * 2, self.CHUNK * self.HANDED_INPUT_ROW, self.CHUNK * H * 2] * (self.CARDS - 1)   # a card's own
         cpu_classes = self.CLASSES[:-1] + [max(self.CLASSES[-1], (max(cpu_asks) + 255) // 256 * 256)]
@@ -1014,8 +1020,11 @@ class Qwen4Exp(Generates):
         if self.CARD_GB:
             m.array("EXPERTS_TIER", ["exk%d" % l for l in self.run_layers])
         disk = self.EXPERTS_FROM == "disk"
+        # over two sockets part s of expert x at x · 2 + s, a part's plan PPLAN's, its down its own rows (▶ `sockets`)
+        parted = dict(parts=self.SOCKETS, part_plan=self.PPLAN, gate_row=self.b.record(self.run_layers[0], GU).row_bytes,
+                      down_row=self.b.record(self.run_layers[0], DN).row_bytes, down_by_rows=True) if self.SOCKETS > 1 else {}
         expert_tier.tier(m, "tier_card", self.T_CEXP, self.EXPERTS, self.TOPK, self.H, self.INTER, e, self.LAYERS,
-                         None if disk else {l: "src%d" % l for l in self.run_layers}, landing=self.CARD_LANDING,
+                         None if disk else {l: "src%d" % l for l in self.run_layers}, **parted, landing=self.CARD_LANDING,
                          ranks=self.CARDS if self.GROUPED else 1,     # a group's tiers share a layer's picks out
                          stream=self.T_STREAM, slots=dict(worker=self.CPU, type=0) if disk else None,
                          # ⭐ A PROMPT ON THE CARD FROM THE DISK (NN-165): an expert a chunk picks that the cache does not
@@ -1264,12 +1273,13 @@ class Qwen4Exp(Generates):
         for s in range(P):
             m.act_as(CPU + s)
             loaders[s] = m.loader()
+        self.SRC = {}                              # (layer, socket) -> every expert's part's address: what a card's tier stitches
         for i, l in enumerate(self.run_layers):
             for s in range(P):
                 m.act_as(CPU + s)
                 loaders[s].layer_width(l, 0, self.EXPERTS)
-                for x in range(self.EXPERTS):
-                    loaders[s].load_expert_part(self.b, p, 0, l, x, s, P, self.EXPERTS)
+                self.SRC[(l, s)] = [loaders[s].load_expert_part(self.b, p, 0, l, x, s, P, self.EXPERTS)
+                                    for x in range(self.EXPERTS)]
             if progress:
                 progress(i + 1, len(self.run_layers))
         signs = 1.0 - 2.0 * np.unpackbits(np.frombuffer(self.global_["__signs__"]["plane"], dtype=np.uint8),
@@ -1283,17 +1293,21 @@ class Qwen4Exp(Generates):
             m.buffer(2 * (H + 16 + self.INTER), "cpu_handed_input%d" % s)
             m.buffer(self.ACT_BYTES, "cpu_activations%d" % s)
             m.buffer(self.ACT_BYTES, "cpu_other_activations%d" % s)
-            m.buffer(H * 2, "cpu_routed%d" % s)
+            m.buffer(self.ROUTED_BYTES, "cpu_routed%d" % s)     # its rows of the routed sum — or its picks' products apart
             m.buffer(131072, "c_scratch%d" % s)
             for l in self.run_layers:
                 m.table("exc%d_%d" % (l, s), ["c_signs%d" % s, "c_scratch%d" % s, "c_zero%d" % s, l, 0, p.at_up_lut,
                                               p.at_down_data, p.at_down_lut, H, self.INTER, self.EXPERTS, self.TOPK,
-                                              int(self.b.record(l, GU).d), 0, s, P])
+                                              int(self.b.record(l, GU).d), 0, s, P, 4 if self.EXPERTS_APART else self.CPU_CELL])
             m.array("SOCKET_PART_EXPERTS%d" % s, ["exc%d_%d" % (l, s) for l in self.run_layers])
         for name, base in (("SOCKET_PART_EXPERTS", "SOCKET_PART_EXPERTS"), ("SOCKET_PART_HANDED_INPUT", "cpu_handed_input"),
                            ("SOCKET_PART_ACTIVATIONS", "cpu_activations"), ("SOCKET_PART_OTHER", "cpu_other_activations"),
                            ("SOCKET_PART_ROUTED", "cpu_routed")):
             m.array(name, ["%s%d" % (base, s) for s in range(P)])
+        if self.TIER_ON:                           # a card's tier's sources: part s of expert x at x · P + s (▶ nn's SOURCES)
+            m.act_as(CPU)
+            for l in self.run_layers:
+                m.array("src%d" % l, [self.SRC[(l, s)][x] for x in range(self.EXPERTS) for s in range(P)])
         m.act_as(CARD)
         m.array("SOCKET", [CPU + s for s in range(P)])
 
@@ -1309,7 +1323,7 @@ class Qwen4Exp(Generates):
                       RUN=len(self.run_layers), CONVOLUTION_TAPS=self.CONV_K, DILATION=self.DIL, HIDDEN_BYTES=2 * H,
                       HANDED_INPUT_BYTES=2 * (H + 16), CPU=self.CPU, CARDS=self.CARDS, SOCKETS=self.SOCKETS, ACTIVATION_BYTES=self.ACT_BYTES,
                       EXPERT_SOCKETS=self.EXPERT_SOCKETS, EXPERTS_APART=self.EXPERTS_APART,
-                      PRODUCTS_FLOATS=self.TOPK * H, PRODUCTS_BYTES=self.PRODUCTS_BYTES,
+                      PRODUCTS_FLOATS=self.PRODUCTS_FLOATS, PRODUCTS_BYTES=self.PRODUCTS_BYTES,
                       VERBS=self.VERBS, SEATS=self.CARD_SEATS, PROMPT_CARD=self.PROMPT_CARD, CARD_TIER=self.CARD_GB > 0,
                       GROUPED=self.GROUPED, GROUP=0,
                       STREAM=self.STREAM_ON,

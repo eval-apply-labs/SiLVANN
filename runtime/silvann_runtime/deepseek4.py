@@ -125,11 +125,6 @@ class DeepSeek4(Generates):
         self.YARN = dict(theta=float(c["compress_rope_theta"]), original=int(rs.get("original_max_position_embeddings", 0)),
                          factor=float(rs.get("factor", 1.0)), beta_fast=rs.get("beta_fast", 32), beta_slow=rs.get("beta_slow", 1))
         self.max_context = max_context
-        # in integers on every x86 processor, exact on Arm — every model's default
-        #   (▶ `experts_file.int8`, glm5.py's): on the whole model a prompt a position at a time exact against in integers
-        #   KL 4.2e-10 (MEASURED the Precision, measurements/2026-11-28_deepseek_sides_precision.md) — eight layers alone
-        #   part them, 0.319 (measurements/2026-11-28_deepseek_rows_exact_node03.md), the truncation's
-        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, tier=float(card_experts_gb or 0) > 0)
         self.run_layers = list(range(self.LAYERS)) if layers is None else list(layers)
         self.ENG = None
         if any(l in self.ENGRAM for l in self.run_layers):
@@ -305,16 +300,32 @@ class DeepSeek4(Generates):
         #   its part of every expert, from a file of its own — the folder's `experts/`, the folder split in place (▶
         #   `experts_split.settle`), or `experts_dir` a directory a socket, its own memory's mount. `sockets` 1 in a
         #   config keeps one on a two-socket machine.
-        held = [w for w, on in (("no cards group (tensor_parallel)", self.P > 1),
-                                ("every routed expert on the CPU (card_experts 0)", bool(self.NK)),
+        #   ⭐ BESIDE A CARDS GROUP (`tensor_parallel`, NN-306): every card's tier stitched from both sockets' parts as one
+        #   card's is — the same sources, the same part shapes — the picks shared out among the cards and marked for both
+        #   sockets, card 0 adding the sockets' sum. Named in a config: `sockets` None keeps one socket beside a group.
+        held = [w for w, on in (("every routed expert on the CPU (card_experts 0)", bool(self.NK)),
                                 ("no pipeline stage a socket (socket None)", socket is not None)) if on]
         if sockets is None:
-            sockets = 2 if not held and machine is not None and machine.e.devices(machine.cpu) >= 3 else 1
+            sockets = 2 if not held and self.P == 1 and machine is not None and machine.e.devices(machine.cpu) >= 3 else 1
         if not isinstance(sockets, int) or isinstance(sockets, bool) or not 1 <= sockets <= 2:
             raise Refused("sockets is 1 or 2, not %r" % (sockets,))
         if sockets > 1 and held:
             raise Refused("two sockets take %s" % ", ".join(held))
         self.SOCKETS = sockets
+        # ⭐ THE ROUTED EXPERTS' ARITHMETIC, ONE FOR THE MACHINE (▶ `experts_file.arithmetic`, NN-272): A — x in int8 with one
+        #   scale a vector, a row one int32 (src/docs/design/pending/integer_experts.md §1, §3) — or exact. The CPU computes
+        #   experts and a card beside it where it holds some (`card_experts` of them, or its tier, `card_experts_gb`): A where the two are mixed and the card's family answers
+        #   A's doors, A on the CPU alone where its family prefers it, exact elsewhere; `experts_int8` true A, false exact.
+        #   The experts split over the sockets (`sockets` 2) take it too — ⚖ 2026-12-17 *"ok go with b"*: each socket's
+        #   part of a down's input its own scale and its own float step, the parts added; deterministic a config, two
+        #   sockets' bits not one socket's. The tables' cell (EXP__INT8): 0 exact, 3 A — the CPU's, and the
+        #   card's where the machine's is A and its family answers A's doors.
+        a = experts_file.arithmetic(experts_int8, machine, cpu=self.NK < self.EXPERTS,
+                                    card=self.NK > 0 or self.CARD_GB > 0) == "a"
+        self.CPU_CELL = 3 if a else 0
+        self.CARD_CELL = 3 if a and getattr(machine, "silicon", None) in experts_file.A_FAMILIES else 0
+        # whether any side's experts compute in integers — the two forms' bound reads it (▶ test/two_forms.py)
+        self.EXPERTS_INT8 = self.CPU_CELL != 0 or self.CARD_CELL != 0
         if isinstance(self.experts_dir, (list, tuple)) and (len(self.experts_dir) != sockets or experts_from != "disk"):
             raise Refused("experts_dir names a directory a socket — %d of them — for the experts from the disk over as many "
                           "sockets; this boot reads them from %r over %d" % (len(self.experts_dir), experts_from, sockets))
@@ -1343,7 +1354,7 @@ class DeepSeek4(Generates):
             for l in self.run_layers:
                 m.table(n("ek%d" % l), [n("signs"), n("zero_h"), n("kscratch"), l, self.T_CEXP, kp.at_up_lut - kp.at_up_data,
                                         kp.at_down_data - kp.at_up_data, kp.at_down_lut - kp.at_up_data, H, self.I_OF[k],
-                                        self.EXPERTS, self.TOPK, self.E_D, 0, self.NK, 0, self.LIMIT])
+                                        self.EXPERTS, self.TOPK, self.E_D, 0, self.NK, self.CARD_CELL, self.LIMIT])
         if self.CARD_GB:
             # the card's tier: a layer's experts table over every expert (its picks the ones the tier holds and the visit
             #   gives this card), the layers copied into RAM its sources — their arrays made once, read by every card's
@@ -1352,7 +1363,7 @@ class DeepSeek4(Generates):
             fed = {}
             for l in self.run_layers:
                 cells = [l, self.T_CEXP, p.at_up_lut - p.at_up_data, p.at_down_data - p.at_up_data, p.at_down_lut - p.at_up_data,
-                         H, self.MINTER, self.EXPERTS, self.TOPK, self.E_D, 0, self.EXPERTS, 0, self.LIMIT]
+                         H, self.MINTER, self.EXPERTS, self.TOPK, self.E_D, 0, self.EXPERTS, self.CARD_CELL, self.LIMIT]
                 m.table(n("exk%d" % l), [n("signs"), n("zero_h"), n("kscratch")] + cells)
                 if self.T_SLICE is not None:
                     m.table(n("exs%d" % l), [n("signs"), n("zero_h"), self._slice_plane("scratch")] + cells)
@@ -1375,7 +1386,7 @@ class DeepSeek4(Generates):
             c = lambda name, s=s: self.cn(s, name)
             for l in self.run_layers:
                 cells = [l, 0, p.at_up_lut - p.at_up_data, p.at_down_data - p.at_up_data, p.at_down_lut - p.at_up_data, H, width,
-                         self.EXPERTS, self.TOPK, self.E_D, self.NK, self.EXPERTS - self.NK, 1 if self.EXPERTS_INT8 else 0, self.LIMIT]
+                         self.EXPERTS, self.TOPK, self.E_D, self.NK, self.EXPERTS - self.NK, self.CPU_CELL, self.LIMIT]
                 m.table("ex%d_%d" % (l, s), [c("signs"), c("zero"), c("scratch")] + cells + self._backing(l, cpu["w"]))
                 if self.CHUNK:                # a chunk's: the same experts, `experts_rows`' scratch
                     m.table("exr%d_%d" % (l, s), [c("signs"), c("zero"), c("rscratch")] + cells + self._backing(l, cpu["w"]))

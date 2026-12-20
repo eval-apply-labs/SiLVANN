@@ -41,48 +41,51 @@ static inline uint32_t khronos_opencl2_base__zzprivate_groups_for(uint64_t rows)
     return want == 0u ? 1u : want < most ? (uint32_t)want : most;
 }
 
-/* A width these kernels read: 4 or 8 bits, whole blocks of 32 columns no wider than a work-group holds. */
-static inline bool khronos_opencl2_base__zzprivate_cols_fit(uint64_t d, uint64_t columns) {
-    return (d == 4u || d == 8u) && columns != 0u && columns % 32u == 0u && columns <= KHRONOS_OPENCL2_BASE__ZZPRIVATE_HOST_COLS;
-}
 
-/* ⭐ THE GEMV at 4 and 8 bits; anything else is the generic door. */
-static void nn_khronos_opencl2_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(uint16_t* out, const uint8_t* weights, uint64_t weights_room,
-                                                      const uint8_t* scales, uint64_t scales_room, const uint16_t* values,
-                                                      uint64_t bits, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
-    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__gemv")
-     || !khronos_opencl2_base__zzprivate_cols_fit(bits, columns) || ((uint64_t)(uintptr_t)weights) % 8u != 0u
-     || rows > weights_room / (columns * bits / 8u) || rows > scales_room / 2u) {
-        nn_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed);
-        return;
+/* ⭐ THE GEMV DOORS IN nn's ORDER (NN-290 ①, ▶ `khronos_opencl2_base__gemv_units`): the groups at one width — 4, 8 or 16
+ *   bits — no wider than a work-group's `x`, their codes and rows on 4 bytes, `x` on 4; a weight names the weighted sum of
+ *   one group. False where they do not fit, nothing launched: the door then takes nn's generic body, the same order. */
+#if NN__REDUCE__PARTIALS > 64 || KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP != 256u
+#error "khronos_opencl2_base__gemv_units holds at most 64 partials over work-groups of 256 (its kernels.cuh's rooms)"
+#endif
+static inline bool khronos_opencl2_base__zzprivate_units(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
+                                                         const uint16_t* residual, uint64_t columns, unsigned int* overflowed) {
+    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__gemv_units") || gate.count == 0u || gate.count > NN__MATRIX_GROUPS__MAX
+        || (weight != 0 && gate.count != 1u)) return false;
+    const uint64_t d = gate.d[0];
+    if ((d != 4u && d != 8u && d != 16u) || columns == 0u || columns % (32u / d) != 0u || columns > KHRONOS_OPENCL2_BASE__ZZPRIVATE_HOST_COLS
+        || ((uint64_t)(uintptr_t)values) % 4u != 0u) return false;
+    uint64_t total = 0u;
+    for (uint64_t i = 0u; i < gate.count; ++i) {
+        if (gate.d[i] != d || gate.rows[i] == 0u || gate.codes[i] % 4u != 0u || (columns * d / 8u) % 4u != 0u) return false;
+        total += gate.rows[i];
     }
-    void* args[] = { &out, &weights, &scales, &values, &bits, &rows, &columns, &overflowed };
-    const size_t sizes[] = { sizeof out, sizeof weights, sizeof scales, sizeof values, sizeof bits, sizeof rows, sizeof columns, sizeof overflowed };
-    nn__silicon__launch(0, "khronos_opencl2_base__gemv", khronos_opencl2_base__zzprivate_groups_for(rows), KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP,
-                        args, sizes, 8u);
-}
-
-/* Every group one these kernels read: 4 or 8 bits, 8-byte aligned codes, some rows. */
-static inline bool khronos_opencl2_base__zzprivate_groups_fit(const nn__matrix_groups* gate, uint64_t columns) {
-    if (gate->count == 0u || gate->count > NN__MATRIX_GROUPS__MAX) return false;
-    for (uint64_t i = 0u; i < gate->count; ++i)
-        if (!khronos_opencl2_base__zzprivate_cols_fit(gate->d[i], columns) || gate->codes[i] % 8u != 0u || gate->rows[i] == 0u) return false;
+    void* args[] = { &out, &gate, &values, &weight, &residual, &columns, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof gate, sizeof values, sizeof weight, sizeof residual, sizeof columns, sizeof overflowed };
+    nn__silicon__launch(0, "khronos_opencl2_base__gemv_units", khronos_opencl2_base__zzprivate_groups_for(total), KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP,
+                        args, sizes, 7u);
     return true;
 }
 
-/* ⭐ THE GROUPED GEMV; anything else is the generic door. */
+/* ⭐ THE GEMV in nn's order: the units kernel, else nn's body (the same order). */
+static void nn_khronos_opencl2_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(uint16_t* out, const uint8_t* weights, uint64_t weights_room,
+                                                      const uint8_t* scales, uint64_t scales_room, const uint16_t* values,
+                                                      uint64_t bits, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
+    const uint64_t row_bytes = columns * bits / 8u;
+    if (row_bytes != 0u && rows <= weights_room / row_bytes && (bits == 16u || rows <= scales_room / 2u)) {
+        nn__matrix_groups one;
+        memset(&one, 0, sizeof one);
+        one.codes[0] = (uint64_t)(uintptr_t)weights; one.luts[0] = (uint64_t)(uintptr_t)scales; one.rows[0] = rows; one.d[0] = bits; one.count = 1u;
+        if (khronos_opencl2_base__zzprivate_units(out, one, values, 0, 0, columns, overflowed)) return;
+    }
+    nn_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed);
+}
+
+/* ⭐ THE GROUPED GEMV in nn's order: the units kernel, else nn's body. */
 static void nn_khronos_opencl2_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
                                                   unsigned int* overflowed) {
-    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__gemv_groups") || !khronos_opencl2_base__zzprivate_groups_fit(&gate, columns)) {
-        nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, gate, values, columns, overflowed);
-        return;
-    }
-    uint64_t total = 0u;
-    for (uint64_t i = 0u; i < gate.count; ++i) total += gate.rows[i];
-    void* args[] = { &out, &gate, &values, &columns, &overflowed };
-    const size_t sizes[] = { sizeof out, sizeof gate, sizeof values, sizeof columns, sizeof overflowed };
-    nn__silicon__launch(0, "khronos_opencl2_base__gemv_groups", khronos_opencl2_base__zzprivate_groups_for(total), KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP,
-                        args, sizes, 5u);
+    if (khronos_opencl2_base__zzprivate_units(out, gate, values, 0, 0, columns, overflowed)) return;
+    nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, gate, values, columns, overflowed);
 }
 /* The groups over `n` inputs: each input through the one-input door above, its own kernel or nn's as that door's fit finds
  * it, so each input's answers are that door's bytes. */
@@ -96,25 +99,15 @@ static void nn_khronos_opencl2_base__matrix__matrix_multiply_grouped_tq_tqfp16_f
     }
 }
 
-/* ⭐ THE GROUPED GEMV ONTO A RESIDUAL; anything else is the generic door. Its kernel reads each group's `x` from global
- *   memory and holds none of it, so no width is too wide for it — the 27B's down projection is 17,408 columns, which the
- *   work-group's cap sent to the generic door. */
-static inline bool khronos_opencl2_base__zzprivate_sum_fit(const nn__matrix_groups* gate, uint64_t columns) {
-    if (gate->count == 0u || gate->count > NN__MATRIX_GROUPS__MAX || columns == 0u || columns % 32u != 0u) return false;
-    for (uint64_t i = 0u; i < gate->count; ++i)
-        if ((gate->d[i] != 4u && gate->d[i] != 8u) || gate->codes[i] % 8u != 0u || gate->rows[i] == 0u) return false;
-    return true;
-}
+/* ⭐ THE GROUPED GEMV ONTO A RESIDUAL in nn's order: one group the units kernel, else nn's body. */
 static void nn_khronos_opencl2_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
                                                       const uint16_t* residual, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
-    if (!khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__gemv_groups_sum") || !khronos_opencl2_base__zzprivate_sum_fit(&gate, columns)) {
-        nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out, gate, values, weight, residual, rows, columns, overflowed);
-        return;
+    if (gate.count == 1u) {
+        nn__matrix_groups one = gate;
+        one.rows[0] = rows;
+        if (khronos_opencl2_base__zzprivate_units(out, one, values, weight, residual, columns, overflowed)) return;
     }
-    void* args[] = { &out, &gate, &values, &weight, &residual, &rows, &columns, &overflowed };
-    const size_t sizes[] = { sizeof out, sizeof gate, sizeof values, sizeof weight, sizeof residual, sizeof rows, sizeof columns, sizeof overflowed };
-    nn__silicon__launch(0, "khronos_opencl2_base__gemv_groups_sum", khronos_opencl2_base__zzprivate_groups_for(rows), KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP,
-                        args, sizes, 8u);
+    nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out, gate, values, weight, residual, rows, columns, overflowed);
 }
 /* ⭐ THE WEIGHTED SUM OVER `length` INPUTS (NN-238, the shared down over a chunk's rows), a door a width: each input through
  *   the one-input door above, `out`, `values`, `weight` and `residual` each `k` strides on (in halves), a `weight_stride` 0
@@ -568,17 +561,18 @@ static void nn_khronos_opencl2_base__vector__attention_index_select(uint32_t* in
     nn__silicon__launch(0, "khronos_opencl2_base__index_select", 1u, KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP, args, sizes, 8u);
 }
 static void nn_khronos_opencl2_base__matrix__attention_index_select(uint32_t* index, uint64_t index_row, uint32_t* counts, const float* scores,
-                                                        uint64_t scores_row, uint64_t keys, uint64_t kpool, uint64_t len0, uint64_t rows) {
+                                                        uint64_t scores_row, uint64_t keys, uint64_t kpool, uint64_t len0, uint64_t rows,
+                                                        uint64_t tail) {
     if (rows == 0u || kpool == 0u || (len0 + rows) / kpool > 0xFFFFFFFFu || keys > 0xFFFFFFFFu
      || !khronos_opencl2_base__zzpackage_has_kernel("khronos_opencl2_base__index_select_rows")) {
-        nn_base__matrix__attention_index_select(index, index_row, counts, scores, scores_row, keys, kpool, len0, rows);
+        nn_base__matrix__attention_index_select(index, index_row, counts, scores, scores_row, keys, kpool, len0, rows, tail);
         return;
     }
-    void* args[] = { &index, &index_row, &counts, &scores, &scores_row, &keys, &kpool, &len0, &rows };
+    void* args[] = { &index, &index_row, &counts, &scores, &scores_row, &keys, &kpool, &len0, &rows, &tail };
     const size_t sizes[] = { sizeof index, sizeof index_row, sizeof counts, sizeof scores, sizeof scores_row, sizeof keys, sizeof kpool,
-                             sizeof len0, sizeof rows };
+                             sizeof len0, sizeof rows, sizeof tail };
     nn__silicon__launch(0, "khronos_opencl2_base__index_select_rows", khronos_opencl2_base__zzprivate_blocks(rows), KHRONOS_OPENCL2_BASE__ZZPRIVATE_GROUP,
-                        args, sizes, 9u);
+                        args, sizes, 10u);
 }
 
 /* ⭐ A TOKEN'S SMALL DOORS (▶ kernels.cuh's): each nn's door's work-groups and lanes, so a sum's fold is nn's; whatever a

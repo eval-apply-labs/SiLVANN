@@ -63,11 +63,7 @@ static khronos_opencl2_base__kernel* khronos_opencl2_base__zzprivate_kernels[KHR
 static const char* const khronos_opencl2_base__zzprivate_never[][2] = {
     { "QUALCOMM", "nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16__kernel" },
     { "QUALCOMM", "nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16__kernel" },
-    { "QUALCOMM", "nn_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16__kernel" },
-    { "QUALCOMM", "nn_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16__kernel" },
     { "QUALCOMM", "nn_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16__kernel" },
-    { "QUALCOMM", "nn_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16__kernel" },
-    { "QUALCOMM", "nn_base__expert__rows_sum_int8__kernel" },
     { "QUALCOMM", "khronos_opencl2_base__tile_few" },
     { "QUALCOMM", "khronos_opencl2_base__tile_wide" },
 };

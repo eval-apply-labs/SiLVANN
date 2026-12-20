@@ -498,7 +498,7 @@ static bool ai_z__glm_5_3__experts__zzprivate_routed(uint64_t table, const uint6
     out->up_lut = v[AI_Z__GLM_5_3__EXP__UP_LUT]; out->down = v[AI_Z__GLM_5_3__EXP__DOWN]; out->down_lut = v[AI_Z__GLM_5_3__EXP__DOWN_LUT];
     out->first = v[AI_Z__GLM_5_3__EXP__FIRST]; out->count = v[AI_Z__GLM_5_3__EXP__COUNT];
     /* ⚖ *"two different instructions so at boot time the lisp can decide"*: the table says which arithmetic */
-    out->int8 = v[AI_Z__GLM_5_3__EXP__INT8] == 1u; out->limit = r[AI_Z__GLM_5_3__EXP__LIMIT];
+    out->int8_vector = v[AI_Z__GLM_5_3__EXP__INT8] == 3u; out->limit = r[AI_Z__GLM_5_3__EXP__LIMIT];
     out->signs = at[AI_Z__GLM_5_3__EXP__SIGNS]; out->zero = at[AI_Z__GLM_5_3__EXP__ZERO];
     out->scratch = at[AI_Z__GLM_5_3__EXP__SCRATCH]; out->scratch_room = room[AI_Z__GLM_5_3__EXP__SCRATCH];
     out->hand_bytes = AI_Z__GLM_5_3__HAND(H, K); out->picks_at = AI_Z__GLM_5_3__HAND_PICKS(H, K); out->batch = AI_Z__GLM_5_3__EXP__BATCH;
@@ -583,7 +583,7 @@ static sys__heap_node ai_z__glm_5_3__experts__zzabi_apply(const sys__heap_node* 
                                            at, room, v, r))
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     const uint64_t H = v[AI_Z__GLM_5_3__EXP__HIDDEN], K = v[AI_Z__GLM_5_3__EXP__TOP_K];
-    if (K > AI_Z__GLM_5_3__TOP_K_MAX || v[AI_Z__GLM_5_3__EXP__INT8] > 1u || !nn__primitives__fits(H + K, h_room) || !nn__primitives__fits(H, r_room)
+    if (K > AI_Z__GLM_5_3__TOP_K_MAX || (v[AI_Z__GLM_5_3__EXP__INT8] != 0u && v[AI_Z__GLM_5_3__EXP__INT8] != 3u) || !nn__primitives__fits(H + K, h_room) || !nn__primitives__fits(H, r_room)
      || !nn__primitives__fits(H, room[AI_Z__GLM_5_3__EXP__ZERO]))
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     nn__routed rt;
@@ -1032,7 +1032,7 @@ static sys__heap_node ai_z__glm_5_3__mla_rows__zzabi_apply(const sys__heap_node*
                                  (const uint16_t*)(uintptr_t)(iw + 2u * b0 * IH), (const uint16_t*)(uintptr_t)pooled, IH, ID, len0, KP, rows,
                                  1.0f / sqrtf((float)ID));
         nn->nn__matrix__attention_index_select((uint32_t*)(uintptr_t)irows, most, (uint32_t*)(uintptr_t)icounts, (const float*)(uintptr_t)iscores, pmost,
-                                 TOPK / KP, KP, len0, rows);
+                                 TOPK / KP, KP, len0, rows, 0u);
         nn->nn__matrix__attention_index_gather((uint16_t*)(uintptr_t)gathered, most * LAT, (const uint16_t*)(uintptr_t)cache, (const uint32_t*)(uintptr_t)irows,
                                  most, (const uint32_t*)(uintptr_t)icounts, most, LAT, rows);
         nn->nn__matrix__attention_score((float*)(uintptr_t)s_rows, heads * most, (const uint16_t*)(uintptr_t)qabs_rows, heads * LAT,
@@ -1203,7 +1203,7 @@ static sys__heap_node ai_z__glm_5_3__experts_rows__zzabi_apply(const sys__heap_n
                                            at, room, v, r))
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     const uint64_t H = v[AI_Z__GLM_5_3__EXP__HIDDEN], K = v[AI_Z__GLM_5_3__EXP__TOP_K];
-    if (K > AI_Z__GLM_5_3__TOP_K_MAX || v[AI_Z__GLM_5_3__EXP__INT8] > 1u || h_room / AI_Z__GLM_5_3__HAND(H, K) < n
+    if (K > AI_Z__GLM_5_3__TOP_K_MAX || (v[AI_Z__GLM_5_3__EXP__INT8] != 0u && v[AI_Z__GLM_5_3__EXP__INT8] != 3u) || h_room / AI_Z__GLM_5_3__HAND(H, K) < n
      || !nn__primitives__fits(n * H, r_room))
         return sys__engine__abi__error(AI_Z__GLM_5_3__LAYER__FAULT_TABLE);
     nn__routed rt;

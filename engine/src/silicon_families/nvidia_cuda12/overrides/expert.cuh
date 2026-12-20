@@ -444,4 +444,50 @@ static void nn_nvidia_cuda12__expert__rows_reduce(uint16_t* out, float* acc, con
                         sizes, 7u);
 }
 
+/* ⭐ THE EXPERT MATVEC IN HALVES, A WARP A DOT — nn's `nn__expert__multiply_fp16` and `_rows` (`out[t · rows + r] = W[r] ·
+ *   x[t]`): each dot nn's lone lane's to the bit (units of two halves, unit u partial u mod 64, the chains from +0, the tree;
+ *   ▶ `nvidia_cuda12__zzpackage_order_sum`), the warp's 32 lanes along the row where nn's body gives a dot one lane, so the
+ *   row and the input are read 128 bytes a load. Neighbouring warps take neighbouring inputs against one row of `W`. */
+#define NVIDIA_CUDA12__ZZPRIVATE_FP16_WARPS 8u
+#define NVIDIA_CUDA12__ZZPRIVATE_FP16_BOUNDS __launch_bounds__(256)
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_FP16_BOUNDS void nvidia_cuda12__zzprivate_multiply_fp16_rows(uint16_t* out, const uint16_t* weights,
+                                                                                         const uint16_t* values, uint64_t rows,
+                                                                                         uint64_t columns, uint64_t length,
+                                                                                         unsigned int* overflowed) {
+    const uint32_t WARP = NVIDIA_CUDA12__ZZPACKAGE_WARP, WARPS = NVIDIA_CUDA12__ZZPRIVATE_FP16_WARPS;
+    const uint64_t dots = rows * length;
+    for (uint64_t d = (uint64_t)blockIdx.x * WARPS + threadIdx.x / WARP; d < dots; d += (uint64_t)gridDim.x * WARPS) {
+        const uint64_t r = d / length, t = d - r * length;
+        const float sum = nvidia_cuda12__zzpackage_order_sum<NVIDIA_CUDA12__ZZPACKAGE_ORDER_DOT, 0u>(weights + r * columns, 0,
+                                                                                                     values + t * columns, 0, 0.0f, columns);
+        if (threadIdx.x % WARP == 0u) out[t * rows + r] = nn_base__half__from_float(sum, overflowed);
+    }
+}
+static void nvidia_cuda12__zzprivate_multiply_fp16_launch(uint16_t* out, const uint16_t* weights, const uint16_t* values, uint64_t rows,
+                                                          uint64_t columns, uint64_t length, unsigned int* overflowed) {
+    const uint64_t want = (rows * length + NVIDIA_CUDA12__ZZPRIVATE_FP16_WARPS - 1u) / NVIDIA_CUDA12__ZZPRIVATE_FP16_WARPS;
+    const uint32_t blocks = want < 65535u ? (uint32_t)want : 65535u;
+    void* args[] = { &out, &weights, &values, &rows, &columns, &length, &overflowed };
+    const size_t sizes[] = { sizeof out, sizeof weights, sizeof values, sizeof rows, sizeof columns, sizeof length, sizeof overflowed };
+    nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_multiply_fp16_rows, "nvidia_cuda12__zzprivate_multiply_fp16_rows", blocks,
+                        NVIDIA_CUDA12__ZZPRIVATE_FP16_WARPS * NVIDIA_CUDA12__ZZPACKAGE_WARP, args, sizes, 7u);
+}
+/* nn's order as P = 64 and no pairs rule it; anything else, or nothing to do, is nn's. */
+static void nn_nvidia_cuda12__expert__multiply_fp16(uint16_t* out, const uint16_t* weights, const uint16_t* values, uint64_t rows,
+                                                    uint64_t columns, unsigned int* overflowed) {
+    if (NN__REDUCE__PARTIALS != 64ull || NN__REDUCE__PAIRS || rows == 0u || columns == 0u) {
+        nn_base__expert__multiply_fp16(out, weights, values, rows, columns, overflowed);
+        return;
+    }
+    nvidia_cuda12__zzprivate_multiply_fp16_launch(out, weights, values, rows, columns, 1u, overflowed);
+}
+static void nn_nvidia_cuda12__expert__multiply_fp16_rows(uint16_t* out, const uint16_t* weights, const uint16_t* values, uint64_t rows,
+                                                         uint64_t columns, uint64_t length, unsigned int* overflowed) {
+    if (NN__REDUCE__PARTIALS != 64ull || NN__REDUCE__PAIRS || rows == 0u || columns == 0u || length == 0u) {
+        nn_base__expert__multiply_fp16_rows(out, weights, values, rows, columns, length, overflowed);
+        return;
+    }
+    nvidia_cuda12__zzprivate_multiply_fp16_launch(out, weights, values, rows, columns, length, overflowed);
+}
+
 #endif /* SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_OVERRIDES_EXPERT_CUH */

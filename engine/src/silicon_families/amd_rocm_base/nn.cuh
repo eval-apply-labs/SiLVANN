@@ -176,6 +176,24 @@ static __device__ inline float nn_amd_rocm_base__silicon__lanes_max(float part) 
 /* Several sums, a tile of eight waiting for the block as often as one does. */
 static __device__ inline void nn_amd_rocm_base__silicon__lanes_sums(float* part, uint32_t n) { amd_rocm_base__zzprivate_fold(part, n, false); }
 #define NN__SILICON__LANES_SUMS__ANSWER nn_amd_rocm_base__silicon__lanes_sums
+/* nn's tree over the partials: the first wave's 64 lanes hold them, and each step of the tree is a shuffle down — lane i adds
+ * lane i + h's for i < h, h = 32 … 1, the tree's own additions in its order, no wait — so lane 0 holds each sum; the family's
+ * fold then hands lane 0's sums to every lane, the other lanes adding zeros (exact), its one wait for eight sums. */
+static __device__ inline void nn_amd_rocm_base__silicon__lanes_trees(float* parts, uint32_t n) {
+    const uint32_t me = (uint32_t)threadIdx.x, lane = me % AMD_ROCM_BASE__ZZPRIVATE_FOLD_WAVE;
+    for (uint32_t k = 0u; k < n; ++k) {
+        float t = parts[k];
+#pragma unroll
+        for (uint32_t h = NN__SILICON__TREE_PARTIALS / 2u; h >= 1u; h /= 2u) {
+            const float other = __int_as_float(AMD_ROCM_BASE__ZZPACKAGE_SHFL(__float_as_int(t), (int)(lane + h)));
+            if (lane < h) t = t + other;
+            if (h == 1u) break;
+        }
+        parts[k] = me == 0u ? t : 0.0f;
+    }
+    amd_rocm_base__zzprivate_fold(parts, n, false);
+}
+#define NN__SILICON__LANES_TREES__ANSWER nn_amd_rocm_base__silicon__lanes_trees
 /* The GEMM's tile: four rows of the matrix a block, each decoded code multiplied into eight rows of `x`, so each
  * value of `x` a lane reads serves four rows. `MEASURED` on the 27B, a layer over 64 rows: 172 ms at one row a
  * block, 98 ms at four. */

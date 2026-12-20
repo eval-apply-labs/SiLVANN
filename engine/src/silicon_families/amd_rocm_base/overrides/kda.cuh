@@ -19,10 +19,19 @@ static __device__ inline float amd_rocm_base__zzprivate_scalar_float(const float
  *   · the column stays in the lane's registers for every row of the call, read once and written once, where nn's body
  *     reads and writes it through memory an element at a time, each read waited for before the next
  *   · `q`, `k` and the row's decays are the same for every lane of the block, so they are read by the scalar unit
- *   · the norms of `q` and `k` are summed inside each wave, in the fold's order, so only the output's norm waits for the
- *     block
- *   · the block is the two waves that own a column; nn's door gives a head 256 lanes, the upper 128 adding zeros to the
- *     fold, which changes nothing in the order the rest are added in */
+ *   · every sum in nn's order (NN-290's 1a, ▶ kernels.cuh's `zzpackage_column128_1a`): |q|² and |k|² a unit a lane of
+ *     each wave, the tree across it (`zzpackage_squares128_1a`), no wait for the block; (Sᵀk)_j and o_j the lane's own, its
+ *     64 partials and the tree in its registers; the readout's squares through shared memory (`kda_readout`), one wait
+ *     every lane of the block reaches — a buffer a row's parity, so a block a row ahead never writes what another reads
+ *   · the block is the two waves that own a column */
+/* The readout's sum of squares: the head's 128 halves `oj`, a lane's own, staged in `buffer` (128 floats), one wait, then
+ *   every wave its units — nn's `nn__reduce__zzpackage_owned_squares`, on every lane. */
+static __device__ inline float amd_rocm_base__zzprivate_kda_readout(float* buffer, float oj) {
+    const uint32_t l = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
+    buffer[nn__silicon__lane()] = oj;
+    __syncthreads();
+    return amd_rocm_base__zzpackage_unit_squares(buffer[2u * l], buffer[2u * l + 1u]);
+}
 #define AMD_ROCM_BASE__ZZPRIVATE_KDA_LANES   128u     /* a lane a column of a head of 128 */
 #define AMD_ROCM_BASE__ZZPRIVATE_KDA_BOUNDS  __launch_bounds__(AMD_ROCM_BASE__ZZPRIVATE_KDA_LANES)
 static __global__ AMD_ROCM_BASE__ZZPRIVATE_KDA_BOUNDS void amd_rocm_base__zzprivate_kda_steps_decayed128(
@@ -34,6 +43,8 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_KDA_BOUNDS void amd_rocm_base__zzpriv
     const uint16_t* qs = convolved;
     const uint16_t* ks = convolved + rows * width;
     const uint16_t* vs = convolved + 2ull * rows * width;
+    __shared__ float buffer[2][128];
+    uint32_t turn = 0u;
     for (uint64_t h = nn__silicon__block(); h < heads; h += nn__silicon__blocks()) {
         float* Sh = state + h * D * D;
         const uint32_t at = j * (uint32_t)sizeof(float);
@@ -46,30 +57,20 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_KDA_BOUNDS void amd_rocm_base__zzpriv
             const uint16_t* k = ks + r;
             const float* e = eg + r;
             const float beta = 1.0f / (1.0f + nn__silicon__expf(-nn__silicon__half_to_float(b[t * heads + h])));
-            const float inv_q = 1.0f / nn__silicon__sqrtf(amd_rocm_base__zzpackage_squares128(q) + 1e-6f) / nn__silicon__sqrtf((float)D);
-            const float inv_k = 1.0f / nn__silicon__sqrtf(amd_rocm_base__zzpackage_squares128(k) + 1e-6f);
-            float kv = 0.0f;
+            const float inv_q = 1.0f / nn__silicon__sqrtf(amd_rocm_base__zzpackage_squares128_1a(q) + 1e-6f) / nn__silicon__sqrtf((float)D);
+            const float inv_k = 1.0f / nn__silicon__sqrtf(amd_rocm_base__zzpackage_squares128_1a(k) + 1e-6f);
 #pragma unroll
-            for (uint32_t i = 0u; i < D; ++i) {
-                col[i] = col[i] * amd_rocm_base__zzprivate_scalar_float(e, i);
-                kv += col[i] * amd_rocm_base__zzpackage_scalar_half(k, i) * inv_k;
-            }
-            const float delta = (nn__silicon__half_to_float(vs[r + j]) - kv) * beta;
-            float o = 0.0f;
+            for (uint32_t i = 0u; i < D; ++i) col[i] = nn_base__float__multiply(col[i], amd_rocm_base__zzprivate_scalar_float(e, i));
+            const float kv = amd_rocm_base__zzpackage_column128_1a<true>(col, amd_rocm_base__zzpackage_afresh(k), inv_k);
+            const float delta = nn_base__float__multiply(nn_base__float__add(nn__silicon__half_to_float(vs[r + j]), -kv), beta);
+            const uint16_t* k2 = amd_rocm_base__zzpackage_afresh(k);
 #pragma unroll
-            for (uint32_t c0 = 0u; c0 < D; c0 += 32u) {
-                const uint16_t* k2 = amd_rocm_base__zzpackage_afresh(k);
-                const uint16_t* q2 = amd_rocm_base__zzpackage_afresh(q);
-#pragma unroll
-                for (uint32_t i = c0; i < c0 + 32u; ++i) {
-                    const float s = col[i] + amd_rocm_base__zzpackage_scalar_half(k2, i) * inv_k * delta;
-                    col[i] = s;
-                    o += s * amd_rocm_base__zzpackage_scalar_half(q2, i);
-                }
-            }
+            for (uint32_t i = 0u; i < D; ++i)
+                col[i] = nn_base__float__multiply_add(nn_base__float__multiply(amd_rocm_base__zzpackage_scalar_half(k2, i), inv_k), delta, col[i]);
+            const float o = amd_rocm_base__zzpackage_column128_1a<false>(col, amd_rocm_base__zzpackage_afresh(q), 0.0f);
             const uint16_t first = nn_base__half__from_float(o * inv_q, overflowed);   /* rounded to a half, as nn's readout is */
             const float oj = nn__silicon__half_to_float(first);
-            const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(oj * oj) / (float)D + epsilon);
+            const float scale = 1.0f / nn__silicon__sqrtf(amd_rocm_base__zzprivate_kda_readout(buffer[turn++ & 1u], oj) / (float)D + epsilon);
             const float gz = nn__silicon__half_to_float(gate[r + j]);
             out[r + j] = nn_base__half__from_float(oj * scale * nn__silicon__half_to_float(weight[j]) / (1.0f + nn__silicon__expf(-gz)), overflowed);
         }
@@ -110,6 +111,8 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_KDA_BOUNDS void amd_rocm_base__zzpriv
     const uint16_t* gate, const uint16_t* weight, uint16_t* out, uint64_t heads, float lower, float epsilon, unsigned int* overflowed) {
     const uint32_t D = 128u;
     const uint32_t j = (uint32_t)nn__silicon__lane();
+    __shared__ float buffer[2][128];
+    uint32_t turn = 0u;
     for (uint64_t h = nn__silicon__block(); h < heads; h += nn__silicon__blocks()) {
         float* Sh = state + h * D * D;
         const uint16_t* q = convolved + h * D;
@@ -120,8 +123,8 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_KDA_BOUNDS void amd_rocm_base__zzpriv
         const uint32_t at = j * (uint32_t)sizeof(float);
         const float a = nn__silicon__expf(nn__silicon__half_to_float(a_log[h]));
         const float beta = 1.0f / (1.0f + nn__silicon__expf(-nn__silicon__half_to_float(b[h])));
-        const float inv_q = 1.0f / nn__silicon__sqrtf(amd_rocm_base__zzpackage_squares128(q) + 1e-6f) / nn__silicon__sqrtf((float)D);
-        const float inv_k = 1.0f / nn__silicon__sqrtf(amd_rocm_base__zzpackage_squares128(k) + 1e-6f);
+        const float inv_q = 1.0f / nn__silicon__sqrtf(amd_rocm_base__zzpackage_squares128_1a(q) + 1e-6f) / nn__silicon__sqrtf((float)D);
+        const float inv_k = 1.0f / nn__silicon__sqrtf(amd_rocm_base__zzpackage_squares128_1a(k) + 1e-6f);
         /* ⭐ EACH ROW'state DECAY MADE ONCE A WAVE, NOT ONCE A LANE: a lane makes rows `j % 64` and `j % 64 + 64` — nn's
          *   expressions — and each row's is read from the lane that made it into a scalar register, as the steps above
          *   read theirs. Made by every lane for every row (nn's way), the 128 decays stayed alive together and the column
@@ -135,30 +138,24 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_KDA_BOUNDS void amd_rocm_base__zzpriv
         float col[128];
 #pragma unroll
         for (uint32_t i = 0u; i < D; ++i) col[i] = *(const float*)((const char*)(Sh + i * D) + at);
-        float kv = 0.0f;
 #pragma unroll
         for (uint32_t i = 0u; i < D; ++i) {
             const float ei = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, i < 64u ? e_lo : e_hi),
                                                                                  (int)(i % 64u)));
-            col[i] = col[i] * ei;
-            kv += col[i] * amd_rocm_base__zzpackage_scalar_half(k, i) * inv_k;
+            col[i] = nn_base__float__multiply(col[i], ei);
         }
-        const float delta = (nn__silicon__half_to_float(v[j]) - kv) * beta;
-        float o = 0.0f;
+        const float kv = amd_rocm_base__zzpackage_column128_1a<true>(col, amd_rocm_base__zzpackage_afresh(k), inv_k);
+        const float delta = nn_base__float__multiply(nn_base__float__add(nn__silicon__half_to_float(v[j]), -kv), beta);
+        const uint16_t* k2 = amd_rocm_base__zzpackage_afresh(k);
 #pragma unroll
-        for (uint32_t c0 = 0u; c0 < D; c0 += 32u) {
-            const uint16_t* k2 = amd_rocm_base__zzpackage_afresh(k);
-            const uint16_t* q2 = amd_rocm_base__zzpackage_afresh(q);
-#pragma unroll
-            for (uint32_t i = c0; i < c0 + 32u; ++i) {
-                const float s = col[i] + amd_rocm_base__zzpackage_scalar_half(k2, i) * inv_k * delta;
-                *(float*)((char*)(Sh + i * D) + at) = s;          /* stored as made, as deltanet's step: one row, so final */
-                o += s * amd_rocm_base__zzpackage_scalar_half(q2, i);
-            }
+        for (uint32_t i = 0u; i < D; ++i) {
+            col[i] = nn_base__float__multiply_add(nn_base__float__multiply(amd_rocm_base__zzpackage_scalar_half(k2, i), inv_k), delta, col[i]);
+            *(float*)((char*)(Sh + i * D) + at) = col[i];         /* stored as made, as deltanet's step: one row, so final */
         }
+        const float o = amd_rocm_base__zzpackage_column128_1a<false>(col, amd_rocm_base__zzpackage_afresh(q), 0.0f);
         const uint16_t first = nn_base__half__from_float(o * inv_q, overflowed);   /* rounded to a half, as nn's readout is */
         const float oj = nn__silicon__half_to_float(first);
-        const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(oj * oj) / (float)D + epsilon);
+        const float scale = 1.0f / nn__silicon__sqrtf(amd_rocm_base__zzprivate_kda_readout(buffer[turn++ & 1u], oj) / (float)D + epsilon);
         const float gz = nn__silicon__half_to_float(gate[h * D + j]);
         out[h * D + j] = nn_base__half__from_float(oj * scale * nn__silicon__half_to_float(weight[j]) / (1.0f + nn__silicon__expf(-gz)), overflowed);
     }

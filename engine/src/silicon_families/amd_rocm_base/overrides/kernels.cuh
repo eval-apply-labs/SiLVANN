@@ -208,22 +208,80 @@ static __device__ inline const uint16_t* amd_rocm_base__zzpackage_afresh(const u
     __asm__ volatile("" : "+s"(none));
     return at + none;
 }
-/* The sum of the squares of 128 halves, in the order the family's fold adds them when a lane holds one each: pairs,
- *   then pairs of pairs. A wave's lane holds the squares of halves `lane` and `lane + 64`; exchanging partners one lane,
- *   then two, ... then 32 apart builds the two 64-wide trees exactly as the fold does — a lane's partial and its partner's
- *   added in either order are the same float — and the fold's last step adds the two. No wait for the block. Each square
- *   is rounded on its own, as each lane's is before the fold, hence the pragma: a fused multiply-add of a square onto a
- *   partial would be a different sum. */
-static __device__ inline float amd_rocm_base__zzpackage_squares128(const uint16_t* values) {
-#pragma clang fp contract(off)
-    const uint32_t lane = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
-    const float a = nn__silicon__half_to_float(values[lane]), b = nn__silicon__half_to_float(values[lane + AMD_ROCM_BASE__ZZPRIVATE_WAVE]);
-    float lo = a * a, hi = b * b;
-    for (uint32_t m = 1u; m < AMD_ROCM_BASE__ZZPRIVATE_WAVE; m <<= 1) {
-        lo = lo + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(lo, (int)m);
-        hi = hi + AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(hi, (int)m);
+/* ══ ⭐ nn's ORDER OVER A HEAD OF 128 (NN-290's 1a, ⚖ 2026-12-18 "go with P=64") ══════════════════════════════════════
+ * nn's reductions (▶ nn's `nn__reduce__zzpackage_partials`): a vector's 4-byte units dealt round-robin to 64 partials, each
+ * a fused multiply-add chain from +0, then the fixed halving tree. Over 128 halves a unit is two elements, so partial `p`
+ * is unit `p` — fma(x₂ₚ₊₁², fma(x₂ₚ², +0)) — one a lane of a wave; over 128 floats a unit is one term, so partial `p` is
+ * terms `p` and `p + 64`, and a lane holding all of them makes the tree itself. Every sum and product is said as nn says
+ * it (`nn_base__float__add`, `…multiply`, `…multiply_add`), never left to the compiler's contraction. */
+/* The halving tree over a wave's 64 partials, partial `l` at lane `l`: the sum, on every lane of the wave. */
+static __device__ inline float amd_rocm_base__zzpackage_wave_tree(float partial) {
+    const uint32_t l = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
+    for (uint32_t h = AMD_ROCM_BASE__ZZPRIVATE_WAVE / 2u; h >= 1u; h /= 2u) {
+        const float other = __int_as_float(AMD_ROCM_BASE__ZZPACKAGE_SHFL(__float_as_int(partial), (int)(l + h)));
+        if (l < h) partial = nn_base__float__add(partial, other);
+        if (h == 1u) break;
     }
-    return lo + hi;
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, partial), 0));
+}
+/* The squares of 128 halves, a lane of each wave its unit `l` — the two halves it holds, `x0` and `x1`: the sum, nn's, on
+ *   every lane. */
+static __device__ inline float amd_rocm_base__zzpackage_unit_squares(float x0, float x1) {
+    return amd_rocm_base__zzpackage_wave_tree(nn_base__float__multiply_add(x1, x1, nn_base__float__multiply_add(x0, x0, 0.0f)));
+}
+/* ...of the 128 halves at `v` (on 4 bytes), read a unit a lane. */
+static __device__ inline float amd_rocm_base__zzpackage_squares128_1a(const uint16_t* v) {
+    const uint32_t l = (uint32_t)(nn__silicon__lane() % AMD_ROCM_BASE__ZZPRIVATE_WAVE);
+    const uint32_t word = ((const uint32_t*)(const void*)v)[l];
+    return amd_rocm_base__zzpackage_unit_squares(nn__silicon__half_to_float((uint16_t)(word & 0xFFFFu)),
+                                                 nn__silicon__half_to_float((uint16_t)(word >> 16)));
+}
+/* ...made by one lane alone, the 64 units its partials and the tree in its registers: the same float as the wave's. */
+static __device__ inline float amd_rocm_base__zzpackage_row_squares128_1a(const uint16_t* v) {
+    const uint32_t* words = (const uint32_t*)(const void*)v;
+    float p[32];
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const uint32_t a = words[i], b = words[i + 32u];
+        const float a0 = nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)), a1 = nn__silicon__half_to_float((uint16_t)(a >> 16));
+        const float b0 = nn__silicon__half_to_float((uint16_t)(b & 0xFFFFu)), b1 = nn__silicon__half_to_float((uint16_t)(b >> 16));
+        p[i] = nn_base__float__add(nn_base__float__multiply_add(a1, a1, nn_base__float__multiply_add(a0, a0, 0.0f)),
+                                   nn_base__float__multiply_add(b1, b1, nn_base__float__multiply_add(b0, b0, 0.0f)));
+    }
+#pragma unroll
+    for (uint32_t h = 16u; h >= 1u; h /= 2u) {
+#pragma unroll
+        for (uint32_t i = 0u; i < h; ++i) p[i] = nn_base__float__add(p[i], p[i + h]);
+        if (h == 1u) break;
+    }
+    return p[0];
+}
+/* A column's sum over its 128 float terms, the lane alone: partial `p` the terms `p` and `p + 64`, the tree. `SCALED` false:
+ *   term `i` is fma(col_i, h_i, ·) — Sᵀk, Sᵀq; true: fma(col_i · h_i rounded, scale, ·) — KDA's Sᵀk with `inv_k`. `h` is read
+ *   by the scalar unit (▶ `zzpackage_scalar_half`). */
+template <bool SCALED>
+static __device__ __forceinline__ float amd_rocm_base__zzpackage_column128_1a(const float* col, const uint16_t* h, float scale) {
+    float p[32];
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        float pair[2];
+#pragma unroll
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            const uint32_t a = i + 32u * s, b = a + 64u;
+            const float ha = amd_rocm_base__zzpackage_scalar_half(h, a), hb = amd_rocm_base__zzpackage_scalar_half(h, b);
+            pair[s] = SCALED ? nn_base__float__multiply_add(nn_base__float__multiply(col[b], hb), scale,
+                                                            nn_base__float__multiply_add(nn_base__float__multiply(col[a], ha), scale, 0.0f))
+                             : nn_base__float__multiply_add(col[b], hb, nn_base__float__multiply_add(col[a], ha, 0.0f));
+        }
+        p[i] = nn_base__float__add(pair[0], pair[1]);
+    }
+#pragma unroll
+    for (uint32_t h2 = 16u; h2 >= 1u; h2 /= 2u) {
+#pragma unroll
+        for (uint32_t i = 0u; i < h2; ++i) p[i] = nn_base__float__add(p[i], p[i + h2]);
+        if (h2 == 1u) break;
+    }
+    return p[0];
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_AMD_ROCM_BASE_OVERRIDES_KERNELS_CUH */

@@ -48,6 +48,7 @@ LANES_MAX = 256        # nn's `NN__SILICON__LANES_MAX`: the fold's scratch, one 
 AT = FAMILY + '__zzprivate_at'
 RO_AT = FAMILY + '__zzprivate_ro_at'
 READ_ONLY = FAMILY.upper() + '__READ_ONLY'   # the macro a card's build defines to hand its kernels the read-only arenas
+SUB_GROUPS = FAMILY.upper() + '__SUB_GROUPS'  # the macro a card's build defines where its OpenCL has Intel's sub-groups
 INLINE = FAMILY.upper() + '__INLINE'         # what every function of the program is written with: nothing, or what a family's build defines
 # the family's own kernels, read after nn's card side: the doors it runs faster than nn's generic body launch them by name
 OVERRIDES = os.path.join(HERE, '..', 'src', 'silicon_families', FAMILY, 'overrides', 'kernels.cuh')
@@ -64,7 +65,7 @@ SPELLINGS = ('#define constexpr const\n#define static_assert _Static_assert\n'
 # ⛳ THE FAMILY'S ANSWERS ARE `nn_khronos_opencl1_base__silicon__<p>`, named to nn's doors by `NN__SILICON__<P>__ANSWER` before
 #   nn's `gpu/silicon.cuh` is read, so the bodies reach the parser calling them; the kernels this writes call them too.
 PRIMITIVES = ('expf', 'sqrtf', 'logf', 'cosf', 'sinf', 'lane', 'lanes', 'block', 'blocks', 'lanes_sum', 'lanes_max',
-              'lanes_sums', 'half_to_float', 'dot2', 'gemm_tile')
+              'lanes_sums', 'lanes_trees', 'half_to_float', 'dot2', 'gemm_tile')
 ANSWERS = ''.join('#define NN__SILICON__%s__ANSWER nn_khronos_opencl1_base__silicon__%s\n' % (p.upper(), p) for p in PRIMITIVES)
 FIRST = two.FIRST.replace('nn__silicon__', 'nn_khronos_opencl1_base__silicon__')
 # what the bodies call of the family, as the parser sees it; the definitions are written in their place
@@ -81,6 +82,7 @@ SILICON = {
     'nn_khronos_opencl1_base__silicon__lanes_sum':  'float nn_khronos_opencl1_base__silicon__lanes_sum(float part);',
     'nn_khronos_opencl1_base__silicon__lanes_max':  'float nn_khronos_opencl1_base__silicon__lanes_max(float part);',
     'nn_khronos_opencl1_base__silicon__lanes_sums': 'void nn_khronos_opencl1_base__silicon__lanes_sums(float* parts, uint n);',
+    'nn_khronos_opencl1_base__silicon__lanes_trees': 'void nn_khronos_opencl1_base__silicon__lanes_trees(float* parts, uint n);',
     'khronos_opencl1_base__zzpackage_lanes_sum_each': 'float khronos_opencl1_base__zzpackage_lanes_sum_each(float part, uint width);',
     'khronos_opencl1_base__zzpackage_lanes_hadamard': 'float khronos_opencl1_base__zzpackage_lanes_hadamard(float v, uint width);',
     'khronos_opencl1_base__zzpackage_levels_stage': 'void khronos_opencl1_base__zzpackage_levels_stage(const float* table);',
@@ -90,13 +92,17 @@ SILICON = {
     'nn_khronos_opencl1_base__silicon__dot2': 'float nn_khronos_opencl1_base__silicon__dot2(uint a, uint b, float c);',
     'khronos_opencl1_base__zzpackage_dot4': 'int khronos_opencl1_base__zzpackage_dot4(uint a, uint b, int c);',
     'khronos_opencl1_base__zzpackage_lanes_sum_each_int': 'int khronos_opencl1_base__zzpackage_lanes_sum_each_int(int part, uint width);',
+    'khronos_opencl1_base__zzpackage_run16_sum': 'float khronos_opencl1_base__zzpackage_run16_sum(float part);',
+    'khronos_opencl1_base__zzpackage_run8_sum': 'float khronos_opencl1_base__zzpackage_run8_sum(float part);',
+    'khronos_opencl1_base__zzpackage_dot_halves_alone': 'float khronos_opencl1_base__zzpackage_dot_halves_alone(const ushort* a, const ushort* b, uint length);',
     'khronos_opencl1_base__zzpackage_a_quantise': 'uint khronos_opencl1_base__zzpackage_a_quantise(ushort h, float inverse);',
     'khronos_opencl1_base__zzpackage_a_value': 'float khronos_opencl1_base__zzpackage_a_value(int sum, float c, ushort scale, float third);',
 }
-FOLDS = ('nn_khronos_opencl1_base__silicon__lanes_sum', 'nn_khronos_opencl1_base__silicon__lanes_max', 'nn_khronos_opencl1_base__silicon__lanes_sums', 'khronos_opencl1_base__zzpackage_lanes_sum_each',
+FOLDS = ('nn_khronos_opencl1_base__silicon__lanes_sum', 'nn_khronos_opencl1_base__silicon__lanes_max', 'nn_khronos_opencl1_base__silicon__lanes_sums', 'nn_khronos_opencl1_base__silicon__lanes_trees', 'khronos_opencl1_base__zzpackage_lanes_sum_each',
          'khronos_opencl1_base__zzpackage_lanes_hadamard', 'khronos_opencl1_base__zzpackage_levels_stage',
          'khronos_opencl1_base__zzpackage_level4', 'khronos_opencl1_base__zzpackage_level8',
-         'khronos_opencl1_base__zzpackage_lanes_sum_each_int')
+         'khronos_opencl1_base__zzpackage_lanes_sum_each_int', 'khronos_opencl1_base__zzpackage_run16_sum',
+         'khronos_opencl1_base__zzpackage_run8_sum')
 # ⛳ THE FOLDS WAIT FOR THE WHOLE BLOCK, as `work_group_reduce_add` does in the 2.0 family: every lane of the block reaches
 #   each one, which nn's bodies already promise. The order of the sum is a tree over the lanes, the same every run.
 DEFINITIONS = r'''
@@ -152,6 +158,20 @@ static inline float nn_khronos_opencl1_base__silicon__lanes_max(float part, __lo
 static inline void nn_khronos_opencl1_base__silicon__lanes_sums(float* parts, uint n, __local float* zz_lanes) {
     for (uint k = 0u; k < n; ++k) parts[k] = nn_khronos_opencl1_base__silicon__lanes_sum(parts[k], zz_lanes);
 }
+/* nn's tree over the partials: the first 64 lanes' partials of a sum into the block's shared memory, one wait, every lane
+ * reads the 64 and adds them in the tree's order, one wait before the memory is used again. */
+static inline void nn_khronos_opencl1_base__silicon__lanes_trees(float* parts, uint n, __local float* zz_lanes) {
+    const uint i = (uint)get_local_id(0);
+    for (uint k = 0u; k < n; ++k) {
+        if (i < 64u) zz_lanes[i] = parts[k];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float t[64];
+        for (uint j = 0u; j < 64u; ++j) t[j] = zz_lanes[j];
+        for (uint h = 32u; h >= 1u; h /= 2u) for (uint j = 0u; j < h; ++j) t[j] = t[j] + t[j + h];
+        parts[k] = t[0];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
 /* The sum over each run of `width` lanes (a power of two dividing the block), every lane of a run its run's: a fold of
  * its own a run, all of them at once — the family's overrides' many outputs a block (nn's bodies never call it). */
 static inline float khronos_opencl1_base__zzpackage_lanes_sum_each(float part, uint width, __local float* zz_lanes) {
@@ -194,7 +214,63 @@ static inline int khronos_opencl1_base__zzpackage_lanes_sum_each_int(int part, u
     barrier(CLK_LOCAL_MEM_FENCE);
     return all;
 }
+/* The sum over each run of 16 lanes, every lane of a run its run's: `lanes_sum_each(part, 16)`'s tree — spans 8, 4, 2, 1, a
+ * lane adding the lane `span` past it — by the sub-group's shuffles where the program is built with Intel's sub-groups and
+ * the calling kernel's sub-groups are its runs (▶ overrides/kernels.cuh's `SUB_GROUP_16_ROWS`): lane `j` adds lane `j ^ span`,
+ * so lane 0 adds the tree's pairs in the tree's order and every other lane the same pairs, the two operands of an addition
+ * the other way round — the same bits, an IEEE sum being commutative. No wait for the block where the shared memory's fold
+ * waits a step. */
+static inline float khronos_opencl1_base__zzpackage_run16_sum(float part, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__SUB_GROUPS
+    float v = part;
+    v = v + intel_sub_group_shuffle_xor(v, 8u);
+    v = v + intel_sub_group_shuffle_xor(v, 4u);
+    v = v + intel_sub_group_shuffle_xor(v, 2u);
+    v = v + intel_sub_group_shuffle_xor(v, 1u);
+    return v;
+#else
+    return khronos_opencl1_base__zzpackage_lanes_sum_each(part, 16u, zz_lanes);
+#endif
+}
+/* …and over each run of 8, `lanes_sum_each(part, 8)`'s tree — spans 4, 2, 1 — the same way: a sub-group of 16 two runs, a
+ * lane's partners `j ^ span` within its own. */
+static inline float khronos_opencl1_base__zzpackage_run8_sum(float part, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__SUB_GROUPS
+    float v = part;
+    v = v + intel_sub_group_shuffle_xor(v, 4u);
+    v = v + intel_sub_group_shuffle_xor(v, 2u);
+    v = v + intel_sub_group_shuffle_xor(v, 1u);
+    return v;
+#else
+    return khronos_opencl1_base__zzpackage_lanes_sum_each(part, 8u, zz_lanes);
+#endif
+}
 static inline float nn_khronos_opencl1_base__silicon__half_to_float(ushort h) { return vload_half(0, (const half*)&h); }
+/* Two rows of halves' dot by one lane: nn's `nn__reduce__zzprivate_dot_halves` — units of two elements, unit u to partial
+ * u mod 64, partial i (below 32) the chain of units i, i + 64, … and partial i + 32 of units i + 32, i + 96, …, each element
+ * onto its unit's chain in order, the tree's first step (i with i + 32) as they come, then its steps 16 … 1: the same fused
+ * multiply-adds and adds in the same order. */
+static inline float khronos_opencl1_base__zzpackage_dot_halves_alone(const __global ushort* a, const __global ushort* b, uint length) {
+#pragma OPENCL FP_CONTRACT OFF
+    float p[32];
+    for (uint i = 0u; i < 32u; ++i) {
+        float lo = 0.0f, hi = 0.0f;
+        for (uint c = 2u * i; c < length; c += 128u) {
+            lo = fma(vload_half(c, (const __global half*)a), vload_half(c, (const __global half*)b), lo);
+            if (c + 1u < length) lo = fma(vload_half(c + 1u, (const __global half*)a), vload_half(c + 1u, (const __global half*)b), lo);
+        }
+        for (uint c = 2u * i + 64u; c < length; c += 128u) {
+            hi = fma(vload_half(c, (const __global half*)a), vload_half(c, (const __global half*)b), hi);
+            if (c + 1u < length) hi = fma(vload_half(c + 1u, (const __global half*)a), vload_half(c + 1u, (const __global half*)b), hi);
+        }
+        p[i] = lo + hi;
+    }
+    for (uint h = 16u; h >= 1u; h /= 2u) {
+        for (uint i = 0u; i < h; ++i) p[i] = p[i] + p[i + h];
+        if (h == 1u) break;
+    }
+    return p[0];
+}
 /* NN-272's A: a half quantised by `127 / m` and rounded half away from zero, as an int8's byte; and a row's value from its
  * integer, the combined scale first (`c = m / 127`, then `(c · s_r) · (1/127)`, then the float times it). Their products
  * are rounded each, never fused into the add after them, as nn's host body rounds them. */
@@ -333,6 +409,13 @@ def read_only_rows():
     """The family's kernels that read through the read-only arenas (`overrides/kernels.cuh`'s `READ_ONLY_ROWS`), by kernel."""
     text = open(OVERRIDES, encoding='utf-8').read()
     at = text.find('#define %s__READ_ONLY_ROWS(X)' % FAMILY.upper())
+    return set() if at < 0 else {b + '__kernel' for b in re.findall(r'X\((\w+)\)', text[at:].split('\n\n', 1)[0])}
+
+
+def sub_group_16_rows():
+    """The family's kernels that run as sub-groups of 16 lanes (`overrides/kernels.cuh`'s `SUB_GROUP_16_ROWS`), by kernel."""
+    text = open(OVERRIDES, encoding='utf-8').read()
+    at = text.find('#define %s__SUB_GROUP_16_ROWS(X)' % FAMILY.upper())
     return set() if at < 0 else {b + '__kernel' for b in re.findall(r'X\((\w+)\)', text[at:].split('\n\n', 1)[0])}
 
 
@@ -563,7 +646,7 @@ class Program:
                 return self.ret.get(name)
             if name in FOLDS:
                 self.folds.add(fn)
-                if name == 'nn_khronos_opencl1_base__silicon__lanes_sums' and got and got[0]:
+                if name in ('nn_khronos_opencl1_base__silicon__lanes_sums', 'nn_khronos_opencl1_base__silicon__lanes_trees') and got and got[0]:
                     unify(got[0], [Space(P, 'the folds\' parts')], '%s, calling %s' % (fn, name))
             return None
         if isinstance(e, c_ast.ArrayRef):
@@ -846,7 +929,7 @@ def mentions(e, names):
     return bool(found)
 
 
-def write(prog, roots, ext_skip, raw_typedefs, definitions):
+def write(prog, roots, ext_skip, raw_typedefs, definitions, sub_group_16=frozenset()):
     gen = c_generator.CGenerator()
     out, written = [], set()
     for i, e in enumerate(prog.ast.ext):
@@ -893,6 +976,9 @@ def write(prog, roots, ext_skip, raw_typedefs, definitions):
                                   '  __local float zz_scratch[%s];\n  __local float* zz_lanes = zz_scratch + %s;\n' % (SCRATCH, FOLD_AT)
                                   if n in prog.needs_lanes else ''),
                               text, count=1, flags=re.S)
+            if n in sub_group_16:
+                # ⭐ A KERNEL WHOSE RUNS ARE SUB-GROUPS: 16 lanes on a card built with Intel's sub-groups (▶ `run16_sum`)
+                text = '#ifdef %s\n__attribute__((intel_reqd_sub_group_size(16)))\n#endif\n' % SUB_GROUPS + text
             out.append(text)
             continue
         if isinstance(e, c_ast.Typedef) and e.name in raw_typedefs:
@@ -932,6 +1018,9 @@ def main():
         source += kernel(fn, params, run)
         roots.append(fn + '__kernel')
     ro_roots = read_only_rows()
+    sg_roots = sub_group_16_rows()
+    if sg_roots - set(roots):
+        sys.exit('⛔ SUB_GROUP_16_ROWS names a kernel the program does not have: %s' % ', '.join(sorted(sg_roots - set(roots))))
     if ro_roots - set(roots):
         sys.exit('⛔ READ_ONLY_ROWS names a kernel the program does not have: %s' % ', '.join(sorted(ro_roots - set(roots))))
     # ⛳ A TYPE WITH AN ALIGNMENT IS WRITTEN AS IT WAS: the parser takes no attributes, so it reads one without and the
@@ -971,7 +1060,7 @@ def main():
     prog.read_only(ro_roots, roots)
     rewrite(prog, set(roots))
     definitions = preprocess('#include "%s"\n%s' % (os.path.join(two.PK, 'nn', 'contracts', 'defaults.cuh'), DEFINITIONS), tmp, dial)
-    text = write(prog, set(roots), skip, raw, definitions)
+    text = two.long_literals(write(prog, set(roots), skip, raw, definitions, sg_roots))   # ▶ the 2.0 generator's LONG_LONG
     if os.path.exists(two.CLANG):
         cl = os.path.join(tmp, 'k.cl'); open(cl, 'w').write(text)
         for macro in ([], ['-D' + READ_ONLY]):   # the program both ways a card builds it

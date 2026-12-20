@@ -51,12 +51,6 @@ static inline void amd_rocm_base__override_doors(nn__dispatcher* nn) {
     nn->nn__expert__multiply_fp16 = nn_amd_rocm_base__expert__multiply_fp16;
     nn->nn__expert__rows_sum      = nn_amd_rocm_base__expert__rows_sum;
     nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16        = nn_amd_rocm_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16;
-    nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16   = nn_amd_rocm_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16;
-    nn->nn__expert__rows_sum_int8                                       = nn_amd_rocm_base__expert__rows_sum_int8;
-    nn->nn__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16     = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16 = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_int16_tq_tqfp16_fp16     = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_int16_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_sum_int16_tq_tqfp16_fp16 = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_sum_int16_tq_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16     = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16 = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16 = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16;

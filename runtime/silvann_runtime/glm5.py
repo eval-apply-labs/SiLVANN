@@ -236,10 +236,20 @@ class Glm5(Generates):
         # a card's share of each width: all of it on one card
         self.KHC, self.QHC = self.KH // self.P, self.QH // self.P
         self.KWC, self.IC, self.MC = self.KHC * self.KD, self.INTER // self.P, self.MINTER // self.P
-        # the routed experts' products in integers on the CPU (nn's int8 gemvs) on every x86 processor, exact on Arm —
-        #   every model's default (▶ `experts_file.int8`): `MEASURED` node03's AVX2, the
-        #   35B's decode 8-12% faster in integers (measurements/2026-11-27_experts_int8_avx2_node03.md)
-        self.EXPERTS_INT8 = experts_file.int8(experts_int8, machine, tier=float(card_experts_gb or 0) > 0)
+        # ⭐ THE ROUTED EXPERTS' ARITHMETIC, ONE FOR THE MACHINE (▶ `experts_file.arithmetic`, NN-272): A — x in int8 with one
+        #   scale a vector, a row one int32 (src/docs/design/pending/integer_experts.md §1, §3) — or exact. The CPU computes
+        #   experts and a card beside it where it holds some (its tier, `card_experts_gb`): A where the two are mixed and the card's family answers
+        #   A's doors, A on the CPU alone where its family prefers it, exact elsewhere; `experts_int8` true A, false exact.
+        #   The experts split over the sockets (`sockets` 2) take it too — ⚖ 2026-12-17 *"ok go with b"*: each socket's
+        #   part of a down's input its own scale and its own float step, the parts added; deterministic a config, two
+        #   sockets' bits not one socket's. The tables' cell (EXP__INT8): 0 exact, 3 A — the CPU's, and the
+        #   card's where the machine's is A and its family answers A's doors.
+        a = (not self.ON_CARD
+             and experts_file.arithmetic(experts_int8, machine, cpu=True, card=float(card_experts_gb or 0) > 0) == "a")
+        self.CPU_CELL = 3 if a else 0
+        self.CARD_CELL = 3 if a and getattr(machine, "silicon", None) in experts_file.A_FAMILIES else 0
+        # whether any side's experts compute in integers — the two forms' bound reads it (▶ test/two_forms.py)
+        self.EXPERTS_INT8 = self.CPU_CELL != 0 or self.CARD_CELL != 0
         # ⭐ THE CARD'S TIER OF ROUTED EXPERTS (NN-48): `card_experts_gb` of whole experts on the card, which computes the
         #   picks it holds while the CPU computes the rest. An expert the CPU computed earns a slot by nn's qualifier — three
         #   calls, the older of its last two newer than the card's least recent resident's — and is stitched from the
@@ -1655,7 +1665,7 @@ class Glm5(Generates):
                     fed[l] = "src%d" % l
                 cells = [n("signs"), n("zero_h"), n("kscratch"), l, self.T_CEXP, cp.at_up_lut - cp.at_up_data,
                          cp.at_down_data - cp.at_up_data, cp.at_down_lut - cp.at_up_data, H, self.MINTER,
-                         self.EXPERTS, self.TOPK, self.E_D, 0, self.EXPERTS, 0, self.LIMIT, 0] + self._masked(k, l, "moe")
+                         self.EXPERTS, self.TOPK, self.E_D, 0, self.EXPERTS, self.CARD_CELL, self.LIMIT, 0] + self._masked(k, l, "moe")
                 m.table(n("exk%d" % l), cells)
                 # a prompt chunk's, its own scratch: card 0's tier takes a chunk's picks
                 if self.CH and k == 0:
@@ -1698,7 +1708,7 @@ class Glm5(Generates):
                         m.table("ex%d_%d" % (l, i), [c("signs"), c("zero"), c("scratch"), l, 0, p.at_up_lut - p.at_up_data,
                                                      p.at_down_data - p.at_up_data, p.at_down_lut - p.at_up_data, H, self.PI,
                                                      self.EXPERTS, self.TOPK, self.E_D, 0, self.EXPERTS,
-                                                     1 if self.EXPERTS_INT8 else 0, self.LIMIT] + self._experts_tail(cpu["w"], l))
+                                                     self.CPU_CELL, self.LIMIT] + self._experts_tail(cpu["w"], l))
             m.act_as(CARD)
 
     def _next_moe(self, l):
@@ -2272,7 +2282,7 @@ class Glm5(Generates):
                     m.table("exr%d_%d" % (l, i), [c("signs"), c("zero"), c("rscratch"), l, 0, p.at_up_lut - p.at_up_data,
                                                   p.at_down_data - p.at_up_data, p.at_down_lut - p.at_up_data, H, self.PI,
                                                   self.EXPERTS, self.TOPK, self.E_D, 0, self.EXPERTS,
-                                                  1 if self.EXPERTS_INT8 else 0, self.LIMIT] + self._experts_tail(cpu["w"], l))
+                                                  self.CPU_CELL, self.LIMIT] + self._experts_tail(cpu["w"], l))
         m.act_as(CARD)
 
     def _rows_procedures(self):

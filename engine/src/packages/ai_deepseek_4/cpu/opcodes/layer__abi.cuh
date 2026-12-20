@@ -572,7 +572,7 @@ static bool ai_deepseek_4__experts__zzprivate_routed(uint64_t table, const uint6
     out->bits = v[AI_DEEPSEEK_4__EXP__D];
     out->up_lut = v[AI_DEEPSEEK_4__EXP__UP_LUT]; out->down = v[AI_DEEPSEEK_4__EXP__DOWN]; out->down_lut = v[AI_DEEPSEEK_4__EXP__DOWN_LUT];
     out->first = v[AI_DEEPSEEK_4__EXP__FIRST]; out->count = v[AI_DEEPSEEK_4__EXP__COUNT];
-    out->int8 = v[AI_DEEPSEEK_4__EXP__INT8] == 1u; out->limit = r[AI_DEEPSEEK_4__EXP__LIMIT];
+    out->int8_vector = v[AI_DEEPSEEK_4__EXP__INT8] == 3u; out->limit = r[AI_DEEPSEEK_4__EXP__LIMIT];
     out->signs = at[AI_DEEPSEEK_4__EXP__SIGNS]; out->zero = at[AI_DEEPSEEK_4__EXP__ZERO];
     out->scratch = at[AI_DEEPSEEK_4__EXP__SCRATCH]; out->scratch_room = room[AI_DEEPSEEK_4__EXP__SCRATCH];
     out->hand_bytes = AI_DEEPSEEK_4__HAND(H, K); out->picks_at = AI_DEEPSEEK_4__HAND_PICKS(H, K); out->batch = AI_DEEPSEEK_4__EXP__BATCH;
@@ -596,7 +596,7 @@ static sys__heap_node ai_deepseek_4__experts__zzabi_apply(const sys__heap_node* 
                                               AI_DEEPSEEK_4__EXP__TABLE, at, room, v, r))
         return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     const uint64_t H = v[AI_DEEPSEEK_4__EXP__HIDDEN], K = v[AI_DEEPSEEK_4__EXP__TOP_K];
-    if (K > AI_DEEPSEEK_4__TOP_K_MAX || v[AI_DEEPSEEK_4__EXP__INT8] > 1u || !nn__primitives__fits(H + K, h_room)
+    if (K > AI_DEEPSEEK_4__TOP_K_MAX || (v[AI_DEEPSEEK_4__EXP__INT8] != 0u && v[AI_DEEPSEEK_4__EXP__INT8] != 3u) || !nn__primitives__fits(H + K, h_room)
      || !nn__primitives__fits(H, r_room) || !nn__primitives__fits(H, room[AI_DEEPSEEK_4__EXP__ZERO]))
         return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     nn__routed rt;
@@ -1056,7 +1056,7 @@ static sys__heap_node ai_deepseek_4__experts_rows__zzabi_apply(const sys__heap_n
                                               AI_DEEPSEEK_4__EXP__TABLE, at, room, v, r))
         return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     const uint64_t H = v[AI_DEEPSEEK_4__EXP__HIDDEN], K = v[AI_DEEPSEEK_4__EXP__TOP_K];
-    if (n == 0u || n > AI_DEEPSEEK_4__ROWS_MAX || K > AI_DEEPSEEK_4__TOP_K_MAX || v[AI_DEEPSEEK_4__EXP__INT8] > 1u
+    if (n == 0u || n > AI_DEEPSEEK_4__ROWS_MAX || K > AI_DEEPSEEK_4__TOP_K_MAX || (v[AI_DEEPSEEK_4__EXP__INT8] != 0u && v[AI_DEEPSEEK_4__EXP__INT8] != 3u)
      || h_room / AI_DEEPSEEK_4__HAND(H, K) < n || !nn__primitives__fits(n * H, r_room))
         return sys__engine__abi__error(AI_DEEPSEEK_4__LAYER__FAULT_TABLE);
     nn__routed rt;

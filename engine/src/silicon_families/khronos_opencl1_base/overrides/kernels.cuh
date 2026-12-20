@@ -7,13 +7,14 @@
  * side, works out every pointer's space as it does nn's, and writes a `__kernel` for each row of
  * `KHRONOS_OPENCL1_BASE__OVERRIDE_ROWS`, called `<row>__kernel`, which the doors launch by name. Nothing here is compiled
  * into the family's binary.
- * ⭐ THE GEMVS AND THE ROTATION (NN-96) ARE NOT nn's BYTES: their products are nn's, added in an order of the family's own —
- *   a run of 16 lanes a row, folded together (`lanes_sum_each`); the butterfly (`lanes_hadamard`) — within the bench's
- *   bound of nn's host body, as `nvidia_cuda12`'s and `amd_rocm6_wave64`'s are. The two-input gemv runs the one-input
- *   kernel an input at a time, so its answers are the one-input door's bytes.
- * ⭐ EVERY OTHER OUTPUT IS nn's TO THE BIT: the same products added in the same order as nn's card body, and every sum
- *   across a block nn's fold of it over the same lanes (or over the lanes nn's door gives with the rest zeros, which the fold
- *   adds first, at its widest span). What is the family's own is what a lane keeps between rows and how many outputs a block
+ * ⭐ EVERY OUTPUT IS nn's TO THE BIT where nn rules the order (NN-290, ⚖ 2026-12-18 "go with 1a, 2a, the deltanet fma form
+ *   and 5" · "go with P=64"): every sum's 4-byte units dealt to 64 partials, each an fma chain from +0, the halving tree —
+ *   the GEMVs, the norms, the dots, the logits, KDA's — and the rotations the butterfly, spans rising, 1/√b at the end. A
+ *   partial's chain is one lane's; the tree is the lane's own steps and then a fold over lanes whose spans are its last
+ *   ones, or the partials pushed as they come (▶ A LONE CHAIN'S TREE). The expert GEMM's sums are its own operation's
+ *   (⚖ 2026-12-15), the same products added in the same order as nn's card body with every sum across a block nn's fold
+ *   over the same lanes. The two-input gemv runs the one-input kernel an input at a time, so its answers are the
+ *   one-input door's bytes. What is the family's own is what a lane keeps between rows and how many outputs a block
  *   makes:
  *   · KDA's steps — a lane's column of the state in its private memory for every row, read and written once a call
  *   · MLA's absorb — a weight loaded once for `R` rows on an integrated GPU, a row a work item on a discrete card
@@ -32,7 +33,65 @@
  *   loads for fewer, wider work items. The doors choose by the device (▶ doors.cuh). `REASONED` from that premise; tested
  *   on the RTX 5060 Ti through NVIDIA's OpenCL, each shape forced, never on an integrated GPU. */
 
-/* ⭐ KDA's STEPS OVER A PROMPT'S ROWS AT A HEAD OF 128 — nn's `nn__matrix__attention_kimi_delta_step_decayed`, a block a head and a lane a column. */
+/* ⭐ A LONE CHAIN'S TREE AS ITS PARTIALS COME (NN-290's 1a): partials made one after another in the order 0, 32, 16, 48, 8, …
+ *   (partial `reversed(n)` n-th, its six bits reversed) and each pushed — every pair, quad, … added as soon as it is whole,
+ *   the lower first — leave the halving tree's sum in `stack[0]` after the 64th: tree step h adds partial i + partial i + h,
+ *   and in this order those two are neighbours of the same height. Seven floats a sum where the tree holds 64. */
+static __device__ inline uint32_t khronos_opencl1_base__zzprivate_reversed(uint32_t n) {
+    return ((n & 1u) << 5) | ((n & 2u) << 3) | ((n & 4u) << 1) | ((n & 8u) >> 1) | ((n & 16u) >> 3) | ((n & 32u) >> 5);
+}
+
+/* ⭐ KDA's SUMS IN nn's ORDER AT A HEAD OF 128 (NN-290's 1a, ▶ nn's `nn__kda__zzprivate_step_head`), a block of 128 lanes a
+ *   head and lane `j` column `j`:
+ *   · |v|² of a head's 128 halves — 64 units of two, unit u partial u: lane u below 64 makes its unit's chain, and the
+ *     block's fold (spans 64 … 1, the upper lanes' +0 first) is the halving tree; every lane has it
+ *   · (Sᵀk)_j and o_j — a float term a unit, partial p terms p and p + 64, fma(t_{p+64}, ·, fma(t_p, ·, +0)), then the tree,
+ *     in the lane's private memory; the update S_ij ← fma(k_i · inv_k, δ_j, S_ij), its product rounded first
+ *   · the readout's squares — the lanes' own halves, unit u lanes 2u and 2u + 1: a fold over each pair (two exact squares
+ *     rounded once, as the unit's chain), then the block's over the even lanes, the tree as above */
+static __device__ inline float khronos_opencl1_base__zzprivate_kda_norm(const uint16_t* v) {
+    const uint64_t u = nn__silicon__lane();
+    float part = 0.0f;
+    if (u < 64u) {
+        const float a = nn__silicon__half_to_float(v[2u * u]), b = nn__silicon__half_to_float(v[2u * u + 1u]);
+        part = nn_base__float__multiply_add(b, b, nn_base__float__multiply_add(a, a, 0.0f));
+    }
+    return nn__silicon__lanes_sum(part);
+}
+static __device__ inline float khronos_opencl1_base__zzprivate_kda_tree(float* p) {
+    for (uint32_t h = 16u; h >= 1u; h /= 2u)
+        for (uint32_t i = 0u; i < h; ++i) p[i] = nn_base__float__add(p[i], p[i + h]);
+    return p[0];
+}
+static __device__ inline float khronos_opencl1_base__zzprivate_kda_column(float* col, const uint16_t* q, const uint16_t* k, float vj, float beta,
+                                                                          float inv_k) {
+    float p[32];
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const float lo = nn_base__float__multiply_add(nn_base__float__multiply(col[i + 64u], nn__silicon__half_to_float(k[i + 64u])), inv_k,
+                         nn_base__float__multiply_add(nn_base__float__multiply(col[i], nn__silicon__half_to_float(k[i])), inv_k, 0.0f));
+        const float hi = nn_base__float__multiply_add(nn_base__float__multiply(col[i + 96u], nn__silicon__half_to_float(k[i + 96u])), inv_k,
+                         nn_base__float__multiply_add(nn_base__float__multiply(col[i + 32u], nn__silicon__half_to_float(k[i + 32u])), inv_k, 0.0f));
+        p[i] = nn_base__float__add(lo, hi);
+    }
+    const float delta = nn_base__float__multiply(nn_base__float__add(vj, -khronos_opencl1_base__zzprivate_kda_tree(p)), beta);
+    for (uint32_t i = 0u; i < 128u; ++i)
+        col[i] = nn_base__float__multiply_add(nn_base__float__multiply(nn__silicon__half_to_float(k[i]), inv_k), delta, col[i]);
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const float lo = nn_base__float__multiply_add(col[i + 64u], nn__silicon__half_to_float(q[i + 64u]),
+                         nn_base__float__multiply_add(col[i], nn__silicon__half_to_float(q[i]), 0.0f));
+        const float hi = nn_base__float__multiply_add(col[i + 96u], nn__silicon__half_to_float(q[i + 96u]),
+                         nn_base__float__multiply_add(col[i + 32u], nn__silicon__half_to_float(q[i + 32u]), 0.0f));
+        p[i] = nn_base__float__add(lo, hi);
+    }
+    return khronos_opencl1_base__zzprivate_kda_tree(p);
+}
+static __device__ inline float khronos_opencl1_base__zzprivate_kda_readout(float oj) {
+    const float unit = khronos_opencl1_base__zzpackage_lanes_sum_each(nn_base__float__multiply(oj, oj), 2u);
+    return nn__silicon__lanes_sum(nn__silicon__lane() % 2u == 0u ? unit : 0.0f);
+}
+
+/* ⭐ KDA's STEPS OVER A PROMPT'S ROWS AT A HEAD OF 128 — nn's `nn__matrix__attention_kimi_delta_step_decayed`, a block a head and a lane a column,
+ *   its sums nn's (▶ above): nn's bytes. */
 static __device__ inline void khronos_opencl1_base__zzprivate_kda_steps(float* state, const uint16_t* convolved, const float* eg, const uint16_t* b,
                                                                         const uint16_t* gate, const uint16_t* weight, uint16_t* out, uint64_t heads,
                                                                         float epsilon, uint64_t rows, unsigned int* overflowed) {
@@ -50,28 +109,12 @@ static __device__ inline void khronos_opencl1_base__zzprivate_kda_steps(float* s
             const uint16_t* k = ks + r;
             const float* e = eg + r;
             const float beta = 1.0f / (1.0f + nn__silicon__expf(-nn__silicon__half_to_float(b[t * heads + h])));
-            const float qi = nn__silicon__half_to_float(q[j]), ki = nn__silicon__half_to_float(k[j]);
-            float qq = 0.0f, kk = 0.0f;
-            qq += qi * qi;
-            kk += ki * ki;
-            const float inv_q = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(qq) + 1e-6f) / nn__silicon__sqrtf((float)D);
-            const float inv_k = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(kk) + 1e-6f);
-            float kv = 0.0f;
-            for (uint64_t i = 0u; i < D; ++i) {
-                col[i] *= e[i];
-                kv += col[i] * nn__silicon__half_to_float(k[i]) * inv_k;
-            }
-            const float delta = (nn__silicon__half_to_float(vs[r + j]) - kv) * beta;
-            float o = 0.0f;
-            for (uint64_t i = 0u; i < D; ++i) {
-                const float s = col[i] + nn__silicon__half_to_float(k[i]) * inv_k * delta;
-                col[i] = s;
-                o += s * nn__silicon__half_to_float(q[i]);
-            }
+            const float inv_q = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_norm(q) + 1e-6f) / nn__silicon__sqrtf((float)D);
+            const float inv_k = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_norm(k) + 1e-6f);
+            for (uint64_t i = 0u; i < D; ++i) col[i] *= e[i];
+            const float o = khronos_opencl1_base__zzprivate_kda_column(col, q, k, nn__silicon__half_to_float(vs[r + j]), beta, inv_k);
             const float oj = nn__silicon__half_to_float(nn_base__half__from_float(o * inv_q, overflowed));   /* rounded, as nn's readout is */
-            float oo = 0.0f;
-            oo += oj * oj;
-            const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(oo) / (float)D + epsilon);
+            const float scale = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_readout(oj) / (float)D + epsilon);
             const float gz = nn__silicon__half_to_float(gate[r + j]);
             out[r + j] = nn_base__half__from_float(oj * scale * nn__silicon__half_to_float(weight[j]) / (1.0f + nn__silicon__expf(-gz)), overflowed);
         }
@@ -80,7 +123,9 @@ static __device__ inline void khronos_opencl1_base__zzprivate_kda_steps(float* s
 }
 
 /* ⭐ MLA's ABSORB — nn's `absorb` and `absorb_rows`: an item a head's `lanes` columns over `R` rows, a lane a column, its sums
- *   `Σᵢ W[i][c] · q[i]`, `i` rising, as nn's lane adds them. */
+ *   `Σᵢ W[i][c] · q[i]` nn's (1a: units of two halves, unit u partial u mod 64, each a chain of fused multiply-adds from +0,
+ *   then the tree — ▶ nn's `nn__attention__zzprivate_absorb_head`, here as its partials come, ▶ A LONE CHAIN'S TREE), a
+ *   unit's weights read once for the item's rows. */
 static __device__ inline void khronos_opencl1_base__zzprivate_absorb(uint16_t* out, const uint16_t* query, const uint16_t* weights, uint64_t heads,
                                                                      uint64_t nope, uint64_t latent, uint64_t stride, float scale,
                                                                      uint64_t rows, unsigned int* overflowed, const uint64_t R) {
@@ -90,15 +135,26 @@ static __device__ inline void khronos_opencl1_base__zzprivate_absorb(uint16_t* o
         const uint64_t hc = x % hc_all, t0 = (x / hc_all) * R, h = hc / cgroups, c = (hc % cgroups) * n + nn__silicon__lane();
         if (c >= latent) continue;
         const uint16_t* w = weights + h * stride * latent + c;
-        float sum[16];
-        for (uint64_t r = 0u; r < R; ++r) sum[r] = 0.0f;
-        for (uint64_t i = 0u; i < nope; ++i) {
-            const float wf = nn__silicon__half_to_float(w[i * latent]);
-            for (uint64_t r = 0u; r < R; ++r)
-                if (t0 + r < rows) sum[r] += wf * nn__silicon__half_to_float(query[(t0 + r) * heads * nope + h * nope + i]);
+        float stack[16][7], part[16];
+        uint32_t depth = 0u;
+        for (uint32_t n = 0u; n < 64u; ++n) {
+            for (uint64_t r = 0u; r < R; ++r) part[r] = 0.0f;
+            for (uint64_t i = 2u * khronos_opencl1_base__zzprivate_reversed(n); i < nope; i += 128u)
+                for (uint64_t e = i; e < i + 2u && e < nope; ++e) {
+                    const float wf = nn__silicon__half_to_float(w[e * latent]);
+                    for (uint64_t r = 0u; r < R; ++r)
+                        if (t0 + r < rows)
+                            part[r] = nn_base__float__multiply_add(wf, nn__silicon__half_to_float(query[(t0 + r) * heads * nope + h * nope + e]), part[r]);
+                }
+            for (uint32_t m = n + 1u; (m & 1u) == 0u; m >>= 1) {
+                --depth;
+                for (uint64_t r = 0u; r < R; ++r) part[r] = nn_base__float__add(stack[r][depth], part[r]);
+            }
+            for (uint64_t r = 0u; r < R; ++r) stack[r][depth] = part[r];
+            ++depth;
         }
         for (uint64_t r = 0u; r < R; ++r)
-            if (t0 + r < rows) out[(t0 + r) * heads * latent + h * latent + c] = nn_base__half__from_float(sum[r] * scale, overflowed);
+            if (t0 + r < rows) out[(t0 + r) * heads * latent + h * latent + c] = nn_base__half__from_float(stack[r][0] * scale, overflowed);
     }
 }
 static __device__ inline void khronos_opencl1_base__zzprivate_absorb16(uint16_t* out, const uint16_t* query, const uint16_t* weights, uint64_t heads,
@@ -112,12 +168,12 @@ static __device__ inline void khronos_opencl1_base__zzprivate_absorb1(uint16_t* 
     khronos_opencl1_base__zzprivate_absorb(out, query, weights, heads, nope, latent, stride, scale, rows, overflowed, 1u);
 }
 
-/* ⭐ MLA's EXPAND OVER A LATENT OF AT MOST 512 — nn's `expand` and `expand_rows`: an output nn's fold over 256 lanes of lane
- *   `L`'s part over its columns `L` and `L + 256`. Here a run of 32 lanes makes an output, eight a block, its weights loaded
- *   once for `R` rows: lane `m` of a run makes the parts of nn's lanes `m + 32·q` (`q` below eight) and adds them as the fold's
- *   first three steps add them (lane `i` and lane `i + 128`, then `+ 64`, then `+ 32`), and the run's fold (`lanes_sum_each`)
- *   is the fold's last five steps over the same lanes — the same additions in the same order, so nn's bits, with five of the
- *   block's waits a row for eight outputs where folding each over the block is eight. */
+/* ⭐ MLA's EXPAND OVER A LATENT OF AT MOST 512 — nn's `expand` and `expand_rows`: an output nn's block sum over the latent (1a:
+ *   units of two halves, unit u partial u mod 64, each a chain of fused multiply-adds from +0, then the tree — ▶ nn's
+ *   `nn__attention__zzprivate_expand_one`). Here a run of 32 lanes makes an output, eight a block, its weights loaded once
+ *   for `R` rows: lane `m` of a run makes partials m and m + 32 — units m + 64k and m + 32 + 64k, at most four each — adds
+ *   them as the tree's first step does, and the run's fold (`lanes_sum_each`, spans 16 … 1) is the tree's other five —
+ *   nn's bits, with five of the block's waits a row for eight outputs. */
 static __device__ inline void khronos_opencl1_base__zzprivate_expand(uint16_t* out, const uint16_t* o, const uint16_t* weights, uint64_t heads,
                                                                      uint64_t width, uint64_t latent, uint64_t stride, uint64_t offset,
                                                                      uint64_t rows, unsigned int* overflowed, const uint64_t R) {
@@ -126,25 +182,26 @@ static __device__ inline void khronos_opencl1_base__zzprivate_expand(uint16_t* o
     for (uint64_t x = nn__silicon__block(); x < items; x += nn__silicon__blocks()) {
         const uint64_t hj = x % outs, t0 = (x / outs) * R, h = hj / per, j = (hj % per) * J + jr;
         const uint16_t* row = weights + (h * stride + offset + j) * latent;
-        float wv[16];                                       /* nn's lane `m + 32·q`'s two columns at `2q`, `2q + 1` */
-        for (uint64_t q = 0u; q < 8u; ++q)
-            for (uint64_t c = 0u; c < 2u; ++c) {
-                const uint64_t col = m + RUN * q + 256u * c;
-                wv[2u * q + c] = col < latent ? nn__silicon__half_to_float(row[col]) : 0.0f;
-            }
+        float wv[16];                                       /* partial m + 32q's units k: columns 2(m + 32q + 64k) and the next */
+        for (uint64_t q = 0u; q < 2u; ++q)
+            for (uint64_t k = 0u; k < 4u; ++k)
+                for (uint64_t e = 0u; e < 2u; ++e) {
+                    const uint64_t col = 2u * (m + RUN * q + 64u * k) + e;
+                    wv[8u * q + 2u * k + e] = col < latent ? nn__silicon__half_to_float(row[col]) : 0.0f;
+                }
         for (uint64_t r = 0u; r < R && t0 + r < rows; ++r) {
             const uint16_t* xr = o + (t0 + r) * heads * latent + h * latent;
-            float p[8];
-            for (uint64_t q = 0u; q < 8u; ++q) {
+            float p[2];
+            for (uint64_t q = 0u; q < 2u; ++q) {
                 float part = 0.0f;
-                for (uint64_t c = 0u; c < 2u; ++c) {
-                    const uint64_t col = m + RUN * q + 256u * c;
-                    if (col < latent) part += wv[2u * q + c] * nn__silicon__half_to_float(xr[col]);
-                }
+                for (uint64_t k = 0u; k < 4u; ++k)
+                    for (uint64_t e = 0u; e < 2u; ++e) {
+                        const uint64_t col = 2u * (m + RUN * q + 64u * k) + e;
+                        if (col < latent) part = nn_base__float__multiply_add(wv[8u * q + 2u * k + e], nn__silicon__half_to_float(xr[col]), part);
+                    }
                 p[q] = part;
             }
-            const float a0 = p[0] + p[4], a1 = p[1] + p[5], a2 = p[2] + p[6], a3 = p[3] + p[7];
-            const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each((a0 + a2) + (a1 + a3), (uint32_t)RUN);
+            const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each(nn_base__float__add(p[0], p[1]), (uint32_t)RUN);
             if (m == 0u) out[(t0 + r) * heads * width + h * width + j] = nn_base__half__from_float(sum, overflowed);
         }
     }
@@ -161,7 +218,9 @@ static __device__ inline void khronos_opencl1_base__zzprivate_expand32(uint16_t*
 }
 
 /* ⭐ THE INDEXER's POOL SCORES — nn's `nn__vector__attention_index_scores` and `nn__matrix__attention_index_scores`: a block of 64 lanes `G` pools of a row, lane `h` a
- *   head's chain of products over each as nn's lane makes it, and each pool's 64 parts folded as nn folds them. Row `u` is
+ *   head's dot with each (1a: units of two halves, as its partials come, ▶ A LONE CHAIN'S TREE) and its term as nn's
+ *   (`relu(dot) · w_h · 1/√heads`, each product rounded), a head a partial; each pool's 64 terms then folded by the block,
+ *   which is nn's tree over the heads' partials (▶ nn's `nn__index__zzprivate_score`). Row `u` is
  *   position `len0 + u − 1`, scoring its `(len0 + u) / kpool` finished pools; the one-row door is one row at `kpool` 1. */
 static __device__ inline void khronos_opencl1_base__zzprivate_index_scores(float* scores, uint64_t scores_row, const uint16_t* query,
                                                                            const uint16_t* weight, const uint16_t* pooled, uint64_t heads,
@@ -179,11 +238,18 @@ static __device__ inline void khronos_opencl1_base__zzprivate_index_scores(float
             const uint64_t p = base + i;
             float part = 0.0f;
             if (h < heads && p < pools) {
-                float dot = 0.0f;
-                for (uint64_t c = 0u; c < dim; ++c)
-                    dot += nn__silicon__half_to_float(qh[c]) * nn__silicon__half_to_float(pooled[p * dim + c]);
-                dot *= scale;
-                part += (dot > 0.0f ? dot : 0.0f) * wh * per_head;
+                float stack[7];
+                uint32_t depth = 0u;
+                for (uint32_t n = 0u; n < 64u; ++n) {
+                    float c = 0.0f;
+                    for (uint64_t e0 = 2u * khronos_opencl1_base__zzprivate_reversed(n); e0 < dim; e0 += 128u)
+                        for (uint64_t e = e0; e < e0 + 2u && e < dim; ++e)
+                            c = nn_base__float__multiply_add(nn__silicon__half_to_float(qh[e]), nn__silicon__half_to_float(pooled[p * dim + e]), c);
+                    for (uint32_t m = n + 1u; (m & 1u) == 0u; m >>= 1) c = nn_base__float__add(stack[--depth], c);
+                    stack[depth++] = c;
+                }
+                const float dot = stack[0] * scale;
+                part = nn_base__float__add(part, nn_base__float__multiply(nn_base__float__multiply(dot > 0.0f ? dot : 0.0f, wh), per_head));
             }
             parts[i] = part;
         }
@@ -309,395 +375,263 @@ static __device__ inline void khronos_opencl1_base__zzprivate_mix_rows16(uint16_
 /* The kernels, a row each — the body a `__kernel` runs and its parameters, as nn's door rows give them: read by
  * `scripts/opencl1_kernel_source.py`, which names each kernel `<body>__kernel`. */
 #define KHRONOS_OPENCL1_BASE__GEMV_RUN 16u
-/* A run's part of one row of one matrix: its lanes' columns, sixteen bytes a step (▶ the gemv below). */
-static __device__ inline float khronos_opencl1_base__zzprivate_gemv_part(const uint8_t* row, const uint16_t* values, uint64_t d, uint64_t row_bytes,
-                                                                        uint64_t j, const float* levels) {
-    const uint64_t W = KHRONOS_OPENCL1_BASE__GEMV_RUN;
-    float part = 0.0f;
-    for (uint64_t at = 16u * j; at < row_bytes; at += 16u * W) {
-        const uint32_t* cw = (const uint32_t*)(row + at);
-        const uint32_t* xw = (const uint32_t*)(values + at * 8u / d);
-        if (d == 8u) {
-            for (uint64_t q = 0u; q < 4u; ++q) {
-                const uint32_t c = cw[q], a = xw[2u * q], b = xw[2u * q + 1u];
-                part += khronos_opencl1_base__zzpackage_level8(levels, c & 0xFFu) * nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu));
-                part += khronos_opencl1_base__zzpackage_level8(levels, (c >> 8) & 0xFFu) * nn__silicon__half_to_float((uint16_t)(a >> 16));
-                part += khronos_opencl1_base__zzpackage_level8(levels, (c >> 16) & 0xFFu) * nn__silicon__half_to_float((uint16_t)(b & 0xFFFFu));
-                part += khronos_opencl1_base__zzpackage_level8(levels, c >> 24) * nn__silicon__half_to_float((uint16_t)(b >> 16));
-            }
-        } else {
-            for (uint64_t q = 0u; q < 4u; ++q) {
-                const uint32_t c = cw[q];
-                for (uint64_t e = 0u; e < 4u; ++e) {
-                    const uint32_t a = xw[4u * q + e];
-                    part += khronos_opencl1_base__zzpackage_level4(levels, ((c >> (8u * e)) & 0xFu)) * nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu));
-                    part += khronos_opencl1_base__zzpackage_level4(levels, ((c >> (8u * e + 4u)) & 0xFu)) * nn__silicon__half_to_float((uint16_t)(a >> 16));
-                }
-            }
-        }
-    }
-    return part;
-}
-/* ⭐ THE GEMV, A RUN OF LANES A ROW — nn's `nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16` (and the gemv, one group), at 4 and 8 bits. nn's body
- *   makes a block one row and folds its 256 lanes for it, eight barriers an output; here a block is sixteen runs of 16
- *   lanes, a run a row: a lane reads sixteen bytes of the row's codes a step, the run's reads one stretch of the row, `x`'s
- *   halves two to a word, and the run's sixteen parts are folded together — all the block's rows at once
- *   (`lanes_sum_each`). The levels come as floats from the card's memory (`levels`: the 8 bits' 256, then the 4 bits' 16),
- *   not from the program's constants, which the card serves one lane at a time when the lanes ask for different ones —
- *   or, where the family's build holds them (`levels_stage` at the start, then `level`: Intel's), from the block's shared
- *   memory, the same floats. The products are nn's; the order they are added in is not, so an answer is within the bench's bound of nn's, not its
- *   bytes. Rows a multiple of sixteen bytes, codes and `x` on sixteen (▶ the door's fit). */
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
-                                                                   const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzpackage_levels_stage(levels);
-    const uint64_t lane = nn__silicon__lane(), W = KHRONOS_OPENCL1_BASE__GEMV_RUN, runs = nn__silicon__lanes() / W, j = lane % W;
-    uint64_t units = 0u;
-    for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) units += (gate.rows[i] + runs - 1u) / runs;
-    for (uint64_t u = nn__silicon__block(); u < units; u += nn__silicon__blocks()) {
-        uint64_t i = 0u, first = 0u;
-        while (u >= first + (gate.rows[i] + runs - 1u) / runs) { first += (gate.rows[i] + runs - 1u) / runs; ++i; }
-        const uint64_t d = gate.d[i], r = (u - first) * runs + lane / W, row_bytes = columns * d / 8u;
-        const float part = r < gate.rows[i] ? khronos_opencl1_base__zzprivate_gemv_part((const uint8_t*)(uintptr_t)gate.codes[i] + r * row_bytes, values, d,
-                                                                                    row_bytes, j, levels)
-                                         : 0.0f;
-        const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each(part, (uint32_t)W);
-        if (j == 0u && r < gate.rows[i]) {
-            const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
-            const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)lut[r * 2u] | ((uint32_t)lut[r * 2u + 1u] << 8)));
-            out[gate.out_at[i] + r] = nn_base__half__from_float(sum * scale, overflowed);
-        }
-    }
-}
-
-/* ⭐ THE SAME, `R` ROWS A RUN — a lane reads `x`'s halves once for its `R` rows' codes, where a run a row reads them again
- *   for every row: `x` is four bytes for each byte of 4-bit codes, all through the cache. Each row's part is the one-row
- *   kernel's — the same products added in the same order by the same lane, folded by the same run — so the same bytes;
- *   the door chooses `R` by the matrices' rows (▶ doors.cuh). */
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv_rows(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
-                                                                        uint64_t columns, const float* levels, unsigned int* overflowed,
-                                                                        const uint64_t R) {
-    khronos_opencl1_base__zzpackage_levels_stage(levels);
-    const uint64_t lane = nn__silicon__lane(), W = KHRONOS_OPENCL1_BASE__GEMV_RUN, runs = nn__silicon__lanes() / W, j = lane % W;
-    const uint64_t span = runs * R;
-    uint64_t units = 0u;
-    for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) units += (gate.rows[i] + span - 1u) / span;
-    for (uint64_t u = nn__silicon__block(); u < units; u += nn__silicon__blocks()) {
-        uint64_t i = 0u, first = 0u;
-        while (u >= first + (gate.rows[i] + span - 1u) / span) { first += (gate.rows[i] + span - 1u) / span; ++i; }
-        const uint64_t d = gate.d[i], r0 = (u - first) * span + (lane / W) * R, row_bytes = columns * d / 8u, rows = gate.rows[i];
-        const uint8_t* codes = (const uint8_t*)(uintptr_t)gate.codes[i] + r0 * row_bytes;
-        float part[4];
-        for (uint64_t k = 0u; k < R; ++k) part[k] = 0.0f;
-        for (uint64_t at = 16u * j; at < row_bytes; at += 16u * W) {
-            const uint32_t* xw = (const uint32_t*)(values + at * 8u / d);
-            uint32_t cw[4][4];
-            for (uint64_t k = 0u; k < R; ++k)
-                for (uint64_t q = 0u; q < 4u; ++q) cw[k][q] = r0 + k < rows ? ((const uint32_t*)(codes + k * row_bytes + at))[q] : 0u;
-            if (d == 8u) {
-                for (uint64_t q = 0u; q < 4u; ++q) {
-                    const uint32_t a = xw[2u * q], b = xw[2u * q + 1u];
-                    const float x0 = nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)), x1 = nn__silicon__half_to_float((uint16_t)(a >> 16));
-                    const float x2 = nn__silicon__half_to_float((uint16_t)(b & 0xFFFFu)), x3 = nn__silicon__half_to_float((uint16_t)(b >> 16));
-                    for (uint64_t k = 0u; k < R; ++k) {
-                        const uint32_t c = cw[k][q];
-                        part[k] += khronos_opencl1_base__zzpackage_level8(levels, c & 0xFFu) * x0;
-                        part[k] += khronos_opencl1_base__zzpackage_level8(levels, (c >> 8) & 0xFFu) * x1;
-                        part[k] += khronos_opencl1_base__zzpackage_level8(levels, (c >> 16) & 0xFFu) * x2;
-                        part[k] += khronos_opencl1_base__zzpackage_level8(levels, c >> 24) * x3;
-                    }
-                }
-            } else {
-                for (uint64_t q = 0u; q < 4u; ++q)
-                    for (uint64_t e = 0u; e < 4u; ++e) {
-                        const uint32_t a = xw[4u * q + e];
-                        const float x0 = nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)), x1 = nn__silicon__half_to_float((uint16_t)(a >> 16));
-                        for (uint64_t k = 0u; k < R; ++k) {
-                            const uint32_t c = cw[k][q];
-                            part[k] += khronos_opencl1_base__zzpackage_level4(levels, ((c >> (8u * e)) & 0xFu)) * x0;
-                            part[k] += khronos_opencl1_base__zzpackage_level4(levels, ((c >> (8u * e + 4u)) & 0xFu)) * x1;
-                        }
-                    }
-            }
-        }
-        for (uint64_t k = 0u; k < R; ++k) {
-            const uint64_t r = r0 + k;
-            const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each(r < rows ? part[k] : 0.0f, (uint32_t)W);
-            if (j == 0u && r < rows) {
-                const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
-                const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)lut[r * 2u] | ((uint32_t)lut[r * 2u + 1u] << 8)));
-                out[gate.out_at[i] + r] = nn_base__half__from_float(sum * scale, overflowed);
-            }
-        }
-    }
-}
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
-                                                                    const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzprivate_gemv_rows(out, gate, values, columns, levels, overflowed, 2u);
-}
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv4(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
-                                                                    const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzprivate_gemv_rows(out, gate, values, columns, levels, overflowed, 4u);
-}
-
-/* ⭐ AND THE WEIGHTED SUM ONTO THE RESIDUAL — nn's `nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16`: a run a row, every matrix's part of it at
- *   that row (`x_i` at `x + i·cols`), scaled and weighted in the run's lanes, folded once. `residual` may be `out`: a row's
- *   one writer reads its element first. */
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
-                                                                       const uint16_t* residual, uint64_t rows, uint64_t columns,
-                                                                       const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzpackage_levels_stage(levels);
-    const uint64_t lane = nn__silicon__lane(), W = KHRONOS_OPENCL1_BASE__GEMV_RUN, runs = nn__silicon__lanes() / W, j = lane % W;
-    const uint64_t units = (rows + runs - 1u) / runs;
-    for (uint64_t u = nn__silicon__block(); u < units; u += nn__silicon__blocks()) {
-        const uint64_t r = u * runs + lane / W;
-        float part = 0.0f;
-        if (r < rows)
-            for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
-                const uint64_t d = gate.d[i], row_bytes = columns * d / 8u;
-                const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
-                const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)lut[r * 2u] | ((uint32_t)lut[r * 2u + 1u] << 8)));
-                part += khronos_opencl1_base__zzprivate_gemv_part((const uint8_t*)(uintptr_t)gate.codes[i] + r * row_bytes, values + i * columns, d, row_bytes,
-                                                                  j, levels)
-                      * scale * nn__silicon__half_to_float(weight[gate.out_at[i]]);
-            }
-        const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each(part, (uint32_t)W);
-        if (j == 0u && r < rows) out[r] = nn_base__half__from_float(nn__silicon__half_to_float(residual[r]) + sum, overflowed);
-    }
-}
-
-/* ⭐ AND THE WEIGHTED SUM, `R` ROWS A RUN — as the gemv's rows above: a lane reads each matrix's `x_i` once for its `R` rows'
- *   codes. Each row's part is the one-row kernel's — every matrix's part at that row made in the same order, scaled and
- *   weighted and added in the matrices' order, folded by the same run — so the same bytes; `residual` may be `out`, each
- *   row's one writer reading its element first. */
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum_rows(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
-                                                                            const uint16_t* weight, const uint16_t* residual, uint64_t rows,
-                                                                            uint64_t columns, const float* levels, unsigned int* overflowed,
-                                                                            const uint64_t R) {
-    khronos_opencl1_base__zzpackage_levels_stage(levels);
-    const uint64_t lane = nn__silicon__lane(), W = KHRONOS_OPENCL1_BASE__GEMV_RUN, runs = nn__silicon__lanes() / W, j = lane % W;
-    const uint64_t span = runs * R, units = (rows + span - 1u) / span;
-    for (uint64_t u = nn__silicon__block(); u < units; u += nn__silicon__blocks()) {
-        const uint64_t r0 = u * span + (lane / W) * R;
-        float part[4];
-        for (uint64_t k = 0u; k < R; ++k) part[k] = 0.0f;
-        for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
-            const uint64_t d = gate.d[i], row_bytes = columns * d / 8u;
-            const uint8_t* codes = (const uint8_t*)(uintptr_t)gate.codes[i] + r0 * row_bytes;
-            const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
-            const float wi = nn__silicon__half_to_float(weight[gate.out_at[i]]);
-            float p[4];
-            for (uint64_t k = 0u; k < R; ++k) p[k] = 0.0f;
-            for (uint64_t at = 16u * j; at < row_bytes; at += 16u * W) {
-                const uint32_t* xw = (const uint32_t*)(values + i * columns + at * 8u / d);
-                uint32_t cw[4][4];
-                for (uint64_t k = 0u; k < R; ++k)
-                    for (uint64_t q = 0u; q < 4u; ++q) cw[k][q] = r0 + k < rows ? ((const uint32_t*)(codes + k * row_bytes + at))[q] : 0u;
-                if (d == 8u) {
-                    for (uint64_t q = 0u; q < 4u; ++q) {
-                        const uint32_t a = xw[2u * q], b = xw[2u * q + 1u];
-                        const float x0 = nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)), x1 = nn__silicon__half_to_float((uint16_t)(a >> 16));
-                        const float x2 = nn__silicon__half_to_float((uint16_t)(b & 0xFFFFu)), x3 = nn__silicon__half_to_float((uint16_t)(b >> 16));
-                        for (uint64_t k = 0u; k < R; ++k) {
-                            const uint32_t c = cw[k][q];
-                            p[k] += khronos_opencl1_base__zzpackage_level8(levels, c & 0xFFu) * x0;
-                            p[k] += khronos_opencl1_base__zzpackage_level8(levels, (c >> 8) & 0xFFu) * x1;
-                            p[k] += khronos_opencl1_base__zzpackage_level8(levels, (c >> 16) & 0xFFu) * x2;
-                            p[k] += khronos_opencl1_base__zzpackage_level8(levels, c >> 24) * x3;
-                        }
-                    }
-                } else {
-                    for (uint64_t q = 0u; q < 4u; ++q)
-                        for (uint64_t e = 0u; e < 4u; ++e) {
-                            const uint32_t a = xw[4u * q + e];
-                            const float x0 = nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)), x1 = nn__silicon__half_to_float((uint16_t)(a >> 16));
-                            for (uint64_t k = 0u; k < R; ++k) {
-                                const uint32_t c = cw[k][q];
-                                p[k] += khronos_opencl1_base__zzpackage_level4(levels, ((c >> (8u * e)) & 0xFu)) * x0;
-                                p[k] += khronos_opencl1_base__zzpackage_level4(levels, ((c >> (8u * e + 4u)) & 0xFu)) * x1;
-                            }
-                        }
-                }
-            }
-            for (uint64_t k = 0u; k < R; ++k) {
-                const uint64_t r = r0 + k;
-                if (r < rows) {
-                    const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)lut[r * 2u] | ((uint32_t)lut[r * 2u + 1u] << 8)));
-                    part[k] += p[k] * scale * wi;
-                }
-            }
-        }
-        for (uint64_t k = 0u; k < R; ++k) {
-            const uint64_t r = r0 + k;
-            const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each(r < rows ? part[k] : 0.0f, (uint32_t)W);
-            if (j == 0u && r < rows) out[r] = nn_base__half__from_float(nn__silicon__half_to_float(residual[r]) + sum, overflowed);
-        }
-    }
-}
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
-                                                                        const uint16_t* residual, uint64_t rows, uint64_t columns,
-                                                                        const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzprivate_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, levels, overflowed, 2u);
-}
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum4(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
-                                                                        const uint16_t* residual, uint64_t rows, uint64_t columns,
-                                                                        const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzprivate_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, levels, overflowed, 4u);
-}
-
-/* ⭐ THE SAME PRODUCTS READ NARROW — where a family defines `KHRONOS_OPENCL1_BASE__GEMV_NARROW` (Intel's, ▶ doors.cuh): the
- *   gemv and the weighted sum above, a run of sixteen lanes `R` rows, but a lane reads eight bytes of a row a step, so the
- *   run's sixteen read 128 contiguous bytes, and the halves of `x` they need are each lane's own 32 (4 bits) or 16 (8 bits)
- *   beside its neighbours'. Intel's compiler loads the wide reading's sixteen bytes a lane, and its 64 of `x`, four bytes
- *   at a time, every load's lanes on as many cache lines. `MEASURED` on a Rocket Lake's UHD P750
- *   (measurements/2026-11-25_nn214_intel_opencl_phoenixnap.md, `gemv_layout.py`: eight experts' gate and up, 4 bits, four
- *   rows a run): 18.7 GB/s of codes read wide, 33.1 narrow; the family's kernels (`family_gemv.py`), 1459 us wide, 1179
- *   narrow, then 984 a run of eight with no branch around a load, 865 the 4 bits' levels at the start of shared memory.
- *   Each row's part is the same at every `R` — the same products added in the same order by the same lane, folded by the
- *   same run — so the same bytes; not the wide reading's. */
-#define KHRONOS_OPENCL1_BASE__NARROW_BYTES 8u
-/* ⭐ A RUN EIGHT LANES, eight bytes each a step: 64 contiguous bytes of a row, a cache line, and twice the steps a block's
- *   rows take of a run of sixteen — what a block does once for its rows (its matrix found, its folds, its scales) spread
- *   over twice the reading. `MEASURED` (the record above, `family_gemv.py`, the experts' gate and up): 1070 us at sixteen,
- *   984 at eight. */
 #define KHRONOS_OPENCL1_BASE__NARROW_RUN 8u
-/* `part[k]` gains row `r0 + k`'s products for `k` below `R`: the stretches of eight bytes of the lane at `j` in its run,
- * `codes` the matrix's first byte. A row at or past `rows` reads the matrix's last row instead, its part the caller's to
- * drop: every lane loads, with no branch around a load. */
-static __device__ inline void khronos_opencl1_base__zzprivate_narrow(float* part, const uint8_t* codes, const uint16_t* values, uint64_t d,
-                                                                    uint64_t row_bytes, uint64_t r0, uint64_t rows, uint64_t j,
-                                                                    const float* levels, const uint64_t R) {
-    const uint32_t end = (uint32_t)row_bytes, step = KHRONOS_OPENCL1_BASE__NARROW_BYTES * KHRONOS_OPENCL1_BASE__NARROW_RUN;
+/* A lane's read a step: sixteen bytes in runs of sixteen lanes wide, eight bytes in runs of eight narrow (▶ below).
+ *   `MEASURED` on the RTX 5060 Ti (the door bench's GEMVs, one run each, 2026-12-19, ▶
+ *   measurements/2026-12-19_nn290_opencl1_precision.md): `units16` 160 / 293 / 3264 us on the bench's first, second and the
+ *   27B head's shapes, the general loop at the same read 187 / 367 / 3379, eight bytes in runs of thirty-two 219 / 425 /
+ *   3359, four bytes in runs of sixteen 250 / 551 / 5318; the family's kernel in its own order 158 / 294 / 3291. */
+#define KHRONOS_OPENCL1_BASE__GEMV_BYTES 16u
+#define KHRONOS_OPENCL1_BASE__NARROW_BYTES 8u
+/* ⭐ A ROW'S DOT IN nn's ORDER, A RUN OF `W` LANES (NN-290's 1a, ⚖ 2026-12-18 "go with P=64"; ▶ nn's
+ *   `nn__turboquant__zzpackage_row_dot`): the row's 4-byte units of codes dealt to 64 partials, unit u to partial u mod 64,
+ *   each a chain of fused multiply-adds from +0 over its units in order and a unit's columns in column order (8 at 4 bits,
+ *   4 at 8); then the halving tree. Lane `j` of the run reads `B` bytes a step — `B/4` units — at byte `B·j` of each
+ *   `B·W`, so the run's read is one contiguous stretch, and a row's 256 bytes (64 units, a partial each) are `256 / (B·W)`
+ *   stretches. A partial's index is then the stretch's (its high bits), the lane's (the middle) and the unit's in the
+ *   read (the low), and nn's tree, highest step first, is the lane's steps over its stretches (here), then each unit's fold
+ *   over the run's lanes (`lanes_sum_each`, spans W/2 … 1: the caller), then the lane's steps over its units (the caller).
+ *   `part[k·(B/4) + q]` gets row `r0 + k`'s unit `q` after the first stage, for k below R; a row at or past `rows` reads the
+ *   matrix's last row, its part the caller's to drop — every lane loads, with no branch around a load. */
+/* `units` at sixteen bytes a lane in a run of sixteen, its own loop: the run's stretch is the row's 256 bytes, so a lane's
+ *   four words are its four partials and there is no stretch's step; the loop over a word's columns is the compiler's to
+ *   keep in registers, where the general form's indexing costs up to a quarter of a GEMV's time (`MEASURED` above). */
+static __device__ inline void khronos_opencl1_base__zzprivate_units16(float* part, const uint8_t* codes, const uint16_t* values, uint64_t d,
+                                                                     uint64_t row_bytes, uint64_t r0, uint64_t rows, uint64_t j, const float* levels,
+                                                                     const uint64_t R) {
+    float p[4][4];
     uint64_t row_at[4];
-    for (uint32_t k = 0u; k < (uint32_t)R; ++k) row_at[k] = (r0 + k < rows ? r0 + k : rows - 1u) * row_bytes;
-    for (uint32_t at = KHRONOS_OPENCL1_BASE__NARROW_BYTES * (uint32_t)j; at < end; at += step) {
-        uint32_t cw[4][2];
-        for (uint32_t k = 0u; k < (uint32_t)R; ++k)
-            for (uint32_t h = 0u; h < 2u; ++h) cw[k][h] = ((const uint32_t*)(codes + row_at[k] + at))[h];
+    for (uint64_t k = 0u; k < R; ++k) {
+        row_at[k] = (r0 + k < rows ? r0 + k : rows - 1u) * row_bytes;
+        for (uint64_t q = 0u; q < 4u; ++q) p[k][q] = 0.0f;
+    }
+    for (uint64_t at = 16u * j; at < row_bytes; at += 256u) {
+        const uint32_t* xw = (const uint32_t*)(values + at * 8u / d);
+        uint32_t cw[4][4];
+        for (uint64_t k = 0u; k < R; ++k)
+            for (uint64_t q = 0u; q < 4u; ++q) cw[k][q] = ((const uint32_t*)(codes + row_at[k] + at))[q];
         if (d == 8u) {
-            const uint32_t* xw = (const uint32_t*)(values + at);
-            for (uint32_t h = 0u; h < 2u; ++h) {
-                const uint32_t a = xw[2u * h], b = xw[2u * h + 1u];
+            for (uint64_t q = 0u; q < 4u; ++q) {
+                const uint32_t a = xw[2u * q], b = xw[2u * q + 1u];
                 const float x0 = nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)), x1 = nn__silicon__half_to_float((uint16_t)(a >> 16));
                 const float x2 = nn__silicon__half_to_float((uint16_t)(b & 0xFFFFu)), x3 = nn__silicon__half_to_float((uint16_t)(b >> 16));
-                for (uint32_t k = 0u; k < (uint32_t)R; ++k) {
-                    const uint32_t c = cw[k][h];
-                    part[k] += khronos_opencl1_base__zzpackage_level8(levels, c & 0xFFu) * x0;
-                    part[k] += khronos_opencl1_base__zzpackage_level8(levels, (c >> 8) & 0xFFu) * x1;
-                    part[k] += khronos_opencl1_base__zzpackage_level8(levels, (c >> 16) & 0xFFu) * x2;
-                    part[k] += khronos_opencl1_base__zzpackage_level8(levels, c >> 24) * x3;
+                for (uint64_t k = 0u; k < R; ++k) {
+                    const uint32_t c = cw[k][q];
+                    p[k][q] = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level8(levels, c & 0xFFu), x0, p[k][q]);
+                    p[k][q] = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level8(levels, (c >> 8) & 0xFFu), x1, p[k][q]);
+                    p[k][q] = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level8(levels, (c >> 16) & 0xFFu), x2, p[k][q]);
+                    p[k][q] = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level8(levels, c >> 24), x3, p[k][q]);
                 }
             }
         } else {
-            const uint32_t* xw = (const uint32_t*)(values + 2u * at);
-            for (uint32_t h = 0u; h < 2u; ++h)
-                for (uint32_t e = 0u; e < 4u; ++e) {
-                    const uint32_t a = xw[4u * h + e];
+            for (uint64_t q = 0u; q < 4u; ++q)
+                for (uint64_t e = 0u; e < 4u; ++e) {
+                    const uint32_t a = xw[4u * q + e];
                     const float x0 = nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)), x1 = nn__silicon__half_to_float((uint16_t)(a >> 16));
-                    for (uint32_t k = 0u; k < (uint32_t)R; ++k) {
-                        const uint32_t c = cw[k][h];
-                        part[k] += khronos_opencl1_base__zzpackage_level4(levels, ((c >> (8u * e)) & 0xFu)) * x0;
-                        part[k] += khronos_opencl1_base__zzpackage_level4(levels, ((c >> (8u * e + 4u)) & 0xFu)) * x1;
+                    for (uint64_t k = 0u; k < R; ++k) {
+                        const uint32_t c = cw[k][q];
+                        p[k][q] = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level4(levels, (c >> (8u * e)) & 0xFu), x0, p[k][q]);
+                        p[k][q] = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level4(levels, (c >> (8u * e + 4u)) & 0xFu), x1, p[k][q]);
                     }
                 }
         }
     }
+    for (uint64_t k = 0u; k < R; ++k)
+        for (uint64_t q = 0u; q < 4u; ++q) part[k * 4u + q] = p[k][q];
 }
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv_narrow_rows(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
-                                                                               uint64_t columns, const float* levels, unsigned int* overflowed,
-                                                                               const uint64_t R) {
+static __device__ inline void khronos_opencl1_base__zzprivate_units(float* part, const uint8_t* codes, const uint16_t* values, uint64_t d,
+                                                                   uint64_t row_bytes, uint64_t r0, uint64_t rows, uint64_t j, const float* levels,
+                                                                   const uint64_t R, const uint64_t W, const uint64_t B) {
+    const uint32_t U = (uint32_t)B / 4u, S = 256u / ((uint32_t)B * (uint32_t)W), end = (uint32_t)row_bytes;
+    float p[4][4][4];
+    uint64_t row_at[4];
+    for (uint32_t k = 0u; k < (uint32_t)R; ++k) {
+        row_at[k] = (r0 + k < rows ? r0 + k : rows - 1u) * row_bytes;
+        for (uint32_t t = 0u; t < S; ++t)
+            for (uint32_t q = 0u; q < U; ++q) p[k][t][q] = 0.0f;
+    }
+    for (uint32_t base = 0u; base < end; base += 256u)
+        for (uint32_t t = 0u; t < S; ++t) {
+            const uint32_t at = base + (uint32_t)B * ((uint32_t)W * t + (uint32_t)j);
+            if (at < end) {                                       /* a read is whole: B divides the row's sixteens */
+                uint32_t c[4][4];
+                for (uint32_t k = 0u; k < (uint32_t)R; ++k)
+                    for (uint32_t q = 0u; q < U; ++q) c[k][q] = ((const uint32_t*)(codes + row_at[k] + at))[q];
+                for (uint32_t q = 0u; q < U; ++q) {
+                    if (d == 8u) {
+                        const uint32_t* xw = (const uint32_t*)(values + at + 4u * q);
+                        const uint32_t a = xw[0], b = xw[1];
+                        const float x0 = nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)), x1 = nn__silicon__half_to_float((uint16_t)(a >> 16));
+                        const float x2 = nn__silicon__half_to_float((uint16_t)(b & 0xFFFFu)), x3 = nn__silicon__half_to_float((uint16_t)(b >> 16));
+                        for (uint32_t k = 0u; k < (uint32_t)R; ++k) {
+                            float v = p[k][t][q];
+                            v = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level8(levels, c[k][q] & 0xFFu), x0, v);
+                            v = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level8(levels, (c[k][q] >> 8) & 0xFFu), x1, v);
+                            v = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level8(levels, (c[k][q] >> 16) & 0xFFu), x2, v);
+                            p[k][t][q] = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level8(levels, c[k][q] >> 24), x3, v);
+                        }
+                    } else {
+                        const uint32_t* xw = (const uint32_t*)(values + 2u * (at + 4u * q));
+                        for (uint32_t e = 0u; e < 4u; ++e) {
+                            const uint32_t a = xw[e];
+                            const float x0 = nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)), x1 = nn__silicon__half_to_float((uint16_t)(a >> 16));
+                            for (uint32_t k = 0u; k < (uint32_t)R; ++k) {
+                                const float v = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level4(levels, (c[k][q] >> (8u * e)) & 0xFu), x0, p[k][t][q]);
+                                p[k][t][q] = nn_base__float__multiply_add(khronos_opencl1_base__zzpackage_level4(levels, (c[k][q] >> (8u * e + 4u)) & 0xFu), x1, v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    for (uint32_t h = S / 2u; h >= 1u; h /= 2u)
+        for (uint32_t k = 0u; k < (uint32_t)R; ++k)
+            for (uint32_t t = 0u; t < h; ++t)
+                for (uint32_t q = 0u; q < U; ++q) p[k][t][q] = nn_base__float__add(p[k][t][q], p[k][t + h][q]);
+    for (uint32_t k = 0u; k < (uint32_t)R; ++k)
+        for (uint32_t q = 0u; q < U; ++q) part[k * U + q] = p[k][0][q];
+}
+/* A row's dot from its lane's units after `units`: each unit's fold over the run, then the lane's steps over its units. A run
+ *   of 16 folds through `run16_sum`, of 8 through `run8_sum` — the same tree, by the sub-group's shuffles where the kernel runs
+ *   as sub-groups of 16. */
+static __device__ inline float khronos_opencl1_base__zzprivate_units_dot(const float* part, const uint64_t W, const uint64_t B) {
+    const uint32_t U = (uint32_t)B / 4u;
+    float f[4];
+    for (uint32_t q = 0u; q < U; ++q)
+        f[q] = W == 16u ? khronos_opencl1_base__zzpackage_run16_sum(part[q])
+             : W == 8u ? khronos_opencl1_base__zzpackage_run8_sum(part[q]) : khronos_opencl1_base__zzpackage_lanes_sum_each(part[q], (uint32_t)W);
+    for (uint32_t h = U / 2u; h >= 1u; h /= 2u)
+        for (uint32_t q = 0u; q < h; ++q) f[q] = nn_base__float__add(f[q], f[q + h]);
+    return f[0];
+}
+/* A row's scale, the half at `lut + 2r`. */
+static __device__ inline float khronos_opencl1_base__zzprivate_scale(const uint8_t* lut, uint64_t r) {
+    return nn__silicon__half_to_float((uint16_t)((uint32_t)lut[r * 2u] | ((uint32_t)lut[r * 2u + 1u] << 8)));
+}
+/* ⭐ THE GEMV — nn's `nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16` (and the gemv, one group), at 4 and 8 bits: a
+ *   block `lanes / W` runs, a run `R` rows (▶ above), so its reads of `x` serve `R` rows' codes; each row's dot nn's, times
+ *   its scale, rounded once — nn's bytes. nn's body makes a block one row; here a block makes `R · lanes / W`, the run's
+ *   folds all the block's rows at once. The levels come as floats from the card's memory (`levels`: the 8 bits' 256, then
+ *   the 4 bits' 16), not from the program's constants, which the card serves one lane at a time when the lanes ask for
+ *   different ones — or, where the family's build holds them (`levels_stage` at the start, then `level`: Intel's), from the
+ *   block's shared memory, the same floats. The door chooses `R` by the matrices' rows and `W` by the family: 16, or 8
+ *   where it reads narrow (`KHRONOS_OPENCL1_BASE__GEMV_NARROW`, Intel's: a run's 32 bytes a load, its block's rows twice
+ *   the wide one's — `MEASURED` on a Rocket Lake's UHD P750 before nn's order, measurements/2026-11-25_nn214_intel_opencl_phoenixnap.md).
+ *   Rows a multiple of sixteen bytes, codes and `x` on sixteen (▶ the door's fit). */
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv_run(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+                                                                       const float* levels, unsigned int* overflowed, const uint64_t R, const uint64_t W,
+                                                                       const uint64_t B) {
     khronos_opencl1_base__zzpackage_levels_stage(levels);
-    const uint64_t lane = nn__silicon__lane(), W = KHRONOS_OPENCL1_BASE__NARROW_RUN, runs = nn__silicon__lanes() / W, j = lane % W;
-    const uint64_t span = runs * R;
+    const uint64_t lane = nn__silicon__lane(), runs = nn__silicon__lanes() / W, j = lane % W, span = runs * R;
     uint64_t units = 0u;
     for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) units += (gate.rows[i] + span - 1u) / span;
     for (uint64_t u = nn__silicon__block(); u < units; u += nn__silicon__blocks()) {
         uint64_t i = 0u, first = 0u;
         while (u >= first + (gate.rows[i] + span - 1u) / span) { first += (gate.rows[i] + span - 1u) / span; ++i; }
         const uint64_t d = gate.d[i], r0 = (u - first) * span + (lane / W) * R, row_bytes = columns * d / 8u, rows = gate.rows[i];
-        float part[4];
-        for (uint64_t k = 0u; k < R; ++k) part[k] = 0.0f;
-        khronos_opencl1_base__zzprivate_narrow(part, (const uint8_t*)(uintptr_t)gate.codes[i], values, d, row_bytes, r0, rows, j,
-                                               levels, R);
+        float part[16];
+        if (B == 16u && W == 16u) khronos_opencl1_base__zzprivate_units16(part, (const uint8_t*)(uintptr_t)gate.codes[i], values, d, row_bytes, r0, rows, j, levels, R);
+        else khronos_opencl1_base__zzprivate_units(part, (const uint8_t*)(uintptr_t)gate.codes[i], values, d, row_bytes, r0, rows, j, levels, R, W, B);
         for (uint64_t k = 0u; k < R; ++k) {
             const uint64_t r = r0 + k;
-            const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each(r < rows ? part[k] : 0.0f, (uint32_t)W);
-            if (j == 0u && r < rows) {
-                const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
-                const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)lut[r * 2u] | ((uint32_t)lut[r * 2u + 1u] << 8)));
-                out[gate.out_at[i] + r] = nn_base__half__from_float(sum * scale, overflowed);
-            }
+            const float dot = khronos_opencl1_base__zzprivate_units_dot(part + k * (B / 4u), W, B);
+            if (j == 0u && r < rows)
+                out[gate.out_at[i] + r] = nn_base__half__from_float(
+                    nn_base__float__multiply(dot, khronos_opencl1_base__zzprivate_scale((const uint8_t*)(uintptr_t)gate.luts[i], r)), overflowed);
         }
     }
 }
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv_narrow(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
-                                                                          uint64_t columns, const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzprivate_gemv_narrow_rows(out, gate, values, columns, levels, overflowed, 1u);
-}
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv2_narrow(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
-                                                                           uint64_t columns, const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzprivate_gemv_narrow_rows(out, gate, values, columns, levels, overflowed, 2u);
-}
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv4_narrow(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
-                                                                           uint64_t columns, const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzprivate_gemv_narrow_rows(out, gate, values, columns, levels, overflowed, 4u);
-}
-static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum_narrow_rows(uint16_t* out, nn__matrix_groups gate,
-                                                                                   const uint16_t* values, const uint16_t* weight,
-                                                                                   const uint16_t* residual, uint64_t rows,
-                                                                                   uint64_t columns, const float* levels,
-                                                                                   unsigned int* overflowed, const uint64_t R) {
+/* ⭐ AND THE WEIGHTED SUM ONTO THE RESIDUAL — nn's `nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16`: a run `R`
+ *   rows of every matrix (`x_i` at `x + i·cols`), each matrix's dot nn's (▶ above), times its row's scale, onto a sum from
+ *   +0 by one fused multiply-add with its weight `w[out_at[i]]`, in the matrices' order; then the residual plus the sum,
+ *   rounded once — nn's bytes. `residual` may be `out`: a row's one writer reads its element first. */
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum_run(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+                                                                           const uint16_t* weight, const uint16_t* residual, uint64_t rows,
+                                                                           uint64_t columns, const float* levels, unsigned int* overflowed,
+                                                                           const uint64_t R, const uint64_t W, const uint64_t B) {
     khronos_opencl1_base__zzpackage_levels_stage(levels);
-    const uint64_t lane = nn__silicon__lane(), W = KHRONOS_OPENCL1_BASE__NARROW_RUN, runs = nn__silicon__lanes() / W, j = lane % W;
+    const uint64_t lane = nn__silicon__lane(), runs = nn__silicon__lanes() / W, j = lane % W;
     const uint64_t span = runs * R, units = (rows + span - 1u) / span;
     for (uint64_t u = nn__silicon__block(); u < units; u += nn__silicon__blocks()) {
         const uint64_t r0 = u * span + (lane / W) * R;
-        float part[4];
-        for (uint64_t k = 0u; k < R; ++k) part[k] = 0.0f;
+        float sum[4];
+        for (uint64_t k = 0u; k < R; ++k) sum[k] = 0.0f;
         for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i) {
             const uint64_t d = gate.d[i], row_bytes = columns * d / 8u;
             const uint8_t* lut = (const uint8_t*)(uintptr_t)gate.luts[i];
             const float wi = nn__silicon__half_to_float(weight[gate.out_at[i]]);
-            float p[4];
-            for (uint64_t k = 0u; k < R; ++k) p[k] = 0.0f;
-            khronos_opencl1_base__zzprivate_narrow(p, (const uint8_t*)(uintptr_t)gate.codes[i], values + i * columns, d, row_bytes, r0,
-                                                   rows, j, levels, R);
+            float part[16];
+            if (B == 16u && W == 16u)
+                khronos_opencl1_base__zzprivate_units16(part, (const uint8_t*)(uintptr_t)gate.codes[i], values + i * columns, d, row_bytes, r0, rows, j,
+                                                        levels, R);
+            else khronos_opencl1_base__zzprivate_units(part, (const uint8_t*)(uintptr_t)gate.codes[i], values + i * columns, d, row_bytes, r0, rows, j,
+                                                       levels, R, W, B);
             for (uint64_t k = 0u; k < R; ++k) {
-                const uint64_t r = r0 + k;
-                if (r < rows) {
-                    const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)lut[r * 2u] | ((uint32_t)lut[r * 2u + 1u] << 8)));
-                    part[k] += p[k] * scale * wi;
-                }
+                const float dot = khronos_opencl1_base__zzprivate_units_dot(part + k * (B / 4u), W, B);
+                if (r0 + k < rows)
+                    sum[k] = nn_base__float__multiply_add(nn_base__float__multiply(dot, khronos_opencl1_base__zzprivate_scale(lut, r0 + k)), wi, sum[k]);
             }
         }
         for (uint64_t k = 0u; k < R; ++k) {
             const uint64_t r = r0 + k;
-            const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each(r < rows ? part[k] : 0.0f, (uint32_t)W);
-            if (j == 0u && r < rows) out[r] = nn_base__half__from_float(nn__silicon__half_to_float(residual[r]) + sum, overflowed);
+            if (j == 0u && r < rows) out[r] = nn_base__half__from_float(nn_base__float__add(nn__silicon__half_to_float(residual[r]), sum[k]), overflowed);
         }
     }
 }
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+        const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_run(out, gate, values, columns, levels, overflowed, 1u, KHRONOS_OPENCL1_BASE__GEMV_RUN, KHRONOS_OPENCL1_BASE__GEMV_BYTES);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+        const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_run(out, gate, values, columns, levels, overflowed, 2u, KHRONOS_OPENCL1_BASE__GEMV_RUN, KHRONOS_OPENCL1_BASE__GEMV_BYTES);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv4(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+        const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_run(out, gate, values, columns, levels, overflowed, 4u, KHRONOS_OPENCL1_BASE__GEMV_RUN, KHRONOS_OPENCL1_BASE__GEMV_BYTES);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv_narrow(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+        const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_run(out, gate, values, columns, levels, overflowed, 1u, KHRONOS_OPENCL1_BASE__NARROW_RUN, KHRONOS_OPENCL1_BASE__NARROW_BYTES);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv2_narrow(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+        const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_run(out, gate, values, columns, levels, overflowed, 2u, KHRONOS_OPENCL1_BASE__NARROW_RUN, KHRONOS_OPENCL1_BASE__NARROW_BYTES);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv4_narrow(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns,
+        const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_run(out, gate, values, columns, levels, overflowed, 4u, KHRONOS_OPENCL1_BASE__NARROW_RUN, KHRONOS_OPENCL1_BASE__NARROW_BYTES);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+        const uint16_t* weight, const uint16_t* residual, uint64_t rows, uint64_t columns, const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_sum_run(out, gate, values, weight, residual, rows, columns, levels, overflowed, 1u, KHRONOS_OPENCL1_BASE__GEMV_RUN, KHRONOS_OPENCL1_BASE__GEMV_BYTES);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+        const uint16_t* weight, const uint16_t* residual, uint64_t rows, uint64_t columns, const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_sum_run(out, gate, values, weight, residual, rows, columns, levels, overflowed, 2u, KHRONOS_OPENCL1_BASE__GEMV_RUN, KHRONOS_OPENCL1_BASE__GEMV_BYTES);
+}
+static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum4(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
+        const uint16_t* weight, const uint16_t* residual, uint64_t rows, uint64_t columns, const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_sum_run(out, gate, values, weight, residual, rows, columns, levels, overflowed, 4u, KHRONOS_OPENCL1_BASE__GEMV_RUN, KHRONOS_OPENCL1_BASE__GEMV_BYTES);
+}
 static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum_narrow(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
-                                                                              const uint16_t* weight, const uint16_t* residual, uint64_t rows,
-                                                                              uint64_t columns, const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzprivate_gemv_sum_narrow_rows(out, gate, values, weight, residual, rows, columns, levels, overflowed, 1u);
+        const uint16_t* weight, const uint16_t* residual, uint64_t rows, uint64_t columns, const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_sum_run(out, gate, values, weight, residual, rows, columns, levels, overflowed, 1u, KHRONOS_OPENCL1_BASE__NARROW_RUN, KHRONOS_OPENCL1_BASE__NARROW_BYTES);
 }
 static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum2_narrow(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
-                                                                               const uint16_t* weight, const uint16_t* residual, uint64_t rows,
-                                                                               uint64_t columns, const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzprivate_gemv_sum_narrow_rows(out, gate, values, weight, residual, rows, columns, levels, overflowed, 2u);
+        const uint16_t* weight, const uint16_t* residual, uint64_t rows, uint64_t columns, const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_sum_run(out, gate, values, weight, residual, rows, columns, levels, overflowed, 2u, KHRONOS_OPENCL1_BASE__NARROW_RUN, KHRONOS_OPENCL1_BASE__NARROW_BYTES);
 }
 static __device__ inline void khronos_opencl1_base__zzprivate_gemv_sum4_narrow(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
-                                                                               const uint16_t* weight, const uint16_t* residual, uint64_t rows,
-                                                                               uint64_t columns, const float* levels, unsigned int* overflowed) {
-    khronos_opencl1_base__zzprivate_gemv_sum_narrow_rows(out, gate, values, weight, residual, rows, columns, levels, overflowed, 4u);
+        const uint16_t* weight, const uint16_t* residual, uint64_t rows, uint64_t columns, const float* levels, unsigned int* overflowed) {
+    khronos_opencl1_base__zzprivate_gemv_sum_run(out, gate, values, weight, residual, rows, columns, levels, overflowed, 4u, KHRONOS_OPENCL1_BASE__NARROW_RUN, KHRONOS_OPENCL1_BASE__NARROW_BYTES);
 }
 
 /* ⭐ THE HADAMARD ROTATION AS THE BUTTERFLY — nn's `nn__vector__hadamard_rotate`, `out = H·(s ⊙ in) / √b` over each block of the ladder
  *   (the 512s, then a 256, then a 128), a block of 256 lanes a block of the ladder: the butterfly's stages through the fold's
- *   scratch (`lanes_hadamard`), a 512's first stage in the lane (its halves' sum and difference, each half then a 256's).
- *   nn's body applies each output's row of the matrix directly — `b` terms an output, a lane an output — which leaves the
- *   card waiting on the lanes' chains; the butterfly is `log b` stages. The terms are nn's, added in the butterfly's order,
- *   so an answer is within the bench's bound of nn's, not its bytes. `out` apart from `in`, 256 lanes (▶ the door's fit). */
+ *   scratch (`lanes_hadamard`), spans 1, 2, 4, … — a 512's halves each a 256's, then its last stage in the lane (their sum
+ *   and difference) — and 1/√b once at the end: nn's order (NN-290's 2a, ▶ nn's `nn__hadamard__zzpackage_one_block`), so
+ *   nn's bytes. `out` apart from `in`, 256 lanes (▶ the door's fit). */
 static __device__ inline void khronos_opencl1_base__zzprivate_rotate(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t length,
                                                                      unsigned int* overflowed) {
     const uint64_t B = NN__HADAMARD__WHOLE_BELOW, whole = length < B ? 0u : (length / B) * B, rest = length - whole;
@@ -715,7 +649,8 @@ static __device__ inline void khronos_opencl1_base__zzprivate_rotate(uint16_t* o
         if (b == B) {
             const float lo = l < 256u ? nn__silicon__half_to_float(in[a + l]) * nn__silicon__half_to_float(sign[l]) : 0.0f;
             const float hi = l < 256u ? nn__silicon__half_to_float(in[a + 256u + l]) * nn__silicon__half_to_float(sign[256u + l]) : 0.0f;
-            const float y0 = khronos_opencl1_base__zzpackage_lanes_hadamard(lo + hi, 256u), y1 = khronos_opencl1_base__zzpackage_lanes_hadamard(lo - hi, 256u);
+            const float hl = khronos_opencl1_base__zzpackage_lanes_hadamard(lo, 256u), hh = khronos_opencl1_base__zzpackage_lanes_hadamard(hi, 256u);
+            const float y0 = nn_base__float__add(hl, hh), y1 = nn_base__float__add(hl, -hh);
             if (l < 256u) {
                 out[a + l] = nn_base__half__from_float(y0 * norm, overflowed);
                 out[a + 256u + l] = nn_base__half__from_float(y1 * norm, overflowed);
@@ -731,7 +666,7 @@ static __device__ inline void khronos_opencl1_base__zzprivate_rotate(uint16_t* o
 /* ⭐ KDA's STEP, ONE ROW AT A HEAD OF 128 — nn's `nn__vector__attention_kimi_delta_step`, a block a head and a lane a column, as `nn__matrix__attention_kimi_delta_step` above: the
  *   lane's column of the state in its private memory between the step's two passes, each state element read once and
  *   written once, where nn's body reads and writes it in memory in both. Each row's decay is nn's expression, made by every
- *   lane as nn's lane makes it. */
+ *   lane as nn's lane makes it, and its sums nn's (▶ KDA's SUMS above): nn's bytes. */
 static __device__ inline void khronos_opencl1_base__zzprivate_kda_step(float* state, const uint16_t* convolved, const uint16_t* f, const uint16_t* b,
                                                                        const uint16_t* dt, const uint16_t* a_log, const uint16_t* gate,
                                                                        const uint16_t* weight, uint16_t* out, uint64_t heads, float lower, float epsilon,
@@ -746,120 +681,254 @@ static __device__ inline void khronos_opencl1_base__zzprivate_kda_step(float* st
         const uint16_t* dth = dt + h * D;
         const float a = nn__silicon__expf(nn__silicon__half_to_float(a_log[h]));
         const float beta = 1.0f / (1.0f + nn__silicon__expf(-nn__silicon__half_to_float(b[h])));
-        const float qi = nn__silicon__half_to_float(q[j]), ki = nn__silicon__half_to_float(k[j]);
-        float qq = 0.0f, kk = 0.0f;
-        qq += qi * qi;
-        kk += ki * ki;
-        const float inv_q = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(qq) + 1e-6f) / nn__silicon__sqrtf((float)D);
-        const float inv_k = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(kk) + 1e-6f);
+        const float inv_q = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_norm(q) + 1e-6f) / nn__silicon__sqrtf((float)D);
+        const float inv_k = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_norm(k) + 1e-6f);
         float col[128];
         for (uint64_t i = 0u; i < D; ++i) col[i] = Sh[i * D + j];   /* the column's reads all in flight */
-        float kv = 0.0f;
         for (uint64_t i = 0u; i < D; ++i) {
             const float gi = lower / (1.0f + nn__silicon__expf(-a * (nn__silicon__half_to_float(fh[i]) + nn__silicon__half_to_float(dth[i]))));
             col[i] *= nn__silicon__expf(gi);
-            kv += col[i] * nn__silicon__half_to_float(k[i]) * inv_k;
         }
-        const float delta = (nn__silicon__half_to_float(v[j]) - kv) * beta;
-        float o = 0.0f;
-        for (uint64_t i = 0u; i < D; ++i) {
-            const float s = col[i] + nn__silicon__half_to_float(k[i]) * inv_k * delta;
-            Sh[i * D + j] = s;
-            o += s * nn__silicon__half_to_float(q[i]);
-        }
+        const float o = khronos_opencl1_base__zzprivate_kda_column(col, q, k, nn__silicon__half_to_float(v[j]), beta, inv_k);
+        for (uint64_t i = 0u; i < D; ++i) Sh[i * D + j] = col[i];
         const float oj = nn__silicon__half_to_float(nn_base__half__from_float(o * inv_q, overflowed));   /* rounded, as nn's readout is */
-        float oo = 0.0f;
-        oo += oj * oj;
-        const float scale = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(oo) / (float)D + epsilon);
+        const float scale = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_readout(oj) / (float)D + epsilon);
         const float gz = nn__silicon__half_to_float(gate[h * D + j]);
         out[h * D + j] = nn_base__half__from_float(oj * scale * nn__silicon__half_to_float(weight[j]) / (1.0f + nn__silicon__expf(-gz)), overflowed);
     }
 }
 
-/* ⭐ A SITE'S MAP'S LOGITS — nn's `nn__vector__attention_hyper_connection_logits`, a block a logit and a lane a stride of the streams, the same sums in the
- *   same order (a lane's squares and products element by element, then the block's fold), so the same bits. What is this
- *   family's own: a lane's elements read sixteen at a time, all in flight together, where nn's body waits for each before
- *   the next. */
-#define KHRONOS_OPENCL1_BASE__HYPER_RUN 16u
+/* ⭐ DELTANET's STEP AT A HEAD OF 128 IN nn's ORDER — nn's `nn__deltanet__zzprivate_step_head`, a block of 128 lanes a value head and
+ *   lane `j` column `j` of its state, its sums as KDA's above: |q|², |k|² the block's fold over 64 units (`kda_norm`); kv_j = Σ_i
+ *   S_ij · k_i over the state as it stands, a term a unit, partial p the terms p and p + 64, the tree; δ_j = (v_j − (e^g · kv_j) ·
+ *   inv_k) · β; S_ij ← fma(k_i · inv_k, δ_j, e^g · S_ij); o_j = Σ_i S_ij · q_i over the new state; the readout's squares
+ *   (`kda_readout`) — each product and sum as nn writes it, so nn's bytes. The column stays in the lane's private memory
+ *   between the passes, where nn's lane-alone chains walk it through memory with a 64-partial array each. */
+static __device__ inline float khronos_opencl1_base__zzprivate_deltanet_column(float* col, const uint16_t* q, const uint16_t* k, float vj, float b,
+                                                                               float decay, float inv_k) {
+    float p[32];
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const float lo = nn_base__float__multiply_add(col[i + 64u], nn__silicon__half_to_float(k[i + 64u]),
+                         nn_base__float__multiply_add(col[i], nn__silicon__half_to_float(k[i]), 0.0f));
+        const float hi = nn_base__float__multiply_add(col[i + 96u], nn__silicon__half_to_float(k[i + 96u]),
+                         nn_base__float__multiply_add(col[i + 32u], nn__silicon__half_to_float(k[i + 32u]), 0.0f));
+        p[i] = nn_base__float__add(lo, hi);
+    }
+    const float kv = khronos_opencl1_base__zzprivate_kda_tree(p);
+    const float delta = nn_base__float__multiply(nn_base__float__add(vj, -nn_base__float__multiply(nn_base__float__multiply(decay, kv), inv_k)), b);
+    for (uint32_t i = 0u; i < 128u; ++i)
+        col[i] = nn_base__float__multiply_add(nn_base__float__multiply(nn__silicon__half_to_float(k[i]), inv_k), delta,
+                                              nn_base__float__multiply(decay, col[i]));
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const float lo = nn_base__float__multiply_add(col[i + 64u], nn__silicon__half_to_float(q[i + 64u]),
+                         nn_base__float__multiply_add(col[i], nn__silicon__half_to_float(q[i]), 0.0f));
+        const float hi = nn_base__float__multiply_add(col[i + 96u], nn__silicon__half_to_float(q[i + 96u]),
+                         nn_base__float__multiply_add(col[i + 32u], nn__silicon__half_to_float(q[i + 32u]), 0.0f));
+        p[i] = nn_base__float__add(lo, hi);
+    }
+    return khronos_opencl1_base__zzprivate_kda_tree(p);
+}
+/* …and the same for one position, the column read from the state twice rather than held: kv's partials from the state as it
+ *   stands, then each four elements i, i + 32, i + 64, i + 96 updated, written back and taken into o's partial i — every
+ *   product and sum the held column's, so the same bits, with 32 floats a lane where the held column takes 128. */
+static __device__ inline float khronos_opencl1_base__zzprivate_deltanet_column_streamed(float* Sh, uint64_t j, const uint16_t* q, const uint16_t* k,
+                                                                                        float vj, float b, float decay, float inv_k) {
+    const uint64_t D = 128u;
+    float p[32];
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const float lo = nn_base__float__multiply_add(Sh[(i + 64u) * D + j], nn__silicon__half_to_float(k[i + 64u]),
+                         nn_base__float__multiply_add(Sh[i * D + j], nn__silicon__half_to_float(k[i]), 0.0f));
+        const float hi = nn_base__float__multiply_add(Sh[(i + 96u) * D + j], nn__silicon__half_to_float(k[i + 96u]),
+                         nn_base__float__multiply_add(Sh[(i + 32u) * D + j], nn__silicon__half_to_float(k[i + 32u]), 0.0f));
+        p[i] = nn_base__float__add(lo, hi);
+    }
+    const float kv = khronos_opencl1_base__zzprivate_kda_tree(p);
+    const float delta = nn_base__float__multiply(nn_base__float__add(vj, -nn_base__float__multiply(nn_base__float__multiply(decay, kv), inv_k)), b);
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        float c[4];
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            const uint32_t at = i + 32u * e;
+            c[e] = nn_base__float__multiply_add(nn_base__float__multiply(nn__silicon__half_to_float(k[at]), inv_k), delta,
+                                                nn_base__float__multiply(decay, Sh[at * D + j]));
+            Sh[at * D + j] = c[e];
+        }
+        const float lo = nn_base__float__multiply_add(c[2], nn__silicon__half_to_float(q[i + 64u]),
+                         nn_base__float__multiply_add(c[0], nn__silicon__half_to_float(q[i]), 0.0f));
+        const float hi = nn_base__float__multiply_add(c[3], nn__silicon__half_to_float(q[i + 96u]),
+                         nn_base__float__multiply_add(c[1], nn__silicon__half_to_float(q[i + 32u]), 0.0f));
+        p[i] = nn_base__float__add(lo, hi);
+    }
+    return khronos_opencl1_base__zzprivate_kda_tree(p);
+}
+/* A head's output: the readout rounded to a half, normed in nn's order and gated by silu(z) or σ(z) (`gate`), z clamped at ±88. */
+static __device__ inline void khronos_opencl1_base__zzprivate_deltanet_out(uint16_t* oh, float o, float inv_q, const uint16_t* zh,
+                                                                           const uint16_t* weight, unsigned int gate, unsigned int* overflowed) {
+    const uint64_t j = nn__silicon__lane(), D = 128u;
+    const float oj = nn__silicon__half_to_float(nn_base__half__from_float(o * inv_q, overflowed));   /* rounded, as nn's readout is */
+    const float scale = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_readout(oj) / (float)D + 1e-6f);
+    const float zr = nn__silicon__half_to_float(zh[j]);
+    const float zc = (zr < -88.0f) ? -88.0f : ((zr > 88.0f) ? 88.0f : zr);
+    const float gz = gate == NN__DELTANET__GATE_SIGMOID ? 1.0f / (1.0f + nn__silicon__expf(-zc)) : zc / (1.0f + nn__silicon__expf(-zc));
+    oh[j] = nn_base__half__from_float(oj * scale * nn__silicon__half_to_float(weight[j]) * gz, overflowed);
+}
+/* ...a position's, every value head (nn's `nn__vector__delta_update_readout_rmsnorm_gate`, silu) */
+static __device__ inline void khronos_opencl1_base__zzprivate_deltanet_step(float* state, const uint16_t* convolved, const uint16_t* z, const uint16_t* beta,
+                                                                            const uint16_t* g, const uint16_t* weight, uint16_t* out, uint64_t key_heads,
+                                                                            uint64_t value_heads, unsigned int gate, unsigned int* overflowed) {
+    const uint64_t D = 128u, j = nn__silicon__lane(), rep = value_heads / key_heads;
+    for (uint64_t h = nn__silicon__block(); h < value_heads; h += nn__silicon__blocks()) {
+        float* Sh = state + h * D * D;
+        const uint16_t* q = convolved + (h / rep) * D;
+        const uint16_t* k = convolved + key_heads * D + (h / rep) * D;
+        const uint16_t* v = convolved + 2u * key_heads * D + h * D;
+        const float inv_q = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_norm(q) + 1e-6f) / nn__silicon__sqrtf((float)D);
+        const float inv_k = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_norm(k) + 1e-6f);
+        const float decay = nn__silicon__expf(nn__silicon__half_to_float(g[h]));
+        const float o = khronos_opencl1_base__zzprivate_deltanet_column_streamed(Sh, j, q, k, nn__silicon__half_to_float(v[j]),
+                                                                                 nn__silicon__half_to_float(beta[h]), decay, inv_k);
+        khronos_opencl1_base__zzprivate_deltanet_out(out + h * D, o, inv_q, z + h * D, weight, gate, overflowed);
+    }
+}
+/* ...over a prompt's `rows`, the column held across them (nn's `nn__matrix__delta_update_readout_rmsnorm_gate[_silu]`) */
+static __device__ inline void khronos_opencl1_base__zzprivate_deltanet_steps(float* state, const uint16_t* convolved, const uint16_t* z, const uint16_t* beta,
+                                                                             const uint16_t* g, const uint16_t* weight, uint16_t* out, uint64_t key_heads,
+                                                                             uint64_t value_heads, uint64_t rows, unsigned int gate,
+                                                                             unsigned int* overflowed) {
+    const uint64_t D = 128u, j = nn__silicon__lane(), rep = value_heads / key_heads, ch = (2u * key_heads + value_heads) * D, vd = value_heads * D;
+    for (uint64_t h = nn__silicon__block(); h < value_heads; h += nn__silicon__blocks()) {
+        float* Sh = state + h * D * D;
+        float col[128];
+        for (uint64_t i = 0u; i < D; ++i) col[i] = Sh[i * D + j];
+        for (uint64_t t = 0u; t < rows; ++t) {
+            const uint16_t* c = convolved + t * ch;
+            const uint16_t* q = c + (h / rep) * D;
+            const uint16_t* k = c + key_heads * D + (h / rep) * D;
+            const uint16_t* v = c + 2u * key_heads * D + h * D;
+            const float inv_q = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_norm(q) + 1e-6f) / nn__silicon__sqrtf((float)D);
+            const float inv_k = 1.0f / nn__silicon__sqrtf(khronos_opencl1_base__zzprivate_kda_norm(k) + 1e-6f);
+            const float decay = nn__silicon__expf(nn__silicon__half_to_float(g[t * value_heads + h]));
+            const float o = khronos_opencl1_base__zzprivate_deltanet_column(col, q, k, nn__silicon__half_to_float(v[j]),
+                                                                            nn__silicon__half_to_float(beta[t * value_heads + h]), decay, inv_k);
+            khronos_opencl1_base__zzprivate_deltanet_out(out + t * vd + h * D, o, inv_q, z + t * vd + h * D, weight, gate, overflowed);
+        }
+        for (uint64_t i = 0u; i < D; ++i) Sh[i * D + j] = col[i];
+    }
+}
+
+/* ⭐ A BLOCK'S SUM IN nn's ORDER (NN-290's 1a, ▶ nn's `nn__reduce__zzpackage_partials`): `Σ a_i · b_i` over `length` — `a`'s squares
+ *   where there is no `b` — its 4-byte units dealt to 64 partials, unit u to partial u mod 64: two elements where every
+ *   operand is a half, one where one is a float. A partial is one chain of fused multiply-adds from +0 over its units in
+ *   order, so lane p below 64 makes partial p — its units read eight at a time, all in flight, where a chain waits for each
+ *   product — and the block's fold (spans down to 1, the lanes from 64 adding +0 first) is the halving tree: nn's bytes,
+ *   on every lane. A block of 64 lanes or more, every lane calling it. */
+#define KHRONOS_OPENCL1_BASE__SUM_AHEAD 8u
+static __device__ inline float khronos_opencl1_base__zzprivate_squares(const uint16_t* v, uint64_t length) {
+    const uint64_t p = nn__silicon__lane(), A = KHRONOS_OPENCL1_BASE__SUM_AHEAD, units = (length + 1u) / 2u;
+    float part = 0.0f;
+    if (p < 64u) {
+        uint64_t u = p;
+        for (; u + (A - 1u) * 64u < units && 2u * (u + (A - 1u) * 64u) + 1u < length; u += A * 64u) {
+            float x[16];
+            for (uint64_t e = 0u; e < A; ++e) {
+                x[2u * e] = nn__silicon__half_to_float(v[2u * (u + e * 64u)]);
+                x[2u * e + 1u] = nn__silicon__half_to_float(v[2u * (u + e * 64u) + 1u]);
+            }
+            for (uint64_t e = 0u; e < 2u * A; ++e) part = nn_base__float__multiply_add(x[e], x[e], part);
+        }
+        for (; u < units; u += 64u)
+            for (uint64_t i = 2u * u; i < 2u * u + 2u && i < length; ++i) {
+                const float x = nn__silicon__half_to_float(v[i]);
+                part = nn_base__float__multiply_add(x, x, part);
+            }
+    }
+    return nn__silicon__lanes_sum(part);
+}
+static __device__ inline float khronos_opencl1_base__zzprivate_squares_fp32(const float* v, uint64_t length) {
+    const uint64_t p = nn__silicon__lane(), A = KHRONOS_OPENCL1_BASE__SUM_AHEAD;
+    float part = 0.0f;
+    if (p < 64u) {
+        uint64_t i = p;
+        for (; i + (A - 1u) * 64u < length; i += A * 64u) {
+            float x[8];
+            for (uint64_t e = 0u; e < A; ++e) x[e] = v[i + e * 64u];
+            for (uint64_t e = 0u; e < A; ++e) part = nn_base__float__multiply_add(x[e], x[e], part);
+        }
+        for (; i < length; i += 64u) part = nn_base__float__multiply_add(v[i], v[i], part);
+    }
+    return nn__silicon__lanes_sum(part);
+}
+static __device__ inline float khronos_opencl1_base__zzprivate_dot(const uint16_t* a, const uint16_t* b, uint64_t length) {
+    const uint64_t p = nn__silicon__lane(), A = KHRONOS_OPENCL1_BASE__SUM_AHEAD, units = (length + 1u) / 2u;
+    float part = 0.0f;
+    if (p < 64u) {
+        uint64_t u = p;
+        for (; u + (A - 1u) * 64u < units && 2u * (u + (A - 1u) * 64u) + 1u < length; u += A * 64u) {
+            float x[16], y[16];
+            for (uint64_t e = 0u; e < A; ++e)
+                for (uint64_t h = 0u; h < 2u; ++h) {
+                    x[2u * e + h] = nn__silicon__half_to_float(a[2u * (u + e * 64u) + h]);
+                    y[2u * e + h] = nn__silicon__half_to_float(b[2u * (u + e * 64u) + h]);
+                }
+            for (uint64_t e = 0u; e < 2u * A; ++e) part = nn_base__float__multiply_add(x[e], y[e], part);
+        }
+        for (; u < units; u += 64u)
+            for (uint64_t i = 2u * u; i < 2u * u + 2u && i < length; ++i)
+                part = nn_base__float__multiply_add(nn__silicon__half_to_float(a[i]), nn__silicon__half_to_float(b[i]), part);
+    }
+    return nn__silicon__lanes_sum(part);
+}
+static __device__ inline float khronos_opencl1_base__zzprivate_dot_fp32(const uint16_t* a, const float* b, uint64_t length) {
+    const uint64_t p = nn__silicon__lane(), A = KHRONOS_OPENCL1_BASE__SUM_AHEAD;
+    float part = 0.0f;
+    if (p < 64u) {
+        uint64_t i = p;
+        for (; i + (A - 1u) * 64u < length; i += A * 64u) {
+            float x[8], y[8];
+            for (uint64_t e = 0u; e < A; ++e) { x[e] = nn__silicon__half_to_float(a[i + e * 64u]); y[e] = b[i + e * 64u]; }
+            for (uint64_t e = 0u; e < A; ++e) part = nn_base__float__multiply_add(x[e], y[e], part);
+        }
+        for (; i < length; i += 64u) part = nn_base__float__multiply_add(nn__silicon__half_to_float(a[i]), b[i], part);
+    }
+    return nn__silicon__lanes_sum(part);
+}
+
+/* ⭐ A SITE'S MAP'S LOGITS — nn's `nn__vector__attention_hyper_connection_logits`, a block a logit: the streams' squares and the row's
+ *   dot with them, each a block's sum in nn's order (▶ above), so nn's bits. */
 static __device__ inline void khronos_opencl1_base__zzprivate_hyper_logits(float* lg, const uint16_t* streams, const uint16_t* fn,
                                                                            uint64_t hidden, uint64_t mult, float norm_eps) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), n = mult * hidden, rows = NN__HYPER__MIX(mult);
-    const uint64_t RUN = KHRONOS_OPENCL1_BASE__HYPER_RUN;
+    const uint64_t n = mult * hidden, rows = NN__HYPER__MIX(mult);
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
-        const uint16_t* row = fn + r * n;
-        float sq = 0.0f, dot = 0.0f;
-        uint64_t c = lane;
-        for (; c + (RUN - 1u) * lanes < n; c += RUN * lanes) {
-            float v[16], g[16];
-            for (uint64_t u = 0u; u < RUN; ++u) {
-                v[u] = nn__silicon__half_to_float(streams[c + u * lanes]);
-                g[u] = nn__silicon__half_to_float(row[c + u * lanes]);
-            }
-            for (uint64_t u = 0u; u < RUN; ++u) {
-                sq += v[u] * v[u];
-                dot += g[u] * v[u];
-            }
-        }
-        for (; c < n; c += lanes) {
-            const float v = nn__silicon__half_to_float(streams[c]);
-            sq += v * v;
-            dot += nn__silicon__half_to_float(row[c]) * v;
-        }
-        const float inv = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(sq) / (float)n + norm_eps);
-        const float got = nn__silicon__lanes_sum(dot) * inv;
-        if (lane == 0u) lg[r] = got;
+        const float sq = khronos_opencl1_base__zzprivate_squares(streams, n);
+        const float dot = khronos_opencl1_base__zzprivate_dot(fn + r * n, streams, n);
+        const float inv = 1.0f / nn__silicon__sqrtf(sq / (float)n + norm_eps);
+        const float got = dot * inv;
+        if (nn__silicon__lane() == 0u) lg[r] = got;
     }
 }
 
 /* The same over streams of floats — DeepSeek's (▶ nn's THE STREAMS AS FLOATS). */
 static __device__ inline void khronos_opencl1_base__zzprivate_hyper_logits_fp32(float* lg, const float* streams, const uint16_t* fn,
                                                                                 uint64_t hidden, uint64_t mult, float norm_eps) {
-    const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), n = mult * hidden, rows = NN__HYPER__MIX(mult);
-    const uint64_t RUN = KHRONOS_OPENCL1_BASE__HYPER_RUN;
+    const uint64_t n = mult * hidden, rows = NN__HYPER__MIX(mult);
     for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks()) {
-        const uint16_t* row = fn + r * n;
-        float sq = 0.0f, dot = 0.0f;
-        uint64_t c = lane;
-        for (; c + (RUN - 1u) * lanes < n; c += RUN * lanes) {
-            float v[16], g[16];
-            for (uint64_t u = 0u; u < RUN; ++u) {
-                v[u] = streams[c + u * lanes];
-                g[u] = nn__silicon__half_to_float(row[c + u * lanes]);
-            }
-            for (uint64_t u = 0u; u < RUN; ++u) {
-                sq += v[u] * v[u];
-                dot += g[u] * v[u];
-            }
-        }
-        for (; c < n; c += lanes) {
-            const float v = streams[c];
-            sq += v * v;
-            dot += nn__silicon__half_to_float(row[c]) * v;
-        }
-        const float inv = 1.0f / nn__silicon__sqrtf(nn__silicon__lanes_sum(sq) / (float)n + norm_eps);
-        const float got = nn__silicon__lanes_sum(dot) * inv;
-        if (lane == 0u) lg[r] = got;
+        const float sq = khronos_opencl1_base__zzprivate_squares_fp32(streams, n);
+        const float dot = khronos_opencl1_base__zzprivate_dot_fp32(fn + r * n, streams, n);
+        const float inv = 1.0f / nn__silicon__sqrtf(sq / (float)n + norm_eps);
+        const float got = dot * inv;
+        if (nn__silicon__lane() == 0u) lg[r] = got;
     }
 }
 
-/* ⭐ THE NORM OF A ROW OF FLOATS, INTO HALVES — nn's `nn__vector__rmsnorm_fp32_fp16_fp16` (DeepSeek's collapse): nn's block, lanes and fold, a
- *   lane's squares added element by element as nn's lane adds them, each element `(x · scale) · w` rounded once, its
- *   overflow in the fault word — so nn's bits; a lane's elements read sixteen at a time, all in flight together, where
- *   nn's body waits for each before the next, twice. */
+/* ⭐ THE NORM OF A ROW OF FLOATS, INTO HALVES — nn's `nn__vector__rmsnorm_fp32_fp16_fp16` (DeepSeek's collapse): the squares a block's sum in
+ *   nn's order (▶ above), each element `(x · scale) · w` rounded once, its overflow in the fault word — so nn's bits; a
+ *   lane's elements read sixteen at a time, all in flight together. */
+#define KHRONOS_OPENCL1_BASE__HYPER_RUN 16u
 static __device__ inline void khronos_opencl1_base__zzprivate_norm_fp32(uint16_t* out, const float* values, const uint16_t* weight, uint64_t length, float epsilon,
                                                                         unsigned int* overflowed) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), RUN = KHRONOS_OPENCL1_BASE__HYPER_RUN;
-    float part = 0.0f;
-    uint64_t i = lane;
-    for (; i + (RUN - 1u) * lanes < length; i += RUN * lanes) {
-        float v[16];
-        for (uint64_t u = 0u; u < RUN; ++u) v[u] = values[i + u * lanes];
-        for (uint64_t u = 0u; u < RUN; ++u) part += v[u] * v[u];
-    }
-    for (; i < length; i += lanes) part += values[i] * values[i];
-    const float mean  = nn__silicon__lanes_sum(part) / (float)length;
+    const float mean  = khronos_opencl1_base__zzprivate_squares_fp32(values, length) / (float)length;
     const float scale = 1.0f / nn__silicon__sqrtf(mean + epsilon);
-    i = lane;
+    uint64_t i = lane;
     for (; i + (RUN - 1u) * lanes < length; i += RUN * lanes) {
         float v[16], g[16];
         for (uint64_t u = 0u; u < RUN; ++u) {
@@ -871,27 +940,15 @@ static __device__ inline void khronos_opencl1_base__zzprivate_norm_fp32(uint16_t
     for (; i < length; i += lanes) out[i] = nn_base__half__from_float((values[i] * scale) * nn__silicon__half_to_float(weight[i]), overflowed);
 }
 
-/* ⭐ THE NORM OF A ROW OF HALVES — nn's `rmsnorm`, as the floats' above: nn's block, lanes and fold, a lane's squares added
- *   element by element as nn's lane adds them, each element `(x · scale) · w` rounded once — nn's bits — a lane's elements
- *   read sixteen at a time, all in flight together, before the fold and after. A lane reads and writes its own elements
- *   alone, so a row normed in place is as nn's. */
+/* ⭐ THE NORM OF A ROW OF HALVES — nn's `rmsnorm`, as the floats' above: the squares a block's sum in nn's order, each element
+ *   `(x · scale) · w` rounded once — nn's bits. The sum reads the row before its fold and every lane writes only after it,
+ *   so a row normed in place is as nn's. */
 static __device__ inline void khronos_opencl1_base__zzprivate_norm(uint16_t* out, const uint16_t* values, const uint16_t* weight, uint64_t length, float epsilon,
                                                                    unsigned int* overflowed) {
     const uint64_t lane = nn__silicon__lane(), lanes = nn__silicon__lanes(), RUN = KHRONOS_OPENCL1_BASE__HYPER_RUN;
-    float part = 0.0f;
-    uint64_t i = lane;
-    for (; i + (RUN - 1u) * lanes < length; i += RUN * lanes) {
-        float v[16];
-        for (uint64_t u = 0u; u < RUN; ++u) v[u] = nn__silicon__half_to_float(values[i + u * lanes]);
-        for (uint64_t u = 0u; u < RUN; ++u) part += v[u] * v[u];
-    }
-    for (; i < length; i += lanes) {
-        const float v = nn__silicon__half_to_float(values[i]);
-        part += v * v;
-    }
-    const float mean  = nn__silicon__lanes_sum(part) / (float)length;
+    const float mean  = khronos_opencl1_base__zzprivate_squares(values, length) / (float)length;
     const float scale = 1.0f / nn__silicon__sqrtf(mean + epsilon);
-    i = lane;
+    uint64_t i = lane;
     for (; i + (RUN - 1u) * lanes < length; i += RUN * lanes) {
         float v[16], g[16];
         for (uint64_t u = 0u; u < RUN; ++u) {
@@ -902,6 +959,14 @@ static __device__ inline void khronos_opencl1_base__zzprivate_norm(uint16_t* out
     }
     for (; i < length; i += lanes)
         out[i] = nn_base__half__from_float((nn__silicon__half_to_float(values[i]) * scale) * nn__silicon__half_to_float(weight[i]), overflowed);
+}
+/* ⭐ EACH ROW NORMED — nn's `nn__matrix__rmsnorm_fp16_fp16_fp16`: a block a row, each the row's `norm` above, so a row's bytes are the
+ *   one-row door's — where nn's generic body makes its block's sum a fold a partial, 64 folds a row. */
+static __device__ inline void khronos_opencl1_base__zzprivate_norm_rows(uint16_t* out, const uint16_t* values, const uint16_t* weight, uint64_t length,
+                                                                        uint64_t rows, uint64_t x_stride, uint64_t o_stride, float epsilon,
+                                                                        unsigned int* overflowed) {
+    for (uint64_t r = nn__silicon__block(); r < rows; r += nn__silicon__blocks())
+        khronos_opencl1_base__zzprivate_norm(out + r * o_stride, values + r * x_stride, weight, length, epsilon, overflowed);
 }
 
 /* ⭐ THE SCORED ROUTER — nn's `top_k_scored`: nn's `k` rounds of the block's two folds, each round's largest score + bias
@@ -986,8 +1051,8 @@ static __device__ inline void khronos_opencl1_base__zzprivate_hyper_weights4(flo
     for (uint64_t i = 0u; i < M; ++i) { mix[i] = pre[i]; mix[M + i] = post[i]; }
     for (uint64_t k = 0u; k < M * M; ++k) mix[2u * M + k] = comb[k];
 }
-/* GLM's, the streams halves: the collapse nn's sum in nn's order, rounded to a half as nn rounds it, its overflow in the
- *   same fault word. */
+/* GLM's, the streams halves: the collapse nn's — a fused multiply-add a stream onto +0, in the streams' order — rounded to a
+ *   half as nn rounds it, its overflow in the same fault word. */
 static __device__ inline void khronos_opencl1_base__zzprivate_hyper_pre4(uint16_t* out, float* mix, const uint16_t* streams, const uint16_t* base,
                                                                          const uint16_t* scale, uint64_t hidden, uint64_t iters, float epsilon,
                                                                          unsigned int* overflowed) {
@@ -1002,7 +1067,7 @@ static __device__ inline void khronos_opencl1_base__zzprivate_hyper_pre4(uint16_
     if (first == 0u) khronos_opencl1_base__zzprivate_hyper_weights4(mix, lg, pre, base, s1, s2, iters, epsilon);
     for (uint64_t e = first; e < hidden; e += nn__silicon__blocks() * nn__silicon__lanes()) {
         float sum = 0.0f;
-        for (uint64_t i = 0u; i < M; ++i) sum += pre[i] * nn__silicon__half_to_float(streams[i * hidden + e]);
+        for (uint64_t i = 0u; i < M; ++i) sum = nn_base__float__multiply_add(pre[i], nn__silicon__half_to_float(streams[i * hidden + e]), sum);
         out[e] = nn_base__half__from_float(sum, overflowed);
     }
 }
@@ -1020,17 +1085,18 @@ static __device__ inline void khronos_opencl1_base__zzprivate_hyper_pre4_fp32(fl
     if (first == 0u) khronos_opencl1_base__zzprivate_hyper_weights4(mix, lg, pre, base, s1, s2, iters, epsilon);
     for (uint64_t e = first; e < hidden; e += nn__silicon__blocks() * nn__silicon__lanes()) {
         float sum = 0.0f;
-        for (uint64_t i = 0u; i < M; ++i) sum += pre[i] * streams[i * hidden + e];
+        for (uint64_t i = 0u; i < M; ++i) sum = nn_base__float__multiply_add(pre[i], streams[i * hidden + e], sum);
         out[e] = sum;
     }
 }
 
 /* ⭐ A ONE-QUERY ATTENTION'S GROUPED SCORES — nn's `nn__vector__attention_score`, an item a (tile of `T` positions, query head),
- *   the heads innermost, as nn's items are with tiles of eight: each dot nn's, the same pairs added in the same order
- *   (`dot2`), so the same bits whatever the tile. At a decode's short context nn's tiles are few — sixty-four heads'
- *   one or two each for GLM's latent, each a long chain on one lane — so here a tile is one, two or four positions, as
- *   many items as fill the card (▶ the door), each reading its head's query once for its tile. Halves two to a word, as
- *   nn's `dots` reads them (▶ the door's fit). */
+ *   the heads innermost, as nn's items are with tiles of eight: each dot nn's (▶ nn's `nn__attention__zzprivate_dots`: the
+ *   head's units of two halves dealt to 64 partials, each a chain of fused multiply-adds from +0, the halving tree — here
+ *   `dot_halves_alone`, nn's lone dot step for step, its partials in the lane's registers), so the same bits whatever the
+ *   tile. At a decode's short context nn's tiles are few —
+ *   sixty-four heads' one or two each for GLM's latent, each a long chain on one lane — so here a tile is one, two or four
+ *   positions, as many items as fill the card (▶ the door). Halves two to a word, as nn's units are (▶ the door's fit). */
 static __device__ inline void khronos_opencl1_base__zzprivate_scores_tile(float* scores, const uint16_t* query, const uint16_t* key, uint64_t query_heads,
                                                                           uint64_t key_value_heads, uint64_t head_dimension, uint64_t length, const uint64_t T) {
     const uint64_t group = query_heads / key_value_heads, row = key_value_heads * head_dimension, tiles = (length + T - 1u) / T;
@@ -1040,15 +1106,13 @@ static __device__ inline void khronos_opencl1_base__zzprivate_scores_tile(float*
         const uint64_t h = it % query_heads, t0 = (it / query_heads) * T, span = length - t0 < T ? length - t0 : T;
         const uint32_t* q2 = (const uint32_t*)(query + h * head_dimension);
         const uint32_t* k2 = (const uint32_t*)(key + (h / group) * head_dimension);
-        float dot[4];
-        for (uint64_t j = 0u; j < T; ++j) dot[j] = 0.0f;
-        for (uint64_t e = 0u; e < head_dimension / 2u; ++e) {
-            const uint32_t qe = q2[e];
-            for (uint64_t j = 0u; j < T; ++j)
-                if (j < span) dot[j] = nn__silicon__dot2(qe, k2[((t0 + j) * row) / 2u + e], dot[j]);
-        }
         for (uint64_t j = 0u; j < T; ++j)
-            if (j < span) scores[h * length + t0 + j] = dot[j] * scale;
+            if (j < span) {
+                const float dot = khronos_opencl1_base__zzpackage_dot_halves_alone((const uint16_t*)(const void*)q2,
+                                                                                   (const uint16_t*)(const void*)(k2 + ((t0 + j) * row) / 2u),
+                                                                                   (uint32_t)head_dimension);
+                scores[h * length + t0 + j] = dot * scale;
+            }
     }
 }
 static __device__ inline void khronos_opencl1_base__zzprivate_scores1(float* scores, const uint16_t* query, const uint16_t* key, uint64_t query_heads,
@@ -1185,12 +1249,13 @@ static __device__ inline void khronos_opencl1_base__zzprivate_gemm_sum8(float* a
  *   position's whole dot and a value element's whole chain down the cache; here an item a (head, position) for the scores
  *   (the heads innermost, so a group's heads read a key row together), nn's softmax first half a block a head, and an item
  *   a (head, element) for the mix — each element's sum the positions one after another from the first, reading ahead.
- *   The TurboQuant levels as floats (the GEMV's table): an element is `scale · level`, as nn's. */
+ *   The TurboQuant levels as floats (the GEMV's table): an element is `scale · level`, as nn's, and a score's dot nn's
+ *   (1a, a float term a unit: ▶ A LONE CHAIN'S TREE AS ITS PARTIALS COME). */
 static __device__ inline void khronos_opencl1_base__zzprivate_scores_tq(float* scores, const uint16_t* query, const uint8_t* codes, const uint16_t* scales,
                                                                         uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension, uint64_t length,
                                                                         uint64_t d, const float* table) {
     const uint64_t group = query_heads / key_value_heads, row_bytes = nn__turboquant__row_bytes(d, head_dimension);
-    const uint32_t D = (uint32_t)d, per = 16u / D, mask = (1u << D) - 1u, units = (uint32_t)(head_dimension / per);
+    const uint32_t D = (uint32_t)d, per = 16u / D, mask = (1u << D) - 1u;
     const float* levels = table + (d == 8u ? 0u : 256u);
     const float inv = 1.0f / nn__silicon__sqrtf((float)(uint32_t)head_dimension);
     for (uint64_t it = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); it < query_heads * length;
@@ -1199,13 +1264,17 @@ static __device__ inline void khronos_opencl1_base__zzprivate_scores_tq(float* s
         const uint16_t* qh = query + h * head_dimension;
         const uint16_t* kr = (const uint16_t*)(const void*)(codes + row * row_bytes);
         const float scale = nn__silicon__half_to_float(scales[row]);
-        float dot = 0.0f;
-        for (uint32_t u = 0u; u < units; ++u) {
-            const uint32_t unit = kr[u];
-            for (uint32_t s = 0u; s < per; ++s)
-                dot += nn__silicon__half_to_float(qh[u * per + s]) * (scale * levels[(unit >> (D * s)) & mask]);
+        float stack[7];
+        uint32_t depth = 0u;
+        for (uint32_t n = 0u; n < 64u; ++n) {
+            float c = 0.0f;
+            for (uint32_t e = khronos_opencl1_base__zzprivate_reversed(n); e < (uint32_t)head_dimension; e += 64u)
+                c = nn_base__float__multiply_add(nn__silicon__half_to_float(qh[e]),
+                                                 nn_base__float__multiply(scale, levels[((uint32_t)kr[e / per] >> (D * (e % per))) & mask]), c);
+            for (uint32_t m = n + 1u; (m & 1u) == 0u; m >>= 1) c = nn_base__float__add(stack[--depth], c);
+            stack[depth++] = c;
         }
-        scores[h * length + t] = dot * inv;
+        scores[h * length + t] = stack[0] * inv;
     }
 }
 /* A softmax's sum in nn's chunks (▶ nn's `NN__ATTENTION__SUM_CHUNK`): chunk `c` made and summed in turn by lane `c % lanes`,
@@ -1225,14 +1294,14 @@ static __device__ inline float khronos_opencl1_base__zzprivate_chunks_sum(const 
     }
     return total;
 }
-/* …and an item a key row: its codes read once and its group's dots kept side by side, each its elements in nn's order — the
- *   same terms in the same order as an item a (head, position), so the same bits, the codes read once a group. */
+/* …and an item a key row: its codes read once and its group's dots kept side by side, each in nn's order — the same terms in
+ *   the same order as an item a (head, position), so the same bits, each level read once a group. */
 #define KHRONOS_OPENCL1_BASE__SCORES_GROUP 16u
 static __device__ inline void khronos_opencl1_base__zzprivate_scores_tq_rows(float* scores, const uint16_t* query, const uint8_t* codes, const uint16_t* scales,
                                                                              uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension, uint64_t length,
                                                                              uint64_t d, const float* table) {
     const uint64_t group = query_heads / key_value_heads, row_bytes = nn__turboquant__row_bytes(d, head_dimension);
-    const uint32_t D = (uint32_t)d, per = 16u / D, mask = (1u << D) - 1u, units = (uint32_t)(head_dimension / per);
+    const uint32_t D = (uint32_t)d, per = 16u / D, mask = (1u << D) - 1u;
     const float* levels = table + (d == 8u ? 0u : 256u);
     const float inv = 1.0f / nn__silicon__sqrtf((float)(uint32_t)head_dimension);
     for (uint64_t it = nn__silicon__block() * nn__silicon__lanes() + nn__silicon__lane(); it < key_value_heads * length;
@@ -1241,16 +1310,22 @@ static __device__ inline void khronos_opencl1_base__zzprivate_scores_tq_rows(flo
         const uint16_t* kr = (const uint16_t*)(const void*)(codes + it * row_bytes);
         const uint16_t* qg = query + g * group * head_dimension;
         const float scale = nn__silicon__half_to_float(scales[it]);
-        float dot[KHRONOS_OPENCL1_BASE__SCORES_GROUP];
-        for (uint64_t i = 0u; i < group; ++i) dot[i] = 0.0f;
-        for (uint32_t u = 0u; u < units; ++u) {
-            const uint32_t unit = kr[u];
-            for (uint32_t s = 0u; s < per; ++s) {
-                const float lv = scale * levels[(unit >> (D * s)) & mask];
-                for (uint64_t i = 0u; i < group; ++i) dot[i] += nn__silicon__half_to_float(qg[i * head_dimension + u * per + s]) * lv;
+        float stack[KHRONOS_OPENCL1_BASE__SCORES_GROUP][7], c[KHRONOS_OPENCL1_BASE__SCORES_GROUP];
+        uint32_t depth = 0u;
+        for (uint32_t n = 0u; n < 64u; ++n) {
+            for (uint64_t i = 0u; i < group; ++i) c[i] = 0.0f;
+            for (uint32_t e = khronos_opencl1_base__zzprivate_reversed(n); e < (uint32_t)head_dimension; e += 64u) {
+                const float lv = nn_base__float__multiply(scale, levels[((uint32_t)kr[e / per] >> (D * (e % per))) & mask]);
+                for (uint64_t i = 0u; i < group; ++i) c[i] = nn_base__float__multiply_add(nn__silicon__half_to_float(qg[i * head_dimension + e]), lv, c[i]);
             }
+            for (uint32_t m = n + 1u; (m & 1u) == 0u; m >>= 1) {
+                --depth;
+                for (uint64_t i = 0u; i < group; ++i) c[i] = nn_base__float__add(stack[i][depth], c[i]);
+            }
+            for (uint64_t i = 0u; i < group; ++i) stack[i][depth] = c[i];
+            ++depth;
         }
-        for (uint64_t i = 0u; i < group; ++i) scores[(g * group + i) * length + t] = dot[i] * inv;
+        for (uint64_t i = 0u; i < group; ++i) scores[(g * group + i) * length + t] = stack[i][0] * inv;
     }
 }
 /* nn's first pass's second half, a block a head: the largest score into `m`, `e^(score − m)` in place, their sum `l` in nn's
@@ -1543,7 +1618,7 @@ static __device__ inline void khronos_opencl1_base__zzprivate_top_k(uint64_t* va
 /* ⭐ THE ROTATION ROW BY ROW IN THE PACK'S LADDER — nn's `nn__matrix__hadamard_ladder`: each row of `cols` in blocks of 512, then a
  *   256 and a 128 for what is left, each block's signs from the vector's start, a block of 256 lanes a block of a row as
  *   `rotate` above makes a vector's — every row's blocks in one launch, where nn's body gives a lane an output and `b`
- *   terms. The butterfly's order, within the bench's bound of nn's. `out` apart from `in` (▶ the door). */
+ *   terms. The butterfly's order, nn's (2a): nn's bytes. `out` apart from `in` (▶ the door). */
 static __device__ inline void khronos_opencl1_base__zzprivate_rotate_rows(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t columns,
                                                                           uint64_t rows, unsigned int* overflowed) {
     const uint64_t B = NN__HADAMARD__WHOLE_BELOW, whole = (columns / B) * B, rest = columns - whole;
@@ -1561,7 +1636,8 @@ static __device__ inline void khronos_opencl1_base__zzprivate_rotate_rows(uint16
         if (b == B) {
             const float lo = l < 256u ? nn__silicon__half_to_float(in[a + l]) * nn__silicon__half_to_float(sign[l]) : 0.0f;
             const float hi = l < 256u ? nn__silicon__half_to_float(in[a + 256u + l]) * nn__silicon__half_to_float(sign[256u + l]) : 0.0f;
-            const float y0 = khronos_opencl1_base__zzpackage_lanes_hadamard(lo + hi, 256u), y1 = khronos_opencl1_base__zzpackage_lanes_hadamard(lo - hi, 256u);
+            const float hl = khronos_opencl1_base__zzpackage_lanes_hadamard(lo, 256u), hh = khronos_opencl1_base__zzpackage_lanes_hadamard(hi, 256u);
+            const float y0 = nn_base__float__add(hl, hh), y1 = nn_base__float__add(hl, -hh);
             if (l < 256u) {
                 out[a + l] = nn_base__half__from_float(y0 * norm, overflowed);
                 out[a + 256u + l] = nn_base__half__from_float(y1 * norm, overflowed);
@@ -1577,8 +1653,8 @@ static __device__ inline void khronos_opencl1_base__zzprivate_rotate_rows(uint16
 /* ⭐ THE ROTATION IN SMALL BLOCKS — nn's `nn__vector__hadamard_blocks` at a block of 2 to 256 (Inkling 2's message gate rotates a rank of
  *   64): a block of 256 lanes takes 256 elements, `256 / block` blocks of them at once, each run of `block` lanes the
  *   butterfly (`lanes_hadamard`); `inverse` signs the outputs (Rᵀ = S ⊙ H·u) where the forward signs the inputs. nn's body
- *   gives a lane an output and `block` terms. The butterfly's order, within the bench's bound of nn's. `out` apart from
- *   `in`, as nn's door asks. */
+ *   gives a lane an output and `block` terms. The butterfly's order, nn's (2a): nn's bytes. `out` apart from `in`, as nn's
+ *   door asks. */
 static __device__ inline void khronos_opencl1_base__zzprivate_rotate_blocks(uint16_t* out, const uint16_t* in, const uint16_t* sign, uint64_t length,
                                                                             uint64_t block, uint64_t inverse, unsigned int* overflowed) {
     const uint32_t l = (uint32_t)nn__silicon__lane();
@@ -1676,19 +1752,23 @@ static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv4(uint16_t* 
                                                                       const uint16_t* pairs, const float* quotients, float third, unsigned int* overflowed) {
     khronos_opencl1_base__zzprivate_a_gemv_rows(out, gate, values, columns, pairs, quotients, third, overflowed, 4u);
 }
-/* The downs, weighted, onto the residual: a run `R` rows, each group's integers folded, then its value times its weight
- *   added to the row's sum in the groups' order from 0 — the product and the add each rounded by itself (nn's
- *   `nn_base__float__*`) — the residual added once, as nn's body. `residual` may be `out`: a row's one writer reads its
- *   element first. With `products`, each pick's product in its slot instead (`…_grouped_products_…`). */
+/* The downs, weighted, onto the residual: a run `R` rows, each group's integers folded, then its value onto the row's sum
+ *   in the groups' order from 0, one fused multiply-add with its weight (nn's `nn_base__float__multiply_add`), the
+ *   residual added once, as nn's body. `residual` may be `out`: a row's one writer reads its element first. With
+ *   `products`, each pick's value in its slot instead and its weight beside the `slots` slots (`…_grouped_products_…`). */
 static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv_sum_rows(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
                                                                               const uint16_t* weight, const uint16_t* residual, uint64_t rows,
                                                                               uint64_t columns, const uint16_t* pairs, const float* quotients,
-                                                                              float third, unsigned int* overflowed, float* products, const uint64_t R) {
+                                                                              float third, unsigned int* overflowed, float* products, uint64_t slots,
+                                                                              const uint64_t R) {
     const uint64_t lane = nn__silicon__lane(), W = KHRONOS_OPENCL1_BASE__GEMV_RUN, runs = nn__silicon__lanes() / W, j = lane % W;
     const uint64_t span = runs * R, units = (rows + span - 1u) / span, row_bytes = columns / 2u;
     uint32_t bits[NN__MATRIX_GROUPS__MAX];
     for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i)
         bits[i] = khronos_opencl1_base__zzprivate_a_largest(values + i * columns, columns);
+    if (products && nn__silicon__block() == 0u && lane == 0u)
+        for (uint64_t i = 0u; i < gate.count && i < NN__MATRIX_GROUPS__MAX; ++i)
+            products[slots * rows + gate.out_at[i]] = nn__silicon__half_to_float(weight[gate.out_at[i]]);
     for (uint64_t u = nn__silicon__block(); u < units; u += nn__silicon__blocks()) {
         const uint64_t r0 = u * span + (lane / W) * R;
         float acc[4];
@@ -1710,32 +1790,32 @@ static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv_sum_rows(ui
                 const uint64_t r = r0 + k;
                 const int32_t sum = khronos_opencl1_base__zzpackage_lanes_sum_each_int(r < rows ? part[k] : 0, (uint32_t)W);
                 if (j == 0u && r < rows) {
-                    const float pr = nn_base__float__multiply(khronos_opencl1_base__zzpackage_a_value(sum, c, khronos_opencl1_base__zzprivate_a_scale(lut, r), third), wi);
-                    if (products) products[gate.out_at[i] * rows + r] = pr;
-                    else acc[k] = nn_base__float__add(acc[k], pr);
+                    const float value = khronos_opencl1_base__zzpackage_a_value(sum, c, khronos_opencl1_base__zzprivate_a_scale(lut, r), third);
+                    if (products) products[gate.out_at[i] * rows + r] = value;
+                    else acc[k] = nn_base__float__multiply_add(value, wi, acc[k]);
                 }
             }
         }
         for (uint64_t k = 0u; k < R; ++k) {
             const uint64_t r = r0 + k;
-            if (j == 0u && r < rows && !products) out[r] = nn_base__half__from_float(nn__silicon__half_to_float(residual[r]) + acc[k], overflowed);
+            if (j == 0u && r < rows && !products) out[r] = nn_base__half__from_float(nn_base__float__add(nn__silicon__half_to_float(residual[r]), acc[k]), overflowed);
         }
     }
 }
 static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv_sum(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
                                                                          const uint16_t* residual, uint64_t rows, uint64_t columns, const uint16_t* pairs,
-                                                                         const float* quotients, float third, unsigned int* overflowed, float* products) {
-    khronos_opencl1_base__zzprivate_a_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, pairs, quotients, third, overflowed, products, 1u);
+                                                                         const float* quotients, float third, unsigned int* overflowed, float* products, uint64_t slots) {
+    khronos_opencl1_base__zzprivate_a_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, pairs, quotients, third, overflowed, products, slots, 1u);
 }
 static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv_sum2(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
                                                                           const uint16_t* residual, uint64_t rows, uint64_t columns, const uint16_t* pairs,
-                                                                          const float* quotients, float third, unsigned int* overflowed, float* products) {
-    khronos_opencl1_base__zzprivate_a_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, pairs, quotients, third, overflowed, products, 2u);
+                                                                          const float* quotients, float third, unsigned int* overflowed, float* products, uint64_t slots) {
+    khronos_opencl1_base__zzprivate_a_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, pairs, quotients, third, overflowed, products, slots, 2u);
 }
 static __device__ inline void khronos_opencl1_base__zzprivate_a_gemv_sum4(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
                                                                           const uint16_t* residual, uint64_t rows, uint64_t columns, const uint16_t* pairs,
-                                                                          const float* quotients, float third, unsigned int* overflowed, float* products) {
-    khronos_opencl1_base__zzprivate_a_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, pairs, quotients, third, overflowed, products, 4u);
+                                                                          const float* quotients, float third, unsigned int* overflowed, float* products, uint64_t slots) {
+    khronos_opencl1_base__zzprivate_a_gemv_sum_rows(out, gate, values, weight, residual, rows, columns, pairs, quotients, third, overflowed, products, slots, 4u);
 }
 
 /* ⭐ …AND THE PROMPT'S GEMM, A AT 4 BITS — nn's `…_grouped_pairs_int8_tq4_tqfp16_fp16` and `nn__expert__rows_sum_int8_tq4`, in two launches. Here
@@ -1816,11 +1896,17 @@ static __device__ inline void khronos_opencl1_base__zzprivate_a_gemm_sum(float* 
                                               1u);
 }
 
+/* A unit of two halves onto its chain: fma(a₁, b₁, fma(a₀, b₀, c)). */
+static __device__ inline float khronos_opencl1_base__zzprivate_pair(uint32_t a, uint32_t b, float c) {
+    return nn_base__float__multiply_add(nn__silicon__half_to_float((uint16_t)(a >> 16)), nn__silicon__half_to_float((uint16_t)(b >> 16)),
+           nn_base__float__multiply_add(nn__silicon__half_to_float((uint16_t)(a & 0xFFFFu)), nn__silicon__half_to_float((uint16_t)(b & 0xFFFFu)), c));
+}
 /* ⭐ THE GEMV OF HALVES — `d` 16, a router's matrix (Inkling 2's 128 × 2,304 an application), no scales:
- *   `out[r] = half(Σ_c W[r][c] · x[c])`. nn's body is the generic gemv, a block a row; here a block is four runs of 64
- *   lanes, a run a row — so a router's 128 rows are 32 blocks — each lane two halves a read through `dot2` and four
- *   sums of its pairs in flight, the runs folded at once (`lanes_sum_each`). The products are nn's, added in this
- *   kernel's order, within the bench's bound of nn's. Columns even, the matrix and `x` on four bytes (▶ the door). */
+ *   `out[r] = half(Σ_c W[r][c] · x[c])`, nn's order (1a, ▶ nn's `nn__turboquant__zzpackage_row_dot` at 16 bits: units of two
+ *   halves, unit u partial u mod 64). nn's body is the generic gemv, a block a row; here a block is four runs of 64 lanes,
+ *   a run a row — so a router's 128 rows are 32 blocks — lane j's units j, j + 64, … partial j's chain, four of them read
+ *   ahead, and the run's fold (`lanes_sum_each`, spans 32 … 1) the tree, the runs folded at once: nn's bytes. Columns
+ *   even, the matrix and `x` on four bytes (▶ the door). */
 static __device__ inline void khronos_opencl1_base__zzprivate_gemv16(uint16_t* out, const uint16_t* weight, const uint16_t* values, uint64_t rows,
                                                                      uint64_t columns, unsigned int* overflowed) {
     const uint32_t l = (uint32_t)nn__silicon__lane(), run = l / 64u, j = l % 64u;
@@ -1828,21 +1914,18 @@ static __device__ inline void khronos_opencl1_base__zzprivate_gemv16(uint16_t* o
     const uint32_t* x2 = (const uint32_t*)values;
     for (uint64_t r0 = (uint64_t)nn__silicon__block() * 4u; r0 < rows; r0 += (uint64_t)nn__silicon__blocks() * 4u) {
         const uint64_t r = r0 + run;
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float part = 0.0f;
         if (r < rows) {
             const uint32_t* row = (const uint32_t*)(weight + r * columns);
             uint64_t c = j;
             for (; c + 192u < pairs; c += 256u) {
-                const uint32_t a0 = row[c], a1 = row[c + 64u], a2 = row[c + 128u], a3 = row[c + 192u];
-                const uint32_t b0 = x2[c], b1 = x2[c + 64u], b2 = x2[c + 128u], b3 = x2[c + 192u];
-                s0 = nn__silicon__dot2(a0, b0, s0);
-                s1 = nn__silicon__dot2(a1, b1, s1);
-                s2 = nn__silicon__dot2(a2, b2, s2);
-                s3 = nn__silicon__dot2(a3, b3, s3);
+                uint32_t a[4], b[4];
+                for (uint32_t k = 0u; k < 4u; ++k) { a[k] = row[c + 64u * k]; b[k] = x2[c + 64u * k]; }
+                for (uint32_t k = 0u; k < 4u; ++k) part = khronos_opencl1_base__zzprivate_pair(a[k], b[k], part);
             }
-            for (; c < pairs; c += 64u) s0 = nn__silicon__dot2(row[c], x2[c], s0);
+            for (; c < pairs; c += 64u) part = khronos_opencl1_base__zzprivate_pair(row[c], x2[c], part);
         }
-        const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each((s0 + s1) + (s2 + s3), 64u);
+        const float sum = khronos_opencl1_base__zzpackage_lanes_sum_each(part, 64u);
         if (r < rows && j == 0u) out[r] = nn_base__half__from_float(sum, overflowed);
     }
 }
@@ -1866,6 +1949,9 @@ static __device__ inline void khronos_opencl1_base__zzprivate_gemv16(uint16_t* o
     X(khronos_opencl1_base__zzprivate_mix, (uint16_t* o, const float* p, const uint16_t* v, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length, unsigned int* over)) \
     X(khronos_opencl1_base__zzprivate_hyper_logits_fp32, (float* lg, const float* streams, const uint16_t* fn, uint64_t hidden, uint64_t mult, float norm_eps)) \
     X(khronos_opencl1_base__zzprivate_norm, (uint16_t* o, const uint16_t* x, const uint16_t* w, uint64_t n, float eps, unsigned int* over)) \
+    X(khronos_opencl1_base__zzprivate_norm_rows, (uint16_t* o, const uint16_t* x, const uint16_t* w, uint64_t n, uint64_t rows, uint64_t xs, uint64_t os, float eps, unsigned int* over)) \
+    X(khronos_opencl1_base__zzprivate_deltanet_step, (float* S, const uint16_t* conved, const uint16_t* z, const uint16_t* beta, const uint16_t* g, const uint16_t* w, uint16_t* out, uint64_t key_heads, uint64_t value_heads, unsigned int gate, unsigned int* over)) \
+    X(khronos_opencl1_base__zzprivate_deltanet_steps, (float* S, const uint16_t* conved, const uint16_t* z, const uint16_t* beta, const uint16_t* g, const uint16_t* w, uint16_t* out, uint64_t key_heads, uint64_t value_heads, uint64_t rows, unsigned int gate, unsigned int* over)) \
     X(khronos_opencl1_base__zzprivate_norm_fp32, (uint16_t* o, const float* x, const uint16_t* w, uint64_t n, float eps, unsigned int* over)) \
     X(khronos_opencl1_base__zzprivate_top_k_scored, (uint64_t* values, uint64_t stride, uint16_t* weights, const uint16_t* x, const uint16_t* bias, uint64_t n, uint64_t k, float scale, uint64_t score)) \
     X(khronos_opencl1_base__zzprivate_top_k, (uint64_t* values, uint64_t stride, uint16_t* weights, const uint16_t* x, uint64_t n, uint64_t k)) \
@@ -1891,9 +1977,9 @@ static __device__ inline void khronos_opencl1_base__zzprivate_gemv16(uint16_t* o
     X(khronos_opencl1_base__zzprivate_a_gemv, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over)) \
     X(khronos_opencl1_base__zzprivate_a_gemv2, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over)) \
     X(khronos_opencl1_base__zzprivate_a_gemv4, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over)) \
-    X(khronos_opencl1_base__zzprivate_a_gemv_sum, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w, uint16_t* residual, uint64_t rows, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over, float* products)) \
-    X(khronos_opencl1_base__zzprivate_a_gemv_sum2, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w, uint16_t* residual, uint64_t rows, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over, float* products)) \
-    X(khronos_opencl1_base__zzprivate_a_gemv_sum4, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w, uint16_t* residual, uint64_t rows, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over, float* products)) \
+    X(khronos_opencl1_base__zzprivate_a_gemv_sum, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w, uint16_t* residual, uint64_t rows, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over, float* products, uint64_t slots)) \
+    X(khronos_opencl1_base__zzprivate_a_gemv_sum2, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w, uint16_t* residual, uint64_t rows, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over, float* products, uint64_t slots)) \
+    X(khronos_opencl1_base__zzprivate_a_gemv_sum4, (uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w, uint16_t* residual, uint64_t rows, uint64_t cols, const uint16_t* pairs, const float* quotients, float third, unsigned int* over, float* products, uint64_t slots)) \
     X(khronos_opencl1_base__zzprivate_scores_tq_rows, (float* scores, const uint16_t* query, const uint8_t* codes, const uint16_t* scales, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim, uint64_t length, uint64_t d, const float* table)) \
     X(khronos_opencl1_base__zzprivate_chunks_top, (float* part, const float* scores, uint64_t q_heads, uint64_t length)) \
     X(khronos_opencl1_base__zzprivate_chunks_head_top, (float* residual, const float* part, uint64_t q_heads, uint64_t head_dim, uint64_t length)) \
@@ -1925,10 +2011,23 @@ static __device__ inline void khronos_opencl1_base__zzprivate_gemv16(uint16_t* o
 #define KHRONOS_OPENCL1_BASE__READ_ONLY_ROWS(X) \
     X(khronos_opencl1_base__zzprivate_gemv) X(khronos_opencl1_base__zzprivate_gemv2) X(khronos_opencl1_base__zzprivate_gemv4) \
     X(khronos_opencl1_base__zzprivate_gemv_sum) X(khronos_opencl1_base__zzprivate_gemv_sum2) X(khronos_opencl1_base__zzprivate_gemv_sum4) \
+    X(khronos_opencl1_base__zzprivate_gemv_narrow) X(khronos_opencl1_base__zzprivate_gemv2_narrow) X(khronos_opencl1_base__zzprivate_gemv4_narrow) \
+    X(khronos_opencl1_base__zzprivate_gemv_sum_narrow) X(khronos_opencl1_base__zzprivate_gemv_sum2_narrow) \
+    X(khronos_opencl1_base__zzprivate_gemv_sum4_narrow) \
     X(khronos_opencl1_base__zzprivate_gemm4) X(khronos_opencl1_base__zzprivate_gemm8) \
     X(khronos_opencl1_base__zzprivate_gemm_sum4) X(khronos_opencl1_base__zzprivate_gemm_sum8) \
     X(khronos_opencl1_base__zzprivate_a_gemv) X(khronos_opencl1_base__zzprivate_a_gemv2) X(khronos_opencl1_base__zzprivate_a_gemv4) \
     X(khronos_opencl1_base__zzprivate_a_gemv_sum) X(khronos_opencl1_base__zzprivate_a_gemv_sum2) X(khronos_opencl1_base__zzprivate_a_gemv_sum4) \
     X(khronos_opencl1_base__zzprivate_a_gemm) X(khronos_opencl1_base__zzprivate_a_gemm_sum)
+
+/* ⭐ THE KERNELS THAT RUN AS SUB-GROUPS OF 16 LANES — the wide GEMVs, whose runs of 16 fold by the sub-group's shuffles
+ *   (▶ `units_dot`, `run16_sum`): on a card built with `KHRONOS_OPENCL1_BASE__SUB_GROUPS` (▶ nn.cuh) the generator writes each
+ *   with `intel_reqd_sub_group_size(16)`, a block's lanes `16s … 16s + 15` its sub-group `s` and its run `s` alike
+ *   (`scripts/opencl1_kernel_source.py`); built without it, the runs fold through the shared memory as before. */
+#define KHRONOS_OPENCL1_BASE__SUB_GROUP_16_ROWS(X) \
+    X(khronos_opencl1_base__zzprivate_gemv) X(khronos_opencl1_base__zzprivate_gemv2) X(khronos_opencl1_base__zzprivate_gemv4) \
+    X(khronos_opencl1_base__zzprivate_gemv_sum) X(khronos_opencl1_base__zzprivate_gemv_sum2) X(khronos_opencl1_base__zzprivate_gemv_sum4) \
+    X(khronos_opencl1_base__zzprivate_gemv_narrow) X(khronos_opencl1_base__zzprivate_gemv2_narrow) X(khronos_opencl1_base__zzprivate_gemv4_narrow) \
+    X(khronos_opencl1_base__zzprivate_gemv_sum_narrow) X(khronos_opencl1_base__zzprivate_gemv_sum2_narrow) X(khronos_opencl1_base__zzprivate_gemv_sum4_narrow)
 
 #endif /* SILVANN__SILICON_FAMILIES_KHRONOS_OPENCL1_BASE_OVERRIDES_KERNELS_CUH */

@@ -54,9 +54,13 @@
   ;; ⭐ THE EXPERTS OVER TWO SOCKETS (SOCKETS 2, ▶ qwen4_exp.py `sockets`): socket `socket` is worker CPU + socket and
   ;; holds its part of every expert in its own memory, its tables SOCKET_PART_EXPERTS's and its buffers
   ;; SOCKET_PART_HANDED_INPUT SOCKET_PART_ACTIVATIONS SOCKET_PART_OTHER SOCKET_PART_ROUTED's. First the handed input
-  ;; copied across and its activations — every pick's I halves, its own half in their places, zeros elsewhere
+  ;; copied across and its activations — every pick's I halves, its own half in their places, zeros elsewhere; beside a
+  ;; card's tier (CARD_TIER) the handed input read beside the card's own experts, as `routed_sum_beside_tier`'s, and the
+  ;; picks the tier marked left out
   (closure_form socket_activations (let ((socket (- (sys__worker__id) CPU)))
-                     (nn__buffer__copy handed_input (nth SOCKET_PART_HANDED_INPUT socket) HANDED_INPUT_BYTES)
+                     (if CARD_TIER
+                         (nn__buffer__copy handed_input (nth SOCKET_PART_HANDED_INPUT socket) HANDED_INPUT_BYTES 1)
+                         (nn__buffer__copy handed_input (nth SOCKET_PART_HANDED_INPUT socket) HANDED_INPUT_BYTES))
                      (ai_qwen_3__experts_up (nth SOCKET_PART_HANDED_INPUT socket) picks
                                             (nth (nth SOCKET_PART_EXPERTS socket) (nth HERE 0))
                                             (nth SOCKET_PART_ACTIVATIONS socket))))

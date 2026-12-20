@@ -19,11 +19,11 @@
  *   bits the levels a table of 256 floats; at 16 a code is the weight. The products are nn's; the order they are added in
  *   is not, so an answer is within the bench's bound of nn's, not its bytes. */
 
-/* ── ⚗ EXPERIMENTAL — `SILVANN_ARM_INT8=1`: THE EXACT 4-BIT GEMVS IN nn's INT8 ARITHMETIC ─────────────────────────────
- * One matrix at 4 and 8 bits (the head), the grouped and the grouped onto the residual at 4, handed to this family's int8 doors (▶ "THE GEMVS
- * IN INTEGERS" below): `x` in blocks of 32 as int8, the levels as int8, a block's products through `sdot` — nn's int8 verb,
- * ~1% of the rows' rms from the exact answer. For a phone, whose cores spend the exact route's time widening and
- * multiplying floats rather than waiting on memory. Unset, every door below is as written. */
+/* ── ⚗ EXPERIMENTAL — `SILVANN_ARM_INT8=1`: THE EXACT GEMV IN nn's INT8 ARITHMETIC ─────────────────────────────────────
+ * One matrix at 4 and 8 bits (the head) handed to this family's int8 gemv (▶ "THE GEMV IN INTEGERS" below): `x` in blocks
+ * of 32 as int8, the levels as int8, a block's products through `sdot` — nn's int8 verb, ~1% of the rows' rms from the
+ * exact answer. For a phone, whose cores spend the exact route's time widening and multiplying floats rather than waiting
+ * on memory. Unset, every door below is as written. */
 static int arm_base__zzprivate_int8_lever = -1;
 static inline bool arm_base__zzprivate_int8_everywhere(void) {
     if (arm_base__zzprivate_int8_lever < 0) {
@@ -35,16 +35,6 @@ static inline bool arm_base__zzprivate_int8_everywhere(void) {
 static void nn_arm_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(uint16_t* out, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
                                                     uint64_t l_room, const uint16_t* x, uint64_t d, uint64_t rows, uint64_t cols,
                                                     unsigned int* over);
-static void nn_arm_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols,
-                                                unsigned int* over);
-static void nn_arm_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w,
-                                                    const uint16_t* residual, uint64_t rows, uint64_t cols, unsigned int* over);
-/* every matrix of the group 4 bits wide: the int8 doors' width */
-static inline bool arm_base__zzprivate_groups_four(const nn__matrix_groups* g) {
-    if (g->count == 0u || g->count > NN__MATRIX_GROUPS__MAX) return false;
-    for (uint64_t i = 0u; i < g->count; ++i) if (g->d[i] != 4u) return false;
-    return true;
-}
 
 /* ── the rows of one call, spread over the pool: each block a contiguous run of rows ───────────────────────────── */
 typedef struct arm_base__gemv_call {
@@ -155,7 +145,7 @@ static __thread float*   arm_base__zzprivate_xf = 0;
 static __thread uint64_t arm_base__zzprivate_x_room = 0;
 static sys_os__key  arm_base__zzprivate_scratch_key;
 static sys_os__once arm_base__zzprivate_scratch_once = SYS_OS__ONCE_INIT;
-static __thread int8_t*  arm_base__zzprivate_xq = 0;     /* the int8 GEMM's quantised rows and their scales (▶ below) */
+static __thread int8_t*  arm_base__zzprivate_xq = 0;     /* the int8 gemv's quantised `x` and its scales (▶ below) */
 static __thread float*   arm_base__zzprivate_xs = 0;
 static __thread uint64_t arm_base__zzprivate_q_room = 0;
 static __thread float*   arm_base__zzprivate_wf = 0;     /* the expert GEMM's decoded rows, a pool thread's (▶ below) */
@@ -262,9 +252,6 @@ static inline bool arm_base__zzprivate_groups_fit(const nn__matrix_groups* g, ui
     return true;
 }
 static void nn_arm_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols, unsigned int* over) {
-    if (arm_base__zzprivate_groups_four(&g) && arm_base__zzprivate_int8_everywhere()) {
-        nn_arm_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16(out, g, x, cols, over); return;
-    }
     if (!arm_base__zzprivate_groups_fit(&g, cols) || !arm_base__zzprivate_x_room_for(cols)) {
         nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, g, x, cols, over); return;
     }
@@ -287,9 +274,6 @@ static void nn_arm_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16(uint16_t
 }
 static void nn_arm_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w,
                                                const uint16_t* residual, uint64_t rows, uint64_t cols, unsigned int* over) {
-    if (arm_base__zzprivate_groups_four(&g) && arm_base__zzprivate_int8_everywhere()) {
-        nn_arm_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16(out, g, x, w, residual, rows, cols, over); return;
-    }
     if (!arm_base__zzprivate_groups_fit(&g, cols) || !arm_base__zzprivate_x_room_for(g.count * cols)) {
         nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out, g, x, w, residual, rows, cols, over); return;
     }
@@ -580,37 +564,11 @@ static void nn_arm_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16(ui
     arm_base__zzpackage_run(arm_base__zzprivate_blocks_for(total), arm_base__zzprivate_expert_groups, &c);
 }
 
-/* ── ⭐ THE EXPERT-MAJOR GEMM IN INTEGERS — `nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16`, `nn__expert__rows_sum_int8`, a prompt's routed experts ─────
- * nn's definition (`kernels.cuh`): each row of `x` in blocks of 256 quantised to int8 by its largest magnitude, the 4-bit
- * codes as their int8 levels, a block's products summed in integers and scaled once, the row's scale and 1/127 last. nn's
- * body quantises a block again for every row and pair; here the rows the pairs name are quantised once a call, a matrix
- * row's codes made levels once (`tbl`), and a block's products summed by Armv8.2's `sdot` — its lanes' sums the block's
- * exact integer sum, nn's — then the float steps in nn's order: a block's (one fused multiply-add), then the row's scale
- * and 1/127. A family with a faster way to the same integer sums hands its own rows to the same bodies
- * (`arm_base__int8_rows_fn`): the sums being exact, its answers are these bytes (▶ `arm_gb10/overrides/`). */
-#define ARM_BASE__INT8_COLS 32768u   /* a row's levels are held on the stack: 32 KiB at most */
-
-/* One matrix of a call, as a family's rows see it: its codes, its scales, its pairs, where its answers go. */
-typedef struct arm_base__int8_matrix {
-    const uint8_t* codes; const uint8_t* luts; const uint32_t* rows; const uint16_t* w; uint64_t count, out_rows, cols;
-    const int8_t* xq; const float* xs; uint64_t x0;      /* the call's quantised rows of `x`, from row x0 */
-    uint16_t* out; float* acc; unsigned int* over;       /* the answers: halves into `out`, or added into `acc` */
-} arm_base__int8_matrix;
-/* Rows `r0 .. r1` of one matrix against all its pairs — a family's way of making them. */
-typedef void (*arm_base__int8_rows_fn)(const arm_base__int8_matrix* m, uint64_t r0, uint64_t r1);
-
-typedef struct arm_base__int8_call {
-    const uint16_t* x; int8_t* xq; float* xs; uint64_t cols, x0, nx;                  /* rows x0 .. x0 + nx, quantised */
-    uint16_t* out; float* acc; const uint8_t* weights; const uint8_t* luts; const uint32_t* rows; const uint16_t* w;
-    uint64_t count, out_rows;                                                          /* one matrix */
-    nn__expert_groups g; uint64_t total;                                              /* several */
-    unsigned int* over; arm_base__int8_rows_fn rows_fn;
-} arm_base__int8_call;
-
-/* The scale of matrix row `r` — its half in `luts`, as a float. */
-static inline float arm_base__int8_row_scale(const uint8_t* luts, uint64_t r) {
-    return nn__silicon__half_to_float((uint16_t)((uint32_t)luts[r * 2u] | ((uint32_t)luts[r * 2u + 1u] << 8)));
-}
+/* ── THE GEMV IN INTEGERS — `nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16` ───────────────────────────────────────
+ * nn's int8 gemv (`kernels.cuh`): `x` quantised in blocks of 32 by nn's own (`nn_base__turboquant__quantise`), once a call,
+ * the 4-bit codes as their int8 levels (`tbl`), a block's 32 products through two `sdot`s, its exact integer sum, and nn's
+ * float steps as nn writes them, a block after another, the row's scale and 1/127 last: nn's bytes. 4 bits, and 8 (a
+ * head): its 256 levels through four 64-entry tables, `tbl` then three `tbx`; anything else is the generic door. */
 /* The 4-bit levels as int8, for `tbl`. */
 static inline int8x16_t arm_base__int8_levels(void) { return vld1q_s8(nn_base__turboquant__levels_int8(4u)); }
 /* Thirty-two columns of a row's codes as their int8 levels — columns 0..15 into `a`, 16..31 into `b`. */
@@ -620,101 +578,7 @@ static inline void arm_base__int8_levels32(const uint8_t* codes, int8x16_t t8, i
     *a = vqtbl1q_s8(t8, vzip1q_u8(lo, hi));
     *b = vqtbl1q_s8(t8, vzip2q_u8(lo, hi));
 }
-/* A block's float step: its exact integer sum `dot` at `x`'s block scale `s`, added to the running `part`. */
-static inline float arm_base__int8_step(float part, int32_t dot, float s) { return fmaf((float)dot, s, part); }
-/* Pair `j`'s answer for matrix row `r`, from its sum over the blocks: nn's last two steps, then nn's store. */
-static inline void arm_base__int8_finish(const arm_base__int8_matrix* m, uint64_t j, uint64_t r, float part, float scale) {
-    const float v = part * scale / 127.0f;
-    const uint64_t at = (uint64_t)m->rows[2u * j + 1u] * m->out_rows + r;
-    if (m->out) m->out[at] = nn_base__half__from_float(v, m->over);
-    else m->acc[at] += v * nn__silicon__half_to_float(m->w[m->rows[2u * j]]);
-}
-/* Rows `r0 .. r1` through `sdot`: a row's levels made once, then each pair's blocks, two running sums a block. */
-static void arm_base__int8_rows(const arm_base__int8_matrix* m, uint64_t r0, uint64_t r1) {
-    const int8x16_t t8 = arm_base__int8_levels();
-    const uint64_t cols = m->cols, per = cols / NN__EXPERT__INT8_BLOCK;
-    int8_t w8[cols] __attribute__((aligned(16)));
-    for (uint64_t r = r0; r < r1; ++r) {
-        const uint8_t* row = m->codes + r * (cols / 2u);
-        for (uint64_t k = 0; k < cols; k += 32u) {
-            int8x16_t a, b; arm_base__int8_levels32(row + k / 2u, t8, &a, &b);
-            vst1q_s8(w8 + k, a); vst1q_s8(w8 + k + 16u, b);
-        }
-        const float scale = arm_base__int8_row_scale(m->luts, r);
-        for (uint64_t j = 0; j < m->count; ++j) {
-            const uint64_t xrow = (uint64_t)m->rows[2u * j] - m->x0;
-            const int8_t* xr = m->xq + xrow * cols;
-            const float* sr = m->xs + xrow * per;
-            float part = 0.0f;
-            for (uint64_t B = 0; B < per; ++B) {
-                int32x4_t s0 = vdupq_n_s32(0), s1 = s0;
-                for (uint64_t k = B * NN__EXPERT__INT8_BLOCK; k < (B + 1u) * NN__EXPERT__INT8_BLOCK; k += 32u) {
-                    s0 = vdotq_s32(s0, vld1q_s8(w8 + k), vld1q_s8(xr + k));
-                    s1 = vdotq_s32(s1, vld1q_s8(w8 + k + 16u), vld1q_s8(xr + k + 16u));
-                }
-                part = arm_base__int8_step(part, vaddvq_s32(vaddq_s32(s0, s1)), sr[B]);
-            }
-            arm_base__int8_finish(m, j, r, part, scale);
-        }
-    }
-}
-
-/* Block `x[0..256)` quantised into `q` as nn's definition says — the same operations in the same order; its scale answered. */
-static inline float arm_base__zzprivate_quantise256(const uint16_t* x, int8_t* q) {
-    float mx = 0.0f;
-    for (uint32_t i = 0u; i < NN__EXPERT__INT8_BLOCK; ++i) {
-        const float v = nn__silicon__half_to_float(x[i]);
-        const float a = v < 0.0f ? -v : v;
-        if (a > mx) mx = a;
-    }
-    const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
-    for (uint32_t i = 0u; i < NN__EXPERT__INT8_BLOCK; ++i) {
-        const float t = nn__silicon__half_to_float(x[i]) * inv;
-        q[i] = (int8_t)(t >= 0.0f ? (int32_t)(t + 0.5f) : -(int32_t)(-t + 0.5f));
-    }
-    return mx / 127.0f;
-}
-static void arm_base__zzprivate_quantise_rows(void* a) {
-    const arm_base__int8_call* c = (const arm_base__int8_call*)a;
-    const uint64_t per = c->cols / NN__EXPERT__INT8_BLOCK;
-    uint64_t r0, r1; arm_base__zzprivate_rows(c->nx, &r0, &r1);
-    for (uint64_t r = r0; r < r1; ++r)
-        for (uint64_t k = 0; k < per; ++k)
-            c->xs[r * per + k] = arm_base__zzprivate_quantise256(c->x + (c->x0 + r) * c->cols + k * NN__EXPERT__INT8_BLOCK,
-                                                                 c->xq + r * c->cols + k * NN__EXPERT__INT8_BLOCK);
-}
-/* The call's one matrix, or group `i`'s, as its rows see it. */
-static inline arm_base__int8_matrix arm_base__zzprivate_matrix(const arm_base__int8_call* c) {
-    arm_base__int8_matrix m = { c->weights, c->luts, c->rows, c->w, c->count, c->out_rows, c->cols,
-                                c->xq, c->xs, c->x0, c->out, c->acc, c->over };
-    return m;
-}
-static inline arm_base__int8_matrix arm_base__zzprivate_group(const arm_base__int8_call* c, uint64_t i) {
-    arm_base__int8_matrix m = { (const uint8_t*)(uintptr_t)c->g.codes[i], (const uint8_t*)(uintptr_t)c->g.luts[i],
-                                c->rows + 2u * c->g.pairs_at[i], 0, c->g.pairs[i], c->g.out_rows[i], c->cols,
-                                c->xq, c->xs, c->x0, c->out + c->g.out_at[i], 0, c->over };
-    return m;
-}
-static void arm_base__zzprivate_expert_rows_i8(void* a) {
-    const arm_base__int8_call* c = (const arm_base__int8_call*)a;
-    const arm_base__int8_matrix m = arm_base__zzprivate_matrix(c);
-    uint64_t r0, r1; arm_base__zzprivate_rows(c->out_rows, &r0, &r1);
-    if (r0 < r1) c->rows_fn(&m, r0, r1);
-}
-/* The block's share of every group's rows, laid end to end: each group's part of it handed to the rows at once. */
-static void arm_base__zzprivate_expert_groups_i8(void* a) {
-    const arm_base__int8_call* c = (const arm_base__int8_call*)a;
-    uint64_t t0, t1; arm_base__zzprivate_rows(c->total, &t0, &t1);
-    uint64_t i = 0u, base = 0u;
-    while (t0 < t1) {
-        while (t0 >= base + c->g.out_rows[i]) { base += c->g.out_rows[i]; ++i; }
-        const uint64_t end = base + c->g.out_rows[i] < t1 ? base + c->g.out_rows[i] : t1;
-        const arm_base__int8_matrix m = arm_base__zzprivate_group(c, i);
-        c->rows_fn(&m, t0 - base, end - base);
-        t0 = end;
-    }
-}
-/* The call's quantised rows and their scales, a calling thread's, grown as needed (freed with the widened `x`). */
+/* The call's quantised `x` and its scales, a calling thread's, grown as needed (freed with the widened `x`). */
 static inline bool arm_base__zzprivate_q_room_for(uint64_t values) {
     if (values <= arm_base__zzprivate_q_room) return true;
     sys_os__once__run(&arm_base__zzprivate_scratch_once, arm_base__zzprivate_scratch_key_make);
@@ -725,76 +589,9 @@ static inline bool arm_base__zzprivate_q_room_for(uint64_t values) {
     arm_base__zzprivate_q_room = arm_base__zzprivate_xq && arm_base__zzprivate_xs ? values : 0u;
     return arm_base__zzprivate_q_room != 0u;
 }
-/* The rows of `x` the pairs name — the run from the lowest to the highest — quantised once, on the pool. False when
- * there is no room for them. */
-static inline bool arm_base__zzprivate_quantise_pairs(arm_base__int8_call* c, const uint16_t* x, const uint32_t* rows,
-                                                      uint64_t pairs, uint64_t cols) {
-    uint64_t lo = ~0ull, hi = 0u;
-    for (uint64_t j = 0; j < pairs; ++j) {
-        if ((uint64_t)rows[2u * j] < lo) lo = rows[2u * j];
-        if ((uint64_t)rows[2u * j] + 1u > hi) hi = (uint64_t)rows[2u * j] + 1u;
-    }
-    if (pairs == 0u || !arm_base__zzprivate_q_room_for((hi - lo) * cols)) return false;
-    c->x = x; c->xq = arm_base__zzprivate_xq; c->xs = arm_base__zzprivate_xs; c->cols = cols; c->x0 = lo; c->nx = hi - lo;
-    arm_base__zzpackage_run(arm_base__zzprivate_blocks_for(c->nx), arm_base__zzprivate_quantise_rows, c);
-    return true;
-}
-static inline bool arm_base__zzprivate_int8_fit(uint64_t d, uint64_t cols) {
-    return d == 4u && cols != 0u && cols % NN__EXPERT__INT8_BLOCK == 0u && cols <= ARM_BASE__INT8_COLS;
-}
-/* `nn__expert__rows_sum_int8`, its rows made by `rows_fn`. */
-static inline void arm_base__int8_rows_sum(float* acc, const uint8_t* weights, uint64_t w_room, const uint8_t* luts, uint64_t l_room,
-                                           const uint16_t* x, const uint32_t* rows, const uint16_t* w, uint64_t count, uint64_t d,
-                                           uint64_t out_rows, uint64_t cols, arm_base__int8_rows_fn rows_fn) {
-    arm_base__int8_call c = {};
-    if (!arm_base__zzprivate_int8_fit(d, cols) || count == 0u || out_rows > w_room / (cols / 2u) || out_rows > l_room / 2u) {
-        nn_base__expert__rows_sum_int8(acc, weights, w_room, luts, l_room, x, rows, w, count, d, out_rows, cols); return;
-    }
-    (void)arm_base__zzpackage_start();
-    if (!arm_base__zzprivate_quantise_pairs(&c, x, rows, count, cols)) {
-        nn_base__expert__rows_sum_int8(acc, weights, w_room, luts, l_room, x, rows, w, count, d, out_rows, cols); return;
-    }
-    c.acc = acc; c.weights = weights; c.luts = luts; c.rows = rows; c.w = w; c.count = count; c.out_rows = out_rows;
-    c.rows_fn = rows_fn;
-    arm_base__zzpackage_run(arm_base__zzprivate_blocks_for(out_rows), arm_base__zzprivate_expert_rows_i8, &c);
-}
-/* `nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16`, its rows made by `rows_fn`. */
-static inline void arm_base__int8_groups(uint16_t* out, nn__expert_groups g, const uint16_t* x, const uint32_t* rows, uint64_t cols,
-                                         unsigned int* over, arm_base__int8_rows_fn rows_fn) {
-    bool fit = g.count != 0u && g.count <= NN__EXPERT_GROUPS__MAX;
-    uint64_t total = 0u, last = 0u;
-    for (uint64_t i = 0u; fit && i < g.count; ++i) {
-        fit = arm_base__zzprivate_int8_fit(g.d[i], cols) && g.out_rows[i] != 0u;
-        total += g.out_rows[i];
-        if (g.pairs_at[i] + g.pairs[i] > last) last = g.pairs_at[i] + g.pairs[i];
-    }
-    arm_base__int8_call c = {};
-    if (fit) (void)arm_base__zzpackage_start();
-    if (!fit || !arm_base__zzprivate_quantise_pairs(&c, x, rows, last, cols)) {
-        nn_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16(out, g, x, rows, cols, over); return;
-    }
-    c.out = out; c.rows = rows; c.g = g; c.total = total; c.over = over; c.rows_fn = rows_fn;
-    arm_base__zzpackage_run(arm_base__zzprivate_blocks_for(total), arm_base__zzprivate_expert_groups_i8, &c);
-}
-static void nn_arm_base__expert__rows_sum_int8(float* acc, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
-                                                    uint64_t l_room, const uint16_t* x, const uint32_t* rows, const uint16_t* w,
-                                                    uint64_t count, uint64_t d, uint64_t out_rows, uint64_t cols) {
-    arm_base__int8_rows_sum(acc, weights, w_room, luts, l_room, x, rows, w, count, d, out_rows, cols, arm_base__int8_rows);
-}
-static void nn_arm_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16(uint16_t* out, nn__expert_groups g, const uint16_t* x, const uint32_t* rows,
-                                                  uint64_t cols, unsigned int* over) {
-    arm_base__int8_groups(out, g, x, rows, cols, over, arm_base__int8_rows);
-}
-
-/* ── THE GEMVS IN INTEGERS — `nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16`, `_groups_int8`, `_groups_sum_int8`, a token's with `experts_int8` ──
- * nn's int8 gemv (`kernels.cuh`): `x` quantised in blocks of 32 by nn's own (`nn_base__turboquant__quantise`), once a call —
- * every group's own `x` for the weighted sum — the 4-bit codes as their int8 levels (`tbl`), a block's 32 products through
- * two `sdot`s, its exact integer sum, and nn's float steps as nn writes them, a block after another, the row's scale and
- * 1/127 last: nn's bytes. 4 bits, and the single gemv at 8 (a head): its 256 levels through four 64-entry tables, `tbl`
- * then three `tbx`; anything else is the generic door. */
 typedef struct arm_base__gemv_i8_call {
-    uint16_t* out; const uint8_t* weights; const uint8_t* luts; nn__matrix_groups g; const int8_t* xq; const float* xs;
-    const uint16_t* w; const uint16_t* residual; uint64_t rows, cols; unsigned int* over;
+    uint16_t* out; const uint8_t* weights; const uint8_t* luts; const int8_t* xq; const float* xs;
+    uint64_t rows, cols; unsigned int* over;
 } arm_base__gemv_i8_call;
 /* A row of 4-bit codes against the quantised `x`: nn's sum over its blocks. */
 static inline float arm_base__zzprivate_dot_i8_4(const uint8_t* row, const int8_t* xq, const float* xs, uint64_t cols, int8x16_t t8) {
@@ -886,39 +683,6 @@ static void arm_base__zzprivate_rows_i8_8(void* a) {
         c->out[r] = nn_base__half__from_float(part * arm_base__zzprivate_row_scale(c->luts, r) / 127.0f, c->over);
     }
 }
-static void arm_base__zzprivate_groups_i8(void* a) {
-    const arm_base__gemv_i8_call* c = (const arm_base__gemv_i8_call*)a;
-    const int8x16_t t8 = arm_base__int8_levels();
-    uint64_t t0, t1; arm_base__zzprivate_rows(c->rows, &t0, &t1);
-    uint64_t i = 0u, base = 0u;
-    for (uint64_t t = t0; t < t1; ++t) {
-        while (t >= base + c->g.rows[i]) { base += c->g.rows[i]; ++i; }
-        const uint64_t r = t - base;
-        const float dot = arm_base__zzprivate_dot_i8_4((const uint8_t*)(uintptr_t)c->g.codes[i] + r * (c->cols / 2u), c->xq, c->xs, c->cols, t8);
-        c->out[c->g.out_at[i] + r] = nn_base__half__from_float(
-            dot * arm_base__zzprivate_row_scale((const uint8_t*)(uintptr_t)c->g.luts[i], r) / 127.0f, c->over);
-    }
-}
-static void arm_base__zzprivate_groups_sum_i8(void* a) {
-    const arm_base__gemv_i8_call* c = (const arm_base__gemv_i8_call*)a;
-    const int8x16_t t8 = arm_base__int8_levels();
-    uint64_t r0, r1; arm_base__zzprivate_rows(c->rows, &r0, &r1);
-    for (uint64_t r = r0; r < r1; ++r) {
-        float part = 0.0f;
-        for (uint64_t i = 0u; i < c->g.count; ++i) {
-            const float mine = arm_base__zzprivate_dot_i8_4((const uint8_t*)(uintptr_t)c->g.codes[i] + r * (c->cols / 2u),
-                                                            c->xq + i * c->cols, c->xs + i * (c->cols / 32u), c->cols, t8);
-            const float scale = arm_base__zzprivate_row_scale((const uint8_t*)(uintptr_t)c->g.luts[i], r);
-            part += mine * scale / 127.0f * nn__silicon__half_to_float(c->w[c->g.out_at[i]]);
-        }
-        c->out[r] = nn_base__half__from_float(nn__silicon__half_to_float(c->residual[r]) + part, c->over);
-    }
-}
-static inline bool arm_base__zzprivate_groups_i8_fit(const nn__matrix_groups* g, uint64_t cols) {
-    if (g->count == 0u || g->count > NN__MATRIX_GROUPS__MAX || cols == 0u || cols % 32u != 0u) return false;
-    for (uint64_t i = 0u; i < g->count; ++i) if (g->d[i] != 4u || g->rows[i] == 0u) return false;
-    return true;
-}
 static void nn_arm_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(uint16_t* out, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
                                                     uint64_t l_room, const uint16_t* x, uint64_t d, uint64_t rows, uint64_t cols,
                                                     unsigned int* over) {
@@ -934,29 +698,6 @@ static void nn_arm_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(uint
     c.rows = rows; c.cols = cols; c.over = over;
     arm_base__zzpackage_run_every(arm_base__zzprivate_blocks_for(rows), d == 8u ? arm_base__zzprivate_rows_i8_8 : arm_base__zzprivate_rows_i8_4,
                             &c);
-}
-static void nn_arm_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols,
-                                                unsigned int* over) {
-    const bool fits = arm_base__zzprivate_groups_i8_fit(&g, cols);
-    if (fits) (void)arm_base__zzpackage_start();
-    if (!fits || !arm_base__zzprivate_quantise_x32(x, cols)) { nn_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16(out, g, x, cols, over); return; }
-    uint64_t total = 0u;
-    for (uint64_t i = 0u; i < g.count; ++i) total += g.rows[i];
-    arm_base__gemv_i8_call c = {};
-    c.out = out; c.g = g; c.xq = arm_base__zzprivate_xq; c.xs = arm_base__zzprivate_xs; c.rows = total; c.cols = cols; c.over = over;
-    arm_base__zzpackage_run_every(arm_base__zzprivate_blocks_for(total), arm_base__zzprivate_groups_i8, &c);
-}
-static void nn_arm_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w,
-                                                    const uint16_t* residual, uint64_t rows, uint64_t cols, unsigned int* over) {
-    const bool fits = arm_base__zzprivate_groups_i8_fit(&g, cols);
-    if (fits) (void)arm_base__zzpackage_start();
-    if (!fits || !arm_base__zzprivate_quantise_x32(x, g.count * cols)) {
-        nn_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16(out, g, x, w, residual, rows, cols, over); return;
-    }
-    arm_base__gemv_i8_call c = {};
-    c.out = out; c.g = g; c.xq = arm_base__zzprivate_xq; c.xs = arm_base__zzprivate_xs; c.w = w; c.residual = residual;
-    c.rows = rows; c.cols = cols; c.over = over;
-    arm_base__zzpackage_run_every(arm_base__zzprivate_blocks_for(rows), arm_base__zzprivate_groups_sum_i8, &c);
 }
 
 /* ── THE ROTATIONS — `nn__vector__hadamard_rotate`, `nn__matrix__hadamard_ladder`, `nn__vector__hadamard_blocks`: a butterfly a block, in floats ──────
@@ -1165,10 +906,6 @@ static inline void arm_base__override_doors(nn__dispatcher* nn) {
     nn->nn__matrix__hadamard_ladder       = nn_arm_base__matrix__hadamard_ladder;
     nn->nn__vector__hadamard_blocks            = nn_arm_base__vector__hadamard_blocks;
     nn->nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16           = nn_arm_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16     = nn_arm_base__vector__matrix_multiply_vector_grouped_int8_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16 = nn_arm_base__vector__matrix_multiply_vector_grouped_sum_int8_tq_tqfp16_fp16;
-    nn->nn__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16         = nn_arm_base__matrix__matrix_multiply_grouped_pairs_int8_tq_tqfp16_fp16;
-    nn->nn__expert__rows_sum_int8       = nn_arm_base__expert__rows_sum_int8;
     nn->nn__vector__attention_weights               = nn_arm_base__vector__attention_weights;
     nn->nn__vector__attention_residual_mix          = nn_arm_base__vector__attention_residual_mix;
     nn->nn__vector__attention_weights_tq            = nn_arm_base__vector__attention_weights_tq;

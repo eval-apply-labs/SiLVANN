@@ -645,7 +645,7 @@ static sys__heap_node ai_qwen_4__attention_rows__zzabi_apply(const sys__heap_nod
                                      (const uint16_t*)(uintptr_t)s.at[AI_QWEN_4__SH__ONES], (const uint16_t*)(uintptr_t)ip, IH, ID, len0,
                                      RATIO, b, 1.0f / sqrtf((float)ID));
             nn->nn__matrix__attention_index_select((uint32_t*)(uintptr_t)idx, PICK, (uint32_t*)(uintptr_t)cnt, (const float*)(uintptr_t)sc, pools,
-                                     best, RATIO, len0, b);
+                                     best, RATIO, len0, b, 0u);
             nn->nn__matrix__attention_index_gather((uint16_t*)(uintptr_t)kg, PICK * KVW, (const uint16_t*)(uintptr_t)kc, (const uint32_t*)(uintptr_t)idx,
                                      PICK, (const uint32_t*)(uintptr_t)cnt, PICK, KVW, b);
             nn->nn__matrix__attention_index_gather((uint16_t*)(uintptr_t)vg, PICK * KVW, (const uint16_t*)(uintptr_t)vc, (const uint32_t*)(uintptr_t)idx,

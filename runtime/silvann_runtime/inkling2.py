@@ -152,22 +152,18 @@ class Inkling2(Generates):
         #   a vector, a row one integer — or exact, by where the experts run: the CPU's (`experts_on` "cpu") beside a card's
         #   tier (`card_experts_gb`) mixed — A where the card's family answers A's doors; the CPU's alone A where its family
         #   prefers it; the card's (`experts_on` "card", a group's cards) exact. `experts_int8` true A on every side whose
-        #   family answers A's doors, false exact. The table's cell: 0 exact, 1 int8 a block of 32, 3 A, 4 A with each pick's
-        #   product apart (▶ EXPERTS_APART) — and, for a comparison, `experts_arithmetic` names exact, int8, x in int16
-        #   ("int16", 2) or A ("int8_vector").
+        #   family answers A's doors, false exact. The table's cell: 0 exact, 3 A, 4 A with each pick's product apart
+        #   (▶ EXPERTS_APART) — and, for a comparison, `experts_arithmetic` names exact or A ("int8_vector") for every side.
         tier = float(card_experts_gb or 0)
-        if experts_arithmetic not in (None, "exact", "int8", "int16", "int8_vector"):
-            raise Refused("experts_arithmetic is \"exact\", \"int8\", \"int16\" or \"int8_vector\", not %r" % (experts_arithmetic,))
+        if experts_arithmetic not in (None, "exact", "int8_vector"):
+            raise Refused("experts_arithmetic is \"exact\" or \"int8_vector\", not %r" % (experts_arithmetic,))
         if experts_arithmetic is None:
             a = experts_file.arithmetic(experts_int8, machine, cpu=experts_on == "cpu",
                                         card=experts_on == "card" or tier > 0) == "a"
             self.CPU_CELL = 3 if a and experts_on == "cpu" else 0
             self.CARD_CELL = 3 if a and machine.silicon in experts_file.A_FAMILIES else 0
-        elif experts_arithmetic == "int8":
-            self.CPU_CELL = 1
-            self.CARD_CELL = 1 if machine.silicon in experts_file.INT8_CARD_FAMILIES else 0
         else:
-            self.CPU_CELL = self.CARD_CELL = {"exact": 0, "int16": 2, "int8_vector": 3}[experts_arithmetic]
+            self.CPU_CELL = self.CARD_CELL = {"exact": 0, "int8_vector": 3}[experts_arithmetic]
         # whether any side's experts compute in integers — the two forms' bound reads it (▶ test/two_forms.py)
         self.EXPERTS_INT8 = self.CPU_CELL != 0 or self.CARD_CELL != 0
         # ⭐ OVER SEVERAL CARDS (`tensor_parallel`, ⚖ 2026-11-27 *"add tensor parallelism to inkling then"* — its experts
@@ -311,7 +307,8 @@ class Inkling2(Generates):
         if self.EXPERTS_APART:
             self.CPU_CELL = self.CARD_CELL = 4
         if self.EXPERTS_APART:                     # the card's products and its copy of the CPU's, a slot a pick
-            slots, rows_slots = 4 * self.TOPK * self.H, max(self.ROWS, 1) * 4 * self.TOPK * self.H
+            # a position's: each pick's value before its weight, then the TOPK weights (NN-290); a chunk's: each product
+            slots, rows_slots = 4 * self.TOPK * (self.H + 1), max(self.ROWS, 1) * 4 * self.TOPK * self.H
             self.BUFS.update(routed_tier=slots, routed_rows_tier=rows_slots, routed_others=slots, routed_rows_others=rows_slots)
 
     # ── what goes where ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -666,7 +663,7 @@ class Inkling2(Generates):
                              # a chunk's handed inputs and the experts' sums over it (▶ inkling2_cpu.lisp)
                              cpu_handed_inputs=max(self.ROWS, 1) * self.HANDED_INPUT_ROW, cpu_routed_rows=max(self.ROWS, 1) * H * 2)
         if self.EXPERTS_APART:                     # the CPU's picks' products, a slot a pick (▶ EXPERTS_APART)
-            self.CPU_BUFS.update(cpu_routed=4 * self.TOPK * H, cpu_routed_rows=max(self.ROWS, 1) * 4 * self.TOPK * H)
+            self.CPU_BUFS.update(cpu_routed=4 * self.TOPK * (H + 1), cpu_routed_rows=max(self.ROWS, 1) * 4 * self.TOPK * H)
         if self.EMBED_CPU:
             self.CPU_BUFS["c_emb"] = H * 2         # a token's row, decoded from the CPU's table (▶ inkling2_cpu.lisp)
         cpu_asks = list(self.CPU_BUFS.values())
@@ -1124,7 +1121,7 @@ class Inkling2(Generates):
             HANDED_INPUT_PICKS_AT=(2 * (H + 16) + 7) & ~7, STREAM=self.T_SLICE is not None, NOTE_STREAM=expert_tier.NOTE_STREAM,
             SOCKETS=self.SOCKETS, EXPERTS_APART=self.EXPERTS_APART,
             # a worker's products apart, a position's and a row's (▶ EXPERTS_APART): what the card copies of the CPU's answer
-            PRODUCTS_BYTES=4 * self.TOPK * H, PRODUCTS_ROW_BYTES=4 * self.TOPK * H)
+            PRODUCTS_BYTES=4 * self.TOPK * (H + 1), PRODUCTS_ROW_BYTES=4 * self.TOPK * H)
         if self.T_SLICE is not None and self.CARDS == 1:   # the slice's parts the program reads whole (▶ inkling2.lisp
             values.update(**{name.upper() + "_S": self._slice_vector(name) for name in SLICE_PARTS})  # `rows_slice`)
         self.m.bind_values(values)

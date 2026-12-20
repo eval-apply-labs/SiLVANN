@@ -335,6 +335,60 @@
                  (inject layer_output expert_injection))))
     (< 0 1))
 
+;; ⭐ A CARD'S TIER BESIDE TWO SOCKETS (CARD_TIER and SOCKETS 2, NN-306): the tier stitches a promotion whole from both
+;;   sockets' parts (▶ qwen4_exp.py `_card_tier`). The visit first, the picks the card holds marked; then both sockets on
+;;   their activations, the picks marked left out (▶ qwen4_exp_cpu.lisp `socket_activations`), while the card computes
+;;   its own picks into routed_card and the shared expert; then both sockets' rows of the routed sum, the two halves and
+;;   the card's added. A layer whose every pick the tier holds hands the sockets nothing. With A's products apart
+;;   (EXPERTS_APART): each socket's answer its picks' products of its rows, a float a pick, every other float 0 — the
+;;   two added (each float one socket's) into cpu_products, then every pick's once with the card's, in ascending expert
+;;   index (`ai_qwen_3__experts_sum`): the bits the CPU alone gives, whichever worker computed each pick.
+(if CARD_TIER
+    (if (eq? SOCKETS 2)
+      (if EXPERTS_APART
+        (defun (close table layer)
+          (begin (if (< 0 (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER layer) card_products nn__expert_tier 1))
+                     (begin (sys__node_array__set HERE 0 layer)
+                            (let ((first_up (sys__scheduler__add CPU names socket_activations))
+                                  (second_up (sys__scheduler__add (+ CPU 1) names socket_activations)))
+                              (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER layer) card_products nn__expert_tier)
+                              (shared_expert table expert_input expert_input_rotated shared_output)
+                              (sys__answer__wait first_up)
+                              (sys__answer__wait second_up))
+                            (let ((first_half (sys__scheduler__add CPU names socket_part_sum))
+                                  (second_half (sys__scheduler__add (+ CPU 1) names socket_part_sum)))
+                              (nn__buffer__copy (sys__answer__wait first_half) cpu_products PRODUCTS_BYTES)
+                              (nn__buffer__copy (sys__answer__wait second_half) second_socket_products PRODUCTS_BYTES))
+                            (nn__vector__add (floats cpu_products 0 PRODUCTS_FLOATS) (floats second_socket_products 0 PRODUCTS_FLOATS)
+                                             (floats cpu_products 0 PRODUCTS_FLOATS))
+                            (ai_qwen_3__experts_sum card_products cpu_products picks (nth EXPERTS_TIER layer) routed))
+                     (begin (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER layer) card_products nn__expert_tier)
+                            (shared_expert table expert_input expert_input_rotated shared_output)
+                            (ai_qwen_3__experts_sum card_products picks (nth EXPERTS_TIER layer) routed)))
+                 (nn__vector__add routed shared_output layer_output)
+                 (inject layer_output expert_injection)))
+        (defun (close table layer)
+          (begin (if (< 0 (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER layer) routed_card nn__expert_tier 1))
+                     (begin (sys__node_array__set HERE 0 layer)
+                            (let ((first_up (sys__scheduler__add CPU names socket_activations))
+                                  (second_up (sys__scheduler__add (+ CPU 1) names socket_activations)))
+                              (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER layer) routed_card nn__expert_tier)
+                              (shared_expert table expert_input expert_input_rotated shared_output)
+                              (sys__answer__wait first_up)
+                              (sys__answer__wait second_up))
+                            (let ((first_half (sys__scheduler__add CPU names socket_part_sum))
+                                  (second_half (sys__scheduler__add (+ CPU 1) names socket_part_sum)))
+                              (nn__buffer__copy (sys__answer__wait first_half) routed HIDDEN_BYTES)
+                              (nn__buffer__copy (sys__answer__wait second_half) routed_second HIDDEN_BYTES))
+                            (nn__vector__add routed routed_second routed)
+                            (nn__vector__add routed routed_card routed))
+                     (begin (ai_qwen_3__experts handed_input picks (nth EXPERTS_TIER layer) routed nn__expert_tier)
+                            (shared_expert table expert_input expert_input_rotated shared_output)))
+                 (nn__vector__add routed shared_output layer_output)
+                 (inject layer_output expert_injection))))
+        (< 0 1))
+    (< 0 1))
+
 ;; ── a layer's front: its n-gram site, its gated residual, its mixer, its router into the handed input ────────────────
 ;; One procedure for each kind of layer — its mixer, the n-gram site or none, the next layer's experts read ahead or not
 ;; — and each layer's chosen when the file loads, into FRONTS (▶ the end of the file): a token's layer calls its own
