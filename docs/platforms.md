@@ -29,6 +29,15 @@ The README's short table, in full. A platform not listed here may well work; one
   20,000-token prompt read at 583-584 positions a second with the matrix cores against 364-365 without, 69 tokens a second
   after it; Qwen 3.6 35B-A3B's 16,000-token prompt 814-815 against 532, 122-126 tokens a second after it
 
+**Linux with an AMD Instinct MI350X (gfx950), TheRock's ROCm 7.14** — `amd_rocm10` (rented)
+- 4.0.0: nn's verbs and the family's doors on the card, each against nn's reference; Qwen 3.5 4B and Qwen 3.6 35B-A3B (whole on
+  the card) checked against Hugging Face in each arithmetic; the int8 and fast float products on its matrix cores — the 4B's
+  prompt in int8 at 4,904 positions a second, the 35B decoding at 156 tokens a second
+
+**Linux with an AMD Instinct MI300X (gfx942), ROCm 10.2** — `amd_rocm10` (rented)
+- 4.0.0: the family's doors on the card, each against nn's reference; Qwen 3.5 4B checked against Hugging Face in each
+  arithmetic, decoding at 191 tokens a second; Qwen 3.6 35B-A3B whole on the card at 159
+
 **Linux with an NVIDIA H100 (sm_90) and a B200 (sm_100), CUDA 12.8, driver 595** (rented)
 - the family's doors and nn's verbs on each card; the 35B, the 122B and the 27B checked against Hugging Face on the H100
   (the 35B 117-121 tokens a second after a 2,000-word prompt, the 122B 69-70, every expert on the card)
@@ -146,9 +155,8 @@ take before 1.11 (rented)
 - a Volta card on Windows: the libraries are built for it from 1.11.0 by the CUDA that runs it on Linux (12.9)
 
 **AMD**
-- the MI100, the MI200s and the MI300s — gfx908, gfx90a, gfx942 — which `amd_rocm10` is built for with ROCm 7 or later,
-  its prompt's GEMM tiles on their matrix cores; it has run on an MI355X and, in the container, on the MI50 (above), and
-  none of the three was found to rent for a test
+- the MI100 and the MI200s — gfx908, gfx90a — which `amd_rocm10` is built for with ROCm 7 or later, its prompt's GEMM tiles
+  on their matrix cores; it has run on an MI300X, an MI350X, an MI355X and, in the container, on the MI50 (above)
 - the AMD container image on a card other than the MI50 — an MI100 or later, a Radeon RX 9060 or 9070 — and an MI50
   beside one of them in one container ([`docker/README.md`](../docker/README.md#the-images)); an MI60 or Radeon VII on
   ROCm 7
