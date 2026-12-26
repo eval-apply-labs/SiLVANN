@@ -78,14 +78,24 @@ jobs:
             lib/silvann_engine_cpu*.pyd.unit
           if-no-files-found: error
 
-  families:
+  # ⭐ EACH FAMILY ON A RUNNER OF ITS OWN (NN-344, ⚖ 2026-12-26 "just the parallel build setup is enough"): the families once
+  #   took one runner in turn, 74 minutes of an rc's run (rc/v4.0.0, GitHub Actions 51936948192), amd_rocm10 18 of them and
+  #   nvidia_cuda12 most of the rest; each now builds where it alone is built, and the job takes the slowest one's time. Each
+  #   family's runner installs only its own compiler, and writes its files in the layout one runner wrote them in
+  #   (`lib/silicon_families/`, `lib/SiLVANN.exe`, `notices/`), as a part `families` below merges.
+  family:
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [x86_avx2, x86_base, nvidia_cuda12, khronos_opencl2, intel_opencl2, nvidia_opencl1, intel_opencl1_igpu, amd_rocm10]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
       - name: CUDA's compiler and runtime
+        if: matrix.family == 'nvidia_cuda12'
         shell: pwsh
         run: |
           $exe = Join-Path $env:RUNNER_TEMP "cuda.exe"
@@ -104,6 +114,7 @@ jobs:
       #   window's program even so, and made for Windows 11, so it is given fifteen minutes on this runner. ② ROCm's own
       #   archive: its compiler, HIP's headers and import library, nothing of its math libraries. Neither needs a card.
       - name: AMD's compiler, for the ROCm family
+        if: matrix.family == 'amd_rocm10'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
@@ -146,62 +157,85 @@ jobs:
           "SILVANN_HIP_ROOT=$root" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "SILVANN_AMD_CLANG=$clang" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "HIP_SAID=$said" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-      - name: The families
+      - name: The family
         shell: pwsh
         env:
-          SILVANN_SILICON_FAMILIES: x86_avx2 x86_base nvidia_cuda12 khronos_opencl2 intel_opencl2 nvidia_opencl1 intel_opencl1_igpu
+          FAMILY: ${{ matrix.family }}
         run: |
-          if ($env:SILVANN_HIP_ROOT) { $env:SILVANN_SILICON_FAMILIES = "$env:SILVANN_SILICON_FAMILIES amd_rocm10" }
+          if ($env:FAMILY -eq "amd_rocm10" -and -not $env:SILVANN_HIP_ROOT) { "no AMD compiler: amd_rocm10 is not built in this run"; exit 0 }
+          $env:SILVANN_SILICON_FAMILIES = $env:FAMILY
           python -m pip install --quiet -r scripts/requirements.txt
           python scripts/build.py
-          $built = Get-ChildItem lib\silicon_families -Filter "libsilvann_*.dll" | ForEach-Object { $_.Name }
-          $missing = $env:SILVANN_SILICON_FAMILIES.Split(" ") | Where-Object { $built -notcontains "libsilvann_$_.dll" }
-          if ($missing -contains "amd_rocm10") {       # said, and the run goes on without it (▶ the step above)
-            "::warning::amd_rocm10 did not build for Windows in this run: its log's end follows"
-            Get-Content lib\silicon_families\amd_rocm10.log -Tail 60 -ErrorAction SilentlyContinue
-            $missing = $missing | Where-Object { $_ -ne "amd_rocm10" }
-          }
-          if ($missing) {
+          if (-not (Test-Path "lib\silicon_families\libsilvann_$env:FAMILY.dll")) {
+            if ($env:FAMILY -eq "amd_rocm10") {       # said, and the run goes on without it (▶ the step above)
+              "::warning::amd_rocm10 did not build for Windows in this run: its log's end follows"
+              Get-Content lib\silicon_families\amd_rocm10.log -Tail 60 -ErrorAction SilentlyContinue
+              exit 0
+            }
             Get-ChildItem lib\silicon_families -Filter "*.log" | ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName -Tail 40 }
-            throw "not built: $missing"
+            throw "not built: $env:FAMILY"
           }
-          New-Item -ItemType Directory -Force notices | Out-Null
-          # CUDA's licence: in its folder when the installer put it there, else from the installer itself (a 7-Zip archive)
-          $eula = Get-ChildItem $env:CUDA_ROOT -Recurse -Filter "EULA.txt" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $eula) {
-            7z e (Join-Path $env:RUNNER_TEMP "cuda.exe") EULA.txt -r "-o$env:RUNNER_TEMP\eula" -y | Out-Null
-            $eula = Get-ChildItem "$env:RUNNER_TEMP\eula" -Filter "EULA.txt" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $part = "part"
+          New-Item -ItemType Directory -Force "$part\lib\silicon_families", "$part\notices" | Out-Null
+          Copy-Item "lib\silicon_families\libsilvann_$env:FAMILY.dll" "$part\lib\silicon_families\"
+          Copy-Item "lib\silicon_families\libsilvann_$env:FAMILY.dll.unit" "$part\lib\silicon_families\" -ErrorAction SilentlyContinue   # as one runner's upload: a file build.py keyed none of goes without
+          if ($env:FAMILY -eq "nvidia_cuda12") {
+            # CUDA's licence: in its folder when the installer put it there, else from the installer itself (a 7-Zip archive)
+            $eula = Get-ChildItem $env:CUDA_ROOT -Recurse -Filter "EULA.txt" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $eula) {
+              7z e (Join-Path $env:RUNNER_TEMP "cuda.exe") EULA.txt -r "-o$env:RUNNER_TEMP\eula" -y | Out-Null
+              $eula = Get-ChildItem "$env:RUNNER_TEMP\eula" -Filter "EULA.txt" -ErrorAction SilentlyContinue | Select-Object -First 1
+            }
+            if (-not $eula) { throw "no EULA.txt in CUDA's folder or its installer" }
+            Copy-Item $eula.FullName "$part\notices\CUDA_EULA.txt"
+            (& $env:SILVANN_NVCC --version | Select-Object -Last 2) | Out-File -Encoding utf8 "$part\notices\CUDA_VERSION.txt"
           }
-          if (-not $eula) { throw "no EULA.txt in CUDA's folder or its installer" }
-          Copy-Item $eula.FullName notices\CUDA_EULA.txt
-          (& $env:SILVANN_NVCC --version | Select-Object -Last 2) | Out-File -Encoding utf8 notices\CUDA_VERSION.txt
-          # AMD's: which HIP the family was built against — the signing plan keys the file by this line — and HIP's licence
-          if (Test-Path lib\silicon_families\libsilvann_amd_rocm10.dll) {
-            $env:HIP_SAID | Out-File -Encoding utf8 notices\HIP_VERSION.txt
-            (& $env:SILVANN_AMD_CLANG --version | Select-Object -First 2) | Out-File -Append -Encoding utf8 notices\HIP_VERSION.txt
+          if ($env:FAMILY -eq "amd_rocm10") {
+            # AMD's: which HIP the family was built against — the signing plan keys the file by this line — and HIP's licence
+            $env:HIP_SAID | Out-File -Encoding utf8 "$part\notices\HIP_VERSION.txt"
+            (& $env:SILVANN_AMD_CLANG --version | Select-Object -First 2) | Out-File -Append -Encoding utf8 "$part\notices\HIP_VERSION.txt"
             $licence = Get-ChildItem "$env:SILVANN_HIP_ROOT\share\doc\hip" -Filter "LICENSE*" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($licence) { Copy-Item $licence.FullName notices\HIP_LICENSE.txt }
-            else { Copy-Item scripts\third_party\HIP\LICENSE.md notices\HIP_LICENSE.txt }   # the SDK's folder holds none: ROCm 7.2.4's own, carried
+            if ($licence) { Copy-Item $licence.FullName "$part\notices\HIP_LICENSE.txt" }
+            else { Copy-Item scripts\third_party\HIP\LICENSE.md "$part\notices\HIP_LICENSE.txt" }   # the SDK's folder holds none: ROCm 7.2.4's own, carried
           }
-          python -c "import importlib.metadata as m, shutil; d = m.distribution('pybind11'); f = [p for p in d.files if p.name.upper().startswith('LICENSE')][0]; shutil.copy(d.locate_file(f), r'notices\PYBIND11_LICENSE.txt')"
-      - name: SiLVANN.exe, the portable app's launcher, signed with the libraries
-        shell: pwsh
-        run: pwsh scripts/portable/build_launcher.ps1 -Exe lib/SiLVANN.exe
+          if ($env:FAMILY -eq "x86_avx2") {           # what every build carries once: pybind11's licence, and the portable app's launcher
+            python -c "import importlib.metadata as m, shutil; d = m.distribution('pybind11'); f = [p for p in d.files if p.name.upper().startswith('LICENSE')][0]; shutil.copy(d.locate_file(f), r'part\notices\PYBIND11_LICENSE.txt')"
+            pwsh scripts/portable/build_launcher.ps1 -Exe lib/SiLVANN.exe
+            Copy-Item lib\SiLVANN.exe "$part\lib\"
+            Copy-Item lib\SiLVANN.exe.unit "$part\lib\" -ErrorAction SilentlyContinue
+          }
+          "FAMILY_BUILT=1" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.FAMILY_BUILT == '1'
         with:
-          name: families
-          path: |
-            lib/silicon_families/libsilvann_*.dll
-            lib/silicon_families/libsilvann_*.dll.unit
-            lib/SiLVANN.exe
-            lib/SiLVANN.exe.unit
-            notices/
+          name: families-part-${{ matrix.family }}
+          path: part/
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: families-logs
+          name: families-logs-part-${{ matrix.family }}
           path: lib/**/*.log
+          if-no-files-found: ignore
+
+  # The families' parts as the one artifact `families` the jobs below read — `lib/silicon_families/`, `lib/SiLVANN.exe`,
+  #   `notices/`, as one runner wrote it — and their logs as `families-logs`, the parts deleted once merged (so a job that
+  #   downloads every artifact sees each file once).
+  families:
+    needs: family
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: families
+          pattern: families-part-*
+          delete-merged: true
+      - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: families-logs
+          pattern: families-logs-part-*
+          delete-merged: true
 
   # Eval-Apply's certificate, on a release's tag alone and after every build above passed. Only what changed is signed:
   #   scripts/sign_plan.py keys each file by what it is built from — its includes, the build script's recipe, and its

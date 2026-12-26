@@ -67,34 +67,56 @@ static __device__ inline uint32_t nn_nvidia_cuda12__silicon__blocks(void) { retu
 
 /* The block's sums or largests, handed to every lane: each lane's parts go into block-shared memory, eight at a time,
  * each is folded pairwise in a fixed order (so a run is repeatable, and a value's answer is the same folded alone or
- * with others), and every lane reads the results.
+ * with others), and every lane reads the results. Or nn's tree (`NVIDIA_CUDA12__ZZPRIVATE_TREE`): lane i's part is
+ * partial i of NN__SILICON__TREE_PARTIALS, the lanes past them adding nothing and a partial no lane holds +0, folded by
+ * nn's halving tree — partial i + partial i + h for every i < h, h = P/2 … 1, a wait a step — partial 0 the sum.
  * ⛳ THE LAST WAIT IS WHAT LETS THE NEXT CALL REUSE THE SAME MEMORY: without it a fast lane could write
  * its next part before a slow one had read this answer. */
 #define NVIDIA_CUDA12__ZZPRIVATE_FOLDS 8u
-static __device__ inline void nvidia_cuda12__zzprivate_fold(float* part, uint32_t length, bool largest) {
+#define NVIDIA_CUDA12__ZZPRIVATE_SUM 0u
+#define NVIDIA_CUDA12__ZZPRIVATE_LARGEST 1u
+#define NVIDIA_CUDA12__ZZPRIVATE_TREE 2u
+static __device__ inline void nvidia_cuda12__zzprivate_fold(float* part, uint32_t length, uint32_t how) {
     __shared__ float parts[NVIDIA_CUDA12__ZZPRIVATE_FOLDS][NN__SILICON__LANES_MAX];
     const uint32_t me = (uint32_t)threadIdx.x, lanes = (uint32_t)blockDim.x;
     for (uint32_t k0 = 0u; k0 < length; k0 += NVIDIA_CUDA12__ZZPRIVATE_FOLDS) {
         const uint32_t m = length - k0 < NVIDIA_CUDA12__ZZPRIVATE_FOLDS ? length - k0 : NVIDIA_CUDA12__ZZPRIVATE_FOLDS;
         for (uint32_t k = 0u; k < m; ++k) parts[k][me] = part[k0 + k];
+        if (how == NVIDIA_CUDA12__ZZPRIVATE_TREE)
+            for (uint32_t j = me + lanes; j < NN__SILICON__TREE_PARTIALS; j += lanes)
+                for (uint32_t k = 0u; k < m; ++k) parts[k][j] = 0.0f;
         __syncthreads();
-        for (uint32_t w = 1u; w < lanes; w <<= 1) {
-            if ((me % (2u * w)) == 0u && me + w < lanes)
-                for (uint32_t k = 0u; k < m; ++k)
-                    parts[k][me] = largest ? fmaxf(parts[k][me], parts[k][me + w]) : parts[k][me] + parts[k][me + w];
-            __syncthreads();
+        if (how == NVIDIA_CUDA12__ZZPRIVATE_TREE) {
+            for (uint32_t h = NN__SILICON__TREE_PARTIALS / 2u; h >= 1u; h /= 2u) {
+                if (me < h)
+                    for (uint32_t k = 0u; k < m; ++k) parts[k][me] = parts[k][me] + parts[k][me + h];
+                __syncthreads();
+            }
+        } else {
+            for (uint32_t w = 1u; w < lanes; w <<= 1) {
+                if ((me % (2u * w)) == 0u && me + w < lanes)
+                    for (uint32_t k = 0u; k < m; ++k)
+                        parts[k][me] = how == NVIDIA_CUDA12__ZZPRIVATE_LARGEST ? fmaxf(parts[k][me], parts[k][me + w])
+                                                                               : parts[k][me] + parts[k][me + w];
+                __syncthreads();
+            }
         }
         for (uint32_t k = 0u; k < m; ++k) part[k0 + k] = parts[k][0];
         __syncthreads();
     }
 }
-static __device__ inline float nn_nvidia_cuda12__silicon__lanes_sum(float part) { nvidia_cuda12__zzprivate_fold(&part, 1u, false); return part; }
+static __device__ inline float nn_nvidia_cuda12__silicon__lanes_sum(float part) { nvidia_cuda12__zzprivate_fold(&part, 1u, NVIDIA_CUDA12__ZZPRIVATE_SUM); return part; }
 #define NN__SILICON__LANES_SUM__ANSWER nn_nvidia_cuda12__silicon__lanes_sum
-static __device__ inline float nn_nvidia_cuda12__silicon__lanes_max(float part) { nvidia_cuda12__zzprivate_fold(&part, 1u, true); return part; }
+static __device__ inline float nn_nvidia_cuda12__silicon__lanes_max(float part) { nvidia_cuda12__zzprivate_fold(&part, 1u, NVIDIA_CUDA12__ZZPRIVATE_LARGEST); return part; }
 #define NN__SILICON__LANES_MAX__ANSWER nn_nvidia_cuda12__silicon__lanes_max
 /* Several sums, a tile of eight waiting for the block as often as one does. */
-static __device__ inline void nn_nvidia_cuda12__silicon__lanes_sums(float* part, uint32_t n) { nvidia_cuda12__zzprivate_fold(part, n, false); }
+static __device__ inline void nn_nvidia_cuda12__silicon__lanes_sums(float* part, uint32_t n) { nvidia_cuda12__zzprivate_fold(part, n, NVIDIA_CUDA12__ZZPRIVATE_SUM); }
 #define NN__SILICON__LANES_SUMS__ANSWER nn_nvidia_cuda12__silicon__lanes_sums
+/* ⭐ nn's tree over the partials in one fold, eight sums a round (nn's own answer folds the block 64 times a sum, a fold a
+ *   partial: `MEASURED` the precision's 5060 Ti, Inkling 2 Mini's 20k prompt, nn's pointwise_multiply_l2_clip_scale body
+ *   0.33 s of the card with a block's one `lanes_sum`, 13.65 s with nn's tree by nn's answer). */
+static __device__ inline void nn_nvidia_cuda12__silicon__lanes_trees(float* parts, uint32_t n) { nvidia_cuda12__zzprivate_fold(parts, n, NVIDIA_CUDA12__ZZPRIVATE_TREE); }
+#define NN__SILICON__LANES_TREES__ANSWER nn_nvidia_cuda12__silicon__lanes_trees
 /* The GEMM's tile: one row of the matrix a block, as the gemv, each decoded code multiplied into eight rows
  * of `x`. */
 static __device__ inline nn__gemm_tile nn_nvidia_cuda12__silicon__gemm_tile(void) { nn__gemm_tile t = {1u, 8u}; return t; }
