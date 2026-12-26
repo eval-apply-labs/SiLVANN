@@ -2,9 +2,10 @@
 
 > **Public beta, v4.0.2.** The normal path has been tested on a reasonable sample of cards, but a bug-free experience is
 > not expected yet. It is shared for enthusiasts with patience, who can follow a guide and do some troubleshooting. The
-> cards it has run on — NVIDIA's from a GTX 1080 Ti to a B200, AMD's MI50, MI355X and RDNA4 Radeons, and Windows natively
-> on one PC — are in [`docs/platforms.md`](docs/platforms.md); less common setups may not behave as expected, and a
-> report from one is welcome (Issues → **Hardware report**). macOS is not supported.
+> cards it has run on — NVIDIA's from a GTX 1080 Ti to a B200, AMD's MI50, MI300X, MI350X and MI355X and RDNA3 and RDNA4
+> Radeons, Intel's Arc Pro B70, and Windows natively on one PC — are in [`docs/platforms.md`](docs/platforms.md); less common
+> setups may not behave as expected, and a report from one is welcome (Issues → **Hardware report**). macOS is not
+> supported.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/silvann_dark.svg">
