@@ -14,8 +14,8 @@
 static inline uint64_t nn__vector__zzpackage_operand(const sys__heap_node* operand, uint64_t* values_at, uint64_t* datatype,
                                                      uint64_t* length) {
     uint64_t room = 0ull;
-    if (!nn__primitives__room(operand, values_at, &room) || !nn__primitives__shape(operand, datatype, length))
-        return SYS__OPCODES__FAULT_TYPE;
+    if (!nn__primitives__room(operand, values_at, &room)) return nn__primitives__room_refusal(operand, SYS__OPCODES__FAULT_TYPE);
+    if (!nn__primitives__shape(operand, datatype, length)) return SYS__OPCODES__FAULT_TYPE;
     return *datatype == NN__DATATYPE_NONE ? NN__PRIMITIVES__FAULT_DATATYPE : 0ull;
 }
 
@@ -317,9 +317,34 @@ static sys__heap_node nn_abi__vector__add(const sys__heap_node* argv, unsigned a
     if (datatype == NN__DATATYPE_FP32) return nn__vector__zzprivate_binary(argv, argc, ctx, NN__DATATYPE_FP32, 2u);
     return nn__vector__zzprivate_binary(argv, argc, ctx, NN__DATATYPE_FP16, 0u);
 }
-/* `(nn__vector__add_fp16_fp16_fp16 first second out)` — two fp16 vectors summed into an fp16 vector of their length. */
-static sys__heap_node nn_abi__vector__add_fp16_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    return nn__vector__zzprivate_binary(argv, argc, ctx, NN__DATATYPE_FP16, 0u);
+/* `(nn__vector__add_float first second out)` — two vectors of one length, each fp16 or fp32, added into out, fp16 or fp32:
+ * each element read as the float it is, the two added in float, the sum written once in out's datatype (⚖ 2026-12-23 *"so
+ * it is nn__vector__add_float"*, as the products' doors convert their operands). Three fp16 vectors take the typed operator
+ * `nn__vector__add_fp16_fp16_fp16`'s door and three fp32 ones `add_fp32_fp32_fp32`'s — a family's own answer where it has
+ * one, the same arithmetic — and any other mix nn's `nn__vector__add_float` door. Another datatype NPDT, lengths that
+ * differ NPLN. Answers out. */
+static sys__heap_node nn_abi__vector__add_float(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 3u) return nn_abi__vector__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at[3] = { 0ull, 0ull, 0ull }, datatype[3] = { 0ull, 0ull, 0ull }, length[3] = { 0ull, 0ull, 0ull };
+    uint64_t fault_reason = 0ull;
+    for (unsigned k = 0u; k < 3u && fault_reason == 0ull; ++k) {
+        fault_reason = nn__vector__zzpackage_operand(&argv[k], &at[k], &datatype[k], &length[k]);
+        if (fault_reason == 0ull && datatype[k] != NN__DATATYPE_FP16 && datatype[k] != NN__DATATYPE_FP32)
+            fault_reason = NN__PRIMITIVES__FAULT_DATATYPE;
+    }
+    if (fault_reason == 0ull && (length[1] != length[0] || length[2] != length[0])) fault_reason = NN__PRIMITIVES__FAULT_LENGTH;
+    if (fault_reason == 0ull && length[0] > (1ull << 32)) fault_reason = NN__PRIMITIVES__FAULT_BOUNDS;
+    if (fault_reason != 0ull) return nn_abi__vector__error(fault_reason);
+    if (datatype[0] == datatype[1] && datatype[1] == datatype[2])
+        return nn__vector__zzprivate_binary(argv, argc, ctx, datatype[0], datatype[0] == NN__DATATYPE_FP32 ? 2u : 0u);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return nn_abi__vector__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    const bool half[3] = { datatype[0] == NN__DATATYPE_FP16, datatype[1] == NN__DATATYPE_FP16, datatype[2] == NN__DATATYPE_FP16 };
+    nn->nn__vector__add_float(half[2] ? (uint16_t*)(uintptr_t)at[2] : 0, half[2] ? 0 : (float*)(uintptr_t)at[2],
+                              half[0] ? (const uint16_t*)(uintptr_t)at[0] : 0, half[0] ? 0 : (const float*)(uintptr_t)at[0],
+                              half[1] ? (const uint16_t*)(uintptr_t)at[1] : 0, half[1] ? 0 : (const float*)(uintptr_t)at[1],
+                              length[0], ctx->fault_word);
+    return nn_abi__answer__operand(&argv[2]);
 }
 /* `(nn__vector__add_fp32_fp32_fp32 first second out)` — two fp32 vectors summed into an fp32 vector of their length, which
  * may be either: what a program adds to an attention's scores between `nn__vector__attention_score` and their softmax. */
@@ -655,7 +680,7 @@ SYS__ENGINE__ABI__ENTRY(nn_abi__vector__l2_normalize)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__l2_normalize_fp16_fp16)
 SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__l2_clip)
 SYS__ENGINE__ABI__ENTRY(nn_abi__matrix__from_vectors)
-SYS__ENGINE__ABI__ENTRY(nn_abi__vector__add_fp16_fp16_fp16)
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__add_float)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__add_fp32_fp32_fp32)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__pointwise_multiply)
 SYS__ENGINE__ABI__ENTRY(nn_abi__vector__pointwise_multiply_fp16_fp16_fp16)

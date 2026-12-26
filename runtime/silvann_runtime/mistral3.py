@@ -20,24 +20,34 @@ the queries' table carries in its angles (`QUERY_ANGLES`): a rotation and a scal
 tables are the same bytes.
 
 The cache is every layer's keys and values in halves, `[position][kv head][head dim]`, up to `max_context`.
+
+⭐ OR THE PROGRAM STANDS IT UP (`boot` "program", v4 part 3 M2): the boot's sections come from this plan as ever — the
+pools are carved at the boot until M4 — and then `lisp/mistral3_load.lisp` does what `load_weights`, `load_buffers` and
+`load_names` do here: it works out the collections from the pack's records, reads the weights from the pack's files into
+their slots, makes the buffers and the tables and binds every name `mistral3.lisp` reads, the angles' tables with nn's
+`nn__vector__angle_rows`. This class hands it the pack (▶ program_boot.py) and the config's numbers (`program_values`),
+and reads back the few names its own methods use. "python" is the boot above; "auto", the default (⚖ 2026-12-24), the
+program's wherever it stands the model up (the embedding where the card reads it) and the boot above elsewhere; both boot
+the same pack.
+The option is temporary (⚖ 2026-12-23 *"boot=program will be removed once the lisp vm stands on its own and the model can
+be initialized from python"*): it stands while the program's boot is one family's, and goes when the engine stands a model
+up by its program alone and Python only starts it.
 """
 import math
 import os
-import pickle
 
 import numpy as np
 
-from . import progress, sampling
+from . import program_boot, progress, sampling
 from .machine import OPENCL1_FAMILIES
-from .generate import STOPS_MOST, Generates
+from .generate import GENERATE_MOST, STOPS_MOST, Generates
 from .model_folder import NL, Refused
+from .family_base import _half, expert_type, layer_lines, program_classes, program_element_cache, ram_buffers, rotation_signs
 
 ARCHITECTURES = ("ministral3",)
+NN_MLP_ROWS_MAX = 1024                # nn's NN__MLP__ROWS_MAX: the MLP's rows scratch starts with that many rows' pairs
 CARD, CPU = 0, 1
 
-
-def _half(a):
-    return np.asarray(a, dtype="<f2").tobytes()
 
 
 def yarn_inv_freq(head_dim, rope):
@@ -69,13 +79,18 @@ def yarn_inv_freq(head_dim, rope):
 
 
 class Ministral3(Generates):
-    PROGRAM = ("mistral3", "mistral3_cpu", "sampling", "generate")        # the model folder's lisp/ files (▶ `ModelFolder.program`)
+    PROGRAM = ("mistral3", "mistral3_cpu", "load_base", "mistral3_load", "sampling", "generate", "llm_base")   # the model folder's lisp/ files (▶ `ModelFolder.program`)
     SAMPLES_ON_CARD = True          # `head_sample` — ▶ `sampling`
     BINDINGS = 512                  # the names the program's environment holds
 
-    def __init__(self, folder, machine, max_context=8192, layers=None, embed_on="auto"):
+    def __init__(self, folder, machine, max_context=8192, layers=None, embed_on="auto", boot="auto"):
         if folder.architecture not in ARCHITECTURES:
             raise Refused("%s is a %r model, not one of %s" % (folder.path, folder.architecture, ARCHITECTURES))
+        # `boot`: which stands the model up — this class ("python") or its program ("program"); "auto", the default, the
+        #   program wherever it stands this configuration up, else this class; temporary (▶ the module's doc)
+        if boot not in ("auto", "python", "program"):
+            raise Refused("boot is 'auto', 'python' or 'program', not %r" % (boot,))
+        self.BOOT = boot
         c, b = folder.config, folder.bundle
         self.folder, self.m, self.b = folder, machine, b
         self.H, self.LAYERS, self.INTER = c["hidden_size"], c["num_hidden_layers"], c["intermediate_size"]
@@ -111,8 +126,17 @@ class Ministral3(Generates):
         #   A folder whose lisp/ predates mistral3_cpu.lisp keeps the table where it was under "auto".
         self.EMBED_CPU = embed_on == "cpu" or (embed_on == "auto" and machine.silicon in OPENCL1_FAMILIES
                                                and folder.has_program("mistral3_cpu"))
+        if boot == "auto":                          # ⚖ 2026-12-24 the program's boot the default where it stands the model up
+            self.BOOT = boot = ("program" if not self.EMBED_CPU and folder.has_program("load_base")
+                                and folder.has_program("mistral3_load") else "python")
+        if boot == "program" and self.EMBED_CPU:
+            raise Refused("boot 'program' keeps the embedding where the card reads it: the CPU worker's table (embed_on "
+                          "'cpu', or 'auto' through an OpenCL 1.2 family) is the Python boot's still")
+        if boot == "program" and not (folder.has_program("load_base") and folder.has_program("mistral3_load")):
+            raise Refused("boot 'program' reads lisp/load_base.lisp and lisp/mistral3_load.lisp, which %s's program does not "
+                          "have both of" % folder.path)
         self.run_layers = list(range(self.LAYERS)) if layers is None else sorted(layers)
-        g = pickle.load(open(os.path.join(folder.path, "global.pkl"), "rb"))
+        g = NL.read_records(folder.path, "global")
         self.global_ = g
         self.head_rec, self.emb_rec = g["lm_head.weight"], g["model.language_model.embed_tokens.weight"]
         self.VOCAB = int(self.head_rec["rows"])
@@ -167,32 +191,26 @@ class Ministral3(Generates):
         """The boot's device section: the buffer pools, the arena and every collection's shape."""
         # the largest class holds a prompt's three large buffers too — the MLP's and the attention's scratch, the scores
         T = self.CHUNK
-        self.MLP_SCRATCH = max(2 * (2 * self.H + 4 * self.INTER), 8 * 256 + 2 * T * (3 * self.H + 4 * self.INTER))
+        self.MLP_SCRATCH = max(2 * (2 * self.H + 4 * self.INTER), 8 * NN_MLP_ROWS_MAX + 2 * T * (3 * self.H + 4 * self.INTER))
         # the attention's: its rows' pairs, then their halves — and over the tq8 cache the chunk's values, its queries, keys
         # and values turned, its answers turned, and two residuals a row and query head (▶ nn's `nn__matrix__attention_layer`)
         self.ATT_SCRATCH = (16 * 256 + 2 * T * (3 * self.H + 3 * self.QW + self.KVW)
                             + 2 * T * (3 * self.KVW + 2 * self.QW) + 2 * 4 * T * self.QH * (self.AH + 2))
         big = max(8 << 20, self.QH * self.max_context * 4, self.VOCAB * 2, self.MLP_SCRATCH, self.ATT_SCRATCH, self.SCORES_ROWS)
-        types = "".join("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:%d\n"
-                        % (t, p.up_bytes, t, p.down_bytes, t, n) for t, p, n in self.collections)
+        types = "".join(expert_type(t, p.up_bytes, p.down_bytes, n) for t, p, n in self.collections)
         card = ("nn__buffer_resid__size_bytes:2097152\nnn__buffer_resid__qty:8\n"
                 "nn__buffer_main__size_bytes:4194304\nnn__buffer_main__qty:4\n"
                 "nn__buffer_attn_out__size_bytes:1048576\nnn__buffer_attn_out__qty:64\n"
                 "nn__buffer_logits__size_bytes:%d\nnn__buffer_logits__qty:7\n"
                 "nn__buffer_partials__size_bytes:1048576\nnn__buffer_partials__qty:8\n"
                 "nn__expert_cache_l1__size_mb:%d\n"
-                "nn__cartridge_sink__tokens:1\nnn__cartridge_sink__bytes_per_token_layer:64\n"
-                "nn__cartridge_tq4__tokens:1\nnn__cartridge_tq4__bytes_per_token_layer:64\n"
-                "nn__cartridge_tq6__tokens:1\nnn__cartridge_tq6__bytes_per_token_layer:64\n"
-                "nn__cartridge_fp32__tokens:1\nnn__cartridge_fp32__bytes_per_token_layer:64\n"
-                "nn__model__kv_cache_layers_fullattn:%d\nnn__model__kv_cache_layers_deltanet:0\n"
-                "nn__conversation__text_size_kb:4\nnn__deltanet_state__bytes_per_layer:64\n"
-                "nn__model__layer_types:%s\nnn__expert__types:%d\n%s"
-                "nn__ram_buffer_result__size_bytes:64\nnn__ram_buffer_result__qty:1\n"
-                "nn__ram_buffer_experts__size_bytes:64\nnn__ram_buffer_experts__qty:1\n"
-                "nn__ram_buffer_table__size_bytes:%d\nnn__ram_buffer_table__qty:1\n"
-                % (big, (self.arena + (256 << 20)) >> 20, self.LAYERS, "f" * self.LAYERS, len(self.collections), types,
-                   256 if self.EMBED_CPU else self.TABLE_BYTES))
+                % (big, (self.arena + (256 << 20)) >> 20)
+                + layer_lines(self.LAYERS, 0, "f" * self.LAYERS)
+                + "nn__expert__types:%d\n%s" % (len(self.collections), types)
+                + ram_buffers(256 if self.EMBED_CPU else self.TABLE_BYTES))
+        if self.BOOT == "program":                  # the program makes the classes and the element cache over regions
+            card, self.PROGRAM_CLASSES = program_classes(card)              # (▶ `program_values`)
+            card, self.PROGRAM_CACHE, self.PROGRAM_COLLECTIONS = program_element_cache(card)
         if not self.EMBED_CPU:
             return card
         # the CPU worker's section, the embedding's alone: its table, a token's row and a chunk's, and a collection of one
@@ -203,18 +221,10 @@ class Ministral3(Generates):
                "nn__buffer_logits__size_bytes:%d\nnn__buffer_logits__qty:5\n"
                "nn__buffer_partials__size_bytes:1048576\nnn__buffer_partials__qty:8\n"
                "nn__expert_cache_l1__size_mb:256\n"
-               "nn__cartridge_sink__tokens:1\nnn__cartridge_sink__bytes_per_token_layer:64\n"
-               "nn__cartridge_tq4__tokens:1\nnn__cartridge_tq4__bytes_per_token_layer:64\n"
-               "nn__cartridge_tq6__tokens:1\nnn__cartridge_tq6__bytes_per_token_layer:64\n"
-               "nn__cartridge_fp32__tokens:1\nnn__cartridge_fp32__bytes_per_token_layer:64\n"
-               "nn__model__kv_cache_layers_fullattn:%d\nnn__model__kv_cache_layers_deltanet:0\n"
-               "nn__conversation__text_size_kb:4\nnn__deltanet_state__bytes_per_layer:64\n"
-               "nn__model__layer_types:%s\nnn__expert__types:1\n"
-               "nn__expert__type0__up_bytes:4096\nnn__expert__type0__down_bytes:4096\nnn__expert__type0__slots:1\n"
-               "nn__ram_buffer_result__size_bytes:64\nnn__ram_buffer_result__qty:1\n"
-               "nn__ram_buffer_experts__size_bytes:64\nnn__ram_buffer_experts__qty:1\n"
-               "nn__ram_buffer_table__size_bytes:%d\nnn__ram_buffer_table__qty:1\n"
-               % (max(1 << 20, self.CHUNK * self.H * 2), self.LAYERS, "f" * self.LAYERS, self.TABLE_BYTES))
+               % max(1 << 20, self.CHUNK * self.H * 2)
+               + layer_lines(self.LAYERS, 0, "f" * self.LAYERS)
+               + "nn__expert__types:1\n" + expert_type(0, 4096, 4096, 1)
+               + ram_buffers(self.TABLE_BYTES))
         return {CARD: card, CPU: cpu}
 
     def workers(self):
@@ -235,7 +245,9 @@ class Ministral3(Generates):
 
     def load_weights(self, progress=None):
         """The head into its slot and the embedding into its RAM buffer, then each layer's matrices into their collections
-        and a slot of the cache reserved for it."""
+        and a slot of the cache reserved for it — or, booted by the program, the pack handed to it (▶ `_program_start`)."""
+        if self.BOOT == "program":
+            return self._program_start()
         m, b = self.m, self.b
         loader = m.loader()
         self._head_and_embedding(loader)
@@ -284,20 +296,78 @@ class Ministral3(Generates):
         self.head_data = self.head_lut = self.emb_data = self.emb_lut = None
 
     def load_buffers(self, progress=None):
-        """The scratch, the angles' tables, the answer's buffers (▶ `_buffers`)."""
-        self._buffers()
+        """The scratch, the angles' tables, the answer's buffers (▶ `_buffers`) — the program's own, booted by it."""
+        if self.BOOT == "python":
+            self._buffers()
 
     def load_names(self):
-        """The names lisp/mistral3.lisp is written against (▶ `_bindings`)."""
+        """The names lisp/mistral3.lisp is written against (▶ `_bindings`) — or, booted by the program, its `(load)` run."""
+        if self.BOOT == "program":
+            return self._program_load()
         self._bindings()
+
+    # ── ②b the program's boot (`boot` "program"): the start, the config's numbers, its (load) ───────────────────────
+    def program_values(self):
+        """The config's numbers and the plan's sizes the load program reads (▶ lisp/mistral3_load.lisp's header): the
+        shape, the scratch the pools were carved for, YaRN's frequencies and the queries' scale a span, and the runtime's."""
+        spans = -(-self.max_context // self.Q_SPAN)
+        return dict(CHUNK=self.CHUNK, KV_ROWS=self.KV_ROWS, RUN=len(self.run_layers),
+                    PLAN_MLP_SCRATCH=self.MLP_SCRATCH, PLAN_ATTENTION_SCRATCH=self.ATT_SCRATCH,
+                    PLAN_SCORES_ROWS=self.SCORES_ROWS, PLAN_TABLE_BYTES=self.TABLE_BYTES, MLP_ROWS_MOST=NN_MLP_ROWS_MAX,
+                    ROPE_SCALE=float(self.ROPE_SCALE), QUERY_SPAN=self.Q_SPAN,
+                    STOPS=STOPS_MOST, SEEN=sampling.SEEN, GENERATE_MOST=GENERATE_MOST, K_MOST=sampling.K_MOST,
+                    EMBED_ON_CPU=False, CARD=CARD, CPU=CPU, SLOT_ALIGNMENT=4096, CARD_DEVICE=self.m.device_of(CARD),
+                    ON_PROCESSOR=self.m.on_processor(CARD), **self.PROGRAM_CACHE), \
+            dict(RUN_LAYERS=list(self.run_layers), FREQUENCIES=[repr(float(f)) for f in self.INV_FREQ],
+                 QUERY_SCALES=[repr(float(self.query_scale(k * self.Q_SPAN))) for k in range(spans)],
+                 **self.PROGRAM_CLASSES, **self.PROGRAM_COLLECTIONS)
+
+    def _program_start(self):
+        """The pack handed to the program (▶ program_boot.py), and the config's numbers bound; the global records' arrays
+        let go — the program reads the bytes from the pack's files itself."""
+        values, arrays = self.program_values()
+        self.m.bind_values(values)
+        for name, items in arrays.items():
+            self.m.array(name, items)
+        program_boot.start(self.m, self.folder.path, self.b, self.run_layers, self.global_,
+                           dict(max_context=self.max_context, expert_slices=1))
+        self.global_ = self.head_rec = self.emb_rec = None
+        self.head_data = self.head_lut = self.emb_data = self.emb_lut = None
+
+    def _program_load(self):
+        """lisp/load_base.lisp and lisp/mistral3_load.lisp read and its `(load)` run — before mistral3.lisp is read, whose top-level `if`s read
+        the names it binds — then its entry let go, so the init script's own call finds none; the names this class's
+        methods read taken back: whether a prompt runs as rows, the logits' address, each layer's cache slot."""
+        m = self.m
+        m.load_source(self.folder.program("load_base"))
+        m.load_source(self.folder.program("mistral3_load"))
+        m.call_load()
+        m.must("(begin (sys__closure_bindings__remove 0 'load) 0)", "the load's entry let go")
+        program_boot.agrees(m, dict(HIDDEN=self.H, INTERMEDIATE=self.INTER, EPSILON=self.EPSILON, VOCAB=self.VOCAB,
+                                    Q_HEADS=self.QH, KV_HEADS=self.KVH, HEAD_DIM=self.AH, Q_WIDTH=self.QW,
+                                    KV_WIDTH=self.KVW, HIDDEN_BYTES=2 * self.H, MAX_CONTEXT=self.max_context,
+                                    ELEMENT_CACHE_SLICES=1))
+        self.ROWS = m.run("(begin ROWS)")[0] == m.K["sys__value_true"]
+        kind, ref = m.run("(begin logits_h)")
+        if kind != m.K["sys__object_reference"]:
+            raise Refused("the program's load bound no logits_h")
+        self.LOGITS_AT = m.e.sys.peek(m.e.sys.full_address(ref))[2][0]
+        m.e.release(ref)
+        self.kv_at = {}                              # each layer's cache slot, read from the view the program keeps of it
+        for i, l in enumerate(self.run_layers):
+            kind, ref = m.run("(nth KV_SLOTS %d)" % i)
+            if kind != m.K["sys__object_reference"]:
+                raise Refused("the program's load kept no cache slot for layer %d" % l)
+            self.kv_at[l] = m.e.sys.peek(m.e.sys.full_address(ref))[2][0]
+            m.e.release(ref)
+        self._stops = None                          # `generate`'s end tokens, none set yet (▶ generate.py)
 
     def load_after_program(self):
         """What reads the program once it stands: nothing for this family — no seats, no tier."""
 
     def _buffers(self):
         m, H = self.m, self.H
-        signs = 1.0 - 2.0 * np.unpackbits(np.frombuffer(self.global_["__signs__"]["plane"], dtype=np.uint8),
-                                          bitorder="little").astype(np.float64)
+        signs = rotation_signs(self.global_)
         final_w = np.frombuffer(np.asarray(self.global_["model.language_model.norm.weight"]["vbr_data"]).tobytes(),
                                 dtype="<f2").astype(np.float64)[:H]
         m.buffer(1024, "signs", _half(signs[:512]))
@@ -424,6 +494,7 @@ class Ministral3(Generates):
     def _procedures(self):
         """The program: `lisp/mistral3.lisp`, the sampler's and `generate` — and, the embedding on the CPU, its closure forms."""
         self.m.load_source(self.folder.program("mistral3"))
+        self.m.load_source(self.folder.program("llm_base"))     # a token's and a chunk's run, over this file's hooks
         self.m.load_source(self.folder.program("sampling"))
         self.m.load_source(self.folder.program("generate"))
         if self.EMBED_CPU:

@@ -65,7 +65,8 @@ The README's short table, in full. A platform not listed here may well work; one
   on a Xeon E5-2695 v2 with DDR3 memory (Ivy Bridge: AVX and F16C, no AVX2), chosen by the boot itself — Qwen 3.5 4B on
   the CPU alone checked against Hugging Face, Inkling 2 Mini on the CPU and beside an RTX 5060 (rented, v2.0.0)
 - Arm: the DGX Spark's Grace (GB10, aarch64) — Qwen 3.5 4B and Qwen 3.6 35B-A3B checked against Hugging Face, and the 35B
-  whole in the GB10's shared memory through its GPU (sm_121) at 59 tokens a second (rented)
+  whole in the GB10's shared memory through its GPU (sm_121) at 59 tokens a second (rented); NVIDIA's family built for
+  it with CUDA 13.0 — 13.3's `ptxas` runs out of memory on the family's source for sm_121, 13.0's stays near 1 GB
 
 **Android, a phone's Arm cores, in Termux — experimental** ([`android.md`](android.md))
 - a Razer Edge (Snapdragon G3x Gen 1): Qwen 3.5 2B `D4` checked against Hugging Face, 7.0-7.7 tokens a second with

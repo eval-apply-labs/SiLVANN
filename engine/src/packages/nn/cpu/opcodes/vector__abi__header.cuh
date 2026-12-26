@@ -27,8 +27,8 @@
  * line in somebody else's package. */
 static sys__heap_node nn_abi__vector__add(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__add);
-static sys__heap_node nn_abi__vector__add_fp16_fp16_fp16(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
-SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__add_fp16_fp16_fp16);
+static sys__heap_node nn_abi__vector__add_float(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__add_float);
 static sys__heap_node nn_abi__vector__add_fp32_fp32_fp32(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__add_fp32_fp32_fp32);
 static sys__heap_node nn_abi__vector__datatype(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);

@@ -45,10 +45,14 @@ import opencl_kernel_source as two                      # noqa: E402  the 2.0 ge
 FAMILY = 'khronos_opencl1_base'   # the source the 1.2 families are built from: the program's names
 ARENAS = 32            # buffers a kernel is handed; the family's `KHRONOS_OPENCL1_BASE__ARENAS`
 LANES_MAX = 256        # nn's `NN__SILICON__LANES_MAX`: the fold's scratch, one float a lane
+TILE_FLOATS = (256 * 64 + 64 * 64) // 2   # the fast GEMM's tile (`xmx_tiled`): 256 B rows and 64 A rows of 64 halves, at most
+A_TILE_FLOATS = (2 * 512 * 32 + 2 * 32 * 32) // 4   # A's tile (`xmx_i8_tiled`): two planes of 512 rows and of 32 pairs, 32 bytes each, at most
+WG_FLOATS = LANES_MAX + 2 * 1024          # the six products' tile (`xmx_wg`): its two planes of 1,024 words, past the folds' eighth lane
 AT = FAMILY + '__zzprivate_at'
 RO_AT = FAMILY + '__zzprivate_ro_at'
 READ_ONLY = FAMILY.upper() + '__READ_ONLY'   # the macro a card's build defines to hand its kernels the read-only arenas
 SUB_GROUPS = FAMILY.upper() + '__SUB_GROUPS'  # the macro a card's build defines where its OpenCL has Intel's sub-groups
+XMX = FAMILY.upper() + '__XMX'               # the macro a card's build defines where its OpenCL has Intel's matrix engines
 INLINE = FAMILY.upper() + '__INLINE'         # what every function of the program is written with: nothing, or what a family's build defines
 # the family's own kernels, read after nn's card side: the doors it runs faster than nn's generic body launch them by name
 OVERRIDES = os.path.join(HERE, '..', 'src', 'silicon_families', FAMILY, 'overrides', 'kernels.cuh')
@@ -88,21 +92,51 @@ SILICON = {
     'khronos_opencl1_base__zzpackage_levels_stage': 'void khronos_opencl1_base__zzpackage_levels_stage(const float* table);',
     'khronos_opencl1_base__zzpackage_level4': 'float khronos_opencl1_base__zzpackage_level4(const float* table, uint e);',
     'khronos_opencl1_base__zzpackage_level8': 'float khronos_opencl1_base__zzpackage_level8(const float* table, uint e);',
+    'khronos_opencl1_base__zzpackage_a_pairs_stage': 'void khronos_opencl1_base__zzpackage_a_pairs_stage(const ushort* pairs);',
+    'khronos_opencl1_base__zzpackage_a_pair': 'uint khronos_opencl1_base__zzpackage_a_pair(const ushort* pairs, uint b);',
+    'khronos_opencl1_base__zzpackage_a_products_stage': 'void khronos_opencl1_base__zzpackage_a_products_stage(const ushort* pairs);',
+    'khronos_opencl1_base__zzpackage_a_product': 'int khronos_opencl1_base__zzpackage_a_product(uint c, uint v);',
+    'khronos_opencl1_base__zzpackage_pairs_stage': 'void khronos_opencl1_base__zzpackage_pairs_stage(const ushort* pairs);',
+    'khronos_opencl1_base__zzpackage_xmx_tiled': 'void khronos_opencl1_base__zzpackage_xmx_tiled(float* sums, const uchar* b, uint row_bytes, uint b_rows, uint r0, const ushort* a, const uint* rows, uint first, uint count, uint inner, uint codes, uint sp, const ushort* levels);',
+    'khronos_opencl1_base__zzpackage_words_stage': 'void khronos_opencl1_base__zzpackage_words_stage(const ushort* words);',
+    'khronos_opencl1_base__zzpackage_xmx_wg': 'void khronos_opencl1_base__zzpackage_xmx_wg(float* sums, const uchar* b, uint row_bytes, uint b_rows, uint r0, const ushort* a, uint first, uint count, uint rows_all, uint inner, uint codes, const ushort* levels);',
     'nn_khronos_opencl1_base__silicon__half_to_float': 'float nn_khronos_opencl1_base__silicon__half_to_float(ushort h);',
     'nn_khronos_opencl1_base__silicon__dot2': 'float nn_khronos_opencl1_base__silicon__dot2(uint a, uint b, float c);',
     'khronos_opencl1_base__zzpackage_dot4': 'int khronos_opencl1_base__zzpackage_dot4(uint a, uint b, int c);',
+    'khronos_opencl1_base__zzpackage_xmx_fast_rows': 'void khronos_opencl1_base__zzpackage_xmx_fast_rows(float* sums, const uchar* row, const ushort* a, const uint* rows, const ushort* levels, uint first, uint count, uint inner, uint codes, uint real, uint block);',
+    'khronos_opencl1_base__zzpackage_xmx_fast_wide': 'void khronos_opencl1_base__zzpackage_xmx_fast_wide(float* sums, const uchar* row, const ushort* a, const ushort* levels, uint first, uint count, uint inner, uint codes, uint real, uint block);',
+    'khronos_opencl1_base__zzpackage_xmx_fast_split': 'void khronos_opencl1_base__zzpackage_xmx_fast_split(float* sums, const uchar* row, const ushort* a, const uint* rows, const ushort* levels, uint first, uint count, uint inner, uint codes, uint real, uint block, uint mt);',
+    'khronos_opencl1_base__zzpackage_xmx_rows': 'void khronos_opencl1_base__zzpackage_xmx_rows(int* sums, const uchar* row, const uchar* q, const ushort* pairs, uint columns, uint count, uint first, uint last, uint real);',
+    'khronos_opencl1_base__zzpackage_xmx_i8_regs4': 'void khronos_opencl1_base__zzpackage_xmx_i8_regs4(int* sums, const uchar* x, const uchar* codes, uint count, uint rows, uint columns, uint p0, uint r0, const ushort* pairs);',
+    'khronos_opencl1_base__zzpackage_i8_row_dot': 'int khronos_opencl1_base__zzpackage_i8_row_dot(const uchar* row, const uchar* x, uint columns);',
+    'khronos_opencl1_base__zzpackage_xmx_i8_regs': 'void khronos_opencl1_base__zzpackage_xmx_i8_regs(int* sums, const uchar* x, const uchar* w, uint count, uint rows, uint columns, uint p0, uint r0);',
+    'khronos_opencl1_base__zzpackage_xmx_i8_tiled': 'void khronos_opencl1_base__zzpackage_xmx_i8_tiled(int* sums, const uchar* b, uint row_bytes, uint b_rows, uint r0, const uchar* q, uint count, uint columns, uint sp, const ushort* pairs);',
     'khronos_opencl1_base__zzpackage_lanes_sum_each_int': 'int khronos_opencl1_base__zzpackage_lanes_sum_each_int(int part, uint width);',
     'khronos_opencl1_base__zzpackage_run16_sum': 'float khronos_opencl1_base__zzpackage_run16_sum(float part);',
+    'khronos_opencl1_base__zzpackage_i16_stage': 'void khronos_opencl1_base__zzpackage_i16_stage(const ushort* x, uint columns, const short* table, uint mode);',
+    'khronos_opencl1_base__zzpackage_i16_rows': 'void khronos_opencl1_base__zzpackage_i16_rows(float* parts, const uchar* codes, uint row_bytes, uint r0, uint rows, uint R, uint mode);',
     'khronos_opencl1_base__zzpackage_run8_sum': 'float khronos_opencl1_base__zzpackage_run8_sum(float part);',
     'khronos_opencl1_base__zzpackage_dot_halves_alone': 'float khronos_opencl1_base__zzpackage_dot_halves_alone(const ushort* a, const ushort* b, uint length);',
+    'khronos_opencl1_base__zzpackage_sub_groups_sum8_int': 'void khronos_opencl1_base__zzpackage_sub_groups_sum8_int(int* sums);',
     'khronos_opencl1_base__zzpackage_a_quantise': 'uint khronos_opencl1_base__zzpackage_a_quantise(ushort h, float inverse);',
     'khronos_opencl1_base__zzpackage_a_value': 'float khronos_opencl1_base__zzpackage_a_value(int sum, float c, ushort scale, float third);',
+    'khronos_opencl1_base__zzpackage_half_bits': 'uint khronos_opencl1_base__zzpackage_half_bits(float f);',
+    'khronos_opencl1_base__zzpackage_half_card': 'ushort khronos_opencl1_base__zzpackage_half_card(float f);',
+    'khronos_opencl1_base__zzpackage_overflow8': 'uint khronos_opencl1_base__zzpackage_overflow8(const float* sums, float scale);',
 }
 FOLDS = ('nn_khronos_opencl1_base__silicon__lanes_sum', 'nn_khronos_opencl1_base__silicon__lanes_max', 'nn_khronos_opencl1_base__silicon__lanes_sums', 'nn_khronos_opencl1_base__silicon__lanes_trees', 'khronos_opencl1_base__zzpackage_lanes_sum_each',
          'khronos_opencl1_base__zzpackage_lanes_hadamard', 'khronos_opencl1_base__zzpackage_levels_stage',
-         'khronos_opencl1_base__zzpackage_level4', 'khronos_opencl1_base__zzpackage_level8',
-         'khronos_opencl1_base__zzpackage_lanes_sum_each_int', 'khronos_opencl1_base__zzpackage_run16_sum',
-         'khronos_opencl1_base__zzpackage_run8_sum')
+         'khronos_opencl1_base__zzpackage_level4', 'khronos_opencl1_base__zzpackage_level8', 'khronos_opencl1_base__zzpackage_a_pairs_stage',
+         'khronos_opencl1_base__zzpackage_a_pair',
+         'khronos_opencl1_base__zzpackage_a_products_stage', 'khronos_opencl1_base__zzpackage_a_product',
+         'khronos_opencl1_base__zzpackage_pairs_stage', 'khronos_opencl1_base__zzpackage_words_stage', 'khronos_opencl1_base__zzpackage_xmx_rows',
+         'khronos_opencl1_base__zzpackage_xmx_tiled', 'khronos_opencl1_base__zzpackage_xmx_i8_tiled', 'khronos_opencl1_base__zzpackage_xmx_i8_regs4',
+         'khronos_opencl1_base__zzpackage_xmx_wg',
+         'khronos_opencl1_base__zzpackage_xmx_fast_rows', 'khronos_opencl1_base__zzpackage_xmx_fast_wide',
+         'khronos_opencl1_base__zzpackage_xmx_fast_split',
+         'khronos_opencl1_base__zzpackage_lanes_sum_each_int', 'khronos_opencl1_base__zzpackage_run16_sum', 'khronos_opencl1_base__zzpackage_i16_stage',
+         'khronos_opencl1_base__zzpackage_i16_rows',
+         'khronos_opencl1_base__zzpackage_run8_sum', 'khronos_opencl1_base__zzpackage_sub_groups_sum8_int')
 # ⛳ THE FOLDS WAIT FOR THE WHOLE BLOCK, as `work_group_reduce_add` does in the 2.0 family: every lane of the block reaches
 #   each one, which nn's bodies already promise. The order of the sum is a tree over the lanes, the same every run.
 DEFINITIONS = r'''
@@ -214,36 +248,20 @@ static inline int khronos_opencl1_base__zzpackage_lanes_sum_each_int(int part, u
     barrier(CLK_LOCAL_MEM_FENCE);
     return all;
 }
-/* The sum over each run of 16 lanes, every lane of a run its run's: `lanes_sum_each(part, 16)`'s tree — spans 8, 4, 2, 1, a
- * lane adding the lane `span` past it — by the sub-group's shuffles where the program is built with Intel's sub-groups and
- * the calling kernel's sub-groups are its runs (▶ overrides/kernels.cuh's `SUB_GROUP_16_ROWS`): lane `j` adds lane `j ^ span`,
- * so lane 0 adds the tree's pairs in the tree's order and every other lane the same pairs, the two operands of an addition
- * the other way round — the same bits, an IEEE sum being commutative. No wait for the block where the shared memory's fold
- * waits a step. */
-static inline float khronos_opencl1_base__zzpackage_run16_sum(float part, __local float* zz_lanes) {
-#ifdef KHRONOS_OPENCL1_BASE__SUB_GROUPS
-    float v = part;
-    v = v + intel_sub_group_shuffle_xor(v, 8u);
-    v = v + intel_sub_group_shuffle_xor(v, 4u);
-    v = v + intel_sub_group_shuffle_xor(v, 2u);
-    v = v + intel_sub_group_shuffle_xor(v, 1u);
-    return v;
-#else
-    return khronos_opencl1_base__zzpackage_lanes_sum_each(part, 16u, zz_lanes);
-#endif
-}
-/* …and over each run of 8, `lanes_sum_each(part, 8)`'s tree — spans 4, 2, 1 — the same way: a sub-group of 16 two runs, a
- * lane's partners `j ^ span` within its own. */
-static inline float khronos_opencl1_base__zzpackage_run8_sum(float part, __local float* zz_lanes) {
-#ifdef KHRONOS_OPENCL1_BASE__SUB_GROUPS
-    float v = part;
-    v = v + intel_sub_group_shuffle_xor(v, 4u);
-    v = v + intel_sub_group_shuffle_xor(v, 2u);
-    v = v + intel_sub_group_shuffle_xor(v, 1u);
-    return v;
-#else
-    return khronos_opencl1_base__zzpackage_lanes_sum_each(part, 8u, zz_lanes);
-#endif
+/* Eight sums over a block's runs of 16 lanes, lane `j` of each: lane `j` of the first run gets its column's eight in `sums` —
+ * integers, exact, so any order is the sum (the XMX GEMM's steps dealt over its sub-groups). The block's lanes a multiple of
+ * 16; its scratch eight ints a lane, which only the matrix engines' kernels have (▶ `XMX_ROWS`). */
+static inline void khronos_opencl1_base__zzpackage_sub_groups_sum8_int(int* sums, __local float* zz_lanes) {
+    __local int* z = (__local int*)zz_lanes;
+    const uint i = (uint)get_local_id(0), n = (uint)get_local_size(0);
+    vstore8(vload8(0, sums), i, z);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (i < 16u) {
+        int8 all = vload8(i, z);
+        for (uint k = 1u; k < n / 16u; ++k) all += vload8(i + 16u * k, z);
+        vstore8(all, 0, sums);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
 }
 static inline float nn_khronos_opencl1_base__silicon__half_to_float(ushort h) { return vload_half(0, (const half*)&h); }
 /* Two rows of halves' dot by one lane: nn's `nn__reduce__zzprivate_dot_halves` — units of two elements, unit u to partial
@@ -289,6 +307,35 @@ static inline float nn_khronos_opencl1_base__silicon__dot2(uint a, uint b, float
     return (c + nn_khronos_opencl1_base__silicon__half_to_float((ushort)(a & 0xffffu)) * nn_khronos_opencl1_base__silicon__half_to_float((ushort)(b & 0xffffu)))
          + nn_khronos_opencl1_base__silicon__half_to_float((ushort)(a >> 16)) * nn_khronos_opencl1_base__silicon__half_to_float((ushort)(b >> 16));
 }
+/* A float as the half an answer holds, bit 16 set where it overflowed: nn's `nn_base__half__from_float`'s bits and fault, by the
+ * card's own conversion rather than nn's in software. The card rounds to nearest even as nn does; a NaN keeps nn's payload (its
+ * top ten bits, the quiet bit set) by a select, and a finite float from 65,520 up, which rounds past a half's largest, is nn's
+ * overflow: the infinity the card gives, and the fault. An infinity in is no fault, as nn's. `MEASURED` the same bits and faults
+ * as nn's over all 2^32 floats on the Arc Pro B70 (amtl-b70-01, test/src_opencl1_half_bits.py;
+ * measurements/2026-12-21_float_tile_half_wave_b70.md). */
+static inline uint khronos_opencl1_base__zzpackage_half_bits(float f) {
+    const uint u = as_uint(f), a = u & 0x7FFFFFFFu;
+    ushort h;
+    vstore_half_rte(f, 0, (half*)&h);
+    const uint nan = ((u >> 16) & 0x8000u) | 0x7C00u | ((a & 0x7FFFFFu) >> 13) | 0x200u;
+    return (a > 0x7F800000u ? nan : (uint)h) | (a >= 0x477FF000u && a < 0x7F800000u ? 0x10000u : 0u);
+}
+/* …the card's conversion alone: nn's bits where the card's NaNs are nn's, which test/src_opencl1_half_bits.py holds over all 2^32
+ * floats (`MEASURED` 0 apart on the Arc Pro B70, ibid.). A select per answer beside the float tile's 64 sums costs that tile a
+ * sixth (`MEASURED` ibid., 323 against 279 us at 9216 x 2560 x 512), so its epilogue takes this one (on
+ * review/v3.1.0/six_float_xmx_on_merge); fastGEMMint8's keeps `half_bits`, which costs it nothing. */
+static inline ushort khronos_opencl1_base__zzpackage_half_card(float f) {
+    ushort h;
+    vstore_half_rte(f, 0, (half*)&h);
+    return h;
+}
+/* 1 where any of the eight `sums[m] · scale` is finite and from 65,520 up — nn's overflow — one compare of the eight at once: a
+ * compare an answer beside the stores costs the float tile a sixth too (`MEASURED` ibid.), this one nothing. */
+static inline uint khronos_opencl1_base__zzpackage_overflow8(const float* sums, float scale) {
+#pragma OPENCL FP_CONTRACT OFF
+    const uint8 a = as_uint8(vload8(0, sums) * scale) & (uint8)(0x7FFFFFFFu);
+    return any(a - (uint8)(0x477FF000u) < (uint8)(0x38001000u)) ? 1u : 0u;
+}
 '''
 # ⭐ EVERY FUNCTION THE PROGRAM DEFINES IS WRITTEN WITH `<FAMILY>__INLINE`, empty unless a family's build defines it
 #   (▶ the family's `KHRONOS_OPENCL1_BASE__BUILD_OPTIONS`): Intel's asks for every function inlined. `MEASURED` on a
@@ -307,6 +354,8 @@ INLINE_DEFINITION = '#ifndef %s\n#define %s\n#endif\n' % (INLINE, INLINE)
 #   `levels_probe.py`, 64 MiB of 8-bit codes, a level from the table in memory 2.0 G codes a second, from shared memory 34.8,
 #   no table 38.1 — Intel's card reads a lookup whose lanes ask for different lines a line at a time; the experts' gate and up
 #   (`family_gemv.py`, narrow, 8 x 2304 x 2304 at 4 bits), the 4 bits' levels 512 floats in 984 us, at the start 865.
+#   A's int8 levels two a byte of codes (`pairs`, 256 halfwords) are held there the same way for the XMX GEMM (`pairs_stage`,
+#   read by `xmx_rows`), its levels region unused by it.
 LEVELS = 272
 LEVELS_HELD = FAMILY.upper() + '__LEVELS_HELD'
 SCRATCH = FAMILY.upper() + '__SCRATCH'      # the floats of a kernel's scratch: the levels where held, and the lanes'
@@ -321,29 +370,805 @@ LEVELS_DEFINITION = (
     '    return (zz_lanes - %(levels)du)[e];\n}\n'
     'static inline float khronos_opencl1_base__zzpackage_level8(const __global float* table, uint e, __local float* zz_lanes) {\n'
     '    return (zz_lanes - %(eight)du)[e];\n}\n'
+    'static inline void khronos_opencl1_base__zzpackage_a_pairs_stage(const __global ushort* pairs, __local float* zz_lanes) {\n'
+    '    __local ushort* held = (__local ushort*)(zz_lanes - %(levels)du);\n'
+    '    for (uint e = (uint)get_local_id(0); e < 256u; e += (uint)get_local_size(0)) held[e] = pairs[e];\n'
+    '    barrier(CLK_LOCAL_MEM_FENCE);\n}\n'
+    'static inline uint khronos_opencl1_base__zzpackage_a_pair(const __global ushort* pairs, uint b, __local float* zz_lanes) {\n'
+    '    return (uint)((const __local ushort*)(zz_lanes - %(levels)du))[b];\n}\n'
+    'static inline void khronos_opencl1_base__zzpackage_pairs_stage(const __global ushort* pairs, __local float* zz_lanes) {\n'
+    '    __local ushort* held = (__local ushort*)(zz_lanes - %(levels)du);\n'
+    '    for (uint e = (uint)get_local_id(0); e < 256u; e += (uint)get_local_size(0)) held[e] = pairs[e];\n'
+    '    barrier(CLK_LOCAL_MEM_FENCE);\n}\n'
+    'static inline void khronos_opencl1_base__zzpackage_words_stage(const __global ushort* words, __local float* zz_lanes) {\n'
+    '    __local ushort* held = (__local ushort*)(zz_lanes - %(levels)du);\n'
+    '    for (uint e = (uint)get_local_id(0); e < 512u; e += (uint)get_local_size(0)) held[e] = words[e];\n'
+    '    barrier(CLK_LOCAL_MEM_FENCE);\n}\n'
     '#else\n#define %(scratch)s %(lanes)d\n#define %(fold)s 0u\n'
     'static inline void khronos_opencl1_base__zzpackage_levels_stage(const __global float* table, __local float* zz_lanes) { }\n'
     'static inline float khronos_opencl1_base__zzpackage_level4(const __global float* table, uint e, __local float* zz_lanes) {\n'
     '    return table[256u + e];\n}\n'
     'static inline float khronos_opencl1_base__zzpackage_level8(const __global float* table, uint e, __local float* zz_lanes) {\n'
     '    return table[e];\n}\n'
+    'static inline void khronos_opencl1_base__zzpackage_a_pairs_stage(const __global ushort* pairs, __local float* zz_lanes) { }\n'
+    'static inline uint khronos_opencl1_base__zzpackage_a_pair(const __global ushort* pairs, uint b, __local float* zz_lanes) {\n'
+    '    return (uint)pairs[b];\n}\n'
+    'static inline void khronos_opencl1_base__zzpackage_pairs_stage(const __global ushort* pairs, __local float* zz_lanes) { }\n'
+    'static inline void khronos_opencl1_base__zzpackage_words_stage(const __global ushort* words, __local float* zz_lanes) { }\n'
     '#endif\n' % {'held': LEVELS_HELD, 'scratch': SCRATCH, 'fold': FOLD_AT, 'both': LANES_MAX + LEVELS, 'lanes': LANES_MAX,
                    'levels': LEVELS, 'eight': LEVELS - 16})
+# ⭐ THE RUNS' FOLDS BY INTEL'S SUB-GROUP SHUFFLES, written after the preprocessing as `dot4` is (▶ below), so their `#ifdef` is
+#   the card build's: inside `DEFINITIONS` the generator's own preprocessing resolved it, and the program held the shared
+#   memory's fold alone (`MEASURED` on the Arc Pro B70, measurements/2026-12-20_intel_gemv_tune_b70.md: no
+#   `intel_sub_group_shuffle` in the program built from 14311c18c)
+SUB_GROUPS_DEFINITION = r'''
+
+/* ⭐ A AT 4 BITS BY A PRODUCT TABLE (an arm of the A/B, internal: `SILVANN_OPENCL1_A_X_ONCE=a`, ▶ doors.cuh) — the block's shared
+ * memory past the folds' scratch holds every product of a 4-bit level and an int8 `x`, `level[c] · v` an int16 at `(c << 8) | v`
+ * (4,096 of them, 8 KB), the levels read from the pairs table (a byte `c` under 16 its level in the low byte). Exact integers:
+ * a row's sum the same int32 as the dot's. Every lane of the block reaches the barrier. */
+static inline void khronos_opencl1_base__zzpackage_a_products_stage(const __global ushort* pairs, __local float* zz_lanes) {
+    __local short* tb = (__local short*)(zz_lanes + 256u);
+    for (uint e = (uint)get_local_id(0); e < 4096u; e += (uint)get_local_size(0))
+        tb[e] = (short)((int)(char)(pairs[e >> 8] & 0xFFu) * (int)(char)(e & 0xFFu));
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+static inline int khronos_opencl1_base__zzpackage_a_product(uint c, uint v, __local float* zz_lanes) {
+    return (int)((const __local short*)(zz_lanes + 256u))[(c << 8) | v];
+}
+
+/* ⭐ 8-BIT CODES AGAINST AN int8 `x` IN INTEGERS (an experiment, internal: `SILVANN_OPENCL1_GEMV_INT16`, ▶ doors.cuh) — the
+ * block's shared memory past the folds' scratch holds `x` quantised a block of 32 columns at a time (nn's rounding, the
+ * block's scale `max |x| / 127`), the blocks' scales, and the levels on one int16 grid (`round(level · 32767)`, made on the
+ * host): `mode` 1 a level an int16, `mode` 2 the same split into a signed high byte (bits 8 – 15) and an unsigned low byte
+ * (bits 0 – 7). A block's 32 products an int32 — exact, so the two modes the same integer — then that integer times the
+ * block's scale onto the lane's float partial, the blocks in the row's order. */
+static inline void khronos_opencl1_base__zzpackage_i16_stage(const __global ushort* x, uint columns, const __global short* table, uint mode,
+                                                             __local float* zz_lanes) {
+    __local char* x8 = (__local char*)(zz_lanes + 256u);
+    __local float* sc = zz_lanes + 256u + 2304u;
+    __local int* tb = (__local int*)(zz_lanes + 256u + 2304u + 288u);
+    const uint lid = (uint)get_local_id(0), n = (uint)get_local_size(0);
+    for (uint b = lid; b < columns / 32u; b += n) {
+        float mx = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) { const float v = fabs(vload_half(32u * b + i, (const __global half*)x)); mx = v > mx ? v : mx; }
+        const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            const float t = vload_half(32u * b + i, (const __global half*)x) * inv;
+            x8[32u * b + i] = (char)(t >= 0.0f ? (int)(t + 0.5f) : -(int)(-t + 0.5f));
+        }
+        sc[b] = mx / 127.0f;
+    }
+    for (uint e = lid; e < 256u; e += n) tb[e] = (int)table[e];
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+static inline void khronos_opencl1_base__zzpackage_i16_rows(float* parts, const __global uchar* codes, uint row_bytes, uint r0, uint rows, uint R, uint mode,
+                                                            __local float* zz_lanes) {
+    const __local char* x8 = (const __local char*)(zz_lanes + 256u);
+    const __local float* sc = zz_lanes + 256u + 2304u;
+    const __local int* tb = (const __local int*)(zz_lanes + 256u + 2304u + 288u);
+    const uint j = (uint)get_local_id(0) % 16u;
+    for (uint k = 0u; k < R; ++k) {
+        const __global uchar* row = codes + (ulong)(r0 + k < rows ? r0 + k : rows - 1u) * row_bytes;
+        float part = 0.0f;
+        for (uint base = 0u; base < row_bytes; base += 256u) {
+            const uint at = base + 16u * j;
+            const uint4 c = vload4(0, (const __global uint*)(row + at));
+            const uint4 xw = vload4(0, (const __local uint*)(x8 + at));
+            int acc = 0;
+            const uint cw[4] = { c.s0, c.s1, c.s2, c.s3 }, qw[4] = { xw.s0, xw.s1, xw.s2, xw.s3 };
+            for (uint q = 0u; q < 4u; ++q) {
+                const int l0 = tb[cw[q] & 0xFFu], l1 = tb[(cw[q] >> 8) & 0xFFu], l2 = tb[(cw[q] >> 16) & 0xFFu], l3 = tb[cw[q] >> 24];
+                if (mode == 1u) {
+                    acc += l0 * (int)(char)(qw[q] & 0xFFu) + l1 * (int)(char)((qw[q] >> 8) & 0xFFu)
+                         + l2 * (int)(char)((qw[q] >> 16) & 0xFFu) + l3 * (int)(char)(qw[q] >> 24);
+                } else {
+#ifdef cl_khr_integer_dot_product
+                    const uint hi = ((uint)(l0 >> 8) & 0xFFu) | (((uint)(l1 >> 8) & 0xFFu) << 8) | (((uint)(l2 >> 8) & 0xFFu) << 16) | ((uint)(l3 >> 8) << 24);
+                    const uint lo = ((uint)l0 & 0xFFu) | (((uint)l1 & 0xFFu) << 8) | (((uint)l2 & 0xFFu) << 16) | (((uint)l3 & 0xFFu) << 24);
+                    acc += 256 * dot_4x8packed_ss_int(hi, qw[q]) + dot_4x8packed_us_int(lo, qw[q]);
+#else
+                    acc += l0 * (int)(char)(qw[q] & 0xFFu) + l1 * (int)(char)((qw[q] >> 8) & 0xFFu)
+                         + l2 * (int)(char)((qw[q] >> 16) & 0xFFu) + l3 * (int)(char)(qw[q] >> 24);
+#endif
+                }
+            }
+#ifdef KHRONOS_OPENCL1_BASE__SUB_GROUPS
+            const int block = acc + intel_sub_group_shuffle_xor(acc, 1u);
+#else
+            const int block = acc;
+#endif
+            if ((j & 1u) == 0u) part = part + (float)block * sc[at / 32u];
+        }
+        parts[k] = part;
+    }
+}
+/* The sum over each run of 16 lanes, every lane of a run its run's: `lanes_sum_each(part, 16)`'s tree — spans 8, 4, 2, 1, a
+ * lane adding the lane `span` past it — by the sub-group's shuffles where the program is built with Intel's sub-groups and
+ * the calling kernel's sub-groups are its runs (▶ overrides/kernels.cuh's `SUB_GROUP_16_ROWS`): lane `j` adds lane `j ^ span`,
+ * so lane 0 adds the tree's pairs in the tree's order and every other lane the same pairs, the two operands of an addition
+ * the other way round — the same bits, an IEEE sum being commutative. No wait for the block where the shared memory's fold
+ * waits a step. */
+static inline float khronos_opencl1_base__zzpackage_run16_sum(float part, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__SUB_GROUPS
+    float v = part;
+    v = v + intel_sub_group_shuffle_xor(v, 8u);
+    v = v + intel_sub_group_shuffle_xor(v, 4u);
+    v = v + intel_sub_group_shuffle_xor(v, 2u);
+    v = v + intel_sub_group_shuffle_xor(v, 1u);
+    return v;
+#else
+    return khronos_opencl1_base__zzpackage_lanes_sum_each(part, 16u, zz_lanes);
+#endif
+}
+/* …and over each run of 8, `lanes_sum_each(part, 8)`'s tree — spans 4, 2, 1 — the same way: a sub-group of 16 two runs, a
+ * lane's partners `j ^ span` within its own. */
+static inline float khronos_opencl1_base__zzpackage_run8_sum(float part, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__SUB_GROUPS
+    float v = part;
+    v = v + intel_sub_group_shuffle_xor(v, 4u);
+    v = v + intel_sub_group_shuffle_xor(v, 2u);
+    v = v + intel_sub_group_shuffle_xor(v, 1u);
+    return v;
+#else
+    return khronos_opencl1_base__zzpackage_lanes_sum_each(part, 8u, zz_lanes);
+#endif
+}
+'''
+# ⭐ fastGEMMint8's tile (NN-314, ▶ overrides/kernels.cuh's `fast_int8`): registers alone, no shared memory — written after the
+#   preprocessing as `XMX_DEFINITION` is, so its `#ifdef`s are the card build's
+I8_DEFINITION = r'''
+
+/* ⭐ fastGEMMint8's PRODUCTS (NN-314): a sub-group's `KHRONOS_OPENCL1_BASE__I8_MT · 8` rows of `x` (the pairs' tqint8 rows from
+ * `p0`, `count` of them, `columns` bytes each) against `KHRONOS_OPENCL1_BASE__I8_NT · 16` rows of `w` (the int8 levels from `r0`,
+ * `rows` of them), in int32 registers: each step of 32 columns `x` by Intel's 2D block reads (a read 8 rows of 16 two-byte
+ * elements, lane `n` row `m`'s bytes `2n`, `2n + 1`) and `w` by the transposed reads (16 rows of 8 words, lane `n` row `n`'s 32
+ * bytes), then one `intel_sub_group_i8_i8_matrix_mad_k32` a pair of tiles. A row past `count` or `rows` reads as zeros (the
+ * block reads' rule; the lanes' own loads test it). Every product and sum an integer, exact, so any order is the sum.
+ * `sums[(i · NT + j) · 8 + m]` x row `p0 + 8i + m` against w row `r0 + 16j + n`. Built without the matrix engines it writes
+ * zeros: no door launches its kernels. */
+#define KHRONOS_OPENCL1_BASE__I8_MT %(mt)d
+#define KHRONOS_OPENCL1_BASE__I8_NT %(nt)d
+#define KHRONOS_OPENCL1_BASE__I8_SGM %(sgm)d
+#define KHRONOS_OPENCL1_BASE__I8_SGN %(sgn)d
+/* a byte of tq4 codes as its two int8 levels, the low nibble's the low byte: A's pairs table, held in the block's shared memory
+ * where the build holds the levels (▶ `pairs_stage`) */
+#ifdef KHRONOS_OPENCL1_BASE__LEVELS_HELD
+#define KHRONOS_OPENCL1_BASE__I8_PAIR(b) ((uint)((const __local ushort*)(zz_lanes - %(levels)du))[(b)])
+#else
+#define KHRONOS_OPENCL1_BASE__I8_PAIR(b) ((uint)pairs[(b)])
+#endif
+static inline void khronos_opencl1_base__zzpackage_xmx_i8_regs(int* sums, const __global uchar* x, const __global uchar* w, uint count, uint rows,
+                                                               uint columns, uint p0, uint r0) {
+#ifdef KHRONOS_OPENCL1_BASE__XMX
+    const uint n = (uint)get_sub_group_local_id();
+    int8 acc[KHRONOS_OPENCL1_BASE__I8_MT][KHRONOS_OPENCL1_BASE__I8_NT];
+    __attribute__((opencl_unroll_hint)) for (uint i = 0u; i < KHRONOS_OPENCL1_BASE__I8_MT; ++i)
+        __attribute__((opencl_unroll_hint)) for (uint j = 0u; j < KHRONOS_OPENCL1_BASE__I8_NT; ++j) acc[i][j] = (int8)(0);
+    for (uint k0 = 0u; k0 < columns; k0 += 32u) {
+        short8 a[KHRONOS_OPENCL1_BASE__I8_MT];
+        int8 b[KHRONOS_OPENCL1_BASE__I8_NT];
+        __attribute__((opencl_unroll_hint)) for (uint i = 0u; i < KHRONOS_OPENCL1_BASE__I8_MT; ++i) {
+#ifdef KHRONOS_OPENCL1_BASE__BLOCK2D
+            ushort t[8];
+            intel_sub_group_2d_block_read_16b_8r16x1c((__global void*)x, (int)columns, (int)count, (int)columns, (int2)((int)(k0 / 2u), (int)(p0 + 8u * i)), t);
+            a[i] = as_short8(vload8(0, t));
+#else
+            short v[8];
+            for (uint m = 0u; m < 8u; ++m)
+                v[m] = p0 + 8u * i + m < count ? as_short(vload2(0, x + (ulong)(p0 + 8u * i + m) * columns + k0 + 2u * n)) : (short)0;
+            a[i] = vload8(0, v);
+#endif
+        }
+        __attribute__((opencl_unroll_hint)) for (uint j = 0u; j < KHRONOS_OPENCL1_BASE__I8_NT; ++j) {
+#ifdef KHRONOS_OPENCL1_BASE__BLOCK2D
+            uint t[8];
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)w, (int)columns, (int)rows, (int)columns, (int2)((int)(k0 / 4u), (int)(r0 + 16u * j)), t);
+            b[j] = as_int8(vload8(0, t));
+#else
+            const uint r = r0 + 16u * j + n;
+            b[j] = r < rows ? as_int8(vload8(0, (const __global uint*)(w + (ulong)r * columns + k0))) : (int8)(0);
+#endif
+        }
+        __attribute__((opencl_unroll_hint)) for (uint i = 0u; i < KHRONOS_OPENCL1_BASE__I8_MT; ++i)
+            __attribute__((opencl_unroll_hint)) for (uint j = 0u; j < KHRONOS_OPENCL1_BASE__I8_NT; ++j)
+                acc[i][j] = intel_sub_group_i8_i8_matrix_mad_k32(a[i], b[j], acc[i][j]);
+    }
+    __attribute__((opencl_unroll_hint)) for (uint i = 0u; i < KHRONOS_OPENCL1_BASE__I8_MT; ++i)
+        __attribute__((opencl_unroll_hint)) for (uint j = 0u; j < KHRONOS_OPENCL1_BASE__I8_NT; ++j) vstore8(acc[i][j], i * KHRONOS_OPENCL1_BASE__I8_NT + j, sums);
+#else
+    for (uint k = 0u; k < 8u * KHRONOS_OPENCL1_BASE__I8_MT * KHRONOS_OPENCL1_BASE__I8_NT; ++k) sums[k] = 0;
+#endif
+}
+/* fastGEMVint8's row (NN-314, ▶ kernels.cuh's `fast_int8_gemv`): a sub-group's dot of one row of int8 levels against `x`'s tqint8
+ * bytes, `columns` of each (whole 16s, both on sixteen bytes) — lane `n` the sixteen bytes at `16n`, `16n + 256`, …, four-byte
+ * dots, then the sub-group's lanes added by shuffles; integers, exact in any order, so every lane holds the row's sum. */
+static inline int khronos_opencl1_base__zzpackage_i8_row_dot(const __global uchar* row, const __global uchar* x, uint columns) {
+#ifdef KHRONOS_OPENCL1_BASE__XMX
+    const uint n = (uint)get_sub_group_local_id();
+    int acc = 0;
+    for (uint c = 16u * n; c < columns; c += 256u) {
+        const uint4 a = vload4(0, (const __global uint*)(row + c)), b = vload4(0, (const __global uint*)(x + c));
+        acc = khronos_opencl1_base__zzpackage_dot4(a.s0, b.s0, acc);
+        acc = khronos_opencl1_base__zzpackage_dot4(a.s1, b.s1, acc);
+        acc = khronos_opencl1_base__zzpackage_dot4(a.s2, b.s2, acc);
+        acc = khronos_opencl1_base__zzpackage_dot4(a.s3, b.s3, acc);
+    }
+    acc += intel_sub_group_shuffle_xor(acc, 8u);
+    acc += intel_sub_group_shuffle_xor(acc, 4u);
+    acc += intel_sub_group_shuffle_xor(acc, 2u);
+    acc += intel_sub_group_shuffle_xor(acc, 1u);
+    return acc;
+#else
+    return 0;
+#endif
+}
+/* …and against tq4 codes expanded on chip (NN-314: the codes stay 4 bits in memory), ONCE a step for the work-group (the
+ * Precision's t8q): each step of 32 columns every lane of the block turns 16 codes of the block's weight rows (from `rg0`, the
+ * band's first) into int8 levels through `pairs` (held in the block's shared memory where the build holds the levels, ▶
+ * `pairs_stage`), the low nibble the first, into a plane of the block's shared memory past the folds' (`I8_TILE`) laid as the
+ * DPAS's B wants them — dword `i` of a 16-row block's lane `n` at `16 i + n` — and each sub-group reads its B from there by
+ * block reads, as the 8-bit tile reads its levels. Two planes in turn, one barrier a step that every lane of the block reaches.
+ * The columns whole 64s. */
+static inline void khronos_opencl1_base__zzpackage_xmx_i8_regs4(int* sums, const __global uchar* x, const __global uchar* codes, uint count, uint rows,
+                                                                uint columns, uint p0, uint r0, const __global ushort* pairs, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__XMX
+    const uint lid = (uint)get_local_id(0), lanes = (uint)get_local_size(0), s = lid / 16u, row_bytes = columns / 2u;
+    const uint RW = 16u * KHRONOS_OPENCL1_BASE__I8_NT * KHRONOS_OPENCL1_BASE__I8_SGN;
+    const uint rg0 = r0 - (s / KHRONOS_OPENCL1_BASE__I8_SGM) * 16u * KHRONOS_OPENCL1_BASE__I8_NT, blk0 = (r0 - rg0) / 16u;
+    __local uint* planes = (__local uint*)(zz_lanes + %(tile_at)du);
+    int8 acc[KHRONOS_OPENCL1_BASE__I8_MT][KHRONOS_OPENCL1_BASE__I8_NT];
+    __attribute__((opencl_unroll_hint)) for (uint i = 0u; i < KHRONOS_OPENCL1_BASE__I8_MT; ++i)
+        __attribute__((opencl_unroll_hint)) for (uint j = 0u; j < KHRONOS_OPENCL1_BASE__I8_NT; ++j) acc[i][j] = (int8)(0);
+    for (uint k0 = 0u, buf = 0u; k0 < columns; k0 += 32u, buf ^= 1u) {
+        __local uint* pl = planes + buf * RW * 8u;
+        for (uint e = lid; e < 2u * RW; e += lanes) {
+            const uint row = e / 2u, h = e %% 2u, g = rg0 + row;
+            const uint2 c = g < rows ? vload2(0, (const __global uint*)(codes + (ulong)g * row_bytes + k0 / 2u + 8u * h)) : (uint2)(0u);
+            __local uint* d = pl + (row / 16u) * 128u + (row %% 16u) + 64u * h;
+            d[0] = KHRONOS_OPENCL1_BASE__I8_PAIR(c.s0 & 0xFFu) | (KHRONOS_OPENCL1_BASE__I8_PAIR((c.s0 >> 8) & 0xFFu) << 16);
+            d[16] = KHRONOS_OPENCL1_BASE__I8_PAIR((c.s0 >> 16) & 0xFFu) | (KHRONOS_OPENCL1_BASE__I8_PAIR(c.s0 >> 24) << 16);
+            d[32] = KHRONOS_OPENCL1_BASE__I8_PAIR(c.s1 & 0xFFu) | (KHRONOS_OPENCL1_BASE__I8_PAIR((c.s1 >> 8) & 0xFFu) << 16);
+            d[48] = KHRONOS_OPENCL1_BASE__I8_PAIR((c.s1 >> 16) & 0xFFu) | (KHRONOS_OPENCL1_BASE__I8_PAIR(c.s1 >> 24) << 16);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        short8 a[KHRONOS_OPENCL1_BASE__I8_MT];
+        int8 b[KHRONOS_OPENCL1_BASE__I8_NT];
+        __attribute__((opencl_unroll_hint)) for (uint i = 0u; i < KHRONOS_OPENCL1_BASE__I8_MT; ++i) {
+#ifdef KHRONOS_OPENCL1_BASE__BLOCK2D
+            ushort t[8];
+            intel_sub_group_2d_block_read_16b_8r16x1c((__global void*)x, (int)columns, (int)count, (int)columns, (int2)((int)(k0 / 2u), (int)(p0 + 8u * i)), t);
+            a[i] = as_short8(vload8(0, t));
+#else
+            const uint n = lid %% 16u;
+            short v[8];
+            for (uint m = 0u; m < 8u; ++m)
+                v[m] = p0 + 8u * i + m < count ? as_short(vload2(0, x + (ulong)(p0 + 8u * i + m) * columns + k0 + 2u * n)) : (short)0;
+            a[i] = vload8(0, v);
+#endif
+        }
+        __attribute__((opencl_unroll_hint)) for (uint j = 0u; j < KHRONOS_OPENCL1_BASE__I8_NT; ++j)
+            b[j] = as_int8(intel_sub_group_block_read8(pl + (blk0 + j) * 128u));
+        __attribute__((opencl_unroll_hint)) for (uint i = 0u; i < KHRONOS_OPENCL1_BASE__I8_MT; ++i)
+            __attribute__((opencl_unroll_hint)) for (uint j = 0u; j < KHRONOS_OPENCL1_BASE__I8_NT; ++j)
+                acc[i][j] = intel_sub_group_i8_i8_matrix_mad_k32(a[i], b[j], acc[i][j]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);                             /* the planes free before the block's next tile turns its first step */
+    __attribute__((opencl_unroll_hint)) for (uint i = 0u; i < KHRONOS_OPENCL1_BASE__I8_MT; ++i)
+        __attribute__((opencl_unroll_hint)) for (uint j = 0u; j < KHRONOS_OPENCL1_BASE__I8_NT; ++j) vstore8(acc[i][j], i * KHRONOS_OPENCL1_BASE__I8_NT + j, sums);
+#else
+    for (uint k = 0u; k < 8u * KHRONOS_OPENCL1_BASE__I8_MT * KHRONOS_OPENCL1_BASE__I8_NT; ++k) sums[k] = 0;
+#endif
+}
+'''
 # ⭐ NN-272's `dot4`, written after the preprocessing as the read-only arenas' are, so its `#ifdef` is the card build's
 #   (▶ khronos_opencl1_base/nn.cuh, which defines `KHRONOS_OPENCL1_BASE__DP4A` for a card with `dp4a`)
 DOT4_DEFINITION = r'''
 /* Four int8 products and `c`: `dp4a` where the card has it (an NVIDIA card from compute capability 6.1, the build defining
- * `KHRONOS_OPENCL1_BASE__DP4A`, ▶ nn.cuh), four byte products otherwise — the same integer. */
+ * `KHRONOS_OPENCL1_BASE__DP4A`, ▶ nn.cuh), `cl_khr_integer_dot_product`'s where the card names it (`KHRONOS_OPENCL1_BASE__INTEGER_DOT`),
+ * four byte products otherwise — the same integer. */
 static inline int khronos_opencl1_base__zzpackage_dot4(uint a, uint b, int c) {
 #ifdef KHRONOS_OPENCL1_BASE__DP4A
     int r;
     asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
     return r;
+#elif defined(KHRONOS_OPENCL1_BASE__INTEGER_DOT)
+    return c + dot_4x8packed_ss_int(a, b);
 #else
     return c + (int)(char)(a & 0xFFu) * (int)(char)(b & 0xFFu) + (int)(char)((a >> 8) & 0xFFu) * (int)(char)((b >> 8) & 0xFFu)
              + (int)(char)((a >> 16) & 0xFFu) * (int)(char)((b >> 16) & 0xFFu) + (int)(char)(a >> 24) * (int)(char)(b >> 24);
 #endif
 }
+'''
+# ⭐ NN-272's A ON INTEL'S MATRIX ENGINES, written after the preprocessing as `dot4` is, so its `#ifdef` is the card build's (▶
+#   khronos_opencl1_base/nn.cuh, which defines `KHRONOS_OPENCL1_BASE__XMX` for a card whose OpenCL reports
+#   `cl_intel_subgroup_matrix_multiply_accumulate`). Its arrays are the calling lane's own, so the parser's prototype names no space.
+XMX_DEFINITION = r'''
+/* A lane's 32 int8 levels of a step of its row's codes, four a word, the low byte the first: a byte's two through `pairs`
+ * (held in the block's shared memory where the build holds the levels, ▶ `pairs_stage`). */
+#ifdef KHRONOS_OPENCL1_BASE__LEVELS_HELD
+#define KHRONOS_OPENCL1_BASE__XMX_PAIR(b) ((uint)((const __local ushort*)(zz_lanes - %(levels)du))[(b)])
+#else
+#define KHRONOS_OPENCL1_BASE__XMX_PAIR(b) ((uint)pairs[(b)])
+#endif
+/* The XMX GEMM's products (▶ kernels.cuh): a sub-group of 16 lanes, lane `n` a weight row's codes `row` (none where `real`
+ * is 0) against the `count` pairs (at most 32) whose int8 values are rows of `columns` from `q`, over the steps of 32
+ * columns `first` to `last`; `sums[8t + m]` the integer `Σ_k A[m][k] · B[k][n]` of tile `t`'s pair `m` — lane `n` handing
+ * the engine row `m`'s bytes `2n`, `2n + 1` and its row's 32 levels, `intel_sub_group_i8_i8_matrix_mad_k32` an 8 x 32 tile
+ * of int8 by a 32 x 16 one onto int32, every product and sum an integer, exact (`MEASURED` amtl-b70-01, Arc Pro B70,
+ * against numpy's int64 product: measurements/2026-12-19_arc_xmx_gemm_b70.md). Its accumulators are the lane's registers
+ * through the steps, written to `sums` once. Built without the extension it writes zeros: no door launches its kernels
+ * on such a card. */
+static inline void khronos_opencl1_base__zzpackage_xmx_rows(int* sums, const __global uchar* row, const __global uchar* q, const __global ushort* pairs,
+                                                            uint columns, uint count, uint first, uint last, uint real, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__XMX
+    const uint n = (uint)get_local_id(0) %% 16u;
+    int8 acc0 = (int8)(0), acc1 = (int8)(0), acc2 = (int8)(0), acc3 = (int8)(0);
+    const __global uchar* qn = q + 2u * n;
+    for (uint st = first; st < last; ++st) {
+        uint4 cw = (uint4)(0u);
+        if (real) cw = vload4(0, (const __global uint*)(row + 16u * st));
+        const int8 w = (int8)((int)(KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s0 & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s0 >> 8) & 0xFFu) << 16)),
+                              (int)(KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s0 >> 16) & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s0 >> 24) << 16)),
+                              (int)(KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s1 & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s1 >> 8) & 0xFFu) << 16)),
+                              (int)(KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s1 >> 16) & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s1 >> 24) << 16)),
+                              (int)(KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s2 & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s2 >> 8) & 0xFFu) << 16)),
+                              (int)(KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s2 >> 16) & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s2 >> 24) << 16)),
+                              (int)(KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s3 & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s3 >> 8) & 0xFFu) << 16)),
+                              (int)(KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s3 >> 16) & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s3 >> 24) << 16)));
+        const __global uchar* qs = qn + 32u * st;
+        short x[8];
+        for (uint m = 0u; m < 8u; ++m) x[m] = m < count ? *(const __global short*)(qs + m * columns) : (short)0;
+        acc0 = intel_sub_group_i8_i8_matrix_mad_k32((short8)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]), w, acc0);
+        if (count > 8u) {
+            for (uint m = 0u; m < 8u; ++m) x[m] = 8u + m < count ? *(const __global short*)(qs + (8u + m) * columns) : (short)0;
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32((short8)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]), w, acc1);
+        }
+        if (count > 16u) {
+            for (uint m = 0u; m < 8u; ++m) x[m] = 16u + m < count ? *(const __global short*)(qs + (16u + m) * columns) : (short)0;
+            acc2 = intel_sub_group_i8_i8_matrix_mad_k32((short8)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]), w, acc2);
+        }
+        if (count > 24u) {
+            for (uint m = 0u; m < 8u; ++m) x[m] = 24u + m < count ? *(const __global short*)(qs + (24u + m) * columns) : (short)0;
+            acc3 = intel_sub_group_i8_i8_matrix_mad_k32((short8)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]), w, acc3);
+        }
+    }
+    vstore8(acc0, 0, sums); vstore8(acc1, 1, sums); vstore8(acc2, 2, sums); vstore8(acc3, 3, sums);
+#else
+    for (uint k = 0u; k < 32u; ++k) sums[k] = 0;
+#endif
+}
+
+/* ⭐ A's PRODUCTS A WORK-GROUP'S TILE AT A TIME (the fast GEMM's tiling, review/v3.0.3/fast_gemm_tiling): the block's 16
+ * sub-groups one tile of `32 · 16 / sp` weight rows (from `r0`, `b_rows` of them real) by `32 · sp` pairs (`count` real, their
+ * int8 rows from `q`, `columns` apart). A step of 64 columns at a time the block stages its rows' codes turned into int8 levels
+ * (through `pairs`, held, ▶ `pairs_stage`) and its pairs' int8 values in the block's shared memory, as planes a block read hands
+ * a fragment from; each sub-group then runs its 32 rows by 32 pairs, two steps of 32 columns, 2 x 4 of
+ * `intel_sub_group_i8_i8_matrix_mad_k32` a step. Every product and sum an integer, exact, so the same int32 as `xmx_rows`'s.
+ * `sums[(4 · nt + mt) · 8 + m]` row `r0 + 32 · (s mod (16 / sp)) + 16 · nt + n`, pair `32 · (s / (16 / sp)) + 8 · mt + m`. */
+static inline void khronos_opencl1_base__zzpackage_xmx_i8_tiled(int* sums, const __global uchar* b, uint row_bytes, uint b_rows, uint r0,
+                                                                const __global uchar* q, uint count, uint columns, uint sp, const __global ushort* pairs,
+                                                                __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__XMX
+    const uint lid = (uint)get_local_id(0), n = lid %% 16u, s = lid / 16u, sr = 16u / sp, RW = 32u * sr, PW = 32u * sp;
+    const uint srow = s %% sr, spos = s / sr;
+    __local uint* bs = (__local uint*)(zz_lanes + %(tile_at)du);
+    __local uint* as = bs + 16u * RW;
+    int8 c00 = (int8)(0), c01 = (int8)(0), c02 = (int8)(0), c03 = (int8)(0), c10 = (int8)(0), c11 = (int8)(0), c12 = (int8)(0), c13 = (int8)(0);
+    for (uint k0 = 0u; k0 < columns; k0 += 64u) {
+        for (uint e = lid; e < 2u * RW; e += 256u) {
+            const uint r = e / 2u, h = e %% 2u, g = r0 + r;
+            uint4 cw = (uint4)(0u);
+            if (g < b_rows) cw = vload4(0, (const __global uint*)(b + (ulong)g * row_bytes + (k0 + 32u * h) / 2u));
+            /* plane `h`: 16 rows a group, a row's 8 words its column — `block_read8` hands lane `n` row `n`'s 32 levels */
+            __local uint* bp = bs + h * (8u * RW) + (r / 16u) * 128u + (r %% 16u);
+            bp[0] = KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s0 & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s0 >> 8) & 0xFFu) << 16);
+            bp[16] = KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s0 >> 16) & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s0 >> 24) << 16);
+            bp[32] = KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s1 & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s1 >> 8) & 0xFFu) << 16);
+            bp[48] = KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s1 >> 16) & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s1 >> 24) << 16);
+            bp[64] = KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s2 & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s2 >> 8) & 0xFFu) << 16);
+            bp[80] = KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s2 >> 16) & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s2 >> 24) << 16);
+            bp[96] = KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s3 & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s3 >> 8) & 0xFFu) << 16);
+            bp[112] = KHRONOS_OPENCL1_BASE__XMX_PAIR((cw.s3 >> 16) & 0xFFu) | (KHRONOS_OPENCL1_BASE__XMX_PAIR(cw.s3 >> 24) << 16);
+        }
+        for (uint e = lid; e < 2u * PW; e += 256u) {
+            const uint p = e / 2u, h = e %% 2u;
+            uint8 v = (uint8)(0u);
+            if (p < count) v = vload8(0, (const __global uint*)(q + (ulong)p * columns + k0 + 32u * h));
+            /* plane `h`: a pair's 32 values after the last's — `block_read_us8` hands lane `n` eight pairs' values `2n`, `2n + 1` */
+            vstore8(v, 0, as + h * (8u * PW) + 8u * p);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint h = 0u; h < 2u; ++h) {
+            const __local uint* bp = bs + h * (8u * RW) + (2u * srow) * 128u;
+            const int8 b0 = as_int8(intel_sub_group_block_read8(bp));
+            const int8 b1 = as_int8(intel_sub_group_block_read8(bp + 128u));
+            const __local ushort* ap = (const __local ushort*)(as + h * (8u * PW)) + 16u * (32u * spos);
+            const short8 a0 = as_short8(intel_sub_group_block_read_us8(ap));
+            const short8 a1 = as_short8(intel_sub_group_block_read_us8(ap + 128u));
+            const short8 a2 = as_short8(intel_sub_group_block_read_us8(ap + 256u));
+            const short8 a3 = as_short8(intel_sub_group_block_read_us8(ap + 384u));
+            c00 = intel_sub_group_i8_i8_matrix_mad_k32(a0, b0, c00); c01 = intel_sub_group_i8_i8_matrix_mad_k32(a1, b0, c01);
+            c02 = intel_sub_group_i8_i8_matrix_mad_k32(a2, b0, c02); c03 = intel_sub_group_i8_i8_matrix_mad_k32(a3, b0, c03);
+            c10 = intel_sub_group_i8_i8_matrix_mad_k32(a0, b1, c10); c11 = intel_sub_group_i8_i8_matrix_mad_k32(a1, b1, c11);
+            c12 = intel_sub_group_i8_i8_matrix_mad_k32(a2, b1, c12); c13 = intel_sub_group_i8_i8_matrix_mad_k32(a3, b1, c13);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    vstore8(c00, 0, sums); vstore8(c01, 1, sums); vstore8(c02, 2, sums); vstore8(c03, 3, sums);
+    vstore8(c10, 4, sums); vstore8(c11, 5, sums); vstore8(c12, 6, sums); vstore8(c13, 7, sums);
+#else
+    for (uint k = 0u; k < 64u; ++k) sums[k] = 0;
+#endif
+}
+#undef KHRONOS_OPENCL1_BASE__XMX_PAIR
+/* The fast GEMM's products (NN-311, ▶ kernels.cuh): a sub-group of 16 lanes, lane `n` one row of the B side — a weight row's
+ * 8-bit codes (`codes` 8), their levels the halves of `levels`, or its 4-bit codes (`codes` 4), a byte's two levels a word of
+ * `levels` (each held in the block's shared memory where the build holds the levels, ▶ `pairs_stage`, `words_stage`), or a
+ * row of halves (`codes` 0); none where `real` is 0 — against the A side's `count` rows (at
+ * most 32) from `first`: the pairs' rows of `a` that `rows` names (`codes` 1), or `a`'s own rows (`codes` 0), each `inner`
+ * halves. Each 16 columns a step: `intel_sub_group_f16_f16_matrix_mad_k16`, an 8 x 16 tile of halves by a 16 x 16 one onto
+ * 8 x 16 floats, lane `n` handing row `m`'s element `n` and its own row's 16 halves two a word; `sums[8t + m]` tile `t`'s
+ * row `m` against the lane's row, summed in the engine's fp32 and its order — the A side's rows read a step at a time by the
+ * sub-group's block reads where `block` (every row on sixteen bytes: `MEASURED` the 4B's gate or up, 9216 x 2560 x 163, 1,934
+ * us a call with a lane's own loads, 445 with them, `micro_tile.py`), a lane's own loads otherwise — the steps in the columns' order, the
+ * accumulators the lane's registers through them, so the same call gives the same bits (`MEASURED` amtl-b70-01, a 16-term
+ * product of small integers exact and of random halves within 0.42 · 2^-23 of Σ|a · b|:
+ * measurements/2026-12-19_fast_gemm_b70.md). Built without the extension it writes zeros: no door launches its kernels. */
+#ifdef KHRONOS_OPENCL1_BASE__LEVELS_HELD
+#define KHRONOS_OPENCL1_BASE__FAST_LEVEL(b) ((uint)((const __local ushort*)(zz_lanes - %(levels)du))[(b)])
+#define KHRONOS_OPENCL1_BASE__FAST_WORD(b) (((const __local uint*)(zz_lanes - %(levels)du))[(b)])
+#else
+#define KHRONOS_OPENCL1_BASE__FAST_LEVEL(b) ((uint)levels[(b)])
+#define KHRONOS_OPENCL1_BASE__FAST_WORD(b) (((const __global uint*)levels)[(b)])
+#endif
+#define KHRONOS_OPENCL1_BASE__FAST_PAIR(word) (KHRONOS_OPENCL1_BASE__FAST_LEVEL((word) & 0xFFu) | (KHRONOS_OPENCL1_BASE__FAST_LEVEL(((word) >> 8) & 0xFFu) << 16))
+#define KHRONOS_OPENCL1_BASE__FAST_TILE(T, ACC) \
+    if (count > 8u * (T)) { \
+        short x[8]; \
+        for (uint m = 0u; m < 8u; ++m) \
+            x[m] = 8u * (T) + m >= count ? (short)0 \
+                 : (block & 1u) ? (short)intel_sub_group_block_read_us(a + at[8u * (T) + m] + k0) : (short)a[at[8u * (T) + m] + k0 + n]; \
+        if (block & 2u) { \
+            for (uint m = 0u; m < 8u; ++m) x[m] = (short)khronos_opencl1_base__zzpackage_brain((ushort)x[m]); \
+            ACC = intel_sub_group_bf16_bf16_matrix_mad_k16((short8)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]), w, ACC); \
+        } else { \
+            ACC = intel_sub_group_f16_f16_matrix_mad_k16((short8)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]), w, ACC); \
+        } \
+    }
+/* A half as a bf16, rounded to nearest, ties to even: the fast GEMM's `x` where its doors run on bf16 */
+static inline ushort khronos_opencl1_base__zzpackage_brain(ushort h) {
+    const uint u = as_uint(vload_half(0, (const half*)&h));
+    return (ushort)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+static inline void khronos_opencl1_base__zzpackage_xmx_fast_rows(float* sums, const __global uchar* row, const __global ushort* a, const __global uint* rows,
+                                                                 const __global ushort* levels, uint first, uint count, uint inner, uint codes, uint real,
+                                                                 uint block, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__XMX
+    const uint n = (uint)get_local_id(0) %% 16u;
+    uint at[32];
+    for (uint m = 0u; m < 32u; ++m) at[m] = m < count ? (codes ? rows[2u * (first + m)] : first + m) * inner : 0u;
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+    for (uint k0 = 0u; k0 < inner; k0 += 16u) {
+        uint4 lo = (uint4)(0u), hi = (uint4)(0u);
+        if (real && codes == 4u) {
+            const uint2 c = vload2(0, (const __global uint*)(row + k0 / 2u));
+            lo = (uint4)(KHRONOS_OPENCL1_BASE__FAST_WORD(c.s0 & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD((c.s0 >> 8) & 0xFFu),
+                         KHRONOS_OPENCL1_BASE__FAST_WORD((c.s0 >> 16) & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD(c.s0 >> 24));
+            hi = (uint4)(KHRONOS_OPENCL1_BASE__FAST_WORD(c.s1 & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD((c.s1 >> 8) & 0xFFu),
+                         KHRONOS_OPENCL1_BASE__FAST_WORD((c.s1 >> 16) & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD(c.s1 >> 24));
+        } else if (real && codes) {
+            const uint4 c = vload4(0, (const __global uint*)(row + k0));
+            lo = (uint4)(KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s0), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s0 >> 16),
+                         KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s1), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s1 >> 16));
+            hi = (uint4)(KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s2), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s2 >> 16),
+                         KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s3), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s3 >> 16));
+        } else if (real) {
+            lo = vload4(0, (const __global uint*)(row + 2u * k0));
+            hi = vload4(1, (const __global uint*)(row + 2u * k0));
+        }
+        const int8 w = (int8)((int)lo.s0, (int)lo.s1, (int)lo.s2, (int)lo.s3, (int)hi.s0, (int)hi.s1, (int)hi.s2, (int)hi.s3);
+        KHRONOS_OPENCL1_BASE__FAST_TILE(0u, acc0)
+        KHRONOS_OPENCL1_BASE__FAST_TILE(1u, acc1)
+        KHRONOS_OPENCL1_BASE__FAST_TILE(2u, acc2)
+        KHRONOS_OPENCL1_BASE__FAST_TILE(3u, acc3)
+    }
+    vstore8(acc0, 0, sums); vstore8(acc1, 1, sums); vstore8(acc2, 2, sums); vstore8(acc3, 3, sums);
+#else
+    for (uint k = 0u; k < 32u; ++k) sums[k] = 0.0f;
+#endif
+}
+
+/* A lane's B fragment for a step of 16 columns from `row` (lane `n`'s weight row): the codes turned to halves through the held
+ * table in registers, or the row's halves where `codes` is 0; zeros where `real` is 0. */
+#define KHRONOS_OPENCL1_BASE__FAST_FRAGMENT(W, K0, CODES) { \
+        uint4 lo = (uint4)(0u), hi = (uint4)(0u); \
+        if (real && (CODES) == 4u) { \
+            const uint2 c = vload2(0, (const __global uint*)(row + (K0) / 2u)); \
+            lo = (uint4)(KHRONOS_OPENCL1_BASE__FAST_WORD(c.s0 & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD((c.s0 >> 8) & 0xFFu), \
+                         KHRONOS_OPENCL1_BASE__FAST_WORD((c.s0 >> 16) & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD(c.s0 >> 24)); \
+            hi = (uint4)(KHRONOS_OPENCL1_BASE__FAST_WORD(c.s1 & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD((c.s1 >> 8) & 0xFFu), \
+                         KHRONOS_OPENCL1_BASE__FAST_WORD((c.s1 >> 16) & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD(c.s1 >> 24)); \
+        } else if (real && (CODES)) { \
+            const uint4 c = vload4(0, (const __global uint*)(row + (K0))); \
+            lo = (uint4)(KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s0), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s0 >> 16), \
+                         KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s1), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s1 >> 16)); \
+            hi = (uint4)(KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s2), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s2 >> 16), \
+                         KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s3), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s3 >> 16)); \
+        } else if (real) { \
+            lo = vload4(0, (const __global uint*)(row + 2u * (K0))); \
+            hi = vload4(1, (const __global uint*)(row + 2u * (K0))); \
+        } \
+        W = (int8)((int)lo.s0, (int)lo.s1, (int)lo.s2, (int)lo.s3, (int)hi.s0, (int)hi.s1, (int)hi.s2, (int)hi.s3); \
+    }
+/* One engine step onto `ACC`: the 8 rows of `x` (halves, as bf16 where `block & 2`) against the fragment `w`. */
+#define KHRONOS_OPENCL1_BASE__FAST_STEP(X, ACC, BF) \
+    if (BF) { \
+        for (uint m = 0u; m < 8u; ++m) X[m] = (short)khronos_opencl1_base__zzpackage_brain((ushort)X[m]); \
+        ACC = intel_sub_group_bf16_bf16_matrix_mad_k16((short8)(X[0], X[1], X[2], X[3], X[4], X[5], X[6], X[7]), w, ACC); \
+    } else { \
+        ACC = intel_sub_group_f16_f16_matrix_mad_k16((short8)(X[0], X[1], X[2], X[3], X[4], X[5], X[6], X[7]), w, ACC); \
+    }
+
+/* ⭐ THE FAST GEMM, A SUB-GROUP'S 16 B ROWS BY 64 A ROWS (NN-311's fast contract: within its bound, one call the same bits every
+ * run, not the items' bits): lane `n` its weight row `row`'s codes turned to halves in registers (▶ `FAST_FRAGMENT`), the A
+ * side 64 rows from `first` (`count` of them in all) of `a`, a CONTIGUOUS copy of the call's activations, `inner` halves a row —
+ * by the 2D block reads of `cl_intel_subgroup_2d_block_io` where the build has them (`KHRONOS_OPENCL1_BASE__BLOCK2D`: 8 rows by
+ * 16 halves a read, the rows past `count` zeros), else a block read a row. Each answer's sum the steps of 16 in the columns'
+ * order on one accumulator. `sums[8t + m]`: B row `n`'s answer against A row `first + 8t + m`. `MEASURED` on the B70 as a
+ * prototype (measurements/2026-12-20_fast_gemm_xmx_b70.md, `micro_fx.py`): 9216 x 2560 x 163 at 8 bits 150 – 250 us,
+ * where the work-group's tile took 637. */
+static inline void khronos_opencl1_base__zzpackage_xmx_fast_wide(float* sums, const __global uchar* row, const __global ushort* a,
+                                                                 const __global ushort* levels, uint first, uint count, uint inner, uint codes,
+                                                                 uint real, uint block, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__XMX
+    const uint n = (uint)get_local_id(0) %% 16u;
+    float8 acc[8];
+    for (uint t = 0u; t < 8u; ++t) acc[t] = (float8)(0.0f);
+#ifdef KHRONOS_OPENCL1_BASE__BLOCK2D
+#define KHRONOS_OPENCL1_BASE__WIDE_X(X, T) { \
+        ushort r8[8]; \
+        intel_sub_group_2d_block_read_16b_8r16x1c((__global void*)a, (int)(2u * inner), (int)count, (int)(2u * inner), \
+                                                  (int2)((int)k0, (int)(first + 8u * (T))), r8); \
+        for (uint m = 0u; m < 8u; ++m) X[m] = (short)r8[m]; \
+    }
+#else
+#define KHRONOS_OPENCL1_BASE__WIDE_X(X, T) \
+        for (uint m = 0u; m < 8u; ++m) \
+            X[m] = first + 8u * (T) + m < count ? (short)intel_sub_group_block_read_us(a + (ulong)(first + 8u * (T) + m) * inner + k0) : (short)0;
+#endif
+    /* one loop a mode — the codes' width and the engine's operand type constants in each, so nothing is decided in the loop; all
+     * eight tiles every step, the rows past `count` read as zeros */
+#define KHRONOS_OPENCL1_BASE__WIDE_LOOP(CODES, BF) \
+    for (uint k0 = 0u; k0 < inner; k0 += 16u) { \
+        int8 w; \
+        KHRONOS_OPENCL1_BASE__FAST_FRAGMENT(w, k0, CODES) \
+        for (uint t = 0u; t < 8u; ++t) { \
+            short x[8]; \
+            KHRONOS_OPENCL1_BASE__WIDE_X(x, t) \
+            KHRONOS_OPENCL1_BASE__FAST_STEP(x, acc[t], BF) \
+        } \
+    }
+    if (block & 2u) {
+        if (codes == 4u) { KHRONOS_OPENCL1_BASE__WIDE_LOOP(4u, 1) } else if (codes) { KHRONOS_OPENCL1_BASE__WIDE_LOOP(8u, 1) } else { KHRONOS_OPENCL1_BASE__WIDE_LOOP(0u, 1) }
+    } else {
+        if (codes == 4u) { KHRONOS_OPENCL1_BASE__WIDE_LOOP(4u, 0) } else if (codes) { KHRONOS_OPENCL1_BASE__WIDE_LOOP(8u, 0) } else { KHRONOS_OPENCL1_BASE__WIDE_LOOP(0u, 0) }
+    }
+#undef KHRONOS_OPENCL1_BASE__WIDE_LOOP
+#undef KHRONOS_OPENCL1_BASE__WIDE_X
+    for (uint t = 0u; t < 8u; ++t) vstore8(acc[t], t, sums);
+#else
+    for (uint k = 0u; k < 64u; ++k) sums[k] = 0.0f;
+#endif
+}
+
+/* ⭐ …AND A FEW A ROWS, THE COLUMNS SPLIT OVER THE BLOCK (NN-311's fast contract): the block's 16 sub-groups one tile of 16 B
+ * rows (lane `n` row `row`) by `8 · mt` A rows (`mt` 1, 2 or 4) from `first`, sub-group `s` the columns' `s`-th sixteenth (whole
+ * 16s), the A rows read through `rows` (a pair's x row its `rows[2i]`; `first + i` where `codes` is 0) by a block read a row
+ * (`block & 1`, `a` on sixteen bytes), else a lane's own load.
+ * The sixteen parts meet in the block's shared memory (`TILE` past the folds' scratch) and are added in the sub-groups' order
+ * by sub-group 0 — a fixed order, so one call the same bits every run; `sums[8t + m]` then sub-group 0's (B row `n`, A row
+ * `first + 8t + m`). Every lane of the block reaches the barrier. */
+static inline void khronos_opencl1_base__zzpackage_xmx_fast_split(float* sums, const __global uchar* row, const __global ushort* a,
+                                                                  const __global uint* rows, const __global ushort* levels, uint first, uint count,
+                                                                  uint inner, uint codes, uint real, uint block, uint mt, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__XMX
+    const uint lid = (uint)get_local_id(0), n = lid %% 16u, s = lid / 16u;
+    __local float* part = zz_lanes + %(tile_at)du;
+    uint at[32];
+    for (uint m = 0u; m < 32u; ++m) at[m] = m < 8u * mt && first + m < count ? (codes ? rows[2u * (first + m)] : first + m) * inner : 0xFFFFFFFFu;
+    float8 acc[4];
+    for (uint t = 0u; t < 4u; ++t) acc[t] = (float8)(0.0f);
+    const uint steps = inner / 16u, k_lo = 16u * ((steps * s) / 16u), k_hi = 16u * ((steps * (s + 1u)) / 16u);
+    for (uint k0 = k_lo; k0 < k_hi; k0 += 16u) {
+        int8 w;
+        KHRONOS_OPENCL1_BASE__FAST_FRAGMENT(w, k0, codes)
+        for (uint t = 0u; t < 4u; ++t) {
+            if (t >= mt) break;
+            short x[8];
+            for (uint m = 0u; m < 8u; ++m)
+                x[m] = at[8u * t + m] == 0xFFFFFFFFu ? (short)0
+                     : (block & 1u) ? (short)intel_sub_group_block_read_us(a + at[8u * t + m] + k0) : (short)a[at[8u * t + m] + k0 + n];
+            KHRONOS_OPENCL1_BASE__FAST_STEP(x, acc[t], block & 2u)
+        }
+    }
+    for (uint t = 0u; t < 4u; ++t) {
+        if (t >= mt) break;
+        float v[8]; vstore8(acc[t], 0, v);
+        for (uint m = 0u; m < 8u; ++m) part[((s * 4u + t) * 8u + m) * 16u + n] = v[m];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint t = 0u; t < 4u; ++t)
+        for (uint m = 0u; m < 8u; ++m) {
+            float sum = 0.0f;
+            if (s == 0u && t < mt) {
+                sum = part[(t * 8u + m) * 16u + n];
+                for (uint q = 1u; q < 16u; ++q) sum += part[((q * 4u + t) * 8u + m) * 16u + n];
+            }
+            sums[8u * t + m] = sum;
+        }
+    barrier(CLK_LOCAL_MEM_FENCE);
+#else
+    for (uint k = 0u; k < 32u; ++k) sums[k] = 0.0f;
+#endif
+}
+#undef KHRONOS_OPENCL1_BASE__FAST_FRAGMENT
+#undef KHRONOS_OPENCL1_BASE__FAST_STEP
+
+/* ⭐ THE FAST GEMM A WORK-GROUP'S TILE AT A TIME (NN-311's tiling): the block's 16 sub-groups one tile of `32 · 16 / sp` B rows
+ * (weight rows, from `r0`) by `32 · sp` A rows (from `first`, `count` of them real), `sp` 2 or 4. A step of 64 columns at a
+ * time the block stages its B rows' codes turned to halves (the levels held, ▶ `pairs_stage`, `words_stage`; a row of halves
+ * where `codes` is 0) and its A rows' halves in the block's shared memory (`TILE` past the folds' scratch), every lane a
+ * share, then each sub-group runs its 32 B rows by 32 A rows from there — two steps of 16 columns, 2 x 4 of
+ * `intel_sub_group_f16_f16_matrix_mad_k16` a step, the A side's rows by the sub-group's block reads of the shared memory.
+ * Each answer's sum is the steps of 16 in the columns' order onto one accumulator from the same halves as
+ * `xmx_fast_rows`'s, so the same bits as it; a code is turned into its level once a block, where `xmx_fast_rows` turned it once
+ * an item of 8 – 32 A rows. `sums[(8 · nt + 2 · ... )]`: `sums[(4 · nt + mt) · 8 + m]` the answer of B row `r0 + 32 · (s mod
+ * (16 / sp)) + 16 · nt + n` and A row `first + 32 · (s / (16 / sp)) + 8 · mt + m`, sub-group `s` and its lane `n`. */
+static inline void khronos_opencl1_base__zzpackage_xmx_tiled(float* sums, const __global uchar* b, uint row_bytes, uint b_rows, uint r0,
+                                                             const __global ushort* a, const __global uint* rows, uint first, uint count, uint inner,
+                                                             uint codes, uint sp, const __global ushort* levels, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__XMX
+    const uint lid = (uint)get_local_id(0), n = lid %% 16u, s = lid / 16u, sr = 16u / sp, RW = 32u * sr, PW = 32u * sp;
+    const uint srow = s %% sr, spos = s / sr;
+    __local ushort* bs = (__local ushort*)(zz_lanes + %(tile_at)du);
+    __local ushort* as = bs + RW * 64u;
+    float8 c00 = (float8)(0.0f), c01 = (float8)(0.0f), c02 = (float8)(0.0f), c03 = (float8)(0.0f);
+    float8 c10 = (float8)(0.0f), c11 = (float8)(0.0f), c12 = (float8)(0.0f), c13 = (float8)(0.0f);
+    for (uint k0 = 0u; k0 < inner; k0 += 64u) {
+        for (uint e = lid; e < 4u * RW; e += 256u) {
+            const uint r = e / 4u, h = e %% 4u, g = r0 + r;
+            uint8 v = (uint8)(0u);
+            if (g < b_rows) {
+                const __global uchar* row = b + (ulong)g * row_bytes;
+                if (codes == 8u) {
+                    const uint4 c = vload4(0, (const __global uint*)(row + k0 + 16u * h));
+                    v = (uint8)(KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s0), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s0 >> 16),
+                                KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s1), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s1 >> 16),
+                                KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s2), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s2 >> 16),
+                                KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s3), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s3 >> 16));
+                } else if (codes == 4u) {
+                    const uint2 c = vload2(0, (const __global uint*)(row + (k0 + 16u * h) / 2u));
+                    v = (uint8)(KHRONOS_OPENCL1_BASE__FAST_WORD(c.s0 & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD((c.s0 >> 8) & 0xFFu),
+                                KHRONOS_OPENCL1_BASE__FAST_WORD((c.s0 >> 16) & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD(c.s0 >> 24),
+                                KHRONOS_OPENCL1_BASE__FAST_WORD(c.s1 & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD((c.s1 >> 8) & 0xFFu),
+                                KHRONOS_OPENCL1_BASE__FAST_WORD((c.s1 >> 16) & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD(c.s1 >> 24));
+                } else {
+                    v = vload8(0, (const __global uint*)(row + 2u * (k0 + 16u * h)));
+                }
+            }
+            /* the B plane `h`: 16 rows a group, a row's 8 words its column — `block_read8` hands lane `n` row `n`'s 8 words */
+            __local uint* bp = (__local uint*)bs + h * (RW * 8u) + (r / 16u) * 128u + (r %% 16u);
+            bp[0] = v.s0; bp[16] = v.s1; bp[32] = v.s2; bp[48] = v.s3; bp[64] = v.s4; bp[80] = v.s5; bp[96] = v.s6; bp[112] = v.s7;
+        }
+        for (uint e = lid; e < 4u * PW; e += 256u) {
+            const uint p = e / 4u, h = e %% 4u;
+            ushort16 v = (ushort16)(0);
+            if (p < count) {
+                const uint ar = codes ? rows[2u * (first + p)] : first + p;
+                v = vload16(0, a + (ulong)ar * inner + k0 + 16u * h);
+            }
+            /* the A plane `h`: a row's 16 halves after the last's — `block_read_us8` hands lane `n` eight rows' element `n` */
+            vstore16(v, 0, as + h * (PW * 16u) + 16u * p);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint h = 0u; h < 4u; ++h) {
+            const __local uint* bp = (const __local uint*)bs + h * (RW * 8u) + (2u * srow) * 128u;
+            const int8 b0 = as_int8(intel_sub_group_block_read8(bp));
+            const int8 b1 = as_int8(intel_sub_group_block_read8(bp + 128u));
+            const __local ushort* ap = as + h * (PW * 16u) + 16u * (32u * spos);
+            const short8 a0 = as_short8(intel_sub_group_block_read_us8(ap));
+            const short8 a1 = as_short8(intel_sub_group_block_read_us8(ap + 128u));
+            const short8 a2 = as_short8(intel_sub_group_block_read_us8(ap + 256u));
+            const short8 a3 = as_short8(intel_sub_group_block_read_us8(ap + 384u));
+            c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0, b0, c00); c01 = intel_sub_group_f16_f16_matrix_mad_k16(a1, b0, c01);
+            c02 = intel_sub_group_f16_f16_matrix_mad_k16(a2, b0, c02); c03 = intel_sub_group_f16_f16_matrix_mad_k16(a3, b0, c03);
+            c10 = intel_sub_group_f16_f16_matrix_mad_k16(a0, b1, c10); c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1, b1, c11);
+            c12 = intel_sub_group_f16_f16_matrix_mad_k16(a2, b1, c12); c13 = intel_sub_group_f16_f16_matrix_mad_k16(a3, b1, c13);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    vstore8(c00, 0, sums); vstore8(c01, 1, sums); vstore8(c02, 2, sums); vstore8(c03, 3, sums);
+    vstore8(c10, 4, sums); vstore8(c11, 5, sums); vstore8(c12, 6, sums); vstore8(c13, 7, sums);
+#else
+    for (uint k = 0u; k < 64u; ++k) sums[k] = 0.0f;
+#endif
+}
+/* ⭐ THE FAST GEMM A WORK-GROUP'S TILE, THE A SIDE BY 2D BLOCK READS (the six products' float path, NN-311): the block's 16
+ * sub-groups one tile of 64 B rows (from `r0`) by 256 A rows (from `first`, `count` of them real) — sub-group `s` the B rows
+ * `r0 + 32 · (s mod 2)` and the A rows `first + 32 · (s / 2)`, 2 x 4 of `intel_sub_group_f16_f16_matrix_mad_k16` a step of 16.
+ * A step of 32 columns at a time the block turns its B rows' codes into halves once, in shared memory as the DPAS's B wants
+ * them (▶ `xmx_tiled`'s planes), every lane a share; each sub-group reads its A rows from `a` — `rows_all` contiguous rows of
+ * `inner` halves on 64 bytes (the door's copy) — by Intel's 2D block reads. The sums the
+ * steps of 16 in the columns' order onto one accumulator: one order a call. `sums` laid as `xmx_tiled`'s with `sp` 8. */
+static inline void khronos_opencl1_base__zzpackage_xmx_wg(float* sums, const __global uchar* b, uint row_bytes, uint b_rows, uint r0,
+                                                          const __global ushort* a, uint first, uint count, uint rows_all, uint inner, uint codes,
+                                                          const __global ushort* levels, __local float* zz_lanes) {
+#ifdef KHRONOS_OPENCL1_BASE__XMX
+    const uint lid = (uint)get_local_id(0), s = lid / 16u, srow = s %% 2u, spos = s / 2u;
+    __local uint* tile = (__local uint*)(zz_lanes + %(tile_at)du);     /* two planes of 1,024 words, a step's in turn */
+    const int p0 = (int)(first + 32u * spos);
+    const bool live = 32u * spos < count;
+    float8 c00 = (float8)(0.0f), c01 = (float8)(0.0f), c02 = (float8)(0.0f), c03 = (float8)(0.0f);
+    float8 c10 = (float8)(0.0f), c11 = (float8)(0.0f), c12 = (float8)(0.0f), c13 = (float8)(0.0f);
+    for (uint k0 = 0u, buf = 0u; k0 < inner; k0 += 32u, buf ^= 1u) {
+        __local uint* bs = tile + 1024u * buf;
+        if (lid < 128u) {                                     /* 64 rows x 2 halves of the step: a row's 16 codes a lane */
+            const uint r = lid / 2u, h = lid %% 2u, g = r0 + r;
+            uint8 v = (uint8)(0u);
+            if (g < b_rows) {
+                const __global uchar* row = b + (ulong)g * row_bytes;
+                if (codes == 8u) {
+                    const uint4 c = vload4(0, (const __global uint*)(row + k0 + 16u * h));
+                    v = (uint8)(KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s0), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s0 >> 16),
+                                KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s1), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s1 >> 16),
+                                KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s2), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s2 >> 16),
+                                KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s3), KHRONOS_OPENCL1_BASE__FAST_PAIR(c.s3 >> 16));
+                } else if (codes == 4u) {
+                    const uint2 c = vload2(0, (const __global uint*)(row + (k0 + 16u * h) / 2u));
+                    v = (uint8)(KHRONOS_OPENCL1_BASE__FAST_WORD(c.s0 & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD((c.s0 >> 8) & 0xFFu),
+                                KHRONOS_OPENCL1_BASE__FAST_WORD((c.s0 >> 16) & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD(c.s0 >> 24),
+                                KHRONOS_OPENCL1_BASE__FAST_WORD(c.s1 & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD((c.s1 >> 8) & 0xFFu),
+                                KHRONOS_OPENCL1_BASE__FAST_WORD((c.s1 >> 16) & 0xFFu), KHRONOS_OPENCL1_BASE__FAST_WORD(c.s1 >> 24));
+                } else {
+                    v = vload8(0, (const __global uint*)(row + 2u * (k0 + 16u * h)));
+                }
+            }
+            /* row block r/16, half h: dword i of lane r%%16 at ((r/16) * 2 + h) * 128 + 16 i + r%%16 */
+            __local uint* bp = bs + ((r / 16u) * 2u + h) * 128u + (r %% 16u);
+            bp[0] = v.s0; bp[16] = v.s1; bp[32] = v.s2; bp[48] = v.s3; bp[64] = v.s4; bp[80] = v.s5; bp[96] = v.s6; bp[112] = v.s7;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (live) {
+            /* no prefetch of the next step's A rows: without it the tile runs 1.04 – 1.16x faster on every shape measured (`MEASURED` on
+             * the B70, micro_fd3.py warmed half a second a variant, both orders: measurements/2026-12-21_six_float_xmx_b70.md) */
+            for (uint h = 0u; h < 2u; ++h) {
+                short8 av[4];
+                for (int t = 0; t < 4; ++t) {
+                    ushort x[8];
+                    intel_sub_group_2d_block_read_16b_8r16x1c((__global void*)a, (int)(2u * inner), (int)rows_all, (int)(2u * inner), (int2)((int)(k0 + 16u * h), p0 + 8 * t), x);
+                    av[t] = as_short8((ushort8)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]));
+                }
+                const int8 b0 = as_int8(intel_sub_group_block_read8(bs + ((2u * srow) * 2u + h) * 128u));
+                const int8 b1 = as_int8(intel_sub_group_block_read8(bs + ((2u * srow + 1u) * 2u + h) * 128u));
+                c00 = intel_sub_group_f16_f16_matrix_mad_k16(av[0], b0, c00); c01 = intel_sub_group_f16_f16_matrix_mad_k16(av[1], b0, c01);
+                c02 = intel_sub_group_f16_f16_matrix_mad_k16(av[2], b0, c02); c03 = intel_sub_group_f16_f16_matrix_mad_k16(av[3], b0, c03);
+                c10 = intel_sub_group_f16_f16_matrix_mad_k16(av[0], b1, c10); c11 = intel_sub_group_f16_f16_matrix_mad_k16(av[1], b1, c11);
+                c12 = intel_sub_group_f16_f16_matrix_mad_k16(av[2], b1, c12); c13 = intel_sub_group_f16_f16_matrix_mad_k16(av[3], b1, c13);
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);                             /* the planes free before the block's next tile turns its first step */
+    vstore8(c00, 0, sums); vstore8(c01, 1, sums); vstore8(c02, 2, sums); vstore8(c03, 3, sums);
+    vstore8(c10, 4, sums); vstore8(c11, 5, sums); vstore8(c12, 6, sums); vstore8(c13, 7, sums);
+#else
+    for (uint k = 0u; k < 64u; ++k) sums[k] = 0.0f;
+#endif
+}
+#undef KHRONOS_OPENCL1_BASE__FAST_TILE
+#undef KHRONOS_OPENCL1_BASE__FAST_PAIR
+#undef KHRONOS_OPENCL1_BASE__FAST_LEVEL
+#undef KHRONOS_OPENCL1_BASE__FAST_WORD
 '''
 # an address the family handed out: its arena in the bits above the offset, as `khronos_opencl1_base/sys.cuh` writes it
 AT_DEFINITION = ('static inline __global uchar* %s(__global uchar* const* zz_arena, ulong a) {\n'
@@ -409,6 +1234,71 @@ def read_only_rows():
     """The family's kernels that read through the read-only arenas (`overrides/kernels.cuh`'s `READ_ONLY_ROWS`), by kernel."""
     text = open(OVERRIDES, encoding='utf-8').read()
     at = text.find('#define %s__READ_ONLY_ROWS(X)' % FAMILY.upper())
+    return set() if at < 0 else {b + '__kernel' for b in re.findall(r'X\((\w+)\)', text[at:].split('\n\n', 1)[0])}
+
+
+def int8_shape():
+    """fastGEMMint8's sub-group tile (`overrides/int8_shape.cuh`'s `INT8_MT` and `INT8_NT`), which the tile's helper is written for."""
+    text = open(os.path.join(os.path.dirname(OVERRIDES), 'int8_shape.cuh'), encoding='utf-8').read()
+    return {'mt': int(re.search(r'#define %s__INT8_MT (\d+)u' % FAMILY.upper(), text).group(1)),
+            'nt': int(re.search(r'#define %s__INT8_NT (\d+)u' % FAMILY.upper(), text).group(1)),
+            'sgm': int(re.search(r'#define %s__INT8_SGM (\d+)u' % FAMILY.upper(), text).group(1)),
+            'sgn': int(re.search(r'#define %s__INT8_SGN (\d+)u' % FAMILY.upper(), text).group(1)), 'levels': LEVELS, 'tile_at': 8 * LANES_MAX}
+
+
+def scratch_plus_rows():
+    """The family's kernels whose scratch holds 2,912 floats more (`overrides/kernels.cuh`'s `SCRATCH_PLUS_ROWS`), by kernel."""
+    text = open(OVERRIDES, encoding='utf-8').read()
+    at = text.find('#define %s__SCRATCH_PLUS_ROWS(X)' % FAMILY.upper())
+    return set() if at < 0 else {b + '__kernel' for b in re.findall(r'X\((\w+)\)', text[at:].split('\n\n', 1)[0])}
+
+
+def tile_scratch_rows():
+    """The family's kernels whose scratch holds the fast GEMM's tile (`overrides/kernels.cuh`'s `TILE_SCRATCH_ROWS`), by kernel."""
+    text = open(OVERRIDES, encoding='utf-8').read()
+    at = text.find('#define %s__TILE_SCRATCH_ROWS(X)' % FAMILY.upper())
+    return set() if at < 0 else {b + '__kernel' for b in re.findall(r'X\((\w+)\)', text[at:].split('\n\n', 1)[0])}
+
+
+def large_register_rows():
+    """The family's kernels built a second time with the large register file (`overrides/kernels.cuh`'s `LARGE_REGISTER_ROWS`), by kernel."""
+    text = open(OVERRIDES, encoding='utf-8').read()
+    at = text.find('#define %s__LARGE_REGISTER_ROWS(X)' % FAMILY.upper())
+    return [] if at < 0 else [b + '__kernel' for b in re.findall(r'X\((\w+)\)', text[at:].split('\n\n', 1)[0])]
+
+
+def i8_tile_scratch_rows():
+    """The family's kernels whose scratch holds fastGEMMint8's 4-bit planes (`overrides/kernels.cuh`'s `I8_TILE_SCRATCH_ROWS`), by kernel."""
+    text = open(OVERRIDES, encoding='utf-8').read()
+    at = text.find('#define %s__I8_TILE_SCRATCH_ROWS(X)' % FAMILY.upper())
+    return set() if at < 0 else {b + '__kernel' for b in re.findall(r'X\((\w+)\)', text[at:].split('\n\n', 1)[0])}
+
+
+def i8_tile_floats():
+    """fastGEMMint8's two 4-bit planes, in floats: two of the work-group's weight rows by eight words (▶ `xmx_i8_regs4`)."""
+    shape = int8_shape()
+    return 2 * 16 * shape['nt'] * shape['sgn'] * 8
+
+
+def xmx_rows():
+    """The family's kernels that run as sub-groups of 16 on a card built with the matrix engines (`overrides/kernels.cuh`'s
+    `XMX_ROWS`), by kernel."""
+    text = open(OVERRIDES, encoding='utf-8').read()
+    at = text.find('#define %s__XMX_ROWS(X)' % FAMILY.upper())
+    return set() if at < 0 else {b + '__kernel' for b in re.findall(r'X\((\w+)\)', text[at:].split('\n\n', 1)[0])}
+
+
+def a_tile_scratch_rows():
+    """The family's kernels whose scratch holds A's tile (`overrides/kernels.cuh`'s `A_TILE_SCRATCH_ROWS`), by kernel."""
+    text = open(OVERRIDES, encoding='utf-8').read()
+    at = text.find('#define %s__A_TILE_SCRATCH_ROWS(X)' % FAMILY.upper())
+    return set() if at < 0 else {b + '__kernel' for b in re.findall(r'X\((\w+)\)', text[at:].split('\n\n', 1)[0])}
+
+
+def wg_scratch_rows():
+    """The family's kernels whose scratch holds the six products' tile (`overrides/kernels.cuh`'s `WG_SCRATCH_ROWS`), by kernel."""
+    text = open(OVERRIDES, encoding='utf-8').read()
+    at = text.find('#define %s__WG_SCRATCH_ROWS(X)' % FAMILY.upper())
     return set() if at < 0 else {b + '__kernel' for b in re.findall(r'X\((\w+)\)', text[at:].split('\n\n', 1)[0])}
 
 
@@ -929,7 +1819,8 @@ def mentions(e, names):
     return bool(found)
 
 
-def write(prog, roots, ext_skip, raw_typedefs, definitions, sub_group_16=frozenset()):
+def write(prog, roots, ext_skip, raw_typedefs, definitions, sub_group_16=frozenset(), plus=frozenset(), xmx=frozenset(), tiled=frozenset(),
+          a_tiled=frozenset(), i8_tiled=frozenset(), wg=frozenset()):
     gen = c_generator.CGenerator()
     out, written = [], set()
     for i, e in enumerate(prog.ast.ext):
@@ -940,7 +1831,8 @@ def write(prog, roots, ext_skip, raw_typedefs, definitions, sub_group_16=frozens
                 if e.name not in written:
                     written.add(e.name)
                     if e.name == 'nn_khronos_opencl1_base__silicon__expf':
-                        out.append(INLINE_DEFINITION + definitions + AT_DEFINITION + RO_AT_DEFINITION + LEVELS_DEFINITION + DOT4_DEFINITION)
+                        out.append(INLINE_DEFINITION + definitions + AT_DEFINITION + RO_AT_DEFINITION + LEVELS_DEFINITION + SUB_GROUPS_DEFINITION
+                                   + DOT4_DEFINITION + XMX_DEFINITION % {'levels': LEVELS, 'tile_at': 8 * LANES_MAX} + I8_DEFINITION % int8_shape())
                     if e.name == 'nn_khronos_opencl1_base__silicon__gemm_tile':
                         out.append('static inline nn__gemm_tile nn_khronos_opencl1_base__silicon__gemm_tile(void) { nn__gemm_tile t = {1u, 4u}; return t; }\n')
                 continue
@@ -973,12 +1865,19 @@ def write(prog, roots, ext_skip, raw_typedefs, definitions, sub_group_16=frozens
                                   n, m.group(1) + ', ' if m.group(1) not in ('', 'void') else '', params, ro_params,
                                   '  __global uchar* zz_arena[%d] = {%s};\n' % (ARENAS, ', '.join('zz_a%d' % k for k in range(ARENAS)))
                                   if n in prog.needs_arena else '', ro_set,
-                                  '  __local float zz_scratch[%s];\n  __local float* zz_lanes = zz_scratch + %s;\n' % (SCRATCH, FOLD_AT)
+                                  '  __local float zz_scratch[%s];\n  __local float* zz_lanes = zz_scratch + %s;\n' % (
+                                      SCRATCH + (' + 2912' if n in plus else '')
+                                      + (' + %d' % (7 * LANES_MAX + (TILE_FLOATS if n in tiled else A_TILE_FLOATS if n in a_tiled
+                                                                     else i8_tile_floats() if n in i8_tiled else WG_FLOATS if n in wg else 0))
+                                         if n in xmx else ''), FOLD_AT)
                                   if n in prog.needs_lanes else ''),
                               text, count=1, flags=re.S)
             if n in sub_group_16:
                 # ⭐ A KERNEL WHOSE RUNS ARE SUB-GROUPS: 16 lanes on a card built with Intel's sub-groups (▶ `run16_sum`)
                 text = '#ifdef %s\n__attribute__((intel_reqd_sub_group_size(16)))\n#endif\n' % SUB_GROUPS + text
+            elif n in xmx:
+                # ⭐ A SUB-GROUP'S KERNEL, its lanes 16 on a card built with the matrix engines' extension (▶ XMX_DEFINITION)
+                text = '#ifdef %s\n__attribute__((intel_reqd_sub_group_size(16)))\n#endif\n' % XMX + text
             out.append(text)
             continue
         if isinstance(e, c_ast.Typedef) and e.name in raw_typedefs:
@@ -1021,6 +1920,11 @@ def main():
     sg_roots = sub_group_16_rows()
     if sg_roots - set(roots):
         sys.exit('⛔ SUB_GROUP_16_ROWS names a kernel the program does not have: %s' % ', '.join(sorted(sg_roots - set(roots))))
+    xmx_roots = xmx_rows()
+    if xmx_roots - set(roots):
+        sys.exit('⛔ XMX_ROWS names a kernel the program does not have: %s' % ', '.join(sorted(xmx_roots - set(roots))))
+    if xmx_roots & sg_roots:
+        sys.exit('⛔ a kernel in both SUB_GROUP_16_ROWS and XMX_ROWS: %s' % ', '.join(sorted(xmx_roots & sg_roots)))
     if ro_roots - set(roots):
         sys.exit('⛔ READ_ONLY_ROWS names a kernel the program does not have: %s' % ', '.join(sorted(ro_roots - set(roots))))
     # ⛳ A TYPE WITH AN ALIGNMENT IS WRITTEN AS IT WAS: the parser takes no attributes, so it reads one without and the
@@ -1060,7 +1964,8 @@ def main():
     prog.read_only(ro_roots, roots)
     rewrite(prog, set(roots))
     definitions = preprocess('#include "%s"\n%s' % (os.path.join(two.PK, 'nn', 'contracts', 'defaults.cuh'), DEFINITIONS), tmp, dial)
-    text = two.long_literals(write(prog, set(roots), skip, raw, definitions, sg_roots))   # ▶ the 2.0 generator's LONG_LONG
+    text = two.long_literals(write(prog, set(roots), skip, raw, definitions, sg_roots, scratch_plus_rows(), xmx_roots, tile_scratch_rows(),
+                                   a_tile_scratch_rows(), i8_tile_scratch_rows(), wg_scratch_rows()))   # ▶ the 2.0 generator's LONG_LONG
     if os.path.exists(two.CLANG):
         cl = os.path.join(tmp, 'k.cl'); open(cl, 'w').write(text)
         for macro in ([], ['-D' + READ_ONLY]):   # the program both ways a card builds it
@@ -1069,13 +1974,20 @@ def main():
             if c.returncode != 0:
                 sys.exit('⛔ the kernels are not valid OpenCL C 1.2%s:\n' % (' with ' + macro[0] if macro else '') + c.stderr[:3000])
     lit = ''.join('    "%s\\n"\n' % l.replace('\\', '\\\\').replace('"', '\\"') for l in text.split('\n'))
+    large = large_register_rows()
+    if set(large) - set(roots):
+        sys.exit('⛔ LARGE_REGISTER_ROWS names a kernel the program does not have: %s' % ', '.join(sorted(set(large) - set(roots))))
     with open(sys.argv[1], 'w') as f:
         f.write('/* GENERATED by scripts/opencl1_kernel_source.py — do not edit, and do not check in. */\n'
                 'extern "C" const char %s__kernel_source[];\n'
                 'extern "C" const char %s__kernel_source[] =\n%s;\n'
                 '/* how many kernels it holds: the family sizes its table of made kernels from this */\n'
                 'extern "C" const unsigned %s__kernel_count;\n'
-                'extern "C" const unsigned %s__kernel_count = %du;\n' % (FAMILY, FAMILY, lit, FAMILY, FAMILY, len(roots)))
+                'extern "C" const unsigned %s__kernel_count = %du;\n'
+                '/* the kernels built a second time with the large register file, a null at the end */\n'
+                'extern "C" const char* const %s__large_register_kernels[];\n'
+                'extern "C" const char* const %s__large_register_kernels[] = { %s0 };\n'
+                % (FAMILY, FAMILY, lit, FAMILY, FAMILY, len(roots), FAMILY, FAMILY, ''.join('"%s", ' % k for k in large)))
     print('✅ %d kernels from %s and %d of the family\'s own, %d functions in reach, %d lines of OpenCL C 1.2; %d into an arena, %d through the folds, '
           '%d kernels and %d functions through the read-only arenas%s' % (
               len(roots) - len(own), ', '.join(with_doors), len(own), len(prog.reached), text.count('\n'), len(prog.needs_arena), len(prog.needs_lanes),

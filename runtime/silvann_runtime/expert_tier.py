@@ -127,8 +127,9 @@ def tier(m, name, type_, experts, top_k, hidden, inter, plan, layers, sources=No
     Made as the card's worker, it opens that card's landing pad, which every promotion is moved through (▶ `pad_bytes`)."""
     m.must("(sys__closure_bindings__add %d '%s %d)" % (m.env, LANDING_LINE, int(landing_line)), "the binding " + LANDING_LINE,
            "sys__value_true")
-    m.must("(sys__pinned_ram_pad__open %d %d %d)" % (PAD_UP, PAD_DOWN, pad_bytes(plan.slot_bytes)),
-           "the card's landing pad")
+    # the pad over a region of the registered class on the card, the chunks' bytes (▶ sys's `sys__pinned_ram_pad__open`)
+    m.must("(sys__pinned_ram_pad__open (sys__memory__reserve sys__memory__class__registered %d %d 0) %d %d)"
+           % (m.device_of(), (PAD_UP + PAD_DOWN) * pad_bytes(plan.slot_bytes), PAD_UP, PAD_DOWN), "the card's landing pad")
     off = lambda p: [p.at_up_lut - p.at_up_data, p.at_down_data - p.at_up_data, p.at_down_lut - p.at_up_data]
     pp = part_plan if part_plan is not None else plan
     if sources:

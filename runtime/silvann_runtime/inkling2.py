@@ -16,7 +16,6 @@ Answers on the card (`generate`, ▶ generate.py) and the card's sampler (▶ sa
 """
 import math
 import os
-import pickle
 
 import numpy as np
 
@@ -25,6 +24,7 @@ from .generate import GENERATE_MOST, STOPS_MOST, Generates
 from .machine import CPU_FAMILIES, OPENCL1_FAMILIES, OPENCL_FAMILIES
 from .model_folder import NL, NoRoom, Refused
 from .qwen4_exp import Qwen4Exp as _Sizes          # its buffer classes' arithmetic (`_classes`, `_pools`)
+from .family_base import _half, rotation_signs, Lending, Planes, SocketNames
 
 import nn_unpack_model as NU      # noqa: E402  (python/ on the path, as model_folder puts it)
 
@@ -32,9 +32,6 @@ GU, DN = NL.GATE_UP, NL.DOWN
 CARD, CPU = 0, 1
 ARCHITECTURES = ("inkling2_loop_text",)
 
-
-def _half(a):
-    return np.asarray(a, dtype="<f2").tobytes()
 
 
 PROJECTIONS = ("self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.o_proj.weight",
@@ -84,7 +81,7 @@ SLICE_PARTS = ("stream", "loop_start", "states", "pass_states", "handed_inputs",
 RAW_BUFFERS = frozenset(("signs", "ones512", "res", "mix_scores", "bias", "scores", "work_scratch", "experts_scratch",
                          "rows_scratch", "scores_rows"))
 
-class Inkling2(Generates):
+class Inkling2(Planes, SocketNames, Lending, Generates):
     PROGRAM = ("inkling2", "inkling2_tp", "inkling2_cpu", "sampling", "generate")   # the pack's lisp/ files (▶ `ModelFolder.program`)
     BINDINGS = 1024
     SAMPLES_ON_CARD = True          # `head_sample` — ▶ `sampling`
@@ -134,7 +131,7 @@ class Inkling2(Generates):
         # an application of a layer: layers before the loop once, the loop's a pass each, the layers after once
         span = self.LOOP_TO - self.LOOP_FROM
         self.APPLICATIONS = self.LOOP_FROM + self.PASSES * span + (self.LAYERS - self.LOOP_TO)
-        self.global_ = pickle.load(open(os.path.join(folder.path, "global.pkl"), "rb"))
+        self.global_ = NL.read_records(folder.path, "global")
         self.MOE = True                            # routed experts: what the boot's setup places (▶ autotune)
         # ⭐ WHERE THE ROUTED EXPERTS ARE (`experts_on`): "cpu" — in the CPU worker's memory (or a file's, `experts_from`),
         #   a layer's handed it by the card; "card" — every expert on the card beside the matrices, the whole model there,
@@ -808,13 +805,8 @@ class Inkling2(Generates):
         m.define_programs(self._procedures)
         self.b.release()
 
-    def _named(self, name, card):
-        """A buffer's or a table's name on card `card` of a tensor-parallel group: card 0's are the one-card names."""
-        return name if card == 0 else "%s_%d" % (name, card)
-
     def _signs(self):
-        return 1.0 - 2.0 * np.unpackbits(np.frombuffer(self.global_["__signs__"]["plane"], dtype=np.uint8),
-                                         bitorder="little").astype(np.float64)
+        return rotation_signs(self.global_)
 
     def _buffers(self, card=0):
         m, H = self.m, self.H
@@ -950,11 +942,6 @@ class Inkling2(Generates):
             at += chunk * size
         return "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
 
-    def _slice_vector(self, name):
-        """A part of the slice the program reads whole, as a vector of its halves (▶ `_buffers`: nn's typed verbs refuse a
-        buffer nobody typed) — every part of Inkling's holds halves."""
-        return "(nn__vector__view %s 0 %d nn__vector__datatype__fp16)" % (self._slice_plane(name), self.SLICE[name][1] // 2)
-
     def _expert_pieces(self, view, l, x, part):
         """Expert `x` of layer `l` as its slot's four pieces (▶ `experts_file`), the runs of the layer `view` it lies in."""
         b, p, out = self.b, self.EPLAN, []
@@ -1064,12 +1051,6 @@ class Inkling2(Generates):
         m.act_as(CARD)
         if self.CARDS == 1:                        # a group's cards each have their own (▶ `_card_experts`)
             m.array("EXPERTS_CARD", ["exk%d" % l if self.EXPERTS_ON == "card" else 0 for l in layers])
-
-    @staticmethod
-    def _socket_name(name, s):
-        """A CPU worker's buffer's or table's name on socket `s` (`experts_sockets`): the first socket's are the one CPU
-        worker's names."""
-        return name if s == 0 else "%s_%d" % (name, s)
 
     def _tier(self):
         """The card's tier (▶ nn's `nn__expert_tier`, `card_experts_gb`): each layer's experts table over its slots, a
@@ -1216,11 +1197,11 @@ class Inkling2(Generates):
                     m.zero(at[name], n)
         if self.CARDS > 1:
             m.act_as(was)
-        self._room(0, exact=True)
+        self._lend_room(0, exact=True)
 
     def state_write(self, length, blobs):
         """A conversation's state, as `state_regions` lays it out, written back — its rows withheld from the tier first."""
-        self._room(length, exact=True)
+        self._lend_room(length, exact=True)
         for (at, _), blob in zip([r for r in self.state_regions(length) if r[1]], blobs):
             self.m.write(at, blob)
 
@@ -1228,7 +1209,7 @@ class Inkling2(Generates):
     # ⚖ 2026-10-17: *"progressively shrink the l1 cache as the context grows, maybe in chunks of 8k tokens"* — as Qwen's
     # (▶ qwen3_5.py `_lend`). A full layer writes row `pos` and reads `pos + 1` rows, so the rows past a conversation's
     # length are memory nothing reads: the tier holds experts there, slots numbered from each region's end, and gives
-    # back LEND_CHUNK rows' worth before a conversation reaches them — `_room` before every write, and when a
+    # back LEND_CHUNK rows' worth before a conversation reaches them — `_lend_room` before every write, and when a
     # conversation comes onto the card (`reset`, `state_write`) the slots its length leaves are lent again.
     LEND_CHUNK = 8192
 
@@ -1257,34 +1238,7 @@ class Inkling2(Generates):
         m.act_as(was)
         self.LENT_GB = depth * len(ends) * b / 2 ** 30
         L.update(starts=starts, ends=ends, depth=depth, live=0, until=-1)
-        self._room(0, exact=True)
-
-    def _room(self, n, exact=False):
-        """The cache's first `n` positions free to be written: the lent slots in their rows withheld — the rows rounded up
-        to LEND_CHUNK, so the tier gives way a chunk at a time. `exact`: set for a conversation of `n` positions coming
-        onto the card, the slots past its rows lent again."""
-        L = self.LEND
-        if L is None or "starts" not in L or (not exact and n <= L["until"]):
-            return
-        rows = -(-max(0, n) // self.LEND_CHUNK) * self.LEND_CHUNK
-        b, need = self.EPLAN.slot_bytes, rows * L["row"]
-        deep = max(0, min(L["depth"], min((e - s - need) // b for s, e in zip(L["starts"], L["ends"]))))
-        live = deep * len(L["ends"])
-        if live != L["live"]:
-            was = self.m.worker
-            self.m.act_as(CARD)
-            got = self.m.must("(nn__element_cache__borrowed_in_use %d %d %s)" % (self.T_CEXP, live, expert_tier.BINDING), "the tier's lent slots")
-            self.m.act_as(was)
-            if got != live:
-                raise Refused("the tier holds %d lent slots, not %d" % (got, live))
-            L["live"] = live
-        free = min(e - deep * b - s for s, e in zip(L["starts"], L["ends"]))
-        L["until"] = min(self.max_context, free // L["row"])
-
-    def lent(self):
-        """The cache's rows lent to the tier now: (slots live, GB), or None where the tier is lent none."""
-        L = self.LEND
-        return None if L is None or "live" not in L else (L["live"], L["live"] * self.EPLAN.slot_bytes / 2 ** 30)
+        self._lend_room(0, exact=True)
 
     # ── a position ──────────────────────────────────────────────────────────────────────────────────────────────────
     def step(self, token, pos, greedy=True, sample=None, lag=0, head=None):
@@ -1293,7 +1247,7 @@ class Inkling2(Generates):
         position, which has none."""
         if pos >= self.max_context:
             raise Refused("position %d is past the context of %d" % (pos, self.max_context))
-        self._room(pos + 1)
+        self._lend_room(pos + 1)
         if lag:
             raise Refused("a position of this model is its own place in the conversation: no lag")
         end = "(type stream)" if head is False else head or sample or ("(head)" if greedy else "(head_logits)")
@@ -1302,7 +1256,7 @@ class Inkling2(Generates):
 
     def generate(self, token, pos, n, stop=(), sampler=None, lag=0):
         """`Generates.generate`, the rows its tokens write withheld from the tier first."""
-        self._room(pos + min(n, GENERATE_MOST) + 2)
+        self._lend_room(pos + min(n, GENERATE_MOST) + 2)
         return Generates.generate(self, token, pos, n, stop, sampler, lag)
 
     def _run(self, text, what):
@@ -1323,7 +1277,7 @@ class Inkling2(Generates):
         tokens = [int(t) for t in tokens]
         if first + len(tokens) > self.max_context:
             raise Refused("positions to %d are past the context of %d" % (first + len(tokens), self.max_context))
-        self._room(first + len(tokens))
+        self._lend_room(first + len(tokens))
         if not self.ROWS:
             for i, t in enumerate(tokens[:-1]):
                 self.step(t, first + i, head=False)

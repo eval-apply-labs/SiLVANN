@@ -18,5 +18,15 @@ static sys__heap_node nn_abi__result__draw(const sys__heap_node* argv, unsigned 
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__result__draw);
 static sys__heap_node nn_abi__buffer__copy(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__buffer__copy);
+static sys__heap_node nn_abi__buffer__read_file(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__buffer__read_file);
+static sys__heap_node nn_abi__vector__fill_random(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__fill_random);
+static sys__heap_node nn_abi__vector__fill(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__fill);
+static sys__heap_node nn_abi__vector__signs_from_bits(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__signs_from_bits);
+static sys__heap_node nn_abi__vector__angle_rows(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__vector__angle_rows);
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_RESULT__ABI__HEADER_CUH */

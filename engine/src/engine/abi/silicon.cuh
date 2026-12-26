@@ -122,6 +122,23 @@ unsigned int engine_abi__silicon__devices(const char* name) {
     return (family == SYS__SILICON_FAMILY__NONE) ? 0u : sys__device__count(family);
 }
 
+/* ⭐ WHAT DEVICE `index` OF A SILICON HAS FREE AND IN ALL (v4 part 3, R2): its family's `sys__memory__card_room`, asked on
+ * the calling thread bound to that device for the call and put back after — what the start binds a card's budget from
+ * (`sys__memory__card_<card>__bytes`). False for a silicon with no family loaded, or one with no card memory. */
+bool engine_abi__silicon__card_room(const char* name, unsigned int index, unsigned long long* free_bytes,
+                                    unsigned long long* total_bytes) {
+    const sys__silicon_family__id family = sys__silicon_family__named(name);
+    if (family == SYS__SILICON_FAMILY__NONE || index >= sys__device__count(family)) return false;
+    const uint32_t was = sys__device__bound(family);
+    if (was != index && !sys__device__bind(family, index)) return false;
+    uint64_t free_now = 0ull, total = 0ull, piece_most = 0ull, alignment = 0ull;
+    const bool room = sys__memory__card_room(family, &free_now, &total, &piece_most, &alignment);
+    if (was != index && was != 0xFFFFFFFFu) (void)sys__device__bind(family, was);
+    *free_bytes = (unsigned long long)free_now;
+    *total_bytes = (unsigned long long)total;
+    return room;
+}
+
 /* The spelling of the family the worker and the package rooms are on — or, with nothing up, the one a
  * boot would place them on. Null when no family was offered at all. */
 const char* engine_abi__silicon__name(void) {

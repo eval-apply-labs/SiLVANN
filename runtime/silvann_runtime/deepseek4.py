@@ -31,7 +31,6 @@ half does not. A sublayer's input is normed before it is a half, and its output 
 import contextlib
 import json
 import os
-import pickle
 import threading
 
 import numpy as np
@@ -40,15 +39,14 @@ from . import census, experts_file, expert_tier, progress, ram_table, sampling
 from .generate import STOPS_MOST, Generates
 from .machine import CPU_FAMILIES, EngineError, OPENCL1_FAMILIES, own_memory
 from .model_folder import NL, NoRoom, Refused, retired_value
+from .family_base import _half, expert_type, layer_lines, ram_buffers, rotation_signs, Planes, Seats
 
 ARCHITECTURES = ("deepseek_v41_text",)
 CARD = 0                           # the first card is worker 0; the CPU worker comes after the cards (`self.CPU`)
 EXPERT = "mlp.experts.%d.%s_proj.weight"
 MIX_BYTES = 256                    # ▶ AI_DEEPSEEK_4__MIX_BYTES
+SLICE_ROWS_MAX = 8192              # ▶ AI_DEEPSEEK_4__SLICE_ROWS_MAX: a streamed slice's rows `experts_rows` takes at once
 
-
-def _half(a):
-    return np.asarray(a, dtype="<f2").tobytes()
 
 
 def angles(n, rot, theta, original=0, factor=1.0, beta_fast=32, beta_slow=1):
@@ -69,9 +67,14 @@ def angles(n, rot, theta, original=0, factor=1.0, beta_fast=32, beta_slow=1):
     return np.concatenate([np.cos(a), np.sin(a)], axis=1).astype("<f4")
 
 
-class DeepSeek4(Generates):
-    PROGRAM = ("sampling", "generate")       # the model folder's lisp/ files (▶ `ModelFolder.program`)
+class DeepSeek4(Seats, Planes, Generates):
+    PROGRAM = ("deepseek4", "deepseek4_cpu", "sampling", "generate")   # the model folder's lisp/ files (▶ `ModelFolder.program`)
     SAMPLES_ON_CARD = True
+    # ⭐ THE PROMPT'S SLICE, AUTOTUNE'S `stream` FOR THIS MODEL (⚖ 2026-12-25 the user: *"cap deepseek at 8192"*): a longer slice
+    #   streams the experts fewer times. `MEASURED` the precision's 5060 Ti, DeepSeek V4.1 Flash 20k cold under 62G, experts from
+    #   the disk: 4096 81.3 · 8192 98.0 positions/s; at 16384 the plan leaves the card no tier and the prompt reads the experts
+    #   from the disk throughout, 6.9 — so SLICE_ROWS_MAX is 8192 (▶ autotune's `_stream_rows`)
+    STREAM_ROWS = 8192
     # ⛳ AN ANSWER A TOKEN AT A TIME FROM THE HOST: the n-gram memory's rows are hashed and read on the host before each
     #   position (`engram_rows`), which `generate`'s loop on the card would leave the last position's — so a session steps
     #   every token (▶ session.py's `GENERATES`)
@@ -89,9 +92,9 @@ class DeepSeek4(Generates):
         self.STREAM_ASKED = bool(stream) and bool(int(chunk)) and not card_experts
         self.SLICE_CHUNKS = (8 if stream is True else max(1, -(-int(stream) // int(chunk)))) if self.STREAM_ASKED else 1
         self.SLICE_ROWS = int(chunk) * self.SLICE_CHUNKS
-        if self.STREAM_ASKED and self.SLICE_ROWS > 4096:
-            raise Refused("a streamed slice is at most 4,096 rows (ai_deepseek_4's AI_DEEPSEEK_4__ROWS_MAX), not %d"
-                          % self.SLICE_ROWS)
+        if self.STREAM_ASKED and self.SLICE_ROWS > SLICE_ROWS_MAX:
+            raise Refused("a streamed slice is at most %d rows (ai_deepseek_4's AI_DEEPSEEK_4__SLICE_ROWS_MAX), not %d"
+                          % (SLICE_ROWS_MAX, self.SLICE_ROWS))
         self.T_STREAM = self.T_SLICE = self.SLICE = self.SLICE_AT = None
         self.SLICE_ATS = {}
         if folder.architecture not in ARCHITECTURES:
@@ -158,7 +161,7 @@ class DeepSeek4(Generates):
                     raise Refused("layer %d reads its candidates at ratio %d, its candidate source at %d" % (l, r, self.RATIO[self.CAND_FROM]))
         if self.MINTER % 2 or (self.QH * self.HD) % self.G:
             raise Refused("the shapes do not divide: inner %d, %d heads of %d in %d groups" % (self.MINTER, self.QH, self.HD, self.G))
-        g = pickle.load(open(os.path.join(folder.path, "global.pkl"), "rb"))
+        g = NL.read_records(folder.path, "global")
         self.global_ = g
         self.head_rec, self.emb_rec = g["lm_head.weight"], g["model.language_model.embed_tokens.weight"]
         self.VOCAB = int(self.head_rec["rows"])
@@ -394,7 +397,7 @@ class DeepSeek4(Generates):
         whole = json.load(open(os.path.join(folder.path, "config.json")))       # the text model's config is its part
         self.VC, self.IMAGE_TOKEN = whole.get("vision_config"), whole.get("image_token_id")
         self.VIS = bool(self.PICTURE_PIXELS and self.CHUNK and self.P == 1 and 0 in self.run_layers and self.VC
-                        and self.IMAGE_TOKEN is not None and os.path.isfile(os.path.join(folder.path, "vision.pkl")))
+                        and self.IMAGE_TOKEN is not None and NL.has_records(folder.path, "vision"))
         if self.VIS and self.SEATS > 1:
             # ⛳ the tower's scratch is one, and its words run as the host's program rather than a seat's step
             raise Refused("a seated boot reads no pictures yet: picture_pixels 0 with seats above 1")
@@ -602,7 +605,7 @@ class DeepSeek4(Generates):
                 #   the next. A slot of its own, not the pool's buffers, whose large class takes the largest one's size
                 S, H, K = self.SLICE_ROWS, self.H, self.TOPK
                 hand, P = ((2 * H + 2 * K + 7) & ~7) + 8 * K, S * K
-                parts = [("srows", S * self.MULT * H * 4), ("amix", S * MIX_BYTES), ("bmix", S * MIX_BYTES), ("hands", S * hand),
+                parts = [("srows", S * self.MULT * H * 4), ("amix", S * MIX_BYTES), ("bmix", S * MIX_BYTES), ("handed_inputs", S * hand),
                          ("xrows", S * H * 2), ("rrows", S * H * 2),
                          ("scratch", 2 * S * H + 18 * P + 8 * P * self.MINTER + 4 * P * H + 64)]
                 parts += [("erows%d" % l, S * self.ENG.width * 2) for l in run if self.ENG is not None and l in self.ENGRAM]
@@ -630,22 +633,16 @@ class DeepSeek4(Generates):
 
     @staticmethod
     def _section(big, arena, types, kinds, many=128, bigs=3, mains=2, resids=8):
-        typed = "".join("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:%d\n"
-                        % (t, p.up_bytes, t, p.down_bytes, t, n) for t, p, n in types)
+        typed = "".join(expert_type(t, p.up_bytes, p.down_bytes, n) for t, p, n in types)
         return ("nn__buffer_resid__size_bytes:2097152\nnn__buffer_resid__qty:%d\n"
                 "nn__buffer_main__size_bytes:4194304\nnn__buffer_main__qty:%d\n"
                 "nn__buffer_attn_out__size_bytes:1048576\nnn__buffer_attn_out__qty:%d\n"
                 "nn__buffer_logits__size_bytes:%d\nnn__buffer_logits__qty:%d\n"
                 "nn__buffer_partials__size_bytes:1048576\nnn__buffer_partials__qty:8\n"
                 "nn__expert_cache_l1__size_mb:%d\n"
-                "nn__cartridge_sink__tokens:1\nnn__cartridge_sink__bytes_per_token_layer:64\n"
-                "nn__cartridge_tq4__tokens:1\nnn__cartridge_tq4__bytes_per_token_layer:64\n"
-                "nn__cartridge_tq6__tokens:1\nnn__cartridge_tq6__bytes_per_token_layer:64\n"
-                "nn__cartridge_fp32__tokens:1\nnn__cartridge_fp32__bytes_per_token_layer:64\n"
-                "nn__model__kv_cache_layers_fullattn:%d\nnn__model__kv_cache_layers_deltanet:0\n"
-                "nn__conversation__text_size_kb:4\nnn__deltanet_state__bytes_per_layer:64\n"
-                "nn__model__layer_types:%s\nnn__expert__types:%d\n%s"
-                % (resids, mains, many, big, bigs, (arena + (256 << 20)) >> 20, len(kinds), kinds, len(types), typed))
+                % (resids, mains, many, big, bigs, (arena + (256 << 20)) >> 20)
+                + layer_lines(len(kinds), 0, kinds)
+                + "nn__expert__types:%d\n%s" % (len(types), typed))
 
     def workers(self):
         return [(self.m.silicon, d) for d in self.CARD_DEVS] + [(self.m.cpu, c["dev"]) for c in self.CPUS]
@@ -676,10 +673,7 @@ class DeepSeek4(Generates):
                                    many=128 + 32 * (self.CARD_SEATS - 1), bigs=(4 if ask else 3) + len(large),
                                    mains=2 + sum(1 for n in mine if (2 << 20) < n <= (4 << 20)),
                                    resids=8 + sum(1 for n in mine if (1 << 20) < n <= (2 << 20)))
-            out[k] += ("nn__ram_buffer_result__size_bytes:64\nnn__ram_buffer_result__qty:1\n"
-                       "nn__ram_buffer_experts__size_bytes:64\nnn__ram_buffer_experts__qty:1\n"
-                       "nn__ram_buffer_table__size_bytes:%d\nnn__ram_buffer_table__qty:1\n"
-                       % (self.TABLE_BYTES if k == 0 and not self.EMBED_CPU else 256))
+            out[k] += ram_buffers(self.TABLE_BYTES if k == 0 and not self.EMBED_CPU else 256)
         for k in range(1, self.NC):                     # a conversation a card: every card the whole model, as card 0
             out[k] = out[0]
         # the CPU's: each card past the first its own hand-off too (▶ `_load_seat_cards`) — a prompt's hands, routed rows and
@@ -691,9 +685,7 @@ class DeepSeek4(Generates):
                                         many=16 + 4 * (self.CARD_SEATS - 1) + 8 * more,
                                         bigs=3 + (3 if R else 0) + (more if R else 0), resids=8 + (2 * more if R else 0))
             if self.EMBED_CPU and c["part"] == 0:      # the embedding's table, the CPU worker's (▶ `__init__`)
-                out[c["w"]] += ("nn__ram_buffer_result__size_bytes:64\nnn__ram_buffer_result__qty:1\n"
-                                "nn__ram_buffer_experts__size_bytes:64\nnn__ram_buffer_experts__qty:1\n"
-                                "nn__ram_buffer_table__size_bytes:%d\nnn__ram_buffer_table__qty:1\n" % self.TABLE_BYTES)
+                out[c["w"]] += ram_buffers(self.TABLE_BYTES)
         return out
 
     # ── ② the load ───────────────────────────────────────────────────────────────────────────────────────────
@@ -800,6 +792,9 @@ class DeepSeek4(Generates):
         if self.CARD_GB:
             m.act_as(CARD)
             expert_tier.bind(m, {k: self.sfx("tier_card", k) for k in range(self.P)}, len(self.workers()))
+        if self.P == 1:
+            m.act_as(CARD)
+            self._program_bindings(CARD)
         if self.P > 1:
             # ⭐ THE GROUP: each card joins it on its own worker, card 0 first (▶ `Machine.join_group`)
             m.node_array("TP_POS", 1)
@@ -903,6 +898,8 @@ class DeepSeek4(Generates):
             m.act_as(card)
             if self.CARD_GB:                        # its tier bound to it alone
                 expert_tier.bind(m, {card: "tier_card"}, len(self.workers()))
+            self._program_bindings(card)            # its arrays over its own tables, frozen in its views
+            m.act_as(card)
             if card == self.NC - 1:
                 m.define_programs(self._procedures)
                 m.act_as(card)
@@ -1055,8 +1052,7 @@ class DeepSeek4(Generates):
         """Card `k`'s buffers, by its own names (▶ `sfx`): card 0's are the names themselves, and only card 0 has the head's,
         the sampler's and the answer's."""
         m, H, n = self.m, self.H, lambda name: self.sfx(name, k)
-        signs = 1.0 - 2.0 * np.unpackbits(np.frombuffer(self.global_["__signs__"]["plane"], dtype=np.uint8),
-                                          bitorder="little").astype(np.float64)
+        signs = rotation_signs(self.global_)
         self.signs = signs
         final_w = np.frombuffer(np.asarray(self.global_["model.language_model.norm.weight"]["vbr_data"]).tobytes(),
                                 dtype="<f2").astype(np.float64)[:H]
@@ -1139,7 +1135,7 @@ class DeepSeek4(Generates):
         # the MoE site's scratch: its first `hidden` halves the shared expert's answer, kept from `shared` to `close` —
         #   across a seat's step's end (▶ `_chain_procedures`), so a seat's own
         own(2 * (4 * H + self.EXPERTS) + 8 * I + 256, "mscratch")
-        cb["hand"] = own(2 * (H + self.TOPK), "hand")
+        cb["handed_input"] = own(2 * (H + self.TOPK), "handed_input")
         if k == 0 and self.EMBED_CPU:
             m.node_array("EMB_TOK", 1)              # the token the CPU worker decodes the row of (▶ `_procedures`)
         if k == 0 and self.CHUNK:
@@ -1149,7 +1145,7 @@ class DeepSeek4(Generates):
             self.SROWS_AT = m.buffer(R * self.MULT * H * 4, "srows")
             m.buffer(R * MIX_BYTES, "amix")
             m.buffer(R * MIX_BYTES, "bmix")
-            m.buffer(R * self.HANDB, "hands")
+            m.buffer(R * self.HANDB, "handed_inputs")
             m.buffer(R * H * 2, "rrows")
             for s in range(1, self.SOCKETS):          # every other socket's share of a chunk's routed rows
                 m.buffer(R * H * 2, "rrows%d" % s)
@@ -1168,7 +1164,7 @@ class DeepSeek4(Generates):
                 m.buffer(R * self.MULT * H * 4, n("srows"))
                 m.buffer(R * MIX_BYTES, n("amix"))
                 m.buffer(R * MIX_BYTES, n("bmix"))
-                m.buffer(R * self.HANDB, n("hands"))
+                m.buffer(R * self.HANDB, n("handed_inputs"))
                 m.buffer(R * H * 2, n("xrows"))
                 m.buffer(R * H * 2, n("zrows"), _half(np.zeros(R * H)))
                 m.buffer(self.AWORK, n("awork"))
@@ -1177,8 +1173,10 @@ class DeepSeek4(Generates):
             cb["routed_k"] = m.vector(H, "fp16", n("routed_k"))
         for seat in range(self.CARD_SEATS):
             m.node_array(self.seat_name(n("picks"), seat), self.TOPK)
-            if self.SEATS > 1:          # a seat's chain carries its position and how it ends (▶ `_chain_procedures`)
-                m.node_array(self.seat_name("HERE", seat), 2)
+            if self.SEATS > 1 or (self.P == 1 and k == 0):
+                # a seat's position and how its chain ends (▶ `_chain_procedures`), and the layer the sockets compute
+                #   (▶ lisp/deepseek4_cpu.lisp)
+                m.node_array(self.seat_name("HERE", seat), 3)
         if self.ENG is not None:
             cb["eng"] = {}
             for l in self.run_layers:
@@ -1194,7 +1192,7 @@ class DeepSeek4(Generates):
             m.buffer(2 * (self.ENG.width + (self.MULT + 1) * H) + 256, n("escratch"))
         if k == 0:
             # card 0's, by the names the rest of this runtime reads them by
-            self.at = {nm: cb[nm] for nm in ("u", "hu", "e", "hm", "hn", "hnr", "routed", "hand")}
+            self.at = {nm: cb[nm] for nm in ("u", "hu", "e", "hm", "hn", "hnr", "routed", "handed_input")}
             self.STREAMS_AT, self.MIXA_AT, self.MIXB_AT, self.MIXIN_AT = cb["streams"], cb["mixa"], cb["mixb"], cb["mix_in"]
             self.ANGLES_AT = self.ang_at[0]
             self.ENG_AT = cb.get("eng", {})
@@ -1208,9 +1206,9 @@ class DeepSeek4(Generates):
             got = m.vector(H, "fp16", self.seat_name(c("routed"), seat))
             if seat == 0:
                 self.at[c("routed")] = got
-            m.buffer(2 * (H + self.TOPK), self.seat_name(c("hand"), seat))
+            m.buffer(2 * (H + self.TOPK), self.seat_name(c("handed_input"), seat))
         if self.CHUNK:
-            m.buffer(self.CHUNK * self.HANDB, c("hands"))
+            m.buffer(self.CHUNK * self.HANDB, c("handed_inputs"))
             m.buffer(self.CHUNK * H * 2, c("rrows"))
             m.buffer(self.RSCRATCH, c("rscratch"))
         m.vector(H, "fp16", c("zero"), _half(np.zeros(H)))
@@ -1414,11 +1412,6 @@ class DeepSeek4(Generates):
                                    else self.BACKING[(self.CPU, l)] for l in self.run_layers}
                          if disk and self.T_STREAM is not None else None)
 
-    def _slice_plane(self, name):
-        """A part of the slice (▶ `_plan`'s SLICE) as a plane of its slot: a view the rows' verbs read and write."""
-        at, size = self.SLICE[name]
-        return "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
-
     def _from_speeds(self):
         """`card_shared` "auto" in a group and `card_landing` "auto": a CPU pick against a card expert and an expert's
         copy, timed here (▶ `expert_tier.speeds` — the first fed layer's first experts, the head's product on card 0
@@ -1427,7 +1420,7 @@ class DeepSeek4(Generates):
         m, card = self.m, self._seat_card if self.NC > 1 else CARD
         l = next((l for l in self.run_layers if l in self._FED[0]), self.run_layers[0])
         cpu_s, card_s = expert_tier.speeds(m, card, self.CPU, "picks", list(range(self.TOPK)),
-                                           "(ai_deepseek_4__experts c_hand picks ex%d_0 c_routed)" % l,
+                                           "(ai_deepseek_4__experts c_handed_input picks ex%d_0 c_routed)" % l,
                                            self.EPLAN.slot_bytes / expert_tier.head_bytes(self.HPLAN))
         calibrated = (getattr(self, "CALIBRATION", None) or {}).get("copy_ms")
         copy_s = calibrated / 1e3 if calibrated else expert_tier.copy_seconds(m, card, self.HEAD_AT + self.HPLAN.at_up_data,
@@ -1449,15 +1442,6 @@ class DeepSeek4(Generates):
             self._tier(k)
         m.act_as(CARD)
         expert_tier.bind(m, {k: self.sfx("tier_card", k) for k in range(self.P)}, len(self.workers()))
-
-    def _int_array(self, name, values):
-        """A node array of integers, bound by name — filled a hundred at a time, as a program must fit one heap chunk."""
-        m = self.m
-        m.node_array(name, len(values))
-        for at in range(0, len(values), 100):
-            m.must("(begin %s (< 0 1))" % " ".join("(sys__node_array__set %s %d %d)" % (name, i, v)
-                                                     for i, v in enumerate(values[at:at + 100], at)),
-                   "the array %s" % name, "sys__value_true")
 
     def _compressed(self, l, k=0, seat=0):
         """A compressing layer's cells past its table (▶ AI_DEEPSEEK_4__CMP__*): its source's cache, the source's own
@@ -1491,24 +1475,24 @@ class DeepSeek4(Generates):
 
     # ── ③ the program ────────────────────────────────────────────────────────────────────────────────────────
     def _layer(self, l):
-        """Layer `l` at the position `pos` on card 0: its attention site, its MoE site with the CPU's experts — under tensor
-        parallelism each site's output the group's sum."""
+        """A group's layer `l` at the position `pos` on card 0: its attention site, its MoE site with the CPU's experts, each
+        site's output the group's sum."""
         H, CPU = self.H, self.CPU
-        tp = " GROUP tsum" if self.P > 1 else ""
+        tp = " GROUP tsum"
         engram = "(ai_deepseek_4__engram streams en%d) " % l if l in self.ENGRAM else ""
-        mine = "(ai_deepseek_4__experts hand picks ek%d routed_k) " % l if self.NK else ""
+        mine = "(ai_deepseek_4__experts handed_input picks ek%d routed_k) " % l if self.NK else ""
         add = " (nn__vector__add routed routed_k routed)" if self.NK or self.CARD_GB else ""
         # ⭐ A TIER'S CARD FIRST: its visit marks the picks the cards compute before the CPU reads them, and the card's share
         #   is queued; the CPU starts after it, and the writes a promotion held back go once the CPU is done
-        tier = "(ai_deepseek_4__experts hand picks exk%d routed_k %s) " % (l, expert_tier.BINDING) if self.CARD_GB else ""
+        tier = "(ai_deepseek_4__experts handed_input picks exk%d routed_k %s) " % (l, expert_tier.BINDING) if self.CARD_GB else ""
         written = " (nn__expert_tier__written %s)" % expert_tier.BINDING if self.CARD_GB else ""
         # ⭐ EVERY EXPERT ON THE CARDS (`card_experts` all of them): the cards' sum is the layer's, and the CPU — which holds
         #   none — is not started and waited for at every layer
         if self.NK == self.EXPERTS:
-            return (engram + "(ai_deepseek_4__attention streams at%d pos%s) (ai_deepseek_4__route streams mo%d hand picks) %s"
-                    "(ai_deepseek_4__shared hand mo%d) (ai_deepseek_4__close streams mo%d routed_k%s)" % (l, tp, l, mine, l, l, tp))
-        return (engram + "(ai_deepseek_4__attention streams at%d pos%s) (ai_deepseek_4__route streams mo%d hand picks) %s"
-                "(let (%s) %s(ai_deepseek_4__shared hand mo%d) %s%s %s)%s (ai_deepseek_4__close streams mo%d routed%s)"
+            return (engram + "(ai_deepseek_4__attention streams at%d pos%s) (ai_deepseek_4__route streams mo%d handed_input picks) %s"
+                    "(ai_deepseek_4__shared handed_input mo%d) (ai_deepseek_4__close streams mo%d routed_k%s)" % (l, tp, l, mine, l, l, tp))
+        return (engram + "(ai_deepseek_4__attention streams at%d pos%s) (ai_deepseek_4__route streams mo%d handed_input picks) %s"
+                "(let (%s) %s(ai_deepseek_4__shared handed_input mo%d) %s%s %s)%s (ai_deepseek_4__close streams mo%d routed%s)"
                 % (l, tp, l, tier, self._socket_starts("xf%d" % l, "expert_sum"), mine, l, self._socket_waits("expert_sum"),
                    written, self._socket_gather("expert_sum", "routed", 2 * H, H), add, l, tp))
 
@@ -1550,30 +1534,92 @@ class DeepSeek4(Generates):
         for l in self.run_layers:
             if l in self.ENGRAM:
                 out.append("(ai_deepseek_4__engram %s %s)" % (n("streams"), n("en%d" % l)))
-            mine = ("(ai_deepseek_4__experts %s %s %s %s) " % (n("hand"), n("picks"), n("ek%d" % l), n("routed_k")) if self.NK else
-                    "(ai_deepseek_4__experts %s %s %s %s %s) " % (n("hand"), n("picks"), n("exk%d" % l), n("routed_k"), expert_tier.BINDING)
+            mine = ("(ai_deepseek_4__experts %s %s %s %s) " % (n("handed_input"), n("picks"), n("ek%d" % l), n("routed_k")) if self.NK else
+                    "(ai_deepseek_4__experts %s %s %s %s %s) " % (n("handed_input"), n("picks"), n("exk%d" % l), n("routed_k"), expert_tier.BINDING)
                     if self.CARD_GB else "")
             out.append("(ai_deepseek_4__attention %s %s %s GROUP %s) (ai_deepseek_4__route %s %s %s %s) %s(ai_deepseek_4__shared %s %s) "
                        "(ai_deepseek_4__close %s %s %s GROUP %s)%s"
-                       % (n("streams"), n("at%d" % l), pos, n("tsum"), n("streams"), n("mo%d" % l), n("hand"), n("picks"), mine,
-                          n("hand"), n("mo%d" % l), n("streams"), n("mo%d" % l), n("routed_k") if self.NK or self.CARD_GB else n("zero_h"),
+                       % (n("streams"), n("at%d" % l), pos, n("tsum"), n("streams"), n("mo%d" % l), n("handed_input"), n("picks"), mine,
+                          n("handed_input"), n("mo%d" % l), n("streams"), n("mo%d" % l), n("routed_k") if self.NK or self.CARD_GB else n("zero_h"),
                           n("tsum"), " (nn__expert_tier__written %s)" % expert_tier.BINDING if self.CARD_GB else ""))
         return " ".join(out)
 
     def _procedures(self):
-        m, H = self.m, self.H
-        # the token's row of the embedding table, un-rotated (Rᵀu = S ⊙ H·u), into e — and into every stream; with the
-        # table the CPU worker's (EMBED_CPU), decoded there (`xe`, answered as c_emb) and copied across
-        if self.EMBED_CPU:
-            m.act_as(self.CPU)
-            m.closure_form("xe", "(let ((tok (nth EMB_TOK 0))) (nn__vector__convert (nn__vector__matrix_row c_embedding tok) c_emb) c_emb)")
-            m.act_as(CARD)
-            m.defun("(defun (embed_e tok) (begin (sys__node_array__set EMB_TOK 0 tok) "
-                    "(let ((emb_row (sys__scheduler__add %d names xe))) (nn__buffer__copy (sys__answer__wait emb_row) u %d)) "
-                    "(nn__hadamard__rotate u ones512 hu %d) (nn__vector__pointwise_multiply hu signs_row e)))" % (self.CPU, 2 * H, H))
+        """The program: one card's is lisp/deepseek4.lisp and the sockets' lisp/deepseek4_cpu.lisp, with the sampler's and
+        `generate`; a tensor-parallel group's is composed (▶ `_group_procedures`). Read from `programs.lisp` instead by
+        the boots that have the same key (▶ `Machine.define_programs`)."""
+        if self.P > 1:
+            return self._group_procedures()
+        m = self.m
+        m.load_source(self.folder.program("deepseek4"))
+        m.load_source(self.folder.program("sampling"))
+        m.load_source(self.folder.program("generate"))
+        m.worker_moved = {1: self.CPU}               # the file's worker 1 the first socket, after the cards
+        m.load_source(self.folder.program("deepseek4_cpu"))
+        m.act_as(CARD)
+
+    def _program_bindings(self, card):
+        """What lisp/deepseek4.lisp reads (▶ its head): the shape and the settings, a layer's tables gathered into arrays
+        indexed by its place in the layers this machine runs — each seat's own, for its views — and each socket's
+        worker, the cell its answer is kept in, its buffers and its experts tables. `card` the card these are bound for:
+        card 0, or — a conversation a card — the card loaded now."""
+        m, H, run, sn = self.m, self.H, self.run_layers, self.seat_name
+        head = lambda at, size: "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_HEAD, at, size)   # noqa: E731
+        m.bind_values(dict(HIDDEN=H, HIDDEN_BYTES=2 * H, MULT=self.MULT, EPSILON=self.EPSILON, RUN=len(run),
+                           HEAD_CODES=head(self.HPLAN.at_up_data, self.HPLAN.up_data),
+                           HEAD_SCALES=head(self.HPLAN.at_down_lut, self.HPLAN.down_lut), HEAD_BITS=self.HEAD_BITS,
+                           HANDED_INPUT_BYTES=2 * (H + self.TOPK), HANDED_INPUT_ROW=self.HANDB, HANDED_INPUT_PICKS_AT=self.HANDB - 8 * self.TOPK,
+                           STREAM_FLOATS=self.MULT * H, STREAM_HALVES=2 * self.MULT * H, MIX_HALVES=MIX_BYTES // 2,
+                           ENGRAM_WIDTH=self.ENG.width if self.ENG is not None else 0,
+                           EMBED_ON_CPU=bool(self.EMBED_CPU), CARD_EXPERTS=bool(self.NK), ALL_ON_CARD=self.NK == self.EXPERTS,
+                           CARD_TIER=bool(self.CARD_GB), CHUNKED=bool(self.CHUNK), SLICED=self.T_SLICE is not None,
+                           PICTURES=bool(self.VIS), SEATED=self.SEATS > 1, CHAIN_CARD=card if self.NC > 1 else CARD,
+                           SOCKETS=len(self.CPUS), FIRST_SOCKET=self.CPU,
+                           SLICE_LINE=(self.SLICE_ROWS * self.TOPK + 1) + expert_tier.NOTE_STREAM))
+        layer = lambda name, on=True: [name % l if on and (on is True or l in on) else 0 for l in run]   # noqa: E731
+        m.array("LAYER", list(run))
+        m.array("ENGRAM", [l in self.ENGRAM for l in run])
+        for seat in range(self.CARD_SEATS):           # a seat's own tables and its n-gram rows, under its own names
+            m.array(sn("AT", seat), [sn("at%d" % l, seat) for l in run])
+            m.array(sn("MO", seat), [sn("mo%d" % l, seat) for l in run])
+            m.array(sn("EN", seat), [sn("en%d" % l, seat) if l in self.ENGRAM else 0 for l in run])
+            m.array(sn("ENG", seat), [sn("eng%d" % l, seat) if l in self.ENGRAM else 0 for l in run])
+        m.array("MV", layer("mv%d", bool(self.VIS)))
+        m.array("EROWS", layer("erows%d", self.ENGRAM if self.CHUNK and self.ENG is not None else False))
+        m.array("EK", layer("ek%d", bool(self.NK)))
+        m.array("EXK", layer("exk%d", bool(self.CARD_GB)))
+        m.array("EXS", layer("exs%d", bool(self.CARD_GB) and self.T_SLICE is not None))
+        if self.T_SLICE is not None:                  # the slice's parts, each a plane of its slot
+            m.bind_values({"S_" + name.upper(): self._slice_plane(name)
+                           for name in ("srows", "amix", "bmix", "handed_inputs", "xrows", "rrows")})
+            m.array("S_EROWS", [self._slice_plane("erows%d" % l) if l in self.ENGRAM and "erows%d" % l in self.SLICE else 0
+                                for l in run])
         else:
-            m.defun("(defun (embed_e tok) (begin (nn__vector__convert (nn__vector__matrix_row EMBEDDING tok) u) "
-                    "(nn__hadamard__rotate u ones512 hu %d) (nn__vector__pointwise_multiply hu signs_row e)))" % H)
+            m.array("S_EROWS", [0 for _ in run])
+        sockets = range(len(self.CPUS))
+        m.array("SOCKET", [c["w"] for c in self.CPUS])
+        for seat in range(self.CARD_SEATS):           # each socket's answer, its buffers on the card and its own, a seat's
+            m.node_array(sn("ASKED", seat), len(self.CPUS))
+            m.array(sn("ROUTED_INTO", seat), [sn("routed" if s == 0 else "routed%d" % s, seat) for s in sockets])
+            m.array(sn("C_HANDED_INPUT", seat), [sn(self.cn(s, "handed_input"), seat) for s in sockets])
+            m.array(sn("C_ROUTED", seat), [sn(self.cn(s, "routed"), seat) for s in sockets])
+        m.array("RROWS_INTO", ["rrows" if s == 0 else "rrows%d" % s for s in sockets] if self.CHUNK else [0 for _ in sockets])
+        m.array("C_HANDED_INPUTS", [self.cn(s, "handed_inputs") if self.CHUNK else 0 for s in sockets])
+        m.array("C_RROWS", [self.cn(s, "rrows") if self.CHUNK else 0 for s in sockets])
+        for s in sockets:                             # each socket's experts tables a layer: a position's, a chunk's
+            m.array("EX_%d" % s, ["ex%d_%d" % (l, s) for l in run])
+            m.array("EXR_%d" % s, ["exr%d_%d" % (l, s) if self.CHUNK else 0 for l in run])
+        m.array("EX", ["EX_%d" % s for s in sockets])
+        m.array("EXR", ["EXR_%d" % s for s in sockets])
+
+    def _group_procedures(self):
+        """A tensor-parallel group's program, composed: card 0's procedures over the group's sums, and every other card's
+        layers a closure form each it starts on them (▶ `_tp_layers`, `_tp_rows`, `_tp_slice`)."""
+        m, H = self.m, self.H
+        # the token's row of the embedding table, un-rotated (Rᵀu = S ⊙ H·u), into e — and into every stream (a group's
+        #   embedding is the card's: `embed_on` "cpu" is refused with a group)
+        m.defun("(defun (embed_e tok) (begin (nn__vector__convert (nn__vector__matrix_row EMBEDDING tok) u) "
+                "(nn__hadamard__rotate u ones512 hu %d) (nn__vector__pointwise_multiply hu signs_row e)))" % H)
         m.defun("(defun (embed tok) (begin (embed_e tok) %s (type e)))" % self._spread(0))
         # the head: the streams collapsed by the last site's mix (the model's `hc_pre` before its norm), the norm, the logits
         logits = ("(nn__vector__attention_hyper_connection_collapse_fp32 streams mixb hm %d %d) (nn__vector__rmsnorm_fp32_fp16_fp16 hm fnw %r hn) "
@@ -1592,12 +1638,12 @@ class DeepSeek4(Generates):
             c = lambda name, s=s: self.cn(s, name)
             m.act_as(cpu["w"])
             for l in self.run_layers:
-                m.closure_form("xf%d_%d" % (l, s), "(begin (nn__buffer__copy hand %s %d) (ai_deepseek_4__experts %s picks ex%d_%d %s) %s)"
-                               % (c("hand"), 2 * (self.H + self.TOPK), c("hand"), l, s, c("routed"), c("routed")))
+                m.closure_form("xf%d_%d" % (l, s), "(begin (nn__buffer__copy handed_input %s %d) (ai_deepseek_4__experts %s picks ex%d_%d %s) %s)"
+                               % (c("handed_input"), 2 * (self.H + self.TOPK), c("handed_input"), l, s, c("routed"), c("routed")))
                 if self.CHUNK:                # a chunk's experts: its hands across, every expert they picked once
-                    m.closure_form("xr%d_%d" % (l, s), "(begin (nn__buffer__copy hands %s (* (nth ROWS_N 0) %d)) "
+                    m.closure_form("xr%d_%d" % (l, s), "(begin (nn__buffer__copy handed_inputs %s (* (nth ROWS_N 0) %d)) "
                                    "(ai_deepseek_4__experts_rows %s exr%d_%d %s (nth ROWS_N 0)) %s)"
-                                   % (c("hands"), self.HANDB, c("hands"), l, s, c("rrows"), c("rrows")))
+                                   % (c("handed_inputs"), self.HANDB, c("handed_inputs"), l, s, c("rrows"), c("rrows")))
         m.act_as(self.CPU)
         # ⭐ EVERY OTHER CARD OF THE GROUP: its layers, a closure form — from card 0's embedding (`tp_first`: the group's reduce of
         #   its zeros with card 0's embedding, into every stream) or from the streams already there (`tp_given`)
@@ -1616,14 +1662,6 @@ class DeepSeek4(Generates):
         for l in self.run_layers:
             m.defun("(defun (lay%d pos) (begin %s (type streams)))" % (l, self._layer(l)))
         lays = " ".join("(lay%d pos)" % l for l in self.run_layers)
-        if self.P == 1:
-            m.defun("(defun (layers pos) (begin %s (type streams)))" % lays)
-            m.defun("(defun (position tok pos) (begin (embed tok) %s (type streams)))" % lays)
-            if self.CHUNK:
-                self._rows_procedures()
-            if self.SEATS > 1:
-                self._chain_procedures()
-            return
         # every other card handed its closure form, its answer bound as `group_card<k>` for the let's body (`asks`), and waited
         #   on once card 0's own layers are done (`wait`)
         asks = lambda pic: " ".join("(group_card%d (sys__scheduler__add %d names %s))" % (k, k, self.sfx(pic, k)) for k in range(1, self.P))
@@ -1635,42 +1673,8 @@ class DeepSeek4(Generates):
         if self.CHUNK:
             self._rows_procedures(asks("tp_rows"), wait)
 
-    def _chain_procedures(self):
-        """⭐ A SEAT'S POSITION AS A CHAIN OF STEPS (NN-155 ④, as the Qwen MoE's): `lay{l}` cut where it waits. A step runs
-        a layer's n-gram memory, its attention and its router, hands the CPU the layer's experts, runs the shared expert
-        and ends continued on the CPU's answer (▶ sys's `sys__scheduler__continue`); the next step — `chain_close{l}`, once
-        that answer is filled, each answer's name bound to the buffer it came to — copies the routed sum across from it,
-        closes the layer and asks the next layer's experts. So the card's worker is free while the CPU computes, and another
-        seat's step runs meanwhile. The same verbs over the same buffers in the same order as `lay{l}`: the chain's
-        arithmetic is the whole position's. Each seat runs in a view of its own (▶ `_seat_views`): the program's names
-        bound to that seat's buffers and tables, `names` the view the CPU computes its experts in. What its steps carry
-        between them is in HERE: 0 the position, 1 how it ends (▶ `chain_ends`). ⛔ A PARAMETER IS A NAME LIKE ANY OTHER,
-        bound while its procedure runs: hence `ending`, not `e`."""
-        m, H, run = self.m, self.H, self.run_layers
-        m.defun("(defun (chain_ends ending) (if (eq? ending 1) (head) (begin (if (eq? ending 2) (head_logits) (type streams)) 0)))")
-        # ⭐ A CARD'S TIER IN THE CHAIN (NN-167): its visit marks the picks it computes before the CPU is handed the layer,
-        #   as `lay{l}` does; the writes a promotion held back go once the CPU's answer is in, and the card's share is added
-        tier = (lambda l: "(ai_deepseek_4__experts hand picks exk%d routed_k %s) " % (l, expert_tier.BINDING)) if self.CARD_GB else (lambda l: "")
-        written = "(nn__expert_tier__written %s) " % expert_tier.BINDING if self.CARD_GB else ""
-        add = " (nn__vector__add routed routed_k routed)" if self.CARD_GB else ""
-        for i, l in enumerate(run):
-            engram = "(ai_deepseek_4__engram streams en%d) " % l if l in self.ENGRAM else ""
-            m.defun("(defun (chain_ask%d) (begin %s(ai_deepseek_4__attention streams at%d (nth HERE 0)) "
-                    "(ai_deepseek_4__route streams mo%d hand picks) %s(let (%s) "
-                    "(begin (ai_deepseek_4__shared hand mo%d) (sys__scheduler__continue %s 0 chain_close%d '(%s))))))"
-                    % (l, engram, l, l, tier(l), self._socket_starts("xf%d" % l, "expert_sum"),
-                       l, self.CHAIN_CARD, l, " ".join(self._answers("expert_sum"))))
-            after = "(chain_ask%d)" % run[i + 1] if i + 1 < len(run) else "(chain_ends (nth HERE 1))"
-            # inline, as every step of a seat's (▶ `_run`): it keeps the card's scratch between its verbs (NN-159)
-            m.closure_form("chain_close%d" % l, "(sys__scheduler__compute_inline '(begin %s%s%s "
-                           "(ai_deepseek_4__close streams mo%d routed) %s))"
-                           % (written, self._socket_gather("expert_sum", "routed", 2 * H, H, held=True), add, l, after))
-        # the position's first step: its token in, the first layer's experts asked
-        m.defun("(defun (chain_position tok pos ending) (begin (sys__node_array__set HERE 0 pos) "
-                "(sys__node_array__set HERE 1 ending) (embed tok) (chain_ask%d)))" % run[0])
-
-    def _rows_procedures(self, asks="", wait=""):
-        """A chunk of positions as rows (▶ `prefill`): `(rows_chunk first n)` embeds the chunk's tokens (TOKS) into the
+    def _rows_procedures(self, asks, wait):
+        """A group's chunk of positions as rows (▶ `prefill`): `(rows_chunk first n)` embeds the chunk's tokens (TOKS) into the
         rows' streams, every row's first mix the one-hot `mix_in`, runs every layer over them — `(rl{l} first n)`: the
         n-gram memory a row at a time where the layer has it; the attention site over the rows (`attention_rows`, its
         matrices once a chunk, each row's attention in position order, its mix in its record of `amix`); the router over
@@ -1682,15 +1686,14 @@ class DeepSeek4(Generates):
         and `wait` the waits on them, ▶ `_tp_rows`): the chunk's place and length in TP_ROWS, its embedding the group's
         sum, and both sites' rows each the group's sum."""
         m, H, MH2, MIXH = self.m, self.H, 2 * self.MULT * self.H, MIX_BYTES // 2
-        tp = " GROUP tsums" if self.P > 1 else ""
+        tp = " GROUP tsums"
         row = lambda buf, n: "(nn__vector__view %s (* t %d) %d)" % (buf, n, n)
         row16 = lambda buf, n: "(nn__vector__view %s (* t %d) %d nn__vector__datatype__fp16)" % (buf, n, n)   # noqa: E731
-        MH = self.MULT * H                                                     # a row of the streams, in floats
         stream = row("srows", MH2)
         def rl(name, l, eng, mo):
             m.defun("(defun (%s%d first n) (let ((t 0)) %s"
                     "(ai_deepseek_4__attention_rows srows at%d first n amix bmix awork%s)"
-                    " (ai_deepseek_4__route_rows srows %s%d hands n amix bmix xrows awork) "
+                    " (ai_deepseek_4__route_rows srows %s%d handed_inputs n amix bmix xrows awork) "
                     "(let (%s) %s"
                     " %s)"
                     " (ai_deepseek_4__close_rows srows %s%d xrows rrows n bmix awork%s)"
@@ -1706,40 +1709,23 @@ class DeepSeek4(Generates):
                 eng = ("(while '(< t n) '(begin (nn__vector__copy %s eng%d) (ai_deepseek_4__engram %s en%d) (set! t (+ t 1)))) "
                        % (row16("erows%d" % l, W), l, stream, l))
             rl("rl", l, eng, "mo")
-            if self.VIS:
-                # ⭐ A PICTURE'S ROWS: no n-gram memory (the release shuts its gate on them) and the router's bias for
-                #   pictures — a chunk of them holds nothing else (▶ `prefill`)
-                rl("rlv", l, "", "mv")
-        if self.VIS:
-            # a picture's chunk: embedded as any chunk, its rows then written over the streams (▶ `_rows`), then its layers
-            m.defun("(defun (rows_pictures first n) (begin %s"
-                    " (nn__buffer__copy (nn__vector__view srows (* (- n 1) %d) %d) streams %d)"
-                    " (nn__buffer__copy (nn__vector__view bmix (* (- n 1) %d) %d) mixb %d) (type streams)))"
-                    % (" ".join("(rlv%d first n)" % l for l in self.run_layers), MH2, MH2, 2 * MH2, MIXH, MIXH, 2 * MIXH))
         if self.T_SLICE is not None:
             # ⭐ A SLICE READ LAYER-MAJOR (▶ `_prefill_streamed`): chunk `c` of `k` (`w` rows, the last `last_n`) its own
             #   rows of the slice's parts; the layer's routed experts over all the slice's rows on the card — the note gives
             #   the tier every pick, none promoted (its line past any slice's picks), the rest streamed through its ring
-            v = self._slice_plane if self.P == 1 else (lambda name: "slice_" + name)    # a group's card 0: its bound parts
+            v = lambda name: "slice_" + name            # noqa: E731 — card 0's bound parts of its slice
             part = lambda name, halves: "(nn__vector__view %s (* (* c w) %d) (* n %d))" % (v(name), halves, halves)
             at_row = lambda name, halves: "(nn__vector__view %s (* (+ (* c w) t) %d) %d)" % (v(name), halves, halves)
             at_row16 = lambda name, halves: "(nn__vector__view %s (* (+ (* c w) t) %d) %d nn__vector__datatype__fp16)" % (   # noqa: E731
                 v(name), halves, halves)
             HH, K = self.HANDB // 2, self.TOPK
             line = (self.SLICE_ROWS * K + 1) + expert_tier.NOTE_STREAM
-            sp = " ".join("(nn__vector__convert_fp16_fp32 e (nn__vector__view %s (+ (* t %d) %d) %d nn__vector__datatype__fp32))"
-                          % (v("srows"), MH, j * H, H) for j in range(self.MULT))
-            if self.P == 1:
-                m.defun("(defun (slice_embed all) (let ((t 0)) (while '(< t all) '(begin (embed_e (nth TOKS t)) %s"
-                        " (nn__buffer__copy mix_in (nn__vector__view %s (* t %d) %d) %d) (set! t (+ t 1)))) all))"
-                        % (sp, v("bmix"), MIXH, MIXH, 2 * MIXH))
-            else:
-                # a group's: card 0's rows' embeddings, the group's sum of them — the other cards' zeros — spread into the
-                #   streams of every card's slice as one card's are (▶ `_tp_slice`)
-                m.defun("(defun (slice_embed all) (let ((t 0)) (while '(< t all) '(begin (embed_e (nth TOKS t)) "
-                        "(nn__vector__copy e (nn__vector__view %s (* t %d) %d nn__vector__datatype__fp16)) (set! t (+ t 1)))) "
-                        "(nn__vector__partials_reduce GROUP %s %s (* all %d)) %s all))"
-                        % (v("erows_e"), H, H, v("erows_e"), v("erows_e"), H, self._slice_spread(0)))
+            # card 0's rows' embeddings, the group's sum of them — the other cards' zeros — spread into the streams of every
+            #   card's slice as one card's are (▶ `_tp_slice`)
+            m.defun("(defun (slice_embed all) (let ((t 0)) (while '(< t all) '(begin (embed_e (nth TOKS t)) "
+                    "(nn__vector__copy e (nn__vector__view %s (* t %d) %d nn__vector__datatype__fp16)) (set! t (+ t 1)))) "
+                    "(nn__vector__partials_reduce GROUP %s %s (* all %d)) %s all))"
+                    % (v("erows_e"), H, H, v("erows_e"), v("erows_e"), H, self._slice_spread(0)))
             for l in self.run_layers:
                 eng = ""
                 if l in self.ENGRAM:
@@ -1755,47 +1741,32 @@ class DeepSeek4(Generates):
                         "(while '(< c k) '(begin (set! n (if (eq? c (- k 1)) last_n w)) "
                         "(ai_deepseek_4__close_rows %s mo%d %s %s n %s awork%s) (set! c (+ c 1)))) all))"
                         % (l, eng, part("srows", MH2), l, part("amix", MIXH), part("bmix", MIXH), tp,
-                           part("srows", MH2), l, part("hands", HH), part("amix", MIXH), part("bmix", MIXH), part("xrows", H),
-                           v("hands"), expert_tier.BINDING, l, self.HANDB, self.HANDB - 8 * K, line,
-                           v("hands"), l, v("rrows"), expert_tier.BINDING,
+                           part("srows", MH2), l, part("handed_inputs", HH), part("amix", MIXH), part("bmix", MIXH), part("xrows", H),
+                           v("handed_inputs"), expert_tier.BINDING, l, self.HANDB, self.HANDB - 8 * K, line,
+                           v("handed_inputs"), l, v("rrows"), expert_tier.BINDING,
                            part("srows", MH2), l, part("xrows", H), part("rrows", H), part("bmix", MIXH), tp))
             layers = " ".join("(sl%d first k last_n w)" % l for l in self.run_layers)
             last = (" (nn__buffer__copy (nn__vector__view %s (* (- all 1) %d) %d) streams %d)"
                     " (nn__buffer__copy (nn__vector__view %s (* (- all 1) %d) %d) mixb %d)"
                     % (v("srows"), MH2, MH2, 2 * MH2, v("bmix"), MIXH, MIXH, 2 * MIXH))
-            if self.P == 1:
-                m.defun("(defun (rows_slice first k last_n w) (let ((all (+ (* (- k 1) w) last_n))) (slice_embed all) %s%s"
-                        " (type streams)))" % (layers, last))
-            else:
-                # a group's: the slice's place and shape in TP_SLICE, every other card handed its closure form (`tp_slice`), its
-                #   answer waited on once card 0's own layers are done
-                slice_asks = " ".join("(group_card%d (sys__scheduler__add %d names %s))" % (k, k, self.sfx("tp_slice", k))
-                                      for k in range(1, self.P))
-                slice_wait = " ".join("(sys__answer__wait group_card%d)" % k for k in range(1, self.P))
-                m.defun("(defun (rows_slice first k last_n w) (let ((all (+ (* (- k 1) w) last_n))) "
-                        "(sys__node_array__set TP_SLICE 0 first) (sys__node_array__set TP_SLICE 1 k) "
-                        "(sys__node_array__set TP_SLICE 2 last_n) (sys__node_array__set TP_SLICE 3 w) "
-                        "(let (%s) (slice_embed all) %s%s %s) (type streams)))" % (slice_asks, layers, last, slice_wait))
-        if self.P == 1:
-            spread = " ".join("(nn__vector__convert_fp16_fp32 e (nn__vector__view srows (+ (* t %d) %d) %d nn__vector__datatype__fp32))"
-                              % (MH, j * H, H) for j in range(self.MULT))
-            m.defun("(defun (rows_embed n) (let ((t 0)) (while '(< t n) '(begin (embed_e (nth TOKS t)) %s"
-                    " (nn__buffer__copy mix_in %s %d) (set! t (+ t 1)))) n))" % (spread, row("bmix", MIXH), 2 * MIXH))
-        else:
-            # the rows' embeddings, then the group's sum of them — every other card's zeros — spread as one card's are
-            m.defun("(defun (rows_embed n) (let ((t 0)) (while '(< t n) '(begin (embed_e (nth TOKS t)) (nn__vector__copy e %s) "
-                    "(set! t (+ t 1)))) (nn__vector__partials_reduce GROUP erows_e erows_e (* n %d)) %s n))"
-                    % (row16("erows_e", H), H, self._rows_spread(0)))
+            # the slice's place and shape in TP_SLICE, every other card handed its closure form (`tp_slice`), its answer
+            #   waited on once card 0's own layers are done
+            slice_asks = " ".join("(group_card%d (sys__scheduler__add %d names %s))" % (k, k, self.sfx("tp_slice", k))
+                                  for k in range(1, self.P))
+            slice_wait = " ".join("(sys__answer__wait group_card%d)" % k for k in range(1, self.P))
+            m.defun("(defun (rows_slice first k last_n w) (let ((all (+ (* (- k 1) w) last_n))) "
+                    "(sys__node_array__set TP_SLICE 0 first) (sys__node_array__set TP_SLICE 1 k) "
+                    "(sys__node_array__set TP_SLICE 2 last_n) (sys__node_array__set TP_SLICE 3 w) "
+                    "(let (%s) (slice_embed all) %s%s %s) (type streams)))" % (slice_asks, layers, last, slice_wait))
+        # the rows' embeddings, then the group's sum of them — every other card's zeros — spread as one card's are
+        m.defun("(defun (rows_embed n) (let ((t 0)) (while '(< t n) '(begin (embed_e (nth TOKS t)) (nn__vector__copy e %s) "
+                "(set! t (+ t 1)))) (nn__vector__partials_reduce GROUP erows_e erows_e (* n %d)) %s n))"
+                % (row16("erows_e", H), H, self._rows_spread(0)))
         m.defun("(defun (rows_chunk first n) (begin (sys__node_array__set TP_ROWS 0 first) (sys__node_array__set TP_ROWS 1 n) "
                 "(let (%s) (rows_embed n) %s"
                 " (nn__buffer__copy (nn__vector__view srows (* (- n 1) %d) %d) streams %d)"
                 " (nn__buffer__copy (nn__vector__view bmix (* (- n 1) %d) %d) mixb %d) %s) (type streams)))"
-                % (asks, " ".join("(rl%d first n)" % l for l in self.run_layers), MH2, MH2, 2 * MH2, MIXH, MIXH, 2 * MIXH, wait)
-                if self.P > 1 else
-                "(defun (rows_chunk first n) (begin (rows_embed n) %s"
-                " (nn__buffer__copy (nn__vector__view srows (* (- n 1) %d) %d) streams %d)"
-                " (nn__buffer__copy (nn__vector__view bmix (* (- n 1) %d) %d) mixb %d) (type streams)))"
-                % (" ".join("(rl%d first n)" % l for l in self.run_layers), MH2, MH2, 2 * MH2, MIXH, MIXH, 2 * MIXH))
+                % (asks, " ".join("(rl%d first n)" % l for l in self.run_layers), MH2, MH2, 2 * MH2, MIXH, MIXH, 2 * MIXH, wait))
 
     def _rows_spread(self, k):
         """Card `k`'s chunk's embeddings (`erows_e`, a row of halves each) into every one of its rows' streams (floats), and
@@ -1843,11 +1814,11 @@ class DeepSeek4(Generates):
                        "(ai_deepseek_4__attention_rows %s %s (+ first (* c w)) n %s %s %s GROUP %s) "
                        "(ai_deepseek_4__route_rows %s %s %s n %s %s %s %s) (set! c (+ c 1))))"
                        % (eng, part("srows", MH2), n("at%d" % l), part("amix", MIXH), part("bmix", MIXH), n("awork"), n("tsums"),
-                          part("srows", MH2), n("mo%d" % l), part("hands", HH), part("amix", MIXH), part("bmix", MIXH),
+                          part("srows", MH2), n("mo%d" % l), part("handed_inputs", HH), part("amix", MIXH), part("bmix", MIXH),
                           part("xrows", H), n("awork")))
             out.append("(nn__expert_tier__note %s %s %d all %d %d %d)"
-                       % (v("hands"), expert_tier.BINDING, l, self.HANDB, self.HANDB - 8 * K, line))
-            out.append("(ai_deepseek_4__experts_rows %s %s %s all %s)" % (v("hands"), n("exs%d" % l), v("rrows"), expert_tier.BINDING))
+                       % (v("handed_inputs"), expert_tier.BINDING, l, self.HANDB, self.HANDB - 8 * K, line))
+            out.append("(ai_deepseek_4__experts_rows %s %s %s all %s)" % (v("handed_inputs"), n("exs%d" % l), v("rrows"), expert_tier.BINDING))
             out.append("(set! c 0) (while '(< c k) '(begin (set! n (if (eq? c (- k 1)) last_n w)) "
                        "(ai_deepseek_4__close_rows %s %s %s %s n %s %s GROUP %s) (set! c (+ c 1))))"
                        % (part("srows", MH2), n("mo%d" % l), part("xrows", H), part("rrows", H), part("bmix", MIXH), n("awork"),
@@ -1873,7 +1844,7 @@ class DeepSeek4(Generates):
             out.append("(ai_deepseek_4__attention_rows %s %s %s %s %s %s %s GROUP %s)"
                        % (n("srows"), n("at%d" % l), first, rows, n("amix"), n("bmix"), n("awork"), n("tsums")))
             out.append("(ai_deepseek_4__route_rows %s %s %s %s %s %s %s %s)"
-                       % (n("srows"), n("mo%d" % l), n("hands"), rows, n("amix"), n("bmix"), n("xrows"), n("awork")))
+                       % (n("srows"), n("mo%d" % l), n("handed_inputs"), rows, n("amix"), n("bmix"), n("xrows"), n("awork")))
             routed = n("zrows")
             out.append("(ai_deepseek_4__close_rows %s %s %s %s %s %s %s GROUP %s)"
                        % (n("srows"), n("mo%d" % l), n("xrows"), routed, rows, n("bmix"), n("awork"), n("tsums")))
@@ -1899,17 +1870,8 @@ class DeepSeek4(Generates):
     #   leaves, what its chain carries, the CPU's copy of its hand and its routed sum — and every layer's tables over its
     #   own state (▶ `_seat_names_of`). The scratch a step uses and leaves is every seat's (a card's worker runs one step at
     #   a time); a prompt's rows are the card's, under its lock (▶ `prefill`)
-    SEAT_FIXED = ("streams", "mixa", "mixb", "hand", "picks", "routed", "logits_h", "HERE", "c_hand", "c_routed",
+    SEAT_FIXED = ("streams", "mixa", "mixb", "handed_input", "picks", "routed", "logits_h", "HERE", "c_handed_input", "c_routed",
                   "u", "hu", "e", "hm", "hn", "hnr", "res")
-
-    @property
-    def SEAT(self):
-        """The seat `on_seat` chose on this thread, 0 where it chose none: each seat's thread steps its own."""
-        return getattr(self.__dict__.setdefault("_seat_thread", threading.local()), "seat", 0)
-
-    @SEAT.setter
-    def SEAT(self, seat):
-        self.__dict__.setdefault("_seat_thread", threading.local()).seat = seat
 
     @property
     def history(self):
@@ -1921,22 +1883,14 @@ class DeepSeek4(Generates):
     def history(self, tokens):
         self._histories[self.SEAT] = tokens
 
-    @staticmethod
-    def seat_name(name, seat):
-        """Seat `seat`'s own name for a buffer, a table or an array: seat 0's is the name itself."""
-        return name if seat == 0 else "%s_s%d" % (name, seat)
-
-    @staticmethod
-    def view_of(seat):
-        """The view seat `seat`'s steps run in (▶ `_seat_views`)."""
-        return "names_s%d" % seat
-
     def _seat_names_of(self):
         """Every name a seat's view binds to that seat's own: SEAT_FIXED, and each layer's attention and MoE tables, its
         n-gram memory's table and the rows it reads."""
         per = [x % l for l in self.run_layers for x in ("at%d", "mo%d")]
         per += [x % l for l in self.run_layers if l in self.ENGRAM for x in ("en%d", "eng%d")]
-        per += [n for s in range(1, self.SOCKETS) for n in ("routed%d" % s, self.cn(s, "hand"), self.cn(s, "routed"))]
+        per += [n for s in range(1, self.SOCKETS) for n in ("routed%d" % s, self.cn(s, "handed_input"), self.cn(s, "routed"))]
+        if self.P == 1:                                # the arrays lisp/deepseek4.lisp reads them by (▶ `_program_bindings`)
+            per += ["AT", "MO", "EN", "ENG", "ASKED", "ROUTED_INTO", "C_HANDED_INPUT", "C_ROUTED"]
         return list(self.SEAT_FIXED) + per
 
     def _seat_names(self, seat, enter):
@@ -1963,21 +1917,6 @@ class DeepSeek4(Generates):
             self.m.closure_starter_bindings(self.view_of(card * self.CARD_SEATS + local))
             if local:
                 self._seat_names(local, False)
-
-    def place(self, seat):
-        """Seat `seat`'s card (its worker) and its slot there."""
-        return divmod(seat, self.CARD_SEATS)
-
-    @contextlib.contextmanager
-    def on_seat(self, seat):
-        """What runs inside runs on seat `seat`'s conversation — its reset, its prompt, its steps — and on seat 0 after."""
-        if not 0 <= seat < self.SEATS:
-            raise Refused("seat %r of %d" % (seat, self.SEATS))
-        was, self.SEAT = self.SEAT, seat
-        try:
-            yield self
-        finally:
-            self.SEAT = was
 
     def seat_state_regions(self, length, seat):
         """`state_regions` of seat `seat`'s conversation: its slot of every layer's ring and every source's cache."""
@@ -2051,7 +1990,7 @@ class DeepSeek4(Generates):
 
     def layer(self, l, pos):
         """One layer at one position, the streams in and out on the card."""
-        self.m.grid("(lay%d %d)" % (l, pos))
+        self.m.grid(("(lay %d %d)" % (self.run_layers.index(l), pos)) if self.P == 1 else ("(lay%d %d)" % (l, pos)))
         f = self.m.e.sys.fault()
         if f["raised"] != 0:
             self.m.e.sys.fault_clear()
@@ -2172,7 +2111,7 @@ class DeepSeek4(Generates):
         decoded into a matrix of halves (1024 rows of 588), and the span's three learned rows, kept on the host."""
         from .vision import decoded
         vc = self.VC
-        rec = self.VREC_ALL = pickle.load(open(os.path.join(self.folder.path, "vision.pkl"), "rb"))
+        rec = self.VREC_ALL = NL.read_records(self.folder.path, "vision")
         H, I, P, R = vc["hidden_size"], vc["intermediate_size"], vc["patch_size"], vc["downsample_ratio"]
         self.VREC, self.D_VIS, at = {}, {}, 0
 

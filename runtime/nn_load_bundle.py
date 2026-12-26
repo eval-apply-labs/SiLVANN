@@ -130,6 +130,67 @@ class Refused(Exception):
     would write plausible bytes into a real slot."""
 
 
+# ══ ⭐ A PACK'S RECORDS WITHOUT A PICKLE ══════════════════════════════════════════════════════════
+#
+# A pack's small files are its records — `global` (the head, the embedding, the final norm, the rotation's signs; Qwen's
+# and GLM's vision towers) and each layer's `index`. The packer writes them as pickles; a pack may carry them instead as
+# JSON (`scripts/pack_without_pickles.py`): `index.json` beside each layer's blob, and `global.json` with its arrays'
+# bytes in `global.bin`. A reader takes the JSON where the pack has it and the pickle where it has only that, so a pack
+# as published reads as it always has. ⛳ WHY: a pickle can run code as it is read, and the approval of a pack's loader
+# (▶ model_loader.py) does not cover its records; JSON and raw bytes are only data.
+RECORDS_FORMAT = "silvann-records-v1"
+ARRAY, BYTES = "__array__", "__bytes__"     # a value held in the `.bin`: an array (dtype, shape) or bytes, at an offset
+
+
+def read_records(folder, stem):
+    """The records file `stem` of the pack at `folder` ("global", "vision"): from `<stem>.json` and `<stem>.bin` where
+    the pack has them, else from the pickle `<stem>.pkl`. The arrays are views of one writable buffer, the file read
+    whole, as a pickle's arrays are their own."""
+    js = os.path.join(folder, stem + ".json")
+    if not os.path.exists(js):
+        return pickle.load(open(os.path.join(folder, stem + ".pkl"), "rb"))
+    import numpy as np
+    head = json.load(open(js))
+    if head.get("format") != RECORDS_FORMAT:
+        raise Refused("%s's format %r is not %s" % (js, head.get("format"), RECORDS_FORMAT))
+    path = os.path.join(folder, stem + ".bin")
+    data = bytearray(head["bin_bytes"])
+    with open(path, "rb") as fh:
+        if fh.readinto(data) != len(data) or fh.read(1):
+            raise Refused("%s is not the %d bytes %s names" % (path, len(data), js))
+
+    def value(v):
+        if isinstance(v, dict) and ARRAY in v:
+            a = v[ARRAY]
+            n = 1
+            for d in a["shape"]:
+                n *= d
+            return np.frombuffer(data, dtype=np.dtype(a["dtype"]), count=n, offset=a["offset"]).reshape(a["shape"])
+        if isinstance(v, dict) and BYTES in v:
+            b = v[BYTES]
+            return bytes(data[b["offset"]:b["offset"] + b["bytes"]])
+        if isinstance(v, dict):
+            return {k: value(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [value(x) for x in v]
+        return v
+    return value(head["records"])
+
+
+def has_records(folder, stem):
+    """Whether the pack at `folder` carries the records file `stem`, in either form (▶ `read_records`)."""
+    return any(os.path.isfile(os.path.join(folder, stem + ext)) for ext in (".json", ".pkl"))
+
+
+def read_index(path):
+    """A layer's index (`{"weights": {name: record}}`): `index.json` beside `path` where the pack has it, else the pickle
+    at `path`."""
+    js = os.path.splitext(path)[0] + ".json"
+    if os.path.exists(js):
+        return json.load(open(js))
+    return pickle.load(open(path, "rb"))
+
+
 # ══ ⭐ THE BUNDLE ════════════════════════════════════════════════════════════════════════════════
 
 class Bundle:
@@ -259,9 +320,9 @@ class Bundle:
         layer = self._store(layer)
         if layer not in self._index:
             p = os.path.join(self.layer_dir(layer), self.manifest["layout"]["index"])
-            if not os.path.exists(p):
+            if not os.path.exists(p) and not os.path.exists(os.path.splitext(p)[0] + ".json"):
                 raise Refused("layer %d has no index at %r" % (layer, p))
-            self._index[layer] = pickle.load(open(p, "rb"))["weights"]
+            self._index[layer] = read_index(p)["weights"]
         return self._index[layer]
 
     def blob(self, layer):

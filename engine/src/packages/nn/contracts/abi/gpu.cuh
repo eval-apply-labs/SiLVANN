@@ -52,6 +52,130 @@ typedef struct nn__expert_groups {
     uint64_t count;
 } nn__expert_groups;
 
+/* ⭐ A LIST OF PRODUCTS FOR ONE CALL — what `nn__vector__products_tq_tqfp16_fp16` takes, by value: `count` entries,
+ * each a TurboQuant matrix (`codes`, its row scales `luts`, `rows` of `columns` at width `d`) times its own input `x`
+ * (`columns` halves) into its own `out` (`rows` halves), and each answer through its final steps before its one store:
+ * entry `i`'s steps are `step[i · NN__PRODUCTS__STEPS + k]` in order up to the first `NN__PRODUCTS__STEP_END`, each with
+ * its operand at `operand[]`'s same place (the address of a vector of halves, or 0). A step acts on the fp32 answer of row
+ * `j`; `round` rounds it to a half and back, where a composition of one-element verbs would have stored it.
+ * ▶ src/docs/design/nn_six_products_contracts.md §2b, §4. */
+#define NN__PRODUCTS__MAX 4u
+#define NN__PRODUCTS__STEPS 8u
+#define NN__PRODUCTS__STEP_END            0u   /* no more steps */
+#define NN__PRODUCTS__STEP_ROUND          1u   /* t → half(t) as a float */
+#define NN__PRODUCTS__STEP_BIAS           2u   /* t + v[j] */
+#define NN__PRODUCTS__STEP_SCALE_FEATURE  3u   /* t · v[j] */
+#define NN__PRODUCTS__STEP_SCALE_POSITION 4u   /* t · v[0], the one position's */
+#define NN__PRODUCTS__STEP_SOFTPLUS       5u   /* max(t, 0) + log(1 + e^−|t|) */
+#define NN__PRODUCTS__STEP_SIGMOID        6u   /* 1 / (1 + e^−t) */
+#define NN__PRODUCTS__STEP_LAST           6u   /* the last the list above (`nn__products`) takes */
+#define NN__PRODUCTS__STEP_SCALE          7u   /* t · c, c an fp32 constant */
+#define NN__PRODUCTS__STEP_SILU           8u   /* t · σ(t) */
+#define NN__PRODUCTS__STEP_TANH           9u   /* tanh(t) */
+#define NN__PRODUCTS__STEP_SOFTCAP       10u   /* c · tanh(t / c), c an fp32 constant */
+#define NN__PRODUCTS__STEP_ACCUMULATE    11u   /* old + t, `old` the output's value before the store */
+#define NN__PRODUCTS__STEP_DECAY         12u   /* d[i] · old + t */
+#define NN__PRODUCTS__STEP_GATE_SIGMOID  13u   /* t · σ(g[i][j]) */
+#define NN__PRODUCTS__STEP_GATE_SILU     14u   /* t · silu(g[i][j]) */
+#define NN__PRODUCTS__STEP_GATE          15u   /* t · g[i][j] */
+#define NN__PRODUCTS__STEP_SOFTMAX_PARTIAL 16u /* the row's softmax's first half: P = exp(s − m) and (m, l) into a state (▶ below) */
+#define NN__PRODUCTS__STEP_KINDS         17u   /* the kinds a list's steps take: 1 … 16 */
+#define NN__PRODUCTS__MODE_CAUSAL        64u   /* an entry's mode, not a step: its rows a chunk's positions, each its own length (▶ below) */
+#define NN__PRODUCTS__MODE_TRANSPOSED    65u   /* an entry's mode: `b`'s rows the summed axis (▶ below) */
+#define NN__PRODUCTS__CONTRACT_EXACT      0u   /* nn's order: the gemv's (NN-290), then the steps */
+#define NN__PRODUCTS__CONTRACT_FAST_FLOAT 1u   /* the fast float contract; a GEMV's answer is the exact one (§7) */
+#define NN__PRODUCTS__CONTRACT_FAST_INT8  2u   /* tqint8 × tqint8: an exact int32 sum, then (s_b · s_a) · sum */
+typedef struct nn__products {
+    uint64_t codes[NN__PRODUCTS__MAX];
+    uint64_t luts[NN__PRODUCTS__MAX];
+    uint64_t rows[NN__PRODUCTS__MAX];
+    uint64_t columns[NN__PRODUCTS__MAX];
+    uint64_t d[NN__PRODUCTS__MAX];                   /* its width: 4, 5, 8 or 16 */
+    uint64_t x[NN__PRODUCTS__MAX];
+    uint64_t out[NN__PRODUCTS__MAX];
+    uint64_t step[NN__PRODUCTS__MAX * NN__PRODUCTS__STEPS];
+    uint64_t operand[NN__PRODUCTS__MAX * NN__PRODUCTS__STEPS];
+    uint64_t count;
+} nn__products;
+
+/* ⭐⭐ THE TYPED LIST OF PRODUCTS — what `nn__vector__products` takes (src/docs/design/nn_six_products_contracts.md §2, §2b, §4,
+ * §5; ⚖ 2026-12-21 the user's answers in §NN-314). A program's operands are nn's objects — a matrix, a vector, a view — held
+ * in node arrays; when the list binds (`nn__products__of`) each is read into an `nn__operand`, the flat copy a body reads, and
+ * the list's entries and steps are written once into a table on the worker, of any length, freed with the list.
+ *   an operand   `at` its parent's first element (a TurboQuant matrix's first code), `stride` the parent's bytes from a row to
+ *                the next, `height` its parent's rows; the view: its rows `row_start` …, `rows` of them, its columns
+ *                `column_start` …, `columns` of them (a vector: one row). `scales` a TurboQuant parent's row scales (fp16 a
+ *                row) or a tqint8 one's (fp32 a row), 0 for elements. `format` its datatype: `NN__DATATYPE_FP16`, `_TQFP16`,
+ *                `_FP32`, `_TQ4`, `_TQ8` or `_TQINT8`. A TurboQuant view's column start lies on a rotation block.
+ *   an entry     `out[i][j] = finish(Σ_k a[i][k] · b[j][k])` under the entry's `contract`: `a` the input (a vector: `i` is 0),
+ *                `b` the matrix (`columns` × `inner`, a linear layer's layout), `out` the answer; its steps `steps` of the
+ *                table's step array from `steps_at`. Where `out` is quantised (tqint8, tq8) the answers are stored as halves
+ *                into `scratch` (`out`'s elements, the list's own) and a second pass quantises them into `out`: the bytes of
+ *                halves stored, then quantised by the product that reads them (tqint8: ▶ fastGEMVint8 in `kernels.cuh`; tq8:
+ *                nn's encoder, `nn__matrix__convert_tqfp16_tq`).
+ *   a routed one `b` a group (`group` operands of the table's `matrices` from `group_at`, every one of `b`'s shape) and `pairs`
+ *                a buffer on the worker the router writes: its first uint32 the pairs' count, then each pair three uint32s
+ *                — `a`'s row, the group's matrix, `out`'s row — so each pair is the product of that row and that matrix into
+ *                that out row, `i` its place in the pairs; a row's pairs land in the pairs' order (`accumulate`). 0 and 0
+ *                for a plain entry, whose `b` is its own.
+ *   a cache's    an entry whose `b` is a head's view of a KV cache (`nn__kv_cache__keys`, ▶ `contracts/objects/kv_cache.cuh`)
+ *   entry        has `live`, the worker's address of the cache's length (a uint64): `b`'s rows — the positions — are read up to
+ *                it, and `out`'s columns with them; its `b.rows` the cache's capacity. 0 for every other entry. A TurboQuant
+ *                operand's `scales_stride` is the bytes from a row's scale to the next row's: a cache's head is every
+ *                `key_value_heads`-th row of its plane, and its scales the same; 0 the format's own (2 a TurboQuant row, 4
+ *                a tqint8 one). A family whose bodies do not read `live` or `scales_stride` leaves such an entry to nn's.
+ *   a softmax's  an entry whose last step is `softmax_partial` (v4 part 2, block 1; ⚖ 2026-12-24) has `state`, the worker's
+ *   entry        address of an attention residual's first row (fp32, `m`, `l`, then `b.columns` of `acc`, as
+ *                `nn__vector__attention_merge` reads one; out row `i` the state's row `i`): its answers after the steps
+ *                before it go as floats into the entry's scratch, and the second pass (`nn__vector__products_softmax`)
+ *                takes each out row whole — a tile is the whole entry — its largest `m`, `P = exp(s − m)` stored as halves
+ *                in `out`, `l` the sum of those halves in nn's order (NN-290), `m` and `l` into the state's row. `out` is
+ *                halves; with `live`, a row's first `*live` columns. 0 for every other entry; the table's `softmax` counts
+ *                them, so a run with none launches no second pass.
+ *   a GEMM's     a plain entry's `a` may have rows — `out`'s rows, one each (v4 part 2: one entry a key-value head, its group's
+ *   entry        query heads its rows): row `i` of `out` is row `i` of `a` against `b`, every row in the GEMV's order.
+ *   a causal     an entry whose mode is causal (block 3; ⚖ 2026-12-24) has `causal_at`, the worker's address of a KV cache's
+ *   entry        length, and `causal_group`, the query heads a position: its rows are a chunk's positions, `causal_group`
+ *                rows a position, position first — row `r` is the chunk's position ⌊r / group⌋ — the chunk's first `p0` the
+ *                cache's length less the chunk's positions (`a.rows / group`), and row `r` reads `b`'s rows `0 … p0 + ⌊r /
+ *                group⌋`: past it an answer is −∞, its dot not taken and no step applied. A chunk of one position (decode) reads
+ *                them all. 0 and 0 for every other entry.
+ *   a transposed an entry whose mode is transposed (block 2; ⚖ 2026-12-24) has `transposed` 1: `b`'s rows are the summed axis —
+ *   entry        `out[i][j] = finish(Σ_k a[i][k] · b[k][j])`, `a` `b.rows` wide, `out` `b.columns` — taken as the matrix is
+ *                staged or expanded, never moved: a TurboQuant `b`'s row scale multiplies the input (`x'[k] = a[i][k] · s[k]`,
+ *                a float, exact for two halves) and its level the term. The sum over `k` in nn's order: two positions a unit
+ *                where `a` and `b` are halves, one where `x'` is a float. With `live` the positions summed are the cache's;
+ *                with the causal mode, row `i`'s. The exact and fast float contracts, not int8.
+ *   a step       its kind (`NN__PRODUCTS__STEP_*`) and its parameter: a vector's address, an fp32 constant's bits, or 0.
+ *   the table    its addresses (OpenCL 1.2 hands a card no struct holding a pointer): the entries, the steps and the groups' matrices on the worker (`entries`, `steps`, `matrices`), which
+ *                the bodies read, and the same in RAM (`…_ram`), which a family plans its launches from; `plan` a family's own, made at its
+ *                first call and kept for the list's life (`plan_at` on the worker, `plan_bytes`, freed with the list, and
+ *                `plan_family` the family's mark that made it), so a call plans nothing. */
+typedef struct nn__operand {
+    uint64_t at, scales, format, stride, height;
+    uint64_t row_start, rows, column_start, columns;
+    uint64_t scales_stride;
+} nn__operand;
+typedef struct nn__products_entry {
+    nn__operand a, b, out;
+    uint64_t contract, steps_at, steps, scratch;
+    uint64_t group_at, group, pairs;
+    uint64_t live, state;
+    uint64_t causal_at, causal_group, transposed;
+} nn__products_entry;
+typedef struct nn__products_step {
+    uint64_t kind, parameter;
+} nn__products_step;
+typedef struct nn__products_table {
+    uint64_t entries, steps, matrices;                  /* on the worker: `nn__products_entry`, `_step`, `nn__operand` arrays */
+    uint64_t entries_ram, steps_ram, matrices_ram;      /* the same in RAM */
+    uint64_t count, step_count, matrix_count;
+    uint64_t plan_at, plan_bytes, plan_family;
+    uint64_t softmax;                                   /* the entries with a softmax's state: the second pass where not 0 */
+    uint64_t caches_ram, cache_count;                   /* the KV caches its entries read the length of (heap offsets, in RAM):
+                                                           each's length stored on the worker before a run, where it moved */
+} nn__products_table;
+
 /* ⭐ SEVERAL VECTORS OF ONE LENGTH, SUMMED — what `nn__vector__sum` takes, by value: `count` addresses, each of `n` halves, in
  * the order they are added. An address may be another device's memory where the family has turned direct access on
  * (`sys__device__peer_access`), which is how a tensor-parallel group's partial sums meet. */
@@ -143,6 +267,7 @@ typedef struct nn__gemm_tile {
     X(PKG, void, nn__matrix__silu_multiply,         nn_base__matrix__silu_multiply,                  (uint16_t* out, const uint16_t* gu, uint64_t pairs, uint64_t length, unsigned int* overflowed)) \
     X(PKG, void, nn__expert__rows,                  nn_base__expert__rows,                           (uint16_t* out, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows, uint64_t count, uint64_t d, uint64_t out_rows, uint64_t columns, unsigned int* overflowed)) \
     X(PKG, void, nn__expert__rows_sum,              nn_base__expert__rows_sum,                       (float* acc, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows, const uint16_t* weight, uint64_t count, uint64_t d, uint64_t out_rows, uint64_t columns)) \
+    X(PKG, void, nn__expert__rows_sum_grouped,      nn_base__expert__rows_sum_grouped,               (float* acc, nn__expert_groups down, const uint16_t* values, const uint32_t* rows, const uint16_t* weight, uint64_t columns)) \
     X(PKG, void, nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16, nn_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16, (uint16_t* out, nn__expert_groups gate, const uint16_t* values, const uint32_t* rows, uint64_t columns, unsigned int* overflowed)) \
     X(PKG, void, nn__expert__rows_finish,           nn_base__expert__rows_finish,                    (uint16_t* out, float* acc, const uint16_t* residual, uint64_t length, unsigned int* overflowed)) \
     X(PKG, void, nn__expert__rows_reduce,           nn_base__expert__rows_reduce,                    (uint16_t* out, float* acc, const uint16_t* residual, uint64_t length, uint64_t key, uint64_t columns, unsigned int* overflowed)) \
@@ -285,7 +410,38 @@ typedef struct nn__gemm_tile {
     X(PKG, void, nn__matrix__rotate_adjacent_pairs, nn_base__matrix__rotate_adjacent_pairs, (uint16_t* out, const uint16_t* values, const float* angles, uint64_t rows, uint64_t heads, uint64_t head_stride, uint64_t row_stride, uint64_t rotated, uint64_t inverse, unsigned int* overflowed)) \
     /* ⭐ an int32 vector's quotients and remainders, rounded toward zero as sys's: by a vector's elements, or by `divisor` where `second` is 0 */ \
     X(PKG, void, nn__vector__quotient_int32_int32_int32, nn_base__vector__quotient_int32_int32_int32, (int32_t* out, const int32_t* first, const int32_t* second, int32_t divisor, uint64_t length, unsigned int* overflowed)) \
-    X(PKG, void, nn__vector__remainder_int32_int32_int32, nn_base__vector__remainder_int32_int32_int32, (int32_t* out, const int32_t* first, const int32_t* second, int32_t divisor, uint64_t length, unsigned int* overflowed))
+    X(PKG, void, nn__vector__remainder_int32_int32_int32, nn_base__vector__remainder_int32_int32_int32, (int32_t* out, const int32_t* first, const int32_t* second, int32_t divisor, uint64_t length, unsigned int* overflowed)) \
+    /* ⭐ the fast GEMM (NN-311): halves summed in fp32 in the hardware's order — a bound, not nn's bytes (▶ kernels.cuh) */ \
+    X(PKG, void, nn__matrix__matrix_multiply_fast_fp16_fp16_fp16, nn_base__matrix__matrix_multiply_fast_fp16_fp16_fp16, (uint16_t* out, const uint16_t* a, const uint16_t* b, uint64_t rows, uint64_t columns, uint64_t inner, unsigned int* overflowed)) \
+    X(PKG, void, nn__matrix__matrix_multiply_fast_tq8_tqfp16_fp16, nn_base__matrix__matrix_multiply_fast_tq8_tqfp16_fp16, (uint16_t* out, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows, uint64_t count, uint64_t out_rows, uint64_t columns, unsigned int* overflowed)) \
+    X(PKG, void, nn__matrix__matrix_multiply_fast_tq4_tqfp16_fp16, nn_base__matrix__matrix_multiply_fast_tq4_tqfp16_fp16, (uint16_t* out, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows, uint64_t count, uint64_t out_rows, uint64_t columns, unsigned int* overflowed)) \
+    X(PKG, void, nn__expert__rows_sum_fast_tq8,     nn_base__expert__rows_sum_fast_tq8,             (float* acc, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows, const uint16_t* weight, uint64_t count, uint64_t out_rows, uint64_t columns)) \
+    X(PKG, void, nn__expert__rows_sum_fast_tq4,     nn_base__expert__rows_sum_fast_tq4,             (float* acc, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows, const uint16_t* weight, uint64_t count, uint64_t out_rows, uint64_t columns)) \
+    X(PKG, void, nn__expert__rows_sum_grouped_fast_tq, nn_base__expert__rows_sum_grouped_fast_tq, (float* acc, nn__expert_groups down, const uint16_t* values, const uint32_t* rows, const uint16_t* weight, uint64_t columns)) \
+    X(PKG, void, nn__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16, nn_base__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16, (uint16_t* out, nn__expert_groups gate, const uint16_t* values, const uint32_t* rows, uint64_t columns, unsigned int* overflowed)) \
+    /* ⭐ a list of products in one call (§2b): each entry its matrix, its input, its out and its final steps (▶ above) */ \
+    X(PKG, void, nn__vector__products_tq_tqfp16_fp16, nn_base__vector__products_tq_tqfp16_fp16, (nn__products list, unsigned int* overflowed)) \
+    /* ⭐ fastGEMMint8 (NN-314): tqint8 × tqint8, an exact integer sum, then (s_b · s_a) · sum — nn's bytes (▶ kernels.cuh) */ \
+    X(PKG, void, nn__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16, nn_base__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16, (uint16_t* out, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows, uint64_t count, uint64_t out_rows, uint64_t columns, unsigned int* overflowed)) \
+    X(PKG, void, nn__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16, nn_base__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16, (uint16_t* out, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows, uint64_t count, uint64_t out_rows, uint64_t columns, unsigned int* overflowed)) \
+    X(PKG, void, nn__expert__rows_sum_fast_int8_tq8, nn_base__expert__rows_sum_fast_int8_tq8, (float* acc, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows, const uint16_t* weight, uint64_t count, uint64_t out_rows, uint64_t columns)) \
+    X(PKG, void, nn__expert__rows_sum_fast_int8_tq4, nn_base__expert__rows_sum_fast_int8_tq4, (float* acc, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, const uint32_t* rows, const uint16_t* weight, uint64_t count, uint64_t out_rows, uint64_t columns)) \
+    /* ⭐ fastGEMVint8 (NN-314): fastGEMMint8 a vector at a time — the float GEMVs' three forms (▶ kernels.cuh) */ \
+    X(PKG, void, nn__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16, nn_base__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16, (uint16_t* out, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room, const uint16_t* values, uint64_t bits, uint64_t rows, uint64_t columns, unsigned int* overflowed)) \
+    X(PKG, void, nn__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16, nn_base__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16, (uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns, unsigned int* overflowed)) \
+    X(PKG, void, nn__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16, nn_base__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16, (uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight, const uint16_t* residual, uint64_t rows, uint64_t columns, unsigned int* overflowed)) \
+    /* ⭐ the typed list (▶ `nn__products_table` above): the door a list's run calls — nn's own runs the two below over */ \
+    /*   every entry — and nn's body over chosen entries (`chosen` their places, `count` of them; 0 for the table's first */ \
+    /*   `count`), then the quantising pass for those whose out is tqint8 or tq8 */ \
+    X(PKG, void, nn__vector__products, nn_base__vector__products, (nn__products_table* table, unsigned int* overflowed)) \
+    X(PKG, void, nn__vector__products_entries, nn_base__vector__products_entries, (const nn__products_entry* entries, const uint64_t* chosen, uint64_t count, const nn__products_step* steps, const nn__operand* matrices, unsigned int* overflowed)) \
+    X(PKG, void, nn__vector__products_quantise, nn_base__vector__products_quantise, (const nn__products_entry* entries, const uint64_t* chosen, uint64_t count, unsigned int* overflowed)) \
+    /* ⭐ the softmax's pass (block 1): each chosen entry with a state, its rows' P, m and l from the floats its products left */ \
+    X(PKG, void, nn__vector__products_softmax, nn_base__vector__products_softmax, (const nn__products_entry* entries, const uint64_t* chosen, uint64_t count, unsigned int* overflowed)) \
+    X(PKG, void, nn__vector__add_float, nn_base__vector__add_float, (uint16_t* out_halves, float* out_floats, const uint16_t* first_halves, const float* first_floats, const uint16_t* second_halves, const float* second_floats, uint64_t length, unsigned int* overflowed)) \
+    /* ⭐ a KV cache's position (▶ `contracts/objects/kv_cache.cuh`): its key's and value's `width` halves into their rows (none */ \
+    /*   where `keys_row` is 0), and the cache's `length` stored at `length_at` (none where it is 0), in the worker's order */ \
+    X(PKG, void, nn__kv_cache__write, nn_base__kv_cache__write, (uint16_t* keys_row, uint16_t* values_row, const uint16_t* key, const uint16_t* value, uint64_t width, uint64_t* length_at, uint64_t length))
 
 /* ⛳ THE TABLE AND THE LAUNCH ARE THE HOST'S SIDE OF A FAMILY, so a family whose kernels are compiled as
  * OpenCL C does not see them there: that language has no function pointers, and `kernel` is a keyword. */

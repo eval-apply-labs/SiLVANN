@@ -118,6 +118,7 @@
 #define nn_base__vector__delta_update_readout_rmsnorm_gate__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__delta_update_readout_rmsnorm_gate_body,            NN__GPU__ZZPRIVATE_UP_TO(value_heads, NN__KERNELS__BLOCKS_MAX), 256u, (state, convolved, z, beta, gate, weight, out, key_heads, value_heads, head_dimension, overflowed)
 #define nn_base__expert__rows__RUNS               NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_body,              NN__GPU__ZZPRIVATE_UP_TO(out_rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, weights, weights_room, scales, scales_room, values, rows, count, d, out_rows, columns, overflowed)
 #define nn_base__expert__rows_sum__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_sum_body,          NN__GPU__ZZPRIVATE_UP_TO(out_rows, NN__KERNELS__BLOCKS_MAX), 256u, (acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns)
+#define nn_base__expert__rows_sum_grouped__RUNS   NN__GPU__ZZPRIVATE_BY_ROW,   nn__expert__zzprivate_rows_sum_by_group, 1u, 1u, (acc, down, values, rows, weight, columns)
 #define nn_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16_body,            NN__KERNELS__BLOCKS_MAX, 256u, (out, gate, values, rows, columns, overflowed)
 #define nn_base__expert__rows_finish__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_finish_body,       NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, acc, residual, length, overflowed)
 #define nn_base__expert__rows_reduce__RUNS        NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_reduce_body,       NN__GPU__ZZPRIVATE_EACH(length * columns), 256u, (out, acc, residual, length, key, columns, overflowed)
@@ -193,6 +194,8 @@
 #define nn_base__vector__softcap_silu_multiply__RUNS         NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__softcap_silu_multiply_body,        NN__GPU__ZZPRIVATE_EACH(pairs * length), 256u, (act, gu, pairs, length, gate_cap, up_cap, overflowed)
 #define nn_base__matrix__l2_clip__RUNS             NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__l2_clip_body,            NN__GPU__ZZPRIVATE_UP_TO(rows, NN__KERNELS__BLOCKS_MAX), 256u, (out, values, rows, length, limit, overflowed)
 #define nn_base__vector__add_fp32_fp32_fp32__RUNS           NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__add_fp32_fp32_fp32_body,          NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, first, second, length)
+#define nn_base__vector__add_float__RUNS                    NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__add_float_body,                   NN__GPU__ZZPRIVATE_EACH(length), 256u, (out_halves, out_floats, first_halves, first_floats, second_halves, second_floats, length, overflowed)
+#define nn_base__kv_cache__write__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__kv_cache__write_body,            NN__GPU__ZZPRIVATE_EACH(width), 256u, (keys_row, values_row, key, value, width, length_at, length)
 #define nn_base__convolution__step__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__convolution__step_body,         NN__GPU__ZZPRIVATE_EACH(width), 256u, (out, window, weight, made, values, width, count, group, scale, overflowed)
 #define nn_base__vector__gate_tanh__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__gate_tanh_body,         NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, first, second, forget, gain, length, overflowed)
 #define nn_base__vector__attention_states__RUNS          NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__attention_states_body,         NN__GPU__ZZPRIVATE_UP_TO(queries, NN__KERNELS__BLOCKS_MAX), 256u, (out, query, states, current, queries, width, rows, with_current, epsilon, overflowed)
@@ -250,6 +253,25 @@
 #define nn_base__matrix__rotate_adjacent_pairs__RUNS     NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__rotate_adjacent_pairs_body,    NN__GPU__ZZPRIVATE_EACH(rows * heads * (rotated / 2ull)), 256u, (out, values, angles, rows, heads, head_stride, row_stride, rotated, inverse, overflowed)
 #define nn_base__vector__quotient_int32_int32_int32__RUNS    NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__quotient_int32_int32_int32_body,   NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, first, second, divisor, length, overflowed)
 #define nn_base__vector__remainder_int32_int32_int32__RUNS   NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__remainder_int32_int32_int32_body,  NN__GPU__ZZPRIVATE_EACH(length), 256u, (out, first, second, divisor, length, overflowed)
+#define nn_base__matrix__matrix_multiply_fast_fp16_fp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__matrix_multiply_fast_fp16_fp16_fp16_body, NN__GPU__ZZPRIVATE_EACH(rows * columns), 256u, (out, a, b, rows, columns, inner, overflowed)
+#define nn_base__matrix__matrix_multiply_fast_tq8_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__matrix_multiply_fast_tq8_tqfp16_fp16_body, NN__GPU__ZZPRIVATE_EACH(count * out_rows), 256u, (out, weights, weights_room, scales, scales_room, values, rows, count, out_rows, columns, overflowed)
+#define nn_base__matrix__matrix_multiply_fast_tq4_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__matrix_multiply_fast_tq4_tqfp16_fp16_body, NN__GPU__ZZPRIVATE_EACH(count * out_rows), 256u, (out, weights, weights_room, scales, scales_room, values, rows, count, out_rows, columns, overflowed)
+#define nn_base__expert__rows_sum_fast_tq8__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_sum_fast_tq8_body, NN__GPU__ZZPRIVATE_EACH(count * out_rows), 256u, (acc, weights, weights_room, scales, scales_room, values, rows, weight, count, out_rows, columns)
+#define nn_base__expert__rows_sum_fast_tq4__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_sum_fast_tq4_body, NN__GPU__ZZPRIVATE_EACH(count * out_rows), 256u, (acc, weights, weights_room, scales, scales_room, values, rows, weight, count, out_rows, columns)
+#define nn_base__expert__rows_sum_grouped_fast_tq__RUNS NN__GPU__ZZPRIVATE_BY_ROW, nn__expert__zzprivate_rows_sum_fast_by_group, 1u, 1u, (acc, down, values, rows, weight, columns)
+#define nn_base__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16_body, NN__KERNELS__BLOCKS_MAX, 256u, (out, gate, values, rows, columns, overflowed)
+#define nn_base__vector__products_tq_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__products_tq_tqfp16_fp16_body, NN__KERNELS__BLOCKS_MAX, 256u, (list, overflowed)
+#define nn_base__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16_body, NN__GPU__ZZPRIVATE_EACH(count * out_rows), 256u, (out, weights, weights_room, scales, scales_room, values, rows, count, out_rows, columns, overflowed)
+#define nn_base__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16_body, NN__GPU__ZZPRIVATE_EACH(count * out_rows), 256u, (out, weights, weights_room, scales, scales_room, values, rows, count, out_rows, columns, overflowed)
+#define nn_base__expert__rows_sum_fast_int8_tq8__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_sum_fast_int8_tq8_body, NN__GPU__ZZPRIVATE_EACH(count * out_rows), 256u, (acc, weights, weights_room, scales, scales_room, values, rows, weight, count, out_rows, columns)
+#define nn_base__expert__rows_sum_fast_int8_tq4__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__expert__rows_sum_fast_int8_tq4_body, NN__GPU__ZZPRIVATE_EACH(count * out_rows), 256u, (acc, weights, weights_room, scales, scales_room, values, rows, weight, count, out_rows, columns)
+#define nn_base__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16_body, NN__GPU__ZZPRIVATE_EACH(rows), 256u, (out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed)
+#define nn_base__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16_body, NN__KERNELS__BLOCKS_MAX, 256u, (out, gate, values, columns, overflowed)
+#define nn_base__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16_body, NN__GPU__ZZPRIVATE_EACH(rows), 256u, (out, gate, values, weight, residual, rows, columns, overflowed)
+#define nn_base__vector__products__RUNS          NN__GPU__ZZPRIVATE_BY_ROW,   nn__products__zzprivate_run,             1u, 1u, (table, overflowed)
+#define nn_base__vector__products_entries__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__products_entries_body,  NN__KERNELS__BLOCKS_MAX, 256u, (entries, chosen, count, steps, matrices, overflowed)
+#define nn_base__vector__products_quantise__RUNS NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__products_quantise_body, NN__KERNELS__BLOCKS_MAX, 256u, (entries, chosen, count, overflowed)
+#define nn_base__vector__products_softmax__RUNS  NN__GPU__ZZPRIVATE_WIDE,     nn_base__vector__products_softmax_body,  NN__KERNELS__BLOCKS_MAX, 256u, (entries, chosen, count, overflowed)
 
 /* ── EVERY ROW BECOMES A KERNEL AND A DOOR ─────────────────────────────────────────────────────────────── */
 /* ⛳ A SERIAL BODY RUNS ON ONE LANE OF ONE BLOCK, so PLAIN sends every other lane home first; a WIDE body
@@ -502,6 +524,38 @@ static void nn__attention__zzprivate_residual_mix_tq_by_row(float* residual, con
                                          head_dimension, length, d);
 }
 
+/* ── ⭐ A ROUTED LAYER'S DOWNS, SEVERAL EXPERTS A CALL: THE FAMILY'S ONE-EXPERT DOOR, A GROUP AT A TIME ───────────────────────
+ * nn's definition of `nn__expert__rows_sum_grouped`: group `i` is `nn__expert__rows_sum` of its matrix (`codes[i]`, `luts[i]`,
+ * `out_rows[i]` rows at width `d[i]`) over its pairs (`pairs[i]` of `rows` from pair `pairs_at[i]`), onto `acc + out_at[i]`, the
+ * groups in their order. A call's pairs name distinct out rows across every group (the MoE's downs: a pick's slot its own), so
+ * every element of `acc` has one writer and the groups need no order between them; a token's picks are added by
+ * `nn__expert__rows_reduce`, in their top-k order. A family with no answer of its own runs, through this, the launches and the
+ * bits it ran an expert a call; one that has answers with one launch and the same bits a group. `…_fast_tq` the same under
+ * NN-311's fast contract, a group at widths 4 and 8 through the family's own fast doors. */
+static inline const nn__dispatcher* nn__expert__zzprivate_own(void) {
+    return (const nn__dispatcher*)sys__silicon__own_dispatcher(nn_pkg_id);
+}
+static void nn__expert__zzprivate_rows_sum_by_group(float* acc, nn__expert_groups down, const uint16_t* values, const uint32_t* rows, const uint16_t* weight,
+                                                     uint64_t columns) {
+    const nn__dispatcher* nn = nn__expert__zzprivate_own();
+    for (uint64_t i = 0u; i < down.count && i < NN__EXPERT_GROUPS__MAX; ++i) {
+        const uint64_t per = 16u / down.d[i], row_bytes = ((columns + per - 1u) / per) * 2u;   /* `nn__turboquant__row_bytes`, on the host */
+        nn->nn__expert__rows_sum(acc + down.out_at[i], (const uint8_t*)(uintptr_t)down.codes[i], down.out_rows[i] * row_bytes,
+                                 (const uint8_t*)(uintptr_t)down.luts[i], down.out_rows[i] * 2u, values, rows + 2u * down.pairs_at[i], weight,
+                                 down.pairs[i], down.d[i], down.out_rows[i], columns);
+    }
+}
+static void nn__expert__zzprivate_rows_sum_fast_by_group(float* acc, nn__expert_groups down, const uint16_t* values, const uint32_t* rows,
+                                                          const uint16_t* weight, uint64_t columns) {
+    const nn__dispatcher* nn = nn__expert__zzprivate_own();
+    for (uint64_t i = 0u; i < down.count && i < NN__EXPERT_GROUPS__MAX; ++i) {
+        const uint64_t per = 16u / down.d[i], row_bytes = ((columns + per - 1u) / per) * 2u;   /* `nn__turboquant__row_bytes`, on the host */
+        (down.d[i] == 8u ? nn->nn__expert__rows_sum_fast_tq8 : nn->nn__expert__rows_sum_fast_tq4)(
+            acc + down.out_at[i], (const uint8_t*)(uintptr_t)down.codes[i], down.out_rows[i] * row_bytes, (const uint8_t*)(uintptr_t)down.luts[i],
+            down.out_rows[i] * 2u, values, rows + 2u * down.pairs_at[i], weight, down.pairs[i], down.out_rows[i], columns);
+    }
+}
+
 /* ── ⭐ THE NORM AND ITS ROTATION: THE FAMILY'S TWO DOORS, ONE AFTER THE OTHER ────────────────────────────────────────────
  * nn's definition of `nn__vector__rmsnorm_hadamard_rotate`: `o = rmsnorm(x, w)`, then `rot = hadamard_rotate(o, sign)` over `n` — the two doors
  * a layer calls before a TurboQuant gemv, `o` kept for a reader of the unrotated row (a router). A family with no kernel of
@@ -573,6 +627,26 @@ static void nn__hadamard__zzprivate_rotate_gemv_groups_by_two(uint16_t* out, uin
 }
 
 extern "C" {
+/* ── ⭐ THE TYPED LIST: ITS ENTRIES, THEN ITS SECOND PASSES ──────────────────────────────────────────────────────────────
+ * nn's definition of `nn__vector__products`: the family's own entries door over every entry of the table, then — where an
+ * entry's out is tqint8 or tq8 — its quantising pass, read from the RAM mirror, and where an entry has a softmax's state its
+ * softmax's pass (block 1). A family with its own answer plans its
+ * launches from the same mirror and keeps its plan in the table's slot. */
+static void nn__products__zzprivate_run(nn__products_table* table, unsigned int* overflowed) {
+    const nn__dispatcher* nn = nn__attention__zzprivate_own();
+    if (table == 0 || table->count == 0ull) return;
+    nn->nn__vector__products_entries((const nn__products_entry*)(uintptr_t)table->entries, 0, table->count, (const nn__products_step*)(uintptr_t)table->steps,
+                                     (const nn__operand*)(uintptr_t)table->matrices, overflowed);
+    for (uint64_t k = 0ull; k < table->count; ++k) {
+        const uint64_t format = ((const nn__products_entry*)(uintptr_t)table->entries_ram)[k].out.format;
+        if (format == NN__DATATYPE_TQINT8 || format == NN__DATATYPE_TQ4 || format == NN__DATATYPE_TQ8) {
+            nn->nn__vector__products_quantise((const nn__products_entry*)(uintptr_t)table->entries, 0, table->count, overflowed);
+            break;
+        }
+    }
+    if (table->softmax != 0ull) nn->nn__vector__products_softmax((const nn__products_entry*)(uintptr_t)table->entries, 0, table->count, overflowed);
+}
+
 nn__CONTRACT__DOORS(NN__GPU__ZZPRIVATE_ROW, nn)
 }
 

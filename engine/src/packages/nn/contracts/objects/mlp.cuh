@@ -37,7 +37,7 @@
 #define NN__MLP__RESIDUAL_ROTATED 16u
 
 /* A prompt's rows: up to this many a call. The rows form's scratch starts with their pairs, 8 bytes a row. */
-#define NN__MLP__ROWS_MAX        256u
+#define NN__MLP__ROWS_MAX        1024u
 
 #define NN__MLP__FAULT_TABLE     0x4E4D5442ull   /* "NMTB" — a table cell that is not what its place says */
 #define NN__MLP__FAULT_ROOM      0x4E4D524Dull   /* "NMRM" — a scratch too small for the widths */

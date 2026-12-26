@@ -17,6 +17,7 @@
     X(PKG, 7, "ai_qwen_4__attention_rows", ai_qwen_4__attention_rows__zzabi_adapter, AI_QWEN_4__ATTENTION_ROWS) \
     X(PKG, 8, "ai_qwen_4__shared_rows",    ai_qwen_4__shared_rows__zzabi_adapter,    AI_QWEN_4__SHARED_ROWS)    \
     X(PKG, 9, "ai_qwen_4__route_rows",     ai_qwen_4__route_rows__zzabi_adapter,     AI_QWEN_4__ROUTE_ROWS)     \
-    X(PKG, 10, "ai_qwen_4__route",         ai_qwen_4__route__zzabi_adapter,          AI_QWEN_4__ROUTE)
+    X(PKG, 10, "ai_qwen_4__route",         ai_qwen_4__route__zzabi_adapter,          AI_QWEN_4__ROUTE)          \
+    X(PKG, 11, "ai_qwen_4__ngram_rows",    ai_qwen_4__ngram_rows__zzabi_adapter,     AI_QWEN_4__NGRAM_ROWS)
 
 #endif /* SILVANN__PACKAGES_AI_QWEN_4_CONTRACTS_MACROS_LANGUAGE_CONTRACT__VERBS_CUH */

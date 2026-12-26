@@ -160,6 +160,11 @@ static __device__ inline void amd_rocm_base__zzprivate_stage_x(uint4* xs, const 
  *   memory's, so every wait for `x` waited for the codes too. */
 typedef const __attribute__((address_space(1))) uint8_t amd_rocm_base__global_byte;
 typedef const __attribute__((address_space(1))) uint64_t amd_rocm_base__global_word;
+/* An answer's place in the card's memory, written as global memory: a pointer made from an integer is otherwise a flat one,
+ *   and on gfx906 a flat store counts against the shared memory's wait too, so a row's store held up the next row's reads of
+ *   the staged `x` and the levels. */
+typedef __attribute__((address_space(1))) uint16_t amd_rocm_base__global_half;
+typedef __attribute__((address_space(1))) float amd_rocm_base__global_float;
 static __device__ inline amd_rocm_base__global_byte* amd_rocm_base__zzprivate_global(uint64_t at) {
     return (amd_rocm_base__global_byte*)(uintptr_t)at;
 }
@@ -527,6 +532,7 @@ static inline uint32_t amd_rocm_base__zzprivate_blocks(const void* kernel, uint6
 /* A row kernel's launch with its room; one HIP refuses is said and remembered, as nn's own launch does (▶ ../nn.cuh). */
 static inline void amd_rocm_base__zzprivate_launch_room(const void* kernel, uint32_t blocks, void** args, size_t room) {
     const hipError_t e = hipLaunchKernel(kernel, dim3(blocks), dim3(AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE), args, room, 0);
+    amd_rocm_base__zzpackage_queued = 1u;   /* the calling verb returns before the card has run it (▶ sys.cuh) */
     if (e != hipSuccess) {
         fprintf(stderr, AMD_ROCM_BASE__NAME ": a row kernel did not launch (%u blocks, a room of %zu): %s\n", blocks, room, hipGetErrorString(e));
         amd_rocm_base__zzpackage_launch_refused();
@@ -1213,6 +1219,7 @@ static inline bool amd_rocm_base__zzprivate_blocked(uint16_t* out, const uint8_t
         const uint32_t blocks = want < most ? (uint32_t)want : most;
         void* args[] = { &out, &weights, &scales, &values, &rows, &columns, &overflowed };
         const hipError_t e = hipLaunchKernel(kernel, dim3(blocks), dim3(AMD_ROCM_BASE__ZZPRIVATE_BLOCK_WAVES * AMD_ROCM_BASE__ZZPRIVATE_WAVE), args, 0u, 0);
+        amd_rocm_base__zzpackage_queued = 1u;   /* the calling verb returns before the card has run it (▶ sys.cuh) */
         if (e != hipSuccess) {
             fprintf(stderr, AMD_ROCM_BASE__NAME ": a row kernel did not launch (%u blocks): %s\n", blocks, hipGetErrorString(e));
             amd_rocm_base__zzpackage_launch_refused();
@@ -1368,14 +1375,14 @@ static __device__ __forceinline__ void amd_rocm_base__zzprivate_unit_partials_it
         }
     }
 }
-/* The same row block with `x` held in the lane's registers — a lane its partial's `XW` words (a word two columns' halves),
- *   the same for every row, read once a block from the permuted `x` (`XW` = columns / 2P: 16 at 2,048 columns and P = 64)
- *   — and every step's codes loaded before the first is taken. One partial a lane. */
+/* The same row block's dot with `x` held in the lane's registers — a lane its partial's `XW` words (a word two columns'
+ *   halves), the same for every row, read once a block from the permuted `x` (`XW` = columns / 2P: 16 at 2,048 columns and
+ *   P = 64) — and every step's codes loaded before the first is taken. One partial a lane; the row's dot before its scale on
+ *   the row's first lane (`*first_lane` true there), the row in `*row_out`. */
 template <uint32_t D, uint32_t P, uint32_t XW>
-static __device__ __forceinline__ void amd_rocm_base__zzprivate_unit_partials_item_held(const uint32_t* xr, const uint16_t* table, uint64_t codes,
-                                                                                         const uint8_t* scales, uint64_t rows, uint64_t row_block,
-                                                                                         uint16_t* out, uint64_t out_at, const uint16_t* weight,
-                                                                                         const uint16_t* residual, unsigned int* over) {
+static __device__ __forceinline__ float amd_rocm_base__zzprivate_unit_partials_dot_held(const uint32_t* xr, const uint16_t* table, uint64_t codes,
+                                                                                         uint64_t rows, uint64_t row_block, uint64_t* row_out,
+                                                                                         bool* first_lane) {
     const uint32_t PER = 32u / D, PAIRS = PER / 2u, STEPS = XW / PAIRS, UNITS = STEPS * P;
     uint32_t low[2], high[2];
     amd_rocm_base__zzpackage_tables(low, high);
@@ -1412,7 +1419,20 @@ static __device__ __forceinline__ void amd_rocm_base__zzprivate_unit_partials_it
         if (l < h) acc = acc + other;
         if (h == 1u) break;
     }
-    if (l == 0u && r < rows) {
+    *row_out = r;
+    *first_lane = l == 0u;
+    return acc;
+}
+/* The held row block's half (or the weighted sum's). */
+template <uint32_t D, uint32_t P, uint32_t XW>
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_unit_partials_item_held(const uint32_t* xr, const uint16_t* table, uint64_t codes,
+                                                                                         const uint8_t* scales, uint64_t rows, uint64_t row_block,
+                                                                                         uint16_t* out, uint64_t out_at, const uint16_t* weight,
+                                                                                         const uint16_t* residual, unsigned int* over) {
+    uint64_t r = 0u;
+    bool first = false;
+    const float acc = amd_rocm_base__zzprivate_unit_partials_dot_held<D, P, XW>(xr, table, codes, rows, row_block, &r, &first);
+    if (first && r < rows) {
         const float scale = D == 16u ? 1.0f : nn__silicon__half_to_float((uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)));
         const float value = acc * scale;
         if (weight == 0) {
@@ -2119,6 +2139,985 @@ static void nn_amd_rocm_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(uint
                            : held == 3u ? (const void*)amd_rocm_base__zzprivate_exact_8_h3
                            :              (const void*)amd_rocm_base__zzprivate_exact_8_h4;
         amd_rocm_base__zzprivate_launch4(kernel, "amd_rocm_base__zzprivate_exact_8", out, weights, scales, values, rows, columns, overflowed);
+    }
+}
+
+/* ══ ⭐⭐ A LIST OF PRODUCTS IN ONE LAUNCH (§2b, `nn__vector__products_tq_tqfp16_fp16`) ═════════════════════════════════
+ * Every entry's row blocks dealt to the launch's blocks, as the grouped door deals its groups': each row the exact GEMV's
+ *   unit partials above in nn's order (P = `NN__REDUCE__PARTIALS`, ▶ `unit_partials_dot`) over the entry's own `x`, times
+ *   the row's scale unfused, then the entry's final steps by nn's `nn_base__products__step` before its one store — so the
+ *   door answers nn's bytes. A block stages an entry's `x` permuted when its next row block is another entry's over another
+ *   `x` (a site's projections of one input share it): an entry's row blocks are one run, so a block stages each entry once
+ *   at the most, every thread waiting before the stage (the last `x` read) and after it. An entry whose row is 2P · XW
+ *   columns (XW 4, 8, 16 or 32: 512 – 4,096 at P = 64) is taken as the one-matrix door takes it, by a kernel of its own a
+ *   launch (`products_held_rows`, a class a launch): `x` held in each lane's registers, read once from the staging for all
+ *   the block's row blocks of the entry, one partial a lane and every step's codes loaded before the first is taken (▶
+ *   `unit_partials_dot_held`) — the same partials and tree, so the same bits. Apart, because the held path's registers in
+ *   the one kernel held it to a wave a SIMD: `MEASURED` (rocprof, the 4B's shapes) 132 VGPRs, the in-projections' list
+ *   166 µs against 64.8 µs at 56. Each kernel is made for its entries' one width, or chooses each entry's where they differ. An entry the kernel does not take —
+ *   another width, `x` or the codes off 4 bytes, a row too wide to stage — goes to nn's body with the others that do not, in
+ *   a second launch. */
+typedef struct amd_rocm_base__products_job {
+    nn__products list;
+    uint64_t first[NN__PRODUCTS__MAX + 1u];                           /* each entry's first row block in the launch */
+    unsigned int* over;
+} amd_rocm_base__products_job;
+/* Row `r` of entry `i`'s dot through the row's scale, the entry's steps by nn's `nn_base__products__step` (each step's kind
+ *   and operand read through the job's scalar loads), and its half. */
+template <uint32_t D>
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_products_finish(const __attribute__((address_space(4))) amd_rocm_base__products_job* jp,
+                                                                                uint64_t i, uint64_t r, float dot) {
+    amd_rocm_base__global_byte* scales = amd_rocm_base__zzprivate_global(jp->list.luts[i]);
+    const float scale = D == 16u ? 1.0f : nn__silicon__half_to_float((uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8)));
+    float t = nn_base__float__multiply(dot, scale);
+    bool hit = false;
+    for (uint32_t k = 0u; k < NN__PRODUCTS__STEPS; ++k) {
+        const uint64_t kind = jp->list.step[i * NN__PRODUCTS__STEPS + k];
+        if (kind == NN__PRODUCTS__STEP_END) break;
+        t = nn_base__products__step(kind, jp->list.operand[i * NN__PRODUCTS__STEPS + k], r, t, &hit);
+    }
+    ((amd_rocm_base__global_half*)(uintptr_t)jp->list.out[i])[r] = nn_base__half__from_float(t, jp->over);
+    if (hit) *jp->over = NN__KERNELS__OVERFLOWED;
+}
+/* One row block of entry `i`: its rows' dots, then each row finished. */
+template <uint32_t D, uint32_t Q>
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_products_item(const uint32_t* xs, const uint16_t* table,
+                                                                              const __attribute__((address_space(4))) amd_rocm_base__products_job* jp,
+                                                                              uint64_t i, uint64_t row_block) {
+    uint64_t r = 0u;
+    bool first = false;
+    const uint64_t rows = jp->list.rows[i];
+    const float dot = amd_rocm_base__zzprivate_unit_partials_dot<D, (uint32_t)NN__REDUCE__PARTIALS, Q>(xs, table, jp->list.codes[i], rows, row_block,
+                                                                                                      jp->list.columns[i], &r, &first);
+    if (first && r < rows) amd_rocm_base__zzprivate_products_finish<D>(jp, i, r, dot);
+}
+/* Every row block of held entry `i` this block takes from `item` on: the lane's `XW` words of the staged `x` read into its
+ *   registers once, then each row block's dots and rows. Answers the block's first item past the entry. */
+template <uint32_t D, uint32_t XW>
+static __device__ __forceinline__ uint64_t amd_rocm_base__zzprivate_products_held(const uint32_t* xs, const uint16_t* table,
+                                                                                  const __attribute__((address_space(4))) amd_rocm_base__products_job* jp,
+                                                                                  uint64_t i, uint64_t item) {
+    const uint32_t P = (uint32_t)NN__REDUCE__PARTIALS;
+    uint32_t xr[XW];
+    const uint32_t l = (uint32_t)nn__silicon__lane() % P;
+#pragma unroll
+    for (uint32_t k = 0u; k < XW; ++k) xr[k] = xs[k * P + l];
+    const uint64_t first = jp->first[i], past = jp->first[i + 1u], rows = jp->list.rows[i], codes = jp->list.codes[i];
+    for (; item < past; item += nn__silicon__blocks()) {
+        uint64_t r = 0u;
+        bool lead = false;
+        const float dot = amd_rocm_base__zzprivate_unit_partials_dot_held<D, P, XW>(xr, table, codes, rows, item - first, &r, &lead);
+        if (lead && r < rows) amd_rocm_base__zzprivate_products_finish<D>(jp, i, r, dot);
+    }
+    return item;
+}
+/* The held launch: every entry's row 2P · `XW` columns, `W` their one width or 0. */
+template <uint32_t W, uint32_t XW>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_products_held_rows(amd_rocm_base__products_job j) {
+    __shared__ uint16_t table[256];
+    extern __shared__ uint32_t xs[];
+    const uint32_t P = (uint32_t)NN__REDUCE__PARTIALS;
+    const __attribute__((address_space(4))) amd_rocm_base__products_job* jp =
+        (const __attribute__((address_space(4))) amd_rocm_base__products_job*)__builtin_amdgcn_kernarg_segment_ptr();
+    (void)j;
+    uint64_t staged_x = 0u, staged_d = 0u;
+    uint64_t item = nn__silicon__block();
+    while (item < jp->first[jp->list.count]) {
+        uint64_t i = 0u;
+        while (item >= jp->first[i + 1u]) ++i;
+        const uint64_t d = W != 0u ? W : jp->list.d[i], at = jp->list.x[i], columns = 2u * P * XW;
+        if (at != staged_x || d != staged_d) {
+            __syncthreads();
+            const uint16_t* x = (const uint16_t*)(uintptr_t)at;
+            if (d == 4u) amd_rocm_base__zzprivate_unit_partials_stage<4u, P>(xs, table, x, columns);
+            else if (d == 8u) amd_rocm_base__zzprivate_unit_partials_stage<8u, P>(xs, table, x, columns);
+            else amd_rocm_base__zzprivate_unit_partials_stage<16u, P>(xs, table, x, columns);
+            staged_x = at; staged_d = d;
+        }
+        if (d == 4u) item = amd_rocm_base__zzprivate_products_held<4u, XW>(xs, table, jp, i, item);
+        else if (d == 8u) item = amd_rocm_base__zzprivate_products_held<8u, XW>(xs, table, jp, i, item);
+        else item = amd_rocm_base__zzprivate_products_held<16u, XW>(xs, table, jp, i, item);
+    }
+}
+/* The launch: the job read where it was passed, as the grouped door's (an index found at run time into a job taken by value
+ *   copies it to the lanes' private memory). `W` the list's one width, or 0 where its entries' widths differ (each item's
+ *   chosen in the kernel); `Q` partials a lane, 2 where every entry's rows lie on 8 bytes. */
+template <uint32_t W, uint32_t Q>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_products_rows(amd_rocm_base__products_job j) {
+    __shared__ uint16_t table[256];
+    extern __shared__ uint32_t xs[];                                  /* the staged entry's `x`, permuted as the units kernel's */
+    const uint32_t P = (uint32_t)NN__REDUCE__PARTIALS;
+    const __attribute__((address_space(4))) amd_rocm_base__products_job* jp =
+        (const __attribute__((address_space(4))) amd_rocm_base__products_job*)__builtin_amdgcn_kernarg_segment_ptr();
+    (void)j;
+    uint64_t staged_x = 0u, staged_columns = 0u, staged_d = 0u;      /* the `x` staged, none yet */
+    for (uint64_t item = nn__silicon__block(); item < jp->first[jp->list.count]; item += nn__silicon__blocks()) {
+        uint64_t i = 0u;
+        while (item >= jp->first[i + 1u]) ++i;
+        const uint64_t d = W != 0u ? W : jp->list.d[i], columns = jp->list.columns[i], at = jp->list.x[i];
+        if (at != staged_x || columns != staged_columns || d != staged_d) {   /* entries over one `x` share its staging */
+            __syncthreads();
+            const uint16_t* x = (const uint16_t*)(uintptr_t)at;
+            if (d == 4u) amd_rocm_base__zzprivate_unit_partials_stage<4u, P>(xs, table, x, columns);
+            else if (d == 8u) amd_rocm_base__zzprivate_unit_partials_stage<8u, P>(xs, table, x, columns);
+            else amd_rocm_base__zzprivate_unit_partials_stage<16u, P>(xs, table, x, columns);
+            staged_x = at; staged_columns = columns; staged_d = d;
+        }
+        const uint64_t b = item - jp->first[i];
+        if (d == 4u) amd_rocm_base__zzprivate_products_item<4u, Q>(xs, table, jp, i, b);
+        else if (d == 8u) amd_rocm_base__zzprivate_products_item<8u, Q>(xs, table, jp, i, b);
+        else amd_rocm_base__zzprivate_products_item<16u, Q>(xs, table, jp, i, b);
+    }
+}
+/* Entry `i` of `from` as the next entry of `to`, its steps with it. */
+static inline void amd_rocm_base__zzprivate_products_take(nn__products* to, const nn__products* from, uint64_t i) {
+    const uint64_t k = to->count++;
+    to->codes[k] = from->codes[i]; to->luts[k] = from->luts[i]; to->rows[k] = from->rows[i]; to->columns[k] = from->columns[i];
+    to->d[k] = from->d[i]; to->x[k] = from->x[i]; to->out[k] = from->out[i];
+    for (uint64_t s = 0u; s < NN__PRODUCTS__STEPS; ++s) {
+        to->step[k * NN__PRODUCTS__STEPS + s] = from->step[i * NN__PRODUCTS__STEPS + s];
+        to->operand[k * NN__PRODUCTS__STEPS + s] = from->operand[i * NN__PRODUCTS__STEPS + s];
+    }
+}
+/* The `x` words a lane holds for a row of `columns` at P partials — 4, 8, 16 or 32 where the row is 2P times that — or 0. */
+static inline uint64_t amd_rocm_base__zzprivate_products_held_words(uint64_t columns) {
+    const uint64_t P = NN__REDUCE__PARTIALS;
+    bool on = true;
+    if (!on || columns % (2u * P) != 0u) return 0u;
+    const uint64_t words = columns / (2u * P);
+    return (words == 4u || words == 8u || words == 16u || words == 32u) ? words : 0u;
+}
+/* One class's launch: its entries (`j.list`), their row blocks counted at `per_block` rows a block. */
+static inline void amd_rocm_base__zzprivate_products_launch(amd_rocm_base__products_job* j, uint64_t per_block, uint32_t Q, uint64_t XW, size_t room) {
+    j->first[0] = 0u;
+    for (uint64_t i = 0u; i < j->list.count; ++i) j->first[i + 1u] = j->first[i] + (j->list.rows[i] + per_block - 1u) / per_block;
+    uint64_t width = j->list.d[0];
+    for (uint64_t i = 1u; i < j->list.count; ++i) if (j->list.d[i] != width) width = 0u;
+#define AMD_ROCM_BASE__ZZPRIVATE_PRODUCTS_HELD(WW) \
+    (XW == 4u ? (const void*)amd_rocm_base__zzprivate_products_held_rows<WW, 4u> : XW == 8u ? (const void*)amd_rocm_base__zzprivate_products_held_rows<WW, 8u> \
+   : XW == 16u ? (const void*)amd_rocm_base__zzprivate_products_held_rows<WW, 16u> : (const void*)amd_rocm_base__zzprivate_products_held_rows<WW, 32u>)
+#define AMD_ROCM_BASE__ZZPRIVATE_PRODUCTS_PICK(WW) \
+    (XW != 0u ? AMD_ROCM_BASE__ZZPRIVATE_PRODUCTS_HELD(WW) \
+              : Q == 2u ? (const void*)amd_rocm_base__zzprivate_products_rows<WW, 2u> : (const void*)amd_rocm_base__zzprivate_products_rows<WW, 1u>)
+    const void* kernel = width == 4u ? AMD_ROCM_BASE__ZZPRIVATE_PRODUCTS_PICK(4u) : width == 8u ? AMD_ROCM_BASE__ZZPRIVATE_PRODUCTS_PICK(8u)
+                       : width == 16u ? AMD_ROCM_BASE__ZZPRIVATE_PRODUCTS_PICK(16u) : AMD_ROCM_BASE__ZZPRIVATE_PRODUCTS_PICK(0u);
+#undef AMD_ROCM_BASE__ZZPRIVATE_PRODUCTS_PICK
+#undef AMD_ROCM_BASE__ZZPRIVATE_PRODUCTS_HELD
+    const uint32_t most = amd_rocm_base__zzpackage_resident(kernel, AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, room);
+    const uint32_t blocks = j->first[j->list.count] < most ? (uint32_t)j->first[j->list.count] : most;
+    void* args[] = { j };
+    amd_rocm_base__zzprivate_launch_room(kernel, blocks, args, room);
+}
+static void nn_amd_rocm_base__vector__products_tq_tqfp16_fp16(nn__products list, unsigned int* overflowed) {
+    const uint32_t P = (uint32_t)NN__REDUCE__PARTIALS;
+    static const uint64_t words[5] = { 0u, 4u, 8u, 16u, 32u };       /* the classes: staged, then held at each XW */
+    amd_rocm_base__products_job j[5] = {};
+    nn__products rest = {};
+    uint32_t Q = 2u;
+    size_t room[5] = { 0u, 0u, 0u, 0u, 0u };
+    for (uint64_t i = 0u; i < list.count && i < NN__PRODUCTS__MAX; ++i) {
+        const uint64_t d = list.d[i], columns = list.columns[i];
+        const bool width = (d == 4u || d == 8u || d == 16u) && columns != 0u && columns % (32u / d) == 0u;
+        const uint64_t need = width ? amd_rocm_base__zzprivate_units_room(d, columns, P) : 0u;
+        const bool fits = width && list.rows[i] != 0u && list.codes[i] % 4u == 0u && list.x[i] % 4u == 0u && need <= AMD_ROCM_BASE__ZZPRIVATE_UNITS_ROOM;
+        if (!fits) { amd_rocm_base__zzprivate_products_take(&rest, &list, i); continue; }
+        const uint64_t held = amd_rocm_base__zzprivate_products_held_words(columns);
+        const uint32_t c = held == 4u ? 1u : held == 8u ? 2u : held == 16u ? 3u : held == 32u ? 4u : 0u;
+        amd_rocm_base__zzprivate_products_take(&j[c].list, &list, i);
+        if (c == 0u && (list.codes[i] % 8u != 0u || (columns * d / 8u) % 8u != 0u)) Q = 1u;   /* wide loads: a row's codes on 8 bytes */
+        if (need > room[c]) room[c] = (size_t)need;
+    }
+    for (uint32_t c = 0u; c < 5u; ++c) {
+        if (j[c].list.count == 0u) continue;
+        j[c].over = overflowed;
+        const uint64_t per_block = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE / (c == 0u ? P / Q : P);   /* held: one partial a lane */
+        amd_rocm_base__zzprivate_products_launch(&j[c], per_block, Q, words[c], room[c]);
+    }
+    if (rest.count != 0u) nn_base__vector__products_tq_tqfp16_fp16(rest, overflowed);
+}
+
+/* ══ ⭐⭐ THE TYPED LIST (`nn__vector__products`, §2 – §5): its exact and fast float entries in one launch ════════════════════
+ * The list's plan is made at its first call from the table's RAM mirror and kept on the card in the table's slot: a record an
+ *   entry the kernel takes — `b`'s first row, its scales, its shape and width, `a`'s first column, where row `r`'s answer goes,
+ *   its steps' place, its first row block — a class's records together and a sentinel after them (the staged entries, then
+ *   the held ones at XW 4, 8, 16 and 32, a launch a class, as the list door's above), then the places of the entries it does
+ *   not take. Each row the exact GEMV's unit partials in nn's order (held in registers for a row of 2P · XW columns), the
+ *   row's scale unfused, the entry's steps by nn's `nn_base__products__apply`, one store by the out's format
+ *   (halves, floats, or halves into the entry's scratch for a quantised out) — nn's bytes. Taken: the exact and the fast float
+ *   contracts (a GEMV's fast float answer is the exact one), `b` tq4, tq8 or halves on 4 bytes with whole units a row and no
+ *   column view, `a` halves on 4 bytes whose `x` stages; everything else, the int8 entries among them, nn's body over their
+ *   places, then nn's quantising pass where an out is quantised. */
+typedef struct amd_rocm_base__typed_record {
+    uint64_t codes, luts, rows, columns, d, x;
+    uint64_t out, out_format, out_width, steps_at, steps, first;
+} amd_rocm_base__typed_record;
+#define AMD_ROCM_BASE__ZZPRIVATE_TYPED_MARK 0xA3D50001ull           /* the plan in a table's slot is this kernel's */
+typedef const __attribute__((address_space(4))) amd_rocm_base__typed_record amd_rocm_base__typed_constant;
+typedef const __attribute__((address_space(4))) nn__products_step amd_rocm_base__typed_step;
+/* A row's answer's first steps' operands and its scale, read before its sum so their loads overlap the sum's rather than follow
+ *   it (MEASURED: the bias's load after the sum a row's latency more, ▶ the record). */
+#define AMD_ROCM_BASE__ZZPRIVATE_TYPED_AHEAD 4u
+typedef struct amd_rocm_base__typed_ahead {
+    uint16_t operand[AMD_ROCM_BASE__ZZPRIVATE_TYPED_AHEAD];
+    uint16_t scale;
+} amd_rocm_base__typed_ahead;
+template <uint32_t D>
+static __device__ __forceinline__ amd_rocm_base__typed_ahead amd_rocm_base__zzprivate_typed_read_ahead(amd_rocm_base__typed_constant* rec,
+                                                                                                       amd_rocm_base__typed_step* steps, uint64_t r) {
+    amd_rocm_base__typed_ahead a = {};
+    if (r >= rec->rows) return a;
+    if (D != 16u) {
+        amd_rocm_base__global_byte* scales = amd_rocm_base__zzprivate_global(rec->luts);
+        a.scale = (uint16_t)((uint32_t)scales[r * 2ull] | ((uint32_t)scales[r * 2ull + 1ull] << 8));
+    }
+#pragma unroll
+    for (uint32_t k = 0u; k < AMD_ROCM_BASE__ZZPRIVATE_TYPED_AHEAD; ++k) {
+        if (k >= rec->steps) break;
+        const uint64_t at = nn_base__products__operand_at(steps[rec->steps_at + k].kind, steps[rec->steps_at + k].parameter, 0u, r, rec->out_width);
+        if (at != 0u) a.operand[k] = *(const amd_rocm_base__global_half*)(uintptr_t)at;
+    }
+    return a;
+}
+/* One step on a row's answer `t`, its operand read: what the out holds before the store read where the step takes it. */
+static __device__ __forceinline__ float amd_rocm_base__zzprivate_typed_step(uint64_t kind, uint64_t parameter, uint16_t operand, uint64_t at, bool floats,
+                                                                            float t, bool* hit) {
+    float old = 0.0f;
+    if (kind == NN__PRODUCTS__STEP_ACCUMULATE || kind == NN__PRODUCTS__STEP_DECAY)
+        old = floats ? *(const amd_rocm_base__global_float*)(uintptr_t)at : nn__silicon__half_to_float(*(const amd_rocm_base__global_half*)(uintptr_t)at);
+    return nn_base__products__apply_read(kind, parameter, operand, old, t, hit);
+}
+/* Row `r` of record `rec`'s dot through its scale, its steps, and its one store. */
+template <uint32_t D>
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_typed_finish(amd_rocm_base__typed_constant* rec, amd_rocm_base__typed_step* steps,
+                                                                             uint64_t r, float dot, const amd_rocm_base__typed_ahead* ahead,
+                                                                             unsigned int* over) {
+    const float scale = D == 16u ? 1.0f : nn__silicon__half_to_float(ahead->scale);
+    float t = D == 16u ? dot : nn_base__float__multiply(dot, scale);
+    const uint64_t format = rec->out_format;
+    const bool floats = format == NN__DATATYPE_FP32;
+    const uint64_t at = rec->out + r * (floats ? 4ull : 2ull);
+    bool hit = false;
+    const uint64_t n = rec->steps;
+    /* the steps read ahead a constant place each, so their operands stay in registers (a place found at run time spilled
+     *   them to scratch: MEASURED rocprof, 16 bytes a lane), then the rest */
+#pragma unroll
+    for (uint32_t k = 0u; k < AMD_ROCM_BASE__ZZPRIVATE_TYPED_AHEAD; ++k)
+        if (k < n) t = amd_rocm_base__zzprivate_typed_step(steps[rec->steps_at + k].kind, steps[rec->steps_at + k].parameter, ahead->operand[k], at, floats,
+                                                         t, &hit);
+    for (uint64_t k = AMD_ROCM_BASE__ZZPRIVATE_TYPED_AHEAD; k < n; ++k) {
+        const uint64_t kind = steps[rec->steps_at + k].kind, parameter = steps[rec->steps_at + k].parameter;
+        const uint64_t operand_at = nn_base__products__operand_at(kind, parameter, 0u, r, rec->out_width);
+        const uint16_t operand = operand_at != 0u ? *(const amd_rocm_base__global_half*)(uintptr_t)operand_at : (uint16_t)0u;
+        t = amd_rocm_base__zzprivate_typed_step(kind, parameter, operand, at, floats, t, &hit);
+    }
+    if (floats) *(amd_rocm_base__global_float*)(uintptr_t)at = t;
+    else *(amd_rocm_base__global_half*)(uintptr_t)at = nn_base__half__from_float(t, over);
+    if (hit) *over = NN__KERNELS__OVERFLOWED;
+}
+template <uint32_t D, uint32_t Q>
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_typed_item(const uint32_t* xs, const uint16_t* table, amd_rocm_base__typed_constant* rec,
+                                                                           amd_rocm_base__typed_step* steps, uint64_t row_block, unsigned int* over) {
+    uint64_t r = 0u;
+    bool first = false;
+    const uint64_t rows = rec->rows;
+    const uint32_t LANES = (uint32_t)NN__REDUCE__PARTIALS / Q;
+    const uint32_t t = (uint32_t)nn__silicon__lane();
+    const uint64_t mine = row_block * (AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE / LANES) + t / LANES;
+    amd_rocm_base__typed_ahead ahead = {};
+    if (t % LANES == 0u) ahead = amd_rocm_base__zzprivate_typed_read_ahead<D>(rec, steps, mine);
+    const float dot = amd_rocm_base__zzprivate_unit_partials_dot<D, (uint32_t)NN__REDUCE__PARTIALS, Q>(xs, table, rec->codes, rows, row_block, rec->columns, &r, &first);
+    if (first && r < rows) amd_rocm_base__zzprivate_typed_finish<D>(rec, steps, r, dot, &ahead, over);
+}
+template <uint32_t D, uint32_t XW>
+static __device__ __forceinline__ uint64_t amd_rocm_base__zzprivate_typed_held(const uint32_t* xs, const uint16_t* table, amd_rocm_base__typed_constant* rec,
+                                                                               amd_rocm_base__typed_step* steps, uint64_t item, uint64_t past, unsigned int* over) {
+    const uint32_t P = (uint32_t)NN__REDUCE__PARTIALS;
+    uint32_t xr[XW];
+    const uint32_t l = (uint32_t)nn__silicon__lane() % P;
+#pragma unroll
+    for (uint32_t k = 0u; k < XW; ++k) xr[k] = xs[k * P + l];
+    const uint64_t first = rec->first, rows = rec->rows, codes = rec->codes;
+    const uint32_t t = (uint32_t)nn__silicon__lane();
+    for (; item < past; item += nn__silicon__blocks()) {
+        uint64_t r = 0u;
+        bool lead = false;
+        const uint64_t mine = (item - first) * (AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE / P) + t / P;
+        amd_rocm_base__typed_ahead ahead = {};
+        if (t % P == 0u) ahead = amd_rocm_base__zzprivate_typed_read_ahead<D>(rec, steps, mine);
+        const float dot = amd_rocm_base__zzprivate_unit_partials_dot_held<D, P, XW>(xr, table, codes, rows, item - first, &r, &lead);
+        if (lead && r < rows) amd_rocm_base__zzprivate_typed_finish<D>(rec, steps, r, dot, &ahead, over);
+    }
+    return item;
+}
+/* A class's launch: `count` records and a sentinel after them (its `first` the launch's row blocks); `XW` 0 the staged
+ *   class (`Q` partials a lane), else the held class at `XW`. */
+template <uint32_t W, uint32_t Q, uint32_t XW>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_typed_rows(const amd_rocm_base__typed_record* plan, uint64_t count,
+                                                                                          const nn__products_step* steps_at, unsigned int* over) {
+    __shared__ uint16_t table[256];
+    extern __shared__ uint32_t xs[];
+    const uint32_t P = (uint32_t)NN__REDUCE__PARTIALS;
+    amd_rocm_base__typed_constant* recs = (amd_rocm_base__typed_constant*)plan;
+    amd_rocm_base__typed_step* steps = (amd_rocm_base__typed_step*)steps_at;
+    const uint64_t items = recs[count].first;
+    uint64_t staged_x = 0u, staged_columns = 0u, staged_d = 0u;
+    uint64_t item = nn__silicon__block();
+    while (item < items) {
+        uint64_t i = 0u;
+        while (item >= recs[i + 1u].first) ++i;
+        amd_rocm_base__typed_constant* rec = recs + i;
+        const uint64_t d = W != 0u ? W : rec->d, columns = rec->columns, at = rec->x;
+        if (at != staged_x || columns != staged_columns || d != staged_d) {
+            __syncthreads();
+            const uint16_t* x = (const uint16_t*)(uintptr_t)at;
+            if (d == 4u) amd_rocm_base__zzprivate_unit_partials_stage<4u, P>(xs, table, x, columns);
+            else if (d == 8u) amd_rocm_base__zzprivate_unit_partials_stage<8u, P>(xs, table, x, columns);
+            else amd_rocm_base__zzprivate_unit_partials_stage<16u, P>(xs, table, x, columns);
+            staged_x = at; staged_columns = columns; staged_d = d;
+        }
+        const uint64_t past = recs[i + 1u].first;
+        if (XW != 0u) {
+            if (d == 4u) item = amd_rocm_base__zzprivate_typed_held<4u, (XW != 0u ? XW : 4u)>(xs, table, rec, steps, item, past, over);
+            else if (d == 8u) item = amd_rocm_base__zzprivate_typed_held<8u, (XW != 0u ? XW : 4u)>(xs, table, rec, steps, item, past, over);
+            else item = amd_rocm_base__zzprivate_typed_held<16u, (XW != 0u ? XW : 4u)>(xs, table, rec, steps, item, past, over);
+            continue;
+        }
+        const uint64_t b = item - rec->first;
+        if (d == 4u) amd_rocm_base__zzprivate_typed_item<4u, Q>(xs, table, rec, steps, b, over);
+        else if (d == 8u) amd_rocm_base__zzprivate_typed_item<8u, Q>(xs, table, rec, steps, b, over);
+        else amd_rocm_base__zzprivate_typed_item<16u, Q>(xs, table, rec, steps, b, over);
+        item += nn__silicon__blocks();
+    }
+}
+/* ⭐⭐ ATTENTION AS LISTS: THE TILE (v4 part 2; ⚖ 2026-12-24) — the entries attention's lists make over a KV cache's head
+ *   (`live`), which the typed kernel above leaves, each a GEMM of `a`'s rows (a key-value head's group of query heads; a
+ *   chunk's positions × the group under the causal mode), taken in nn's order (NN-290) so every byte is nn's body's:
+ *   · THE SCORES — a block a run of the cache's positions, a wave a position at a time against eight of `a`'s rows held in
+ *     its lanes' registers: lane p makes partial p of each row's dot — its units p, p + 64, … of the key row, two halves a
+ *     unit, or a TurboQuant row's four (tq8) or eight (tq4) codes, each element's fused multiply-add in order — read once for
+ *     the eight rows; then nn's tree over the wave's lanes (lane i adds lane i + h's, h = 32 … 1), a TurboQuant row's scale
+ *     after it, the entry's steps, and its one store — the scores as floats into a softmax's scratch, whose pass is nn's.
+ *     Under the causal mode a position past every row's last is no dot, its rows' −∞ stored; one past some rows' theirs.
+ *   · THE MIX (the transposed mode) — a block sixteen of the head's columns, two a wave, against eight of `a`'s rows (the
+ *     weights P): the cache's values staged transposed into shared memory a stretch of 64 units at a time — two positions a
+ *     unit where they are halves; one where they are TurboQuant, each code expanded to its level and the row's scale
+ *     multiplied into the input (`x'[k] = P[k] · s[k]`, a float) as P is staged — and lane p carries partial p's chain of
+ *     each (row, column) over the stretches in order, then nn's tree; a row's positions past its causal last left out.
+ *   Every lane of a wave walks the same positions, so the shuffles of the tree meet; a block waits only for its stagings. */
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_ROWS 8u                 /* a's rows a pass */
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORE_WAVES 4u
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_WAVES 4u
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_COLUMNS 16u         /* a mix block's columns: four a wave */
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_EACH 4u
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_BLOCKS 16u              /* the most blocks an entry's scores take; they stride its positions,
+                                                                 so every wave is resident at once and its start is paid once */
+/* The positions an entry reads: its matrix's rows, or a cache's head's up to the length it holds. */
+static __device__ __forceinline__ uint64_t amd_rocm_base__zzprivate_tile_positions(const nn__products_entry* e, uint64_t rows) {
+    if (e->live == 0u) return rows;
+    const uint64_t held = *(const amd_rocm_base__global_word*)(uintptr_t)e->live;
+    return held < rows ? held : rows;
+}
+/* The chunk's first position under the causal mode (its rows' lasts `p0 + ⌊r / group⌋`), or none. */
+static __device__ __forceinline__ uint64_t amd_rocm_base__zzprivate_tile_first(const nn__products_entry* e) {
+    if (e->causal_group == 0u) return 0u;
+    const uint64_t length = *(const amd_rocm_base__global_word*)(uintptr_t)e->causal_at, chunk = e->a.rows / e->causal_group;
+    return length >= chunk ? length - chunk : 0u;
+}
+static __device__ __forceinline__ uint64_t amd_rocm_base__zzprivate_tile_last(const nn__products_entry* e, uint64_t p0, uint64_t row) {
+    return e->causal_group == 0u ? ~0ull : p0 + row / e->causal_group;
+}
+/* The positions row `row` sums in the mix: the cache's, or up to its causal last. */
+static __device__ __forceinline__ uint64_t amd_rocm_base__zzprivate_tile_count(const nn__products_entry* e, uint64_t p0, uint64_t positions, uint64_t row) {
+    const uint64_t last = amd_rocm_base__zzprivate_tile_last(e, p0, row);
+    return last != ~0ull && last + 1u < positions ? last + 1u : positions;
+}
+/* Out row `row`'s element `j`'s place: a softmax's scratch (a float), or the out's own. */
+static __device__ __forceinline__ uint64_t amd_rocm_base__zzprivate_tile_at(const nn__products_entry* e, uint64_t row, uint64_t j) {
+    if (e->state != 0u) return e->scratch + (row * e->out.columns + j) * 4u;
+    const uint64_t bytes = e->out.format == NN__DATATYPE_FP32 ? 4u : 2u;
+    return e->out.at + (e->out.row_start + row) * e->out.stride + (e->out.column_start + j) * bytes;
+}
+/* An answer through the entry's steps (`i` the row, as nn's plain entry passes it) into its one store: nn's finish. */
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile_finish(const nn__products_entry* e, const nn__products_step* steps, uint64_t row,
+                                                                           uint64_t j, float t, unsigned int* over) {
+    const uint64_t at = amd_rocm_base__zzprivate_tile_at(e, row, j);
+    const bool floats = e->out.format == NN__DATATYPE_FP32 || e->state != 0u;
+    bool hit = false;
+    for (uint64_t k = 0u; k < e->steps; ++k) {
+        const uint64_t kind = steps[e->steps_at + k].kind, parameter = steps[e->steps_at + k].parameter;
+        float old = 0.0f;
+        if (kind == NN__PRODUCTS__STEP_ACCUMULATE || kind == NN__PRODUCTS__STEP_DECAY)
+            old = e->out.format == NN__DATATYPE_FP32 ? *(const amd_rocm_base__global_float*)(uintptr_t)at
+                                                     : nn__silicon__half_to_float(*(const amd_rocm_base__global_half*)(uintptr_t)at);
+        t = nn_base__products__apply(kind, parameter, row, j, e->out.columns, old, t, &hit);
+    }
+    if (floats) *(amd_rocm_base__global_float*)(uintptr_t)at = t;
+    else *(amd_rocm_base__global_half*)(uintptr_t)at = nn_base__half__from_float(t, over);
+    if (hit) *over = NN__KERNELS__OVERFLOWED;
+}
+/* Past the causal last: −∞ as the out takes it, no step (nn's masked store). */
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile_masked(const nn__products_entry* e, uint64_t row, uint64_t j) {
+    const uint64_t at = amd_rocm_base__zzprivate_tile_at(e, row, j);
+    if (e->out.format == NN__DATATYPE_FP32 || e->state != 0u) *(amd_rocm_base__global_float*)(uintptr_t)at = -NN__KERNELS__INFINITY;
+    else *(amd_rocm_base__global_half*)(uintptr_t)at = (uint16_t)0xFC00u;
+}
+/* nn's tree over a wave's 64 partials, lane p holding partial p: lane 0 the sum. */
+static __device__ __forceinline__ float amd_rocm_base__zzprivate_tile_tree(float t, uint32_t lane) {
+#pragma unroll
+    for (uint32_t h = 32u; h >= 1u; h /= 2u) {
+        const float other = __int_as_float(AMD_ROCM_BASE__ZZPACKAGE_SHFL(__float_as_int(t), (int)(lane + h)));
+        if (lane < h) t = t + other;
+        if (h == 1u) break;
+    }
+    return t;
+}
+/* An element of a unit's word: a half, or a TurboQuant code's level (tq8 a byte, tq4 a nibble, low first). */
+template <uint32_t BITS>
+static __device__ __forceinline__ float amd_rocm_base__zzprivate_tile_element(uint32_t word, uint32_t el, const uint16_t* levels) {
+    if (BITS == 16u) return nn__silicon__half_to_float((uint16_t)(word >> (16u * el)));
+    const uint32_t code = (word >> (BITS * el)) & ((1u << BITS) - 1u);
+    return nn__silicon__half_to_float(levels[code]);
+}
+/* An entry's first steps read once a block (`count` of them, at most four held; more read a position at a time). */
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_HELD 4u
+typedef struct amd_rocm_base__tile_steps {
+    uint64_t kind[AMD_ROCM_BASE__ZZPRIVATE_TILE_HELD], parameter[AMD_ROCM_BASE__ZZPRIVATE_TILE_HELD];
+} amd_rocm_base__tile_steps;
+static __device__ __forceinline__ amd_rocm_base__tile_steps amd_rocm_base__zzprivate_tile_hold(const nn__products_entry* e, const nn__products_step* steps) {
+    amd_rocm_base__tile_steps h = {};
+#pragma unroll
+    for (uint32_t k = 0u; k < AMD_ROCM_BASE__ZZPRIVATE_TILE_HELD; ++k)
+        if (k < e->steps) { h.kind[k] = steps[e->steps_at + k].kind; h.parameter[k] = steps[e->steps_at + k].parameter; }
+    return h;
+}
+/* nn's finish with the held steps (▶ `amd_rocm_base__zzprivate_tile_finish`), the rest read where there are more. */
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile_finish_held(const nn__products_entry* e, const amd_rocm_base__tile_steps* h,
+                                                                                const nn__products_step* steps, uint64_t row, uint64_t j, float t,
+                                                                                unsigned int* over) {
+    const uint64_t at = amd_rocm_base__zzprivate_tile_at(e, row, j);
+    const bool floats = e->out.format == NN__DATATYPE_FP32 || e->state != 0u;
+    bool hit = false;
+#pragma unroll
+    for (uint32_t k = 0u; k < AMD_ROCM_BASE__ZZPRIVATE_TILE_HELD; ++k) {
+        if (k >= e->steps) break;
+        float old = 0.0f;
+        if (h->kind[k] == NN__PRODUCTS__STEP_ACCUMULATE || h->kind[k] == NN__PRODUCTS__STEP_DECAY)
+            old = e->out.format == NN__DATATYPE_FP32 ? *(const amd_rocm_base__global_float*)(uintptr_t)at
+                                                     : nn__silicon__half_to_float(*(const amd_rocm_base__global_half*)(uintptr_t)at);
+        t = nn_base__products__apply(h->kind[k], h->parameter[k], row, j, e->out.columns, old, t, &hit);
+    }
+    for (uint64_t k = AMD_ROCM_BASE__ZZPRIVATE_TILE_HELD; k < e->steps; ++k) {
+        const uint64_t kind = steps[e->steps_at + k].kind, parameter = steps[e->steps_at + k].parameter;
+        float old = 0.0f;
+        if (kind == NN__PRODUCTS__STEP_ACCUMULATE || kind == NN__PRODUCTS__STEP_DECAY)
+            old = e->out.format == NN__DATATYPE_FP32 ? *(const amd_rocm_base__global_float*)(uintptr_t)at
+                                                     : nn__silicon__half_to_float(*(const amd_rocm_base__global_half*)(uintptr_t)at);
+        t = nn_base__products__apply(kind, parameter, row, j, e->out.columns, old, t, &hit);
+    }
+    if (floats) *(amd_rocm_base__global_float*)(uintptr_t)at = t;
+    else *(amd_rocm_base__global_half*)(uintptr_t)at = nn_base__half__from_float(t, over);
+    if (hit) *over = NN__KERNELS__OVERFLOWED;
+}
+/* A position's key: lane `lane`'s units' words, 0 past the row's units. */
+template <uint32_t UPL>
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile_key(uint32_t (&word)[UPL], uint64_t row_at, uint32_t lane, uint64_t units) {
+#pragma unroll
+    for (uint32_t k = 0u; k < UPL; ++k) {
+        const uint64_t u = lane + 64u * k;
+        word[k] = u < units ? *(const __attribute__((address_space(1))) uint32_t*)(uintptr_t)(row_at + 4u * u) : 0u;
+    }
+}
+/* A position's eight dots' partials: each element's fused multiply-add onto its row's chain, in the unit's order. */
+template <uint32_t BITS, uint32_t UPL, uint32_t PER, uint32_t R>
+static __device__ __forceinline__ void amd_rocm_base__zzprivate_tile_dots(float (&chain)[R], const float (&x)[R][UPL][PER],
+                                                                         const uint32_t (&word)[UPL], const uint16_t* levels) {
+#pragma unroll
+    for (uint32_t r = 0u; r < R; ++r) chain[r] = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0u; k < UPL; ++k)
+#pragma unroll
+        for (uint32_t el = 0u; el < PER; ++el) {
+            const float v = amd_rocm_base__zzprivate_tile_element<BITS>(word[k], el, levels);
+#pragma unroll
+            for (uint32_t r = 0u; r < R; ++r) chain[r] = nn_base__float__multiply_add(x[r][k][el], v, chain[r]);
+        }
+}
+/* The eight trees, and lane r given row r's sum. A unit past the row's adds +0 to a chain from +0: the partial unchanged. */
+template <uint32_t R>
+static __device__ __forceinline__ float amd_rocm_base__zzprivate_tile_sums(const float (&chain)[R], uint32_t lane) {
+    float mine = 0.0f;
+#pragma unroll
+    for (uint32_t r = 0u; r < R; ++r) {
+        const float sum = amd_rocm_base__zzprivate_tile_tree(chain[r], lane);
+        const float lead = __int_as_float(AMD_ROCM_BASE__ZZPACKAGE_SHFL(__float_as_int(sum), 0));
+        if (lane == r) mine = lead;
+    }
+    return mine;
+}
+/* ── the scores: `UPL` units a lane (a row's units over 64), `BITS` the cache's (16 halves, 8, 4); a wave two positions a
+ *   step, their keys' loads in flight together ── */
+template <uint32_t BITS, uint32_t UPL, uint32_t R>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_tile_scores(const nn__products_entry* entries, const uint64_t* which,
+                                                                                    uint64_t per_entry, const nn__products_step* steps,
+                                                                                    unsigned int* over) {
+    const uint32_t W = AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORE_WAVES;
+    const uint32_t PER = BITS == 16u ? 2u : 32u / BITS;                       /* a unit's elements: its 4 bytes */
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % 64u, wave = (uint32_t)nn__silicon__lane() / 64u;
+    const uint32_t block = (uint32_t)nn__silicon__block(), per = (uint32_t)per_entry;
+    const nn__products_entry entry = entries[which[block / per]];
+    const nn__products_entry* e = &entry;
+    const amd_rocm_base__tile_steps held = amd_rocm_base__zzprivate_tile_hold(e, steps);
+    const uint64_t part = block % per;
+    const uint64_t units = e->b.columns / PER, positions = amd_rocm_base__zzprivate_tile_positions(e, e->b.rows);
+    const uint64_t p0 = amd_rocm_base__zzprivate_tile_first(e);
+    const uint64_t b_at = e->b.at + e->b.row_start * e->b.stride;
+    const uint64_t s_step = e->b.scales_stride != 0u ? e->b.scales_stride : 2u, s_at = e->b.scales + e->b.row_start * s_step;
+    const uint16_t* levels = BITS == 16u ? 0 : nn_base__turboquant__levels(BITS);
+    const uint64_t stride = per_entry * W;
+    for (uint64_t row0 = 0u; row0 < e->a.rows; row0 += R) {
+        const uint32_t nrow = e->a.rows - row0 < R ? (uint32_t)(e->a.rows - row0) : R;
+        float x[R][UPL][PER];
+#pragma unroll
+        for (uint32_t r = 0u; r < R; ++r) {
+            const amd_rocm_base__global_half* xr =
+                (const amd_rocm_base__global_half*)(uintptr_t)(e->a.at + (e->a.row_start + row0 + (r < nrow ? r : 0u)) * e->a.stride);
+#pragma unroll
+            for (uint32_t k = 0u; k < UPL; ++k) {
+                const uint64_t u = lane + 64u * k;
+                const bool real = r < nrow && u < units;
+#pragma unroll
+                for (uint32_t q = 0u; q < PER / 2u; ++q) {               /* two halves a word */
+                    const uint32_t pair = real ? *(const __attribute__((address_space(1))) uint32_t*)(uintptr_t)(xr + u * PER + 2u * q) : 0u;
+                    x[r][k][2u * q] = nn__silicon__half_to_float((uint16_t)pair);
+                    x[r][k][2u * q + 1u] = nn__silicon__half_to_float((uint16_t)(pair >> 16));
+                }
+            }
+        }
+        const uint64_t last_row = amd_rocm_base__zzprivate_tile_last(e, p0, row0 + nrow - 1u);
+        const uint64_t my_last = amd_rocm_base__zzprivate_tile_last(e, p0, row0 + (lane < nrow ? lane : 0u));
+        for (uint64_t pos = part * W + wave; pos < positions; pos += 2u * stride) {
+            const uint64_t pos2 = pos + stride;
+            const bool two = pos2 < positions;
+            if (pos > last_row) {                                     /* past the diagonal: no dot, every row −∞ */
+                if (lane < nrow) {
+                    amd_rocm_base__zzprivate_tile_masked(e, row0 + lane, pos);
+                    if (two) amd_rocm_base__zzprivate_tile_masked(e, row0 + lane, pos2);
+                }
+                continue;
+            }
+            uint32_t w1[UPL], w2[UPL];
+            amd_rocm_base__zzprivate_tile_key<UPL>(w1, b_at + pos * e->b.stride, lane, units);
+            amd_rocm_base__zzprivate_tile_key<UPL>(w2, b_at + (two && pos2 <= last_row ? pos2 : pos) * e->b.stride, lane, units);
+            uint16_t s1 = 0u, s2 = 0u;
+            if (BITS != 16u && lane < nrow) {
+                const amd_rocm_base__global_byte* a1 = (const amd_rocm_base__global_byte*)(uintptr_t)(s_at + pos * s_step);
+                s1 = (uint16_t)((uint32_t)a1[0] | ((uint32_t)a1[1] << 8));
+                if (two) {
+                    const amd_rocm_base__global_byte* a2 = (const amd_rocm_base__global_byte*)(uintptr_t)(s_at + pos2 * s_step);
+                    s2 = (uint16_t)((uint32_t)a2[0] | ((uint32_t)a2[1] << 8));
+                }
+            }
+            float c1[R], c2[R];
+            amd_rocm_base__zzprivate_tile_dots<BITS, UPL, PER, R>(c1, x, w1, levels);
+            amd_rocm_base__zzprivate_tile_dots<BITS, UPL, PER, R>(c2, x, w2, levels);
+            const float m1 = amd_rocm_base__zzprivate_tile_sums<R>(c1, lane), m2 = amd_rocm_base__zzprivate_tile_sums<R>(c2, lane);
+            if (lane < nrow) {
+                const uint64_t row = row0 + lane;
+                if (pos > my_last) amd_rocm_base__zzprivate_tile_masked(e, row, pos);
+                else amd_rocm_base__zzprivate_tile_finish_held(e, &held, steps, row, pos,
+                                                               BITS == 16u ? m1 : nn_base__float__multiply(m1, nn__silicon__half_to_float(s1)), over);
+                if (two) {
+                    if (pos2 > my_last) amd_rocm_base__zzprivate_tile_masked(e, row, pos2);
+                    else amd_rocm_base__zzprivate_tile_finish_held(e, &held, steps, row, pos2,
+                                                                   BITS == 16u ? m2 : nn_base__float__multiply(m2, nn__silicon__half_to_float(s2)), over);
+                }
+            }
+        }
+    }
+}
+/* ── the mix (transposed): `BITS` the cache's ── */
+template <uint32_t BITS, uint32_t R>
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_tile_mix(const nn__products_entry* entries, const uint64_t* which,
+                                                                                 uint64_t per_entry, const nn__products_step* steps,
+                                                                                 unsigned int* over) {
+    const uint32_t C = AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_COLUMNS;
+    const uint32_t PER = BITS == 16u ? 2u : 1u, STRETCH = 64u * PER;          /* a unit's positions; a stretch's */
+    __shared__ float vt[AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_COLUMNS][128];      /* the values, a column a row */
+    __shared__ float xs[AMD_ROCM_BASE__ZZPRIVATE_TILE_ROWS][128];             /* the inputs: P, or P · s */
+    const uint32_t t = (uint32_t)nn__silicon__lane(), n = (uint32_t)nn__silicon__lanes();
+    const uint32_t lane = t % 64u, wave = t / 64u;
+    const nn__products_entry entry = entries[which[nn__silicon__block() / per_entry]];
+    const nn__products_entry* e = &entry;
+    const uint64_t j0 = (nn__silicon__block() % per_entry) * C;
+    if (j0 >= e->b.columns) return;                                   /* a narrower entry than the launch's widest */
+    const uint64_t positions = amd_rocm_base__zzprivate_tile_positions(e, e->b.rows), p0 = amd_rocm_base__zzprivate_tile_first(e);
+    const uint64_t b_at = e->b.at + e->b.row_start * e->b.stride;
+    const uint64_t s_step = e->b.scales_stride != 0u ? e->b.scales_stride : 2u, s_at = e->b.scales + e->b.row_start * s_step;
+    const uint16_t* levels = BITS == 16u ? 0 : nn_base__turboquant__levels(BITS);
+    for (uint64_t row0 = 0u; row0 < e->a.rows; row0 += R) {
+        const uint32_t nrow = e->a.rows - row0 < R ? (uint32_t)(e->a.rows - row0) : R;
+        uint64_t count[R];                                            /* each row's positions; the last row's the most */
+#pragma unroll
+        for (uint32_t r = 0u; r < R; ++r) count[r] = r < nrow ? amd_rocm_base__zzprivate_tile_count(e, p0, positions, row0 + r) : 0u;
+        const uint64_t most = amd_rocm_base__zzprivate_tile_count(e, p0, positions, row0 + nrow - 1u);
+        const uint32_t EACH = AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_EACH;
+        float chain[R][AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_EACH];
+#pragma unroll
+        for (uint32_t r = 0u; r < R; ++r)
+#pragma unroll
+            for (uint32_t c = 0u; c < EACH; ++c) chain[r][c] = 0.0f;
+        for (uint64_t s0 = 0u; s0 < most; s0 += STRETCH) {
+            __syncthreads();                                          /* the last stretch read */
+            /* the values: a 4-byte word of a position's columns a lane, expanded transposed */
+            const uint32_t per_word = BITS == 16u ? 2u : 32u / BITS, words = C / per_word;
+            for (uint32_t i = t; i < STRETCH * words; i += n) {
+                const uint32_t k = i / words, w = i % words;
+                float v[8];
+                if (s0 + k < most) {
+                    const uint64_t at = b_at + (s0 + k) * e->b.stride + (j0 * BITS) / 8u + 4u * w;
+                    const uint32_t word = *(const __attribute__((address_space(1))) uint32_t*)(uintptr_t)at;
+#pragma unroll
+                    for (uint32_t el = 0u; el < 8u; ++el) v[el] = el < per_word ? amd_rocm_base__zzprivate_tile_element<BITS>(word, el, levels) : 0.0f;
+                } else {
+#pragma unroll
+                    for (uint32_t el = 0u; el < 8u; ++el) v[el] = 0.0f;
+                }
+#pragma unroll
+                for (uint32_t el = 0u; el < 8u; ++el) if (el < per_word) vt[w * per_word + el][k] = v[el];
+            }
+            /* the inputs: P, a TurboQuant row's scale multiplied in */
+            for (uint32_t i = t; i < R * STRETCH; i += n) {
+                const uint32_t r = i / STRETCH, k = i % STRETCH;
+                float x = 0.0f;
+                uint64_t own = 0u;                                    /* row r's count, picked from the registers */
+#pragma unroll
+                for (uint32_t q = 0u; q < R; ++q) own = q == r ? count[q] : own;
+                if (r < nrow && s0 + k < own) {
+                    const amd_rocm_base__global_half* xr = (const amd_rocm_base__global_half*)(uintptr_t)(e->a.at + (e->a.row_start + row0 + r) * e->a.stride);
+                    x = nn__silicon__half_to_float(xr[s0 + k]);
+                    if (BITS != 16u) {
+                        const amd_rocm_base__global_byte* sc = (const amd_rocm_base__global_byte*)(uintptr_t)(s_at + (s0 + k) * s_step);
+                        x = nn_base__float__multiply(x, nn__silicon__half_to_float((uint16_t)((uint32_t)sc[0] | ((uint32_t)sc[1] << 8))));
+                    }
+                }
+                xs[r][k] = x;
+            }
+            __syncthreads();                                          /* the stretch staged */
+#pragma unroll
+            for (uint32_t el = 0u; el < PER; ++el) {
+                const uint32_t k = lane * PER + el;
+                float v[AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_EACH];
+#pragma unroll
+                for (uint32_t c = 0u; c < EACH; ++c) v[c] = vt[EACH * wave + c][k];
+#pragma unroll
+                for (uint32_t r = 0u; r < R; ++r)
+                    if (s0 + k < count[r]) {
+                        const float x = xs[r][k];
+#pragma unroll
+                        for (uint32_t c = 0u; c < EACH; ++c) chain[r][c] = nn_base__float__multiply_add(x, v[c], chain[r][c]);
+                    }
+            }
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (uint32_t r = 0u; r < R; ++r)
+#pragma unroll
+            for (uint32_t c = 0u; c < EACH; ++c) {
+                const float sum = amd_rocm_base__zzprivate_tile_tree(chain[r][c], lane);
+                const float lead = __int_as_float(AMD_ROCM_BASE__ZZPACKAGE_SHFL(__float_as_int(sum), 0));
+                if (lane == EACH * r + c) mine = lead;
+            }
+        if (lane < EACH * nrow) amd_rocm_base__zzprivate_tile_finish(e, steps, row0 + lane / EACH, j0 + EACH * wave + lane % EACH, mine, over);
+    }
+}
+/* ⭐ THE SOFTMAX'S PASS (`softmax_partial`), A WAVE A ROW — nn's pass (`nn_base__vector__products_softmax_body`) in its order,
+ *   with no wait for the block: `m` the row's largest score over the wave (a largest is the same whatever the order); lane p
+ *   makes the halves `P = half(exp(s − m))` of its units p, p + 64, … (two halves a unit), stores them and chains their sum in
+ *   order, then nn's tree over the wave — `l` the sum of the halves as stored, the bits nn's pass gives; `m`, `l` into the
+ *   state's row. `which` the entries with a state, `rows` their out rows a row-major count. */
+static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_tile_softmax(const nn__products_entry* entries, const uint64_t* which,
+                                                                                    uint64_t count, unsigned int* over) {
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % 64u;
+    uint64_t item = (uint64_t)nn__silicon__block() * (nn__silicon__lanes() / 64u) + nn__silicon__lane() / 64u;
+    uint64_t k = 0u;
+    for (; k < count; ++k) {                                          /* the entry this wave's row is in */
+        const uint64_t rows = entries[which[k]].out.rows;
+        if (item < rows) break;
+        item -= rows;
+    }
+    if (k >= count) return;
+    const nn__products_entry* e = &entries[which[k]];
+    const uint64_t width = e->out.columns;
+    uint64_t n = width;
+    if (e->live != 0u) { const uint64_t held = *(const amd_rocm_base__global_word*)(uintptr_t)e->live; n = held < width ? held : width; }
+    const amd_rocm_base__global_float* s = (const amd_rocm_base__global_float*)(uintptr_t)(e->scratch + item * width * 4u);
+    amd_rocm_base__global_half* p = (amd_rocm_base__global_half*)(uintptr_t)(e->out.at + (e->out.row_start + item) * e->out.stride + 2u * e->out.column_start);
+    float top = -NN__KERNELS__INFINITY;
+    for (uint64_t j = lane; j < n; j += 64u) top = s[j] > top ? s[j] : top;
+#pragma unroll
+    for (uint32_t m = 1u; m < 64u; m <<= 1) {
+        const float other = __int_as_float(AMD_ROCM_BASE__ZZPACKAGE_SHFL_XOR(__float_as_int(top), (int)m));
+        top = other > top ? other : top;
+    }
+    float chain = 0.0f;
+    for (uint64_t j = 2u * lane; j < n; j += 128u) {
+        const uint16_t h0 = nn_base__half__from_float(nn__silicon__expf(s[j] - top), over);
+        p[j] = h0;
+        chain = nn_base__float__multiply_add(nn__silicon__half_to_float(h0), 1.0f, chain);
+        if (j + 1u < n) {
+            const uint16_t h1 = nn_base__half__from_float(nn__silicon__expf(s[j + 1u] - top), over);
+            p[j + 1u] = h1;
+            chain = nn_base__float__multiply_add(nn__silicon__half_to_float(h1), 1.0f, chain);
+        }
+    }
+    const float sum = amd_rocm_base__zzprivate_tile_tree(chain, lane);
+    if (lane == 0u) {
+        amd_rocm_base__global_float* state = (amd_rocm_base__global_float*)(uintptr_t)(e->state + item * NN__ATTENTION__RESIDUAL_FLOATS(e->b.columns) * 4u);
+        state[0] = top;
+        state[1] = sum;
+    }
+}
+/* The tile's launches a list can hold: the scores at each width (16, 8, 4) and units a lane (1, 2, 4), then the mix at
+ *   each width — a kind of entry each, at eight rows a pass, then the same twelve at four (a group of four or fewer, whose
+ *   pass would leave half its chains and trees empty at eight). */
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_KINDS 24u
+/* Which of the tile's launches takes entry `e`, plus one; 0 none. The scores: a cache's head (`live`) of halves, tq8 or tq4
+ *   rows whose units fill a lane's word, at most four units a lane; `a` halves; `out` halves or floats, or a softmax's; no
+ *   pairs, no int8. The mix the same with the transposed mode, its columns whole tiles of sixteen. */
+static inline uint32_t amd_rocm_base__zzprivate_tile_kind(const nn__products_entry* e) {
+    const uint64_t bf = e->b.format, af = e->a.format, of = e->out.format;
+    if (e->live == 0u || e->pairs != 0u || e->group != 0u || e->contract == NN__PRODUCTS__CONTRACT_FAST_INT8) return 0u;
+    if ((af != NN__DATATYPE_FP16 && af != NN__DATATYPE_TQFP16) || e->a.column_start != 0u || e->b.column_start != 0u) return 0u;
+    if (e->state == 0u && of != NN__DATATYPE_FP32 && of != NN__DATATYPE_FP16 && of != NN__DATATYPE_TQFP16) return 0u;
+    const uint32_t bits = bf == NN__DATATYPE_TQ4 ? 4u : bf == NN__DATATYPE_TQ8 ? 8u : (bf == NN__DATATYPE_FP16 || bf == NN__DATATYPE_TQFP16) ? 16u : 0u;
+    if (bits == 0u || e->a.rows == 0u || e->b.rows == 0u || e->b.stride % 4u != 0u || e->b.at % 4u != 0u) return 0u;
+    const uint32_t width = bits == 16u ? 0u : bits == 8u ? 1u : 2u;
+    if (e->transposed != 0u) {
+        if (e->b.columns % AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_COLUMNS != 0u || e->a.columns < e->b.rows) return 0u;
+        return 10u + width + (e->a.rows <= 4u ? 12u : 0u);
+    }
+    const uint64_t per = bits == 16u ? 2u : 32u / bits;
+    if (e->b.columns % per != 0u || e->a.columns != e->b.columns) return 0u;
+    if ((e->a.at + e->a.row_start * e->a.stride) % 4u != 0u || e->a.stride % 4u != 0u) return 0u;   /* `a` read a word at a time */
+    const uint64_t units = e->b.columns / per, upl = (units + 63u) / 64u;
+    if (upl > 4u) return 0u;
+    return 1u + 3u * width + (upl == 1u ? 0u : upl == 2u ? 1u : 2u) + (e->a.rows <= 4u ? 12u : 0u);
+}
+/* One of the tile's launches: `count` entries from `which` on the card. */
+static inline void amd_rocm_base__zzprivate_tile_launch(uint32_t kind, const nn__products_entry* entries, const uint64_t* which, uint64_t count,
+                                                       uint64_t most_rows, uint64_t most_columns, const nn__products_step* steps,
+                                                       unsigned int* overflowed) {
+    const void* kernel = 0;
+    uint64_t per_entry = 0u;
+    uint32_t threads = 0u;
+    const bool four = kind > 12u;                                      /* four rows a pass */
+    if (four) kind -= 12u;
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX(B) (four ? (const void*)amd_rocm_base__zzprivate_tile_mix<B, 4u> : (const void*)amd_rocm_base__zzprivate_tile_mix<B, 8u>)
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORE(B, U) \
+    (four ? (const void*)amd_rocm_base__zzprivate_tile_scores<B, U, 4u> : (const void*)amd_rocm_base__zzprivate_tile_scores<B, U, 8u>)
+    if (kind >= 10u) {
+        kernel = kind == 10u ? AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX(16u) : kind == 11u ? AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX(8u) : AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX(4u);
+        per_entry = most_columns / AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_COLUMNS;
+        threads = 64u * AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX_WAVES;
+    } else {
+#define AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORES(B) \
+        (kind % 3u == 1u ? AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORE(B, 1u) : kind % 3u == 2u ? AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORE(B, 2u) \
+                         : AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORE(B, 4u))
+        kernel = kind <= 3u ? AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORES(16u) : kind <= 6u ? AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORES(8u)
+                                                                       : AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORES(4u);
+#undef AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORES
+        /* a wave a position a step, four positions a wave at least: the blocks an entry's longest cache asks, at most 16 */
+        const uint64_t want = (most_rows + 4u * AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORE_WAVES - 1u) / (4u * AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORE_WAVES);
+        per_entry = want == 0u ? 1u : want < AMD_ROCM_BASE__ZZPRIVATE_TILE_BLOCKS ? want : AMD_ROCM_BASE__ZZPRIVATE_TILE_BLOCKS;
+        threads = 64u * AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORE_WAVES;
+    }
+#undef AMD_ROCM_BASE__ZZPRIVATE_TILE_MIX
+#undef AMD_ROCM_BASE__ZZPRIVATE_TILE_SCORE
+    if (per_entry == 0u || count == 0u) return;
+    void* args[] = { &entries, &which, &per_entry, &steps, &overflowed };
+    const hipError_t e = hipLaunchKernel(kernel, dim3((uint32_t)(count * per_entry)), dim3(threads), args, 0, 0);
+    if (e != hipSuccess) {
+        fprintf(stderr, AMD_ROCM_BASE__NAME ": attention's tile did not launch (%u blocks): %s\n", (unsigned)(count * per_entry), hipGetErrorString(e));
+        amd_rocm_base__zzpackage_launch_refused();
+    }
+}
+
+/* What a call needs of its plan, made again on the host each call from the RAM mirror (a pass over the entries); the plan on
+ *   the card made once. `taken` the entries the kernel takes, `tiled` those attention's tile takes (`tiles` a launch's,
+ *   its entries' longest cache and widest head), `rest` the others, `quantised` whether a pass follows. */
+#define AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES 5u                   /* staged, then held at XW 4, 8, 16, 32 */
+typedef struct amd_rocm_base__typed_summary {
+    uint64_t taken, rest, tiled, soft, soft_rows;
+    uint64_t tiles[AMD_ROCM_BASE__ZZPRIVATE_TILE_KINDS], tile_rows[AMD_ROCM_BASE__ZZPRIVATE_TILE_KINDS], tile_columns[AMD_ROCM_BASE__ZZPRIVATE_TILE_KINDS];
+    uint64_t count[AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES], width[AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES], room[AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES];
+    uint64_t items[AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES];
+    uint32_t Q;
+    bool quantised;
+} amd_rocm_base__typed_summary;
+static inline uint32_t amd_rocm_base__zzprivate_typed_class(uint64_t held) {
+    return held == 4u ? 1u : held == 8u ? 2u : held == 16u ? 3u : held == 32u ? 4u : 0u;
+}
+/* Whether the kernel takes entry `e`, and its width; its `x` words a lane where held. */
+static inline bool amd_rocm_base__zzprivate_typed_takes(const nn__products_entry* e, uint64_t* d, uint64_t* need, uint64_t* held) {
+    const uint32_t P = (uint32_t)NN__REDUCE__PARTIALS;
+    const uint64_t bf = e->b.format, af = e->a.format, columns = e->b.columns;
+    if (e->contract == NN__PRODUCTS__CONTRACT_FAST_INT8 || e->pairs != 0u || e->group != 0u) return false;
+    if (e->live != 0u || e->state != 0u || e->b.scales_stride != 0u || e->a.rows != 1u || e->causal_group != 0u || e->transposed != 0u)
+        return false;   /* a KV cache's head, a softmax's, a GEMM's, a causal or a transposed entry: the tile below, or nn's body */
+    *d = bf == NN__DATATYPE_TQ4 ? 4u : bf == NN__DATATYPE_TQ8 ? 8u : (bf == NN__DATATYPE_FP16 || bf == NN__DATATYPE_TQFP16) ? 16u : 0u;
+    if (*d == 0u || (af != NN__DATATYPE_FP16 && af != NN__DATATYPE_TQFP16) || e->b.column_start != 0u || e->a.column_start != 0u) return false;
+    if (columns == 0u || columns % (32u / *d) != 0u || e->b.rows == 0u || e->b.stride != columns * *d / 8u) return false;
+    const uint64_t codes = e->b.at + e->b.row_start * e->b.stride, x = e->a.at + e->a.row_start * e->a.stride;
+    if (codes % 4u != 0u || x % 4u != 0u) return false;
+    *need = amd_rocm_base__zzprivate_units_room(*d, columns, P);
+    if (*need > AMD_ROCM_BASE__ZZPRIVATE_UNITS_ROOM) return false;
+    *held = amd_rocm_base__zzprivate_products_held_words(columns);
+    return true;
+}
+static inline amd_rocm_base__typed_summary amd_rocm_base__zzprivate_typed_summary(const nn__products_table* table) {
+    const uint32_t P = (uint32_t)NN__REDUCE__PARTIALS;
+    const nn__products_entry* entries = (const nn__products_entry*)(uintptr_t)table->entries_ram;
+    amd_rocm_base__typed_summary m = {};
+    m.Q = 2u;
+    for (uint32_t c = 0u; c < AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES; ++c) m.width[c] = ~0ull;
+    for (uint64_t i = 0u; i < table->count; ++i) {
+        const nn__products_entry* e = &entries[i];
+        const uint64_t of = e->out.format;
+        if (of == NN__DATATYPE_TQINT8 || of == NN__DATATYPE_TQ4 || of == NN__DATATYPE_TQ8) m.quantised = true;
+        if (e->state != 0u) { ++m.soft; m.soft_rows += e->out.rows; }
+        uint64_t d = 0u, need = 0u, held = 0u;
+        if (!amd_rocm_base__zzprivate_typed_takes(e, &d, &need, &held)) {
+            const uint32_t kind = amd_rocm_base__zzprivate_tile_kind(e);
+            if (kind == 0u) { ++m.rest; continue; }
+            ++m.tiled; ++m.tiles[kind - 1u];
+            if (e->b.rows > m.tile_rows[kind - 1u]) m.tile_rows[kind - 1u] = e->b.rows;
+            if (e->b.columns > m.tile_columns[kind - 1u]) m.tile_columns[kind - 1u] = e->b.columns;
+            continue;
+        }
+        ++m.taken;
+        const uint32_t c = amd_rocm_base__zzprivate_typed_class(held);
+        ++m.count[c];
+        const uint64_t codes = e->b.at + e->b.row_start * e->b.stride;
+        if (c == 0u && (codes % 8u != 0u || e->b.stride % 8u != 0u)) m.Q = 1u;
+        if (need > m.room[c]) m.room[c] = need;
+        m.width[c] = m.width[c] == ~0ull ? d : (m.width[c] == d ? d : 0u);
+    }
+    for (uint64_t i = 0u; i < table->count; ++i) {
+        uint64_t d = 0u, need = 0u, held = 0u;
+        if (!amd_rocm_base__zzprivate_typed_takes(&entries[i], &d, &need, &held)) continue;
+        const uint32_t c = amd_rocm_base__zzprivate_typed_class(held);
+        const uint64_t per = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE / (c == 0u ? P / m.Q : P);
+        m.items[c] += (entries[i].b.rows + per - 1u) / per;
+    }
+    for (uint32_t c = 0u; c < AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES; ++c) if (m.width[c] == ~0ull) m.width[c] = 0u;
+    return m;
+}
+/* The plan on the card: each class's records and its sentinel, then the rest's places. False where the card had no room
+ *   (nothing kept). */
+static inline bool amd_rocm_base__zzprivate_typed_plan(nn__products_table* table, const amd_rocm_base__typed_summary* m) {
+    const uint32_t P = (uint32_t)NN__REDUCE__PARTIALS;
+    const nn__products_entry* entries = (const nn__products_entry*)(uintptr_t)table->entries_ram;
+    const uint64_t records_bytes = (m->taken + AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES) * sizeof(amd_rocm_base__typed_record);
+    const uint64_t bytes = records_bytes + (m->rest + 1u + m->tiled + m->soft) * sizeof(uint64_t);
+    uint8_t* ram = (uint8_t*)calloc(1u, (size_t)bytes);
+    if (ram == 0) return false;
+    amd_rocm_base__typed_record* recs = (amd_rocm_base__typed_record*)ram;
+    uint64_t* rest = (uint64_t*)(ram + records_bytes);
+    uint64_t* tiled = rest + m->rest + 1u;                             /* each tile launch's entries, a launch after another */
+    uint64_t* soft = tiled + m->tiled;                                  /* the entries with a softmax's state */
+    uint64_t tile_at[AMD_ROCM_BASE__ZZPRIVATE_TILE_KINDS], s = 0u;
+    for (uint32_t c = 0u, t = 0u; c < AMD_ROCM_BASE__ZZPRIVATE_TILE_KINDS; ++c) { tile_at[c] = t; t += (uint32_t)m->tiles[c]; }
+    uint64_t at[AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES], first[AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES], k = 0u, n = 0u;
+    for (uint32_t c = 0u; c < AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES; ++c) { at[c] = k; k += m->count[c] + 1u; first[c] = 0u; }
+    for (uint64_t i = 0u; i < table->count; ++i) {
+        const nn__products_entry* e = &entries[i];
+        uint64_t d = 0u, need = 0u, held = 0u;
+        if (e->state != 0u) soft[s++] = i;
+        if (!amd_rocm_base__zzprivate_typed_takes(e, &d, &need, &held)) {
+            const uint32_t kind = amd_rocm_base__zzprivate_tile_kind(e);
+            if (kind == 0u) rest[n++] = i;
+            else tiled[tile_at[kind - 1u]++] = i;
+            continue;
+        }
+        const uint32_t c = amd_rocm_base__zzprivate_typed_class(held);
+        amd_rocm_base__typed_record* r = &recs[at[c]++];
+        const bool quantised = e->out.format == NN__DATATYPE_TQINT8 || e->out.format == NN__DATATYPE_TQ4 || e->out.format == NN__DATATYPE_TQ8;
+        r->codes = e->b.at + e->b.row_start * e->b.stride;
+        r->luts = e->b.scales + e->b.row_start * 2u;
+        r->rows = e->b.rows; r->columns = e->b.columns; r->d = d;
+        r->x = e->a.at + e->a.row_start * e->a.stride;
+        r->out_format = quantised ? NN__DATATYPE_FP16 : e->out.format;
+        r->out = quantised ? e->scratch : e->out.at + e->out.row_start * e->out.stride + e->out.column_start * (e->out.format == NN__DATATYPE_FP32 ? 4u : 2u);
+        r->out_width = e->out.columns;
+        r->steps_at = e->steps_at; r->steps = e->steps; r->first = first[c];
+        const uint64_t per = AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE / (c == 0u ? P / m->Q : P);
+        first[c] += (e->b.rows + per - 1u) / per;
+    }
+    for (uint32_t c = 0u; c < AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES; ++c) recs[at[c]].first = first[c];   /* each class's sentinel */
+    void* card = 0;
+    if (!sys_amd_rocm_base__memory__allocate(&card, (size_t)bytes) || hipMemcpy(card, ram, (size_t)bytes, hipMemcpyHostToDevice) != hipSuccess) {
+        if (card != 0) (void)hipFree(card);
+        free(ram);
+        return false;
+    }
+    free(ram);
+    table->plan_at = (uint64_t)(uintptr_t)card;
+    table->plan_bytes = bytes;
+    table->plan_family = AMD_ROCM_BASE__ZZPRIVATE_TYPED_MARK;
+    return true;
+}
+static void nn_amd_rocm_base__vector__products(nn__products_table* table, unsigned int* overflowed) {
+    if (table == 0 || table->count == 0u) return;
+    const amd_rocm_base__typed_summary m = amd_rocm_base__zzprivate_typed_summary(table);
+    const nn__products_entry* entries = (const nn__products_entry*)(uintptr_t)table->entries;
+    const nn__products_step* steps = (const nn__products_step*)(uintptr_t)table->steps;
+    const nn__operand* matrices = (const nn__operand*)(uintptr_t)table->matrices;
+    if (m.taken + m.tiled == 0u || (table->plan_family != AMD_ROCM_BASE__ZZPRIVATE_TYPED_MARK && (table->plan_at != 0u || !amd_rocm_base__zzprivate_typed_plan(table, &m)))) {
+        nn_base__vector__products_entries(entries, 0, table->count, steps, matrices, overflowed);
+        if (m.quantised) nn_base__vector__products_quantise(entries, 0, table->count, overflowed);
+        if (table->softmax != 0u) nn_base__vector__products_softmax(entries, 0, table->count, overflowed);
+        return;
+    }
+    uint64_t record = 0u;
+    for (uint32_t c = 0u; c < AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES; ++c) {
+        const uint64_t count = m.count[c];
+        const amd_rocm_base__typed_record* plan = (const amd_rocm_base__typed_record*)(uintptr_t)table->plan_at + record;
+        record += count + 1u;
+        if (count == 0u) continue;
+        const uint32_t Q = m.Q;
+        const uint64_t W = m.width[c];
+#define AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASS(WW) \
+        (c == 1u ? (const void*)amd_rocm_base__zzprivate_typed_rows<WW, 1u, 4u> : c == 2u ? (const void*)amd_rocm_base__zzprivate_typed_rows<WW, 1u, 8u> \
+       : c == 3u ? (const void*)amd_rocm_base__zzprivate_typed_rows<WW, 1u, 16u> : c == 4u ? (const void*)amd_rocm_base__zzprivate_typed_rows<WW, 1u, 32u> \
+       : Q == 2u ? (const void*)amd_rocm_base__zzprivate_typed_rows<WW, 2u, 0u> : (const void*)amd_rocm_base__zzprivate_typed_rows<WW, 1u, 0u>)
+        const void* kernel = W == 4u ? AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASS(4u) : W == 8u ? AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASS(8u)
+                           : W == 16u ? AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASS(16u) : AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASS(0u);
+#undef AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASS
+        const uint32_t most = amd_rocm_base__zzpackage_resident(kernel, AMD_ROCM_BASE__ZZPRIVATE_ROWS * AMD_ROCM_BASE__ZZPRIVATE_WAVE, (size_t)m.room[c]);
+        const uint32_t blocks = m.items[c] < most ? (uint32_t)m.items[c] : most;
+        uint64_t n = count;
+        void* args[] = { &plan, &n, &steps, &overflowed };
+        if (blocks != 0u) amd_rocm_base__zzprivate_launch_room(kernel, blocks, args, (size_t)m.room[c]);
+    }
+    const uint64_t* rest = (const uint64_t*)(uintptr_t)(table->plan_at + (m.taken + AMD_ROCM_BASE__ZZPRIVATE_TYPED_CLASSES) * sizeof(amd_rocm_base__typed_record));
+    const uint64_t* tiled = rest + m.rest + 1u;
+    for (uint32_t c = 0u; c < AMD_ROCM_BASE__ZZPRIVATE_TILE_KINDS; ++c) {
+        if (m.tiles[c] == 0u) continue;
+        amd_rocm_base__zzprivate_tile_launch(c + 1u, entries, tiled, m.tiles[c], m.tile_rows[c], m.tile_columns[c], steps, overflowed);
+        tiled += m.tiles[c];
+    }
+    if (m.rest != 0u) nn_base__vector__products_entries(entries, rest, m.rest, steps, matrices, overflowed);
+    const uint64_t* soft = tiled;
+    if (m.quantised) nn_base__vector__products_quantise(entries, 0, table->count, overflowed);
+    if (table->softmax != 0u && m.soft_rows != 0u) {                 /* the softmax's pass: a wave a row */
+        const uint32_t blocks = (uint32_t)((m.soft_rows + 3u) / 4u);
+        uint64_t n = m.soft;
+        void* args[] = { &entries, &soft, &n, &overflowed };
+        const hipError_t e = hipLaunchKernel((const void*)amd_rocm_base__zzprivate_tile_softmax, dim3(blocks), dim3(256u), args, 0, 0);
+        if (e != hipSuccess) {
+            fprintf(stderr, AMD_ROCM_BASE__NAME ": the softmax's pass did not launch (%u blocks): %s\n", blocks, hipGetErrorString(e));
+            amd_rocm_base__zzpackage_launch_refused();
+        }
     }
 }
 
@@ -3341,6 +4340,7 @@ static void nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp
         uint64_t at = gate.out_at[0];
         void* args[] = { &out, &codes, &luts, &weight, &at, &values, &residual, &rows, &columns, &overflowed };
         const hipError_t e = hipLaunchKernel(kernel, dim3(blocks), dim3(lanes), args, dense_room, 0);
+        amd_rocm_base__zzpackage_queued = 1u;   /* the calling verb returns before the card has run it (▶ sys.cuh) */
         if (e != hipSuccess) {
             fprintf(stderr, AMD_ROCM_BASE__NAME ": the dense sum's kernel did not launch (%u blocks of %u): %s\n", blocks, lanes, hipGetErrorString(e));
             amd_rocm_base__zzpackage_launch_refused();
@@ -3404,6 +4404,7 @@ static void amd_rocm_base__zzprivate_grouped_sum_inputs(uint32_t width, uint16_t
         void* args[] = { &out, &out_stride, &codes, &luts, &weight, &weight_stride, &at, &values, &values_stride, &residual,
                          &residual_stride, &rows, &columns, &first, &overflowed };
         const hipError_t e = hipLaunchKernel(kernel, dim3(blocks, n), dim3(lanes), args, dense_room, 0);
+        amd_rocm_base__zzpackage_queued = 1u;   /* the calling verb returns before the card has run it (▶ sys.cuh) */
         if (e != hipSuccess) {
             fprintf(stderr, AMD_ROCM_BASE__NAME ": the dense sum's kernel over %u inputs did not launch (%u blocks of %u): %s\n", n, blocks,
                     lanes, hipGetErrorString(e));

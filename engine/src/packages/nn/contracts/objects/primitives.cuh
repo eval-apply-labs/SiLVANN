@@ -114,7 +114,12 @@
  * the pack's rotation, as the codec turned the matrices before coding them. A TurboQuant row decodes into it, it encodes
  * into one, and an input turned once is read by every product of the matrices the codec turned. */
 #define NN__DATATYPE_TQFP16          11ull   /* fp16 values in the pack's rotated basis                      */
-#define NN__DATATYPES                12ull
+/* ⚖ 2026-12-21 *"if the datatype on the output buffer is tqint8 then the gemv/gemm also quantizes"* (NN-314): int8 levels,
+ * the matrix's layout — its values one byte each, beside a plane of one fp32 scale a row (a vector's, its one row's). A
+ * vector's scale is `s_a = half(m) / 127`, `m` its largest magnitude as a half (▶ `kernels.cuh`'s fastGEMVint8); a matrix
+ * row's `s_b = s_r / 127` from its TurboQuant scale. A value is its level times its scale. */
+#define NN__DATATYPE_TQINT8          12ull   /* int8 levels, one fp32 scale a row                            */
+#define NN__DATATYPES                13ull
 #define NN__DATATYPE_IS_ELEMENT(datatype) \
     (((datatype) >= NN__DATATYPE_FP16 && (datatype) <= NN__DATATYPE_BYTE) || (datatype) == NN__DATATYPE_INT32 \
      || (datatype) == NN__DATATYPE_TQFP16)

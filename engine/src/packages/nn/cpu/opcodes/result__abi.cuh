@@ -7,6 +7,7 @@
  * mapped pinned RAM it watches the word land (~4.7 us, `MEASURED`), anywhere else it waits for the card
  * and copies it back. ▶ `contracts/objects/result.cuh` for the stamped word, and why it is stamped. */
 
+#include <math.h>
 #include "../doors.cuh"
 #include "../../contracts/objects/result.cuh"
 
@@ -312,5 +313,197 @@ static sys__heap_node nn_abi__buffer__copy(const sys__heap_node* argv, unsigned 
     return nn_abi__answer__operand(&argv[1]);
 }
 SYS__ENGINE__ABI__ENTRY(nn_abi__buffer__copy)
+
+/* `(nn__buffer__read_file destination handle:int offset:int) -> destination` — the file's bytes from `offset` into the
+ * destination, as many as it holds: a buffer, a vector, a view of either, or a region — on a card straight from the file
+ * where its family can (the family's `sys__file__read`), after the card's queue is done with what was there. Answers the
+ * destination. A destination in a region is checked against it (MOOB) as every operand is; a span the file has not, or a
+ * read the system refused (SFRD); a handle that names no file (OPCT). (v4 part 3, M1: the audit's V1 for a card.) */
+static sys__heap_node nn_abi__buffer__read_file(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t to = 0ull, bytes = 0ull;
+    if (!nn__primitives__room(&argv[0], &to, &bytes)) return sys__engine__abi__error(nn__primitives__room_refusal(&argv[0], SYS__OPCODES__FAULT_TYPE));
+    if (argv[1].dtype != SYS__KIND__VALUE_INT || !sys_base__file__issued(argv[1].args[0])
+        || argv[2].dtype != SYS__KIND__VALUE_INT)
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const int64_t size = sys_os__file__size((sys_os__file)sys_base__file__descriptor(argv[1].args[0]));
+    if (size < 0) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t offset = argv[2].args[0];
+    if (offset > (uint64_t)size || bytes > (uint64_t)size - offset) return sys__engine__abi__error(SYS__FILE__FAULT_READ);
+    if (ctx == 0 || ctx->family == SYS__SILICON_FAMILY__NONE || !sys__device__completed(ctx->family)
+        || !sys__file__read(ctx->family, argv[1].args[0], offset, bytes, (void*)(uintptr_t)to))
+        return sys__engine__abi__error(SYS__FILE__FAULT_READ);
+    return nn_abi__answer__operand(&argv[0]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__buffer__read_file)
+
+/* `(nn__vector__fill_random vector seed:int low:float high:float) -> vector` — every element of an fp16 or fp32 vector a
+ * number drawn evenly from [low, high) by a generator seeded with `seed` (splitmix64): the same seed the same elements on
+ * every machine and family — an autotune's probe data. Made on the host and written through the worker's family. Answers
+ * the vector. A vector of another datatype refused (NPDT). (v4 part 3, M1: the audit's V16.) */
+static sys__heap_node nn_abi__vector__fill_random(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at = 0ull, room = 0ull, datatype = 0ull, length = 0ull;
+    if (!nn__primitives__room(&argv[0], &at, &room)) return sys__engine__abi__error(nn__primitives__room_refusal(&argv[0], SYS__OPCODES__FAULT_TYPE));
+    if (!nn__primitives__shape(&argv[0], &datatype, &length) || argv[1].dtype != SYS__KIND__VALUE_INT)
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    double bounds[2];
+    for (unsigned i = 0u; i < 2u; ++i) {
+        const sys__heap_node* b = &argv[2u + i];
+        if (b->dtype == SYS__KIND__VALUE_FLOAT) bounds[i] = sys__heap_node__real(b->args[0]);
+        else if (b->dtype == SYS__KIND__VALUE_INT) bounds[i] = (double)(int64_t)b->args[0];
+        else return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    }
+    if (datatype != NN__DATATYPE_FP16 && datatype != NN__DATATYPE_FP32) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_DATATYPE);
+    const uint64_t width = NN__DATATYPE_WIDTH(datatype);
+    unsigned char* made = (unsigned char*)malloc((size_t)(length * width));
+    if (made == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    uint64_t state = argv[1].args[0];
+    for (uint64_t i = 0ull; i < length; ++i) {
+        state += 0x9E3779B97F4A7C15ull;                                  /* splitmix64 */
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        const double unit = (double)(z >> 11) * (1.0 / 9007199254740992.0);   /* 53 bits: [0, 1) */
+        const float value = (float)(bounds[0] + (bounds[1] - bounds[0]) * unit);
+        if (datatype == NN__DATATYPE_FP32) memcpy(made + i * 4u, &value, 4u);
+        else {
+            bool over = false;
+            const uint16_t half = nn__primitives__zzpackage_float_to_half(value, &over);
+            memcpy(made + i * 2u, &half, 2u);
+        }
+    }
+    const bool ok = ctx != 0 && ctx->family != SYS__SILICON_FAMILY__NONE && sys__device__completed(ctx->family)
+                 && sys__memory__write(ctx->family, (void*)(uintptr_t)at, made, (size_t)(length * width));
+    free(made);
+    if (!ok) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    return nn_abi__answer__operand(&argv[0]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__fill_random)
+
+/* One element of `datatype` — fp16 or fp32 — as its bytes at `to`. */
+static inline void nn__result__zzprivate_element(unsigned char* to, uint64_t datatype, float value) {
+    if (datatype == NN__DATATYPE_FP32) { memcpy(to, &value, 4u); return; }
+    bool over = false;
+    const uint16_t half = nn__primitives__zzpackage_float_to_half(value, &over);
+    memcpy(to, &half, 2u);
+}
+
+/* `(nn__vector__fill vector value:float) -> vector` — every element of an fp16 or fp32 vector the value, rounded to it
+ * once: a constant a model's program reads (a gain of one, an offset). Made on the host and written through the worker's
+ * family. A vector of another datatype refused (NPDT). (v4 part 3, M1: the audit's V7.) */
+static sys__heap_node nn_abi__vector__fill(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at = 0ull, room = 0ull, datatype = 0ull, length = 0ull;
+    if (!nn__primitives__room(&argv[0], &at, &room)) return sys__engine__abi__error(nn__primitives__room_refusal(&argv[0], SYS__OPCODES__FAULT_TYPE));
+    if (!nn__primitives__shape(&argv[0], &datatype, &length)
+        || (argv[1].dtype != SYS__KIND__VALUE_FLOAT && argv[1].dtype != SYS__KIND__VALUE_INT))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (datatype != NN__DATATYPE_FP16 && datatype != NN__DATATYPE_FP32) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_DATATYPE);
+    const float value = argv[1].dtype == SYS__KIND__VALUE_FLOAT ? (float)sys__heap_node__real(argv[1].args[0])
+                                                                 : (float)(int64_t)argv[1].args[0];
+    const uint64_t width = NN__DATATYPE_WIDTH(datatype);
+    unsigned char* made = (unsigned char*)malloc((size_t)(length * width));
+    if (made == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    for (uint64_t i = 0ull; i < length; ++i) nn__result__zzprivate_element(made + i * width, datatype, value);
+    const bool ok = ctx != 0 && ctx->family != SYS__SILICON_FAMILY__NONE && sys__device__completed(ctx->family)
+                 && sys__memory__write(ctx->family, (void*)(uintptr_t)at, made, (size_t)(length * width));
+    free(made);
+    if (!ok) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    return nn_abi__answer__operand(&argv[0]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__fill)
+
+/* `(nn__vector__signs_from_bits bits out [order:int]) -> out` — out's elements +1 or -1 from a plane of bits, a bit an
+ * element, the first element the first byte's highest bit (numpy's `unpackbits`) — or its lowest, with `order` 1
+ * (`bitorder="little"`, as a pack's `__signs__` plane is read): a set bit -1, a clear one +1 — a rotation's signs from a
+ * pack's sign plane, exact in any datatype. `bits` holds at least a bit an element of out, an fp16 or fp32 vector (NPLN
+ * where it is shorter, NPDT for another datatype); `bits` may be out's own first bytes. (v4 part 3, M1: the audit's V7.) */
+static sys__heap_node nn_abi__vector__signs_from_bits(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 2u && argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argc == 3u && (argv[2].dtype != SYS__KIND__VALUE_INT || argv[2].args[0] > 1ull))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const bool lowest_first = argc == 3u && argv[2].args[0] == 1ull;
+    uint64_t bits_at = 0ull, bits_room = 0ull, at = 0ull, room = 0ull, datatype = 0ull, length = 0ull;
+    if (!nn__primitives__room(&argv[0], &bits_at, &bits_room)) return sys__engine__abi__error(nn__primitives__room_refusal(&argv[0], SYS__OPCODES__FAULT_TYPE));
+    if (!nn__primitives__room(&argv[1], &at, &room)) return sys__engine__abi__error(nn__primitives__room_refusal(&argv[1], SYS__OPCODES__FAULT_TYPE));
+    if (!nn__primitives__shape(&argv[1], &datatype, &length)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (datatype != NN__DATATYPE_FP16 && datatype != NN__DATATYPE_FP32) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_DATATYPE);
+    if (bits_room < (length + 7ull) / 8ull) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_LENGTH);
+    const uint64_t width = NN__DATATYPE_WIDTH(datatype), plane = (length + 7ull) / 8ull;
+    unsigned char* bits = (unsigned char*)malloc((size_t)plane);
+    unsigned char* made = (unsigned char*)malloc((size_t)(length * width));
+    bool ok = bits != 0 && made != 0 && ctx != 0 && ctx->family != SYS__SILICON_FAMILY__NONE
+           && sys__device__completed(ctx->family)
+           && sys__memory__read(ctx->family, bits, (const void*)(uintptr_t)bits_at, (size_t)plane);
+    for (uint64_t i = 0ull; ok && i < length; ++i)
+        nn__result__zzprivate_element(made + i * width, datatype,
+                                      ((bits[i / 8ull] >> (lowest_first ? i % 8ull : 7u - i % 8ull)) & 1u) != 0u ? -1.0f : 1.0f);
+    ok = ok && sys__memory__write(ctx->family, (void*)(uintptr_t)at, made, (size_t)(length * width));
+    free(bits);
+    free(made);
+    if (!ok) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    return nn_abi__answer__operand(&argv[1]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__signs_from_bits)
+
+/* `(nn__vector__angle_rows out frequencies:array first:int count:int scale:float position_scale:float) -> out` — the
+ * rotary's table, rows `first .. first + count` of it: row `p` the cosines of `p · f` for each frequency `f` of the node
+ * array, then their sines, each times `scale` and then times `position_scale`, worked out in double precision and
+ * rounded once to fp32 — the bytes numpy makes of `(concatenate([cos(p·f), sin(p·f)]) · scale · position_scale)
+ * .astype(float32)` (▶ mistral3.py's YaRN). Row `p` lies `p` rows from out's first byte; out an untyped buffer or an fp32
+ * vector at least `first + count` rows long (NPBN where it is shorter, MOOB in a region). A frequency that is no number,
+ * or a scale, refused (OPCT). (v4 part 3, M2: the audit's V8 — the table a program cannot make without a cosine.) */
+static sys__heap_node nn_abi__vector__angle_rows(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 6u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t at = 0ull, room = 0ull, datatype = 0ull, length = 0ull;
+    if (!nn__primitives__room(&argv[0], &at, &room)) return sys__engine__abi__error(nn__primitives__room_refusal(&argv[0], SYS__OPCODES__FAULT_TYPE));
+    if (!nn__primitives__shape(&argv[0], &datatype, &length) || (datatype != NN__DATATYPE_NONE && datatype != NN__DATATYPE_FP32)
+        || !sys__heap_node__carries_reference(argv[1].dtype) || argv[2].dtype != SYS__KIND__VALUE_INT
+        || argv[3].dtype != SYS__KIND__VALUE_INT)
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    double scales[2];
+    for (unsigned i = 0u; i < 2u; ++i) {
+        const sys__heap_node* s = &argv[4u + i];
+        if (s->dtype == SYS__KIND__VALUE_FLOAT) scales[i] = sys__heap_node__real(s->args[0]);
+        else if (s->dtype == SYS__KIND__VALUE_INT) scales[i] = (double)(int64_t)s->args[0];
+        else return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    }
+    const uint64_t frequencies = sys__node_array__length(argv[1].args[0]);
+    const uint64_t first = argv[2].args[0], count = argv[3].args[0];
+    if (frequencies == 0ull || frequencies > 4096ull || count == 0ull || first > (1ull << 32) || count > (1ull << 32))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t row_bytes = 2ull * frequencies * 4ull;
+    if (first + count > room / row_bytes) return sys__engine__abi__error(nn__primitives__bounds_fault(&argv[0], NN__PRIMITIVES__FAULT_BOUNDS));
+    double* f = (double*)malloc((size_t)(frequencies * sizeof(double)));
+    float* made = (float*)malloc((size_t)(count * row_bytes));
+    sys__node_array_walk w;
+    bool ok = f != 0 && made != 0 && sys__node_array__walk(argv[1].args[0], 0ull, &w);
+    for (uint64_t i = 0ull; ok && i < frequencies; ++i, sys__node_array__next(&w)) {
+        const sys__heap_node* n = sys__node_array__walk_cell(&w);
+        if (n != 0 && n->dtype == SYS__KIND__VALUE_FLOAT) f[i] = sys__heap_node__real(n->args[0]);
+        else if (n != 0 && n->dtype == SYS__KIND__VALUE_INT) f[i] = (double)(int64_t)n->args[0];
+        else ok = false;
+    }
+    for (uint64_t r = 0ull; ok && r < count; ++r) {
+        const double position = (double)(first + r);
+        float* row = made + r * 2ull * frequencies;
+        for (uint64_t i = 0ull; i < frequencies; ++i) {
+            const double angle = position * f[i];
+            row[i]               = (float)((cos(angle) * scales[0]) * scales[1]);
+            row[frequencies + i] = (float)((sin(angle) * scales[0]) * scales[1]);
+        }
+    }
+    const bool fed = ok;
+    ok = ok && ctx != 0 && ctx->family != SYS__SILICON_FAMILY__NONE && sys__device__completed(ctx->family)
+         && sys__memory__write(ctx->family, (void*)(uintptr_t)(at + first * row_bytes), made, (size_t)(count * row_bytes));
+    free(f);
+    free(made);
+    if (!fed) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (!ok) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    return nn_abi__answer__operand(&argv[0]);
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__vector__angle_rows)
 
 #endif /* SILVANN__PACKAGES_NN_CPU_OPCODES_RESULT__ABI_CUH */

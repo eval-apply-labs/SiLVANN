@@ -9,7 +9,7 @@
  * `contracts/macros/language_contract__objects.cuh`, and the two are deliberately not one list.
  *
  * ⭐⭐ WHICH IS THE SEPARATION WORTH READING BEFORE THE ROWS: EVERY KIND HAS A ROW HERE, AND ONLY THE
- * ALLOCATED ONES HAVE A ROW BELOW. This package has thirty-five of the first and sixteen of the second.
+ * ALLOCATED ONES HAVE A ROW BELOW. This package has thirty-eight of the first and eighteen of the second.
  * The nineteen without are cell tags and values — an integer in a slot, a name mentioned, a quote, the
  * two truth objects, the answer to a question about a thing that is not there — and the two marks the
  * allocator stamps on a chunk. None of them is ever
@@ -164,6 +164,9 @@
     X(PKG, 30, "sys__dictionary_leaf",     SYS__KIND__DICTIONARY_LEAF)                                      \
     /* Where a computation's value goes, made before the computation is asked for (▶ `cpu/answer.cuh`). */ \
     X(PKG, 36, "sys__answer",              SYS__KIND__ANSWER)                                               \
+    /* Memory outside the heap, named by a node in it: a reservation, a file's map, or a span carved from either (▶        */ \
+    /* `contracts/objects/memory.cuh`).                                                                                 */ \
+    X(PKG, 37, "sys__memory",              SYS__KIND__MEMORY)                                               \
                                                                                                        \
     /* ── WHAT THE ALLOCATOR SAYS ABOUT ITS OWN ROOM ────────────────────────────────────────────── */ \
     /* These are stamped into the first node of a chunk and never into anything a program holds. A  */ \

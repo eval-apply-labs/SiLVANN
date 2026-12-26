@@ -1391,8 +1391,9 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     for (uint64_t h = nn__silicon__block() * AMD_ROCM_BASE__ZZPRIVATE_ROWS + wave; h < query_heads;
          h += nn__silicon__blocks() * AMD_ROCM_BASE__ZZPRIVATE_ROWS) {
         const float ma = first[h * w], la = first[h * w + 1ull], mb = second[h * w], lb = second[h * w + 1ull];
-        const float m = ma > mb ? ma : mb;
-        const float fa = nn__silicon__expf(ma - m), fb = nn__silicon__expf(mb - m);
+        /* an empty residual (`l` 0) the other's answer: its factor 0, the other's 1 (▶ ruling 7) */
+        const float m = la == 0.0f ? mb : lb == 0.0f ? ma : ma > mb ? ma : mb;
+        const float fa = la == 0.0f ? 0.0f : nn__silicon__expf(ma - m), fb = lb == 0.0f ? 0.0f : nn__silicon__expf(mb - m);
         for (uint64_t e = lane; e < head_dimension; e += AMD_ROCM_BASE__ZZPRIVATE_WAVE)
             into[h * w + 2ull + e] = first[h * w + 2ull + e] * fa + second[h * w + 2ull + e] * fb;
         if (lane == 0u) {

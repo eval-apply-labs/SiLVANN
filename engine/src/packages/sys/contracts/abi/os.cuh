@@ -61,6 +61,11 @@ static inline const char* sys_os__library__why(void);
 static inline const char* sys_os__library__path_of(const void* address);
 static inline bool sys_os__path__exists(const char* path);
 static inline bool sys_os__path__is_directory(const char* path);
+/*   `path__named` whether the path names anything, a link that leads nowhere included (its last part not followed);
+ *   `path__resolve` the path an existing file or folder is at, absolute, every `.`, `..` and link followed, into `out`
+ *   of `out_bytes` with its end: false where the path names nothing there or `out` is too short. */
+static inline bool sys_os__path__named(const char* path);
+static inline bool sys_os__path__resolve(const char* path, char* out, size_t out_bytes);
 /*   `library__base_of` the address the library an address is in was loaded at, or 0. */
 static inline uintptr_t sys_os__library__base_of(const void* address);
 
@@ -80,6 +85,10 @@ static inline void sys_os__thread__yield(void);
 static inline sys_os__file sys_os__file__open(const char* path, bool direct);
 static inline void sys_os__file__close(sys_os__file file);
 static inline int64_t sys_os__file__read_at(sys_os__file file, void* to, size_t bytes, uint64_t offset);
+/*   `file__create`        a file opened for writing, made where there is none and emptied where there is, or -1;
+ *                        `file__write_at` `bytes` from `from` into it at `offset`: the bytes written, or -1 */
+static inline sys_os__file sys_os__file__create(const char* path);
+static inline int64_t sys_os__file__write_at(sys_os__file file, const void* from, size_t bytes, uint64_t offset);
 
 /* ── memory ──────────────────────────────────────────────────────────────────────────────────────────────────────
  *   `memory__map`         `bytes` of zeroed pages to read and write with nothing set aside behind them — a range larger
@@ -103,6 +112,40 @@ static inline bool sys_os__memory__policy_refused(void);
 static inline void* sys_os__memory__aligned(size_t alignment, size_t bytes);
 static inline void sys_os__memory__aligned_free(void* at);
 
+/* ── a region's memory: reserved, then committed ─────────────────────────────────────────────────────────────────
+ * A region (▶ `contracts/objects/memory.cuh`) takes its address space first and its memory second, so a shortage is
+ * refused where it is asked for rather than met by the system's out-of-memory killer later.
+ *   `memory__page_bytes`  the system's page
+ *   `memory__reserve`     `bytes` of address space and nothing behind it, every page untouchable, or 0; given back
+ *                        whole by `memory__release`
+ *   `memory__commit`      reserved pages made readable and writable, the system's memory set aside for them — false
+ *                        where it would not; `memory__populate` every committed page backed now — false where the
+ *                        system has not the memory. Placement (`memory__bind`, `interleave`) and `memory__huge_pages`
+ *                        come between the two, before a page is touched
+ *   `memory__huge_pages`  the pages asked to come as the system's huge pages where it has them (a hint: false where it
+ *                        has none, which costs nothing)
+ *   `memory__lock` / `memory__unlock`  the pages held in RAM, never paged out — false where the system's limit on what a
+ *                        process may hold (RLIMIT_MEMLOCK, a working set's) refuses it
+ *   `file__size`          the file's bytes, or -1
+ *   `file__map_granularity`  what a file map's offset is a multiple of: the page on Linux, the allocation granularity
+ *                        (64 KiB) on Windows
+ *   `file__map`           `bytes` of the file from `offset` (a multiple of the granularity) as memory, copy-on-write — a
+ *                        write lands in this process's own copy of the page and never in the file — with `guard` bytes
+ *                        of untouchable pages each side where the system can place them, or 0; `file__unmap` gives back
+ *                        what one map took */
+static inline size_t sys_os__memory__page_bytes(void);
+static inline void* sys_os__memory__reserve(size_t bytes);
+static inline void sys_os__memory__release(void* base, size_t bytes);
+static inline bool sys_os__memory__commit(void* at, size_t bytes);
+static inline bool sys_os__memory__populate(void* at, size_t bytes);
+static inline bool sys_os__memory__huge_pages(void* at, size_t bytes);
+static inline bool sys_os__memory__lock(void* at, size_t bytes);
+static inline void sys_os__memory__unlock(void* at, size_t bytes);
+static inline int64_t sys_os__file__size(sys_os__file file);
+static inline size_t sys_os__file__map_granularity(void);
+static inline void* sys_os__file__map(sys_os__file file, uint64_t offset, size_t bytes, size_t guard);
+static inline void sys_os__file__unmap(void* at, size_t bytes, size_t guard);
+
 /* ── the processors ──────────────────────────────────────────────────────────────────────────────────────────────
  *   sys_os__cpus        a set of CPUs, each a number below SYS_OS__CPUS_MOST
  *   `cpus__of_thread` / `cpus__to_thread` the CPUs the calling thread may run on; `cpu__pin_thread` it on one alone;
@@ -110,7 +153,8 @@ static inline void sys_os__memory__aligned_free(void* at);
  *   physical core, -1 each when it will not say; every CPU's busy and total ticks so far, by number below `most`, left
  *   as they were when it will not say; a CPU's speed beside the others' (`cpu__capacity`) — the system's own measure where
  *   it keeps one, else the CPU's highest clock — -1 when it will not say; the L2 cache's bytes, 0 or less when it will
- *   not say. */
+ *   not say; the CPUs' worth of time the process may use (`cpus__quota`) — a container's or a service's limit, rounded down
+ *   and at least one — 0 when nothing limits it or the system will not say. */
 static inline void sys_os__cpus__clear(sys_os__cpus* set);
 static inline void sys_os__cpus__add(sys_os__cpus* set, int cpu);
 static inline bool sys_os__cpus__has(const sys_os__cpus* set, int cpu);
@@ -124,6 +168,7 @@ static inline void sys_os__cpu__core(int cpu, int* package, int* core);
 static inline void sys_os__cpu__ticks(unsigned long long* busy, unsigned long long* total, int most);
 static inline int  sys_os__cpu__capacity(int cpu);
 static inline long sys_os__cpu__l2_bytes(void);
+static inline int  sys_os__cpus__quota(void);
 
 /* ── the cards the system names ──────────────────────────────────────────────────────────────────────────────────
  *   `cards__names` writes each GPU's name the system itself can give, as the families include cards, `name_bytes` a name, up

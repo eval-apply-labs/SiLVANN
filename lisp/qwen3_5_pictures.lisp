@@ -13,12 +13,14 @@
 
 ;; a chunk's rows are the cache's `first ..`; their rotary positions are those, or the host's in `rowpos` (ROWPOS)
 (if TIERED
-    (defun (mixer_rows i first n)
+    (defun (mixer_rows i first n)                      ; with PRODUCTS the site's caches then count the rows the verb wrote
       (if (nth DELTANET i)
           (ai_qwen_3__deltanet_rows xs (nth MIXER_ROWS i) h1s n)
-          (if ROWPOS
-              (ai_qwen_3__attention_tiered_rows xs (nth MIXER_ROWS i) first h1s n rowpos MROPE)
-              (ai_qwen_3__attention_tiered_rows xs (nth MIXER_ROWS i) first h1s n))))
+          (begin (if ROWPOS
+                     (ai_qwen_3__attention_tiered_rows xs (nth MIXER_ROWS i) first h1s n rowpos MROPE)
+                     (ai_qwen_3__attention_tiered_rows xs (nth MIXER_ROWS i) first h1s n))
+                 (if PRODUCTS (hold_tiers (nth SITE i) (+ first n)) 0)
+                 h1s)))
     (defun (mixer_rows i first n)
       (if (nth DELTANET i)
           (ai_qwen_3__deltanet_rows xs (nth MIXER_ROWS i) h1s n)
@@ -26,6 +28,7 @@
               (ai_qwen_3__attention_rows xs (nth MIXER_ROWS i) first h1s n rowpos MROPE)
               (ai_qwen_3__attention_rows xs (nth MIXER_ROWS i) first h1s n)))))
 
-;; a token's position: its embedding, the angles (at its rotary position, LAG behind its place in the cache), the layers
-(defun (position tok pos)
+;; a token at its position: its embedding, the angles (at its rotary position, LAG behind its place in the cache), the
+;; layers — llm_base's `decode` (▶ lisp/llm_base.lisp)
+(defun (decode tok pos)
   (begin (embed tok) (nn__vector__rope_angles cs (- pos LAG) THETA ROTARY) (layers pos)))

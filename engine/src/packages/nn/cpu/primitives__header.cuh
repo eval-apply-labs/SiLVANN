@@ -42,6 +42,15 @@ static __device__ inline bool nn__primitives__room_of_any(const sys__heap_node* 
                                                           uint64_t* at, uint64_t* bytes);
 /* The owning worker plus one, of a buffer or a weights view, or 0. */
 static __device__ inline uint64_t nn__primitives__owner(const sys__heap_node* ref);
+/* ⭐ MOOB AT THE VERBS (v4 part 3, R1): the region an operand's bytes lie in — a region itself, or a view over one — or 0
+ * for an operand in today's pools. `nn__primitives__bounds_fault` is the word a span that leaves its operand is refused
+ * with: MOOB where the operand is a region's, `fallback` otherwise. */
+static __device__ inline uint64_t nn__primitives__region_of(const sys__heap_node* ref);
+static __device__ inline uint64_t nn__primitives__bounds_fault(const sys__heap_node* ref, uint64_t fallback);
+/* ⭐ THE WORD A REFUSAL OF `room` IS SAID WITH (⚖ 2026-12-23, the starting sheet §8.6): for an operand in a region, MOOB
+ * where its span leaves the region and NBOW where the worker computing does not reach it — what `room` refused it for —
+ * and `fallback` (the verb's own word, OPCT mostly) for any other operand. Asked only after `room` said no. */
+static __device__ inline uint64_t nn__primitives__room_refusal(const sys__heap_node* ref, uint64_t fallback);
 /* A buffer's or a view's vector datatype and its length in elements — `NN__DATATYPE_NONE` and its room in
  * 2-byte units for one nobody typed. False for anything that is neither kind. ▶ `primitives.cuh`'s SHAPE. */
 static __device__ inline bool nn__primitives__shape(const sys__heap_node* ref, uint64_t* datatype, uint64_t* length);

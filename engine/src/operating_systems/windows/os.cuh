@@ -154,6 +154,25 @@ static inline bool sys_os__path__is_directory(const char* path) {
     const DWORD a = GetFileAttributesW(wide);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0u;
 }
+/* a link's own attributes: GetFileAttributesW does not follow a reparse point */
+static inline bool sys_os__path__named(const char* path) {
+    return sys_os__path__exists(path);
+}
+/* the file opened as itself — a folder too (FILE_FLAG_BACKUP_SEMANTICS) — and its final path asked of the handle, every
+ * link and junction followed; the `\\?\` the system puts before it dropped, the answer UTF-8 */
+static inline bool sys_os__path__resolve(const char* path, char* out, size_t out_bytes) {
+    wchar_t wide[SYS_OS__WINDOWS_PATH], final_path[SYS_OS__WINDOWS_PATH];
+    if (!sys_os__windows_wide(path, wide)) return false;
+    const HANDLE h = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const DWORD n = GetFinalPathNameByHandleW(h, final_path, SYS_OS__WINDOWS_PATH, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (n == 0u || n >= SYS_OS__WINDOWS_PATH) return false;
+    const wchar_t* from = wcsncmp(final_path, L"\\\\?\\", 4) == 0 ? final_path + 4 : final_path;
+    const int made = WideCharToMultiByte(CP_UTF8, 0, from, -1, out, (int)out_bytes, 0, 0);
+    return made > 0;
+}
 /* a module's handle is the address it was loaded at */
 static inline uintptr_t sys_os__library__base_of(const void* address) {
     HMODULE module = 0;
@@ -206,6 +225,23 @@ static inline int64_t sys_os__file__read_at(sys_os__file file, void* to, size_t 
     return (int64_t)got;
 }
 
+static inline sys_os__file sys_os__file__create(const char* path) {
+    wchar_t wide[SYS_OS__WINDOWS_PATH];
+    if (!sys_os__windows_wide(path, wide)) return -1;
+    const HANDLE h = CreateFileW(wide, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    return h == INVALID_HANDLE_VALUE ? -1 : (sys_os__file)(intptr_t)h;
+}
+/* A file opened without FILE_FLAG_OVERLAPPED writes synchronously at the offset its OVERLAPPED names */
+static inline int64_t sys_os__file__write_at(sys_os__file file, const void* from, size_t bytes, uint64_t offset) {
+    OVERLAPPED at;
+    memset(&at, 0, sizeof at);
+    at.Offset = (DWORD)offset;
+    at.OffsetHigh = (DWORD)(offset >> 32);
+    const DWORD ask = bytes > (1u << 30) ? (1u << 30) : (DWORD)bytes;   /* a short write: the caller writes the rest */
+    DWORD wrote = 0u;
+    return WriteFile((HANDLE)(intptr_t)file, from, ask, &wrote, &at) ? (int64_t)wrote : -1;
+}
+
 /* ⛳ MAPPED MEMORY IS COMMITTED: Windows has no pages without a reservation behind them, so a map larger than memory
  *   and the page file is refused here where Linux would map it. One system node: no interleave, no binding. */
 static inline void* sys_os__memory__map(size_t bytes) { return VirtualAlloc(0, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
@@ -226,6 +262,45 @@ static inline bool sys_os__memory__bind(void* base, size_t bytes, const unsigned
 static inline bool sys_os__memory__policy_refused(void) { return true; }
 static inline void* sys_os__memory__aligned(size_t alignment, size_t bytes) { return _aligned_malloc(bytes, alignment); }
 static inline void sys_os__memory__aligned_free(void* at) { _aligned_free(at); }
+
+static inline size_t sys_os__memory__page_bytes(void) {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return (size_t)info.dwPageSize;
+}
+/* `MEM_RESERVE` alone: address space, nothing charged against the commit limit until `commit` */
+static inline void* sys_os__memory__reserve(size_t bytes) { return VirtualAlloc(0, bytes, MEM_RESERVE, PAGE_NOACCESS); }
+static inline void sys_os__memory__release(void* base, size_t bytes) { (void)bytes; (void)VirtualFree(base, 0, MEM_RELEASE); }
+/* ⛳ `MEM_COMMIT` IS WHERE WINDOWS REFUSES: the pages are charged against the commit limit (the RAM and the page files) at
+ *   once, so a shortage is a false here, and `populate` has nothing left to refuse. */
+static inline bool sys_os__memory__commit(void* at, size_t bytes) { return VirtualAlloc(at, bytes, MEM_COMMIT, PAGE_READWRITE) != 0; }
+static inline bool sys_os__memory__populate(void* at, size_t bytes) { (void)at; (void)bytes; return true; }
+/* Large pages are asked for at the reservation on Windows, and only with a privilege a process rarely has: none here */
+static inline bool sys_os__memory__huge_pages(void* at, size_t bytes) { (void)at; (void)bytes; return false; }
+/* ⛳ BOUNDED BY THE WORKING SET: a lock past the process's minimum working set is refused (ERROR_WORKING_SET_QUOTA) */
+static inline bool sys_os__memory__lock(void* at, size_t bytes) { return VirtualLock(at, bytes) != 0; }
+static inline void sys_os__memory__unlock(void* at, size_t bytes) { (void)VirtualUnlock(at, bytes); }
+static inline int64_t sys_os__file__size(sys_os__file file) {
+    LARGE_INTEGER size;
+    return GetFileSizeEx((HANDLE)(intptr_t)file, &size) ? (int64_t)size.QuadPart : -1;
+}
+static inline size_t sys_os__file__map_granularity(void) {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return (size_t)info.dwAllocationGranularity;
+}
+/* ⛳ NO GUARD ON WINDOWS: a view lands where the system places it, and laying one over a reservation needs the placeholder
+ *   calls of Windows 10 1803 (`MapViewOfFile3`), which the oldest systems this tree builds for lack. `guard` is accepted
+ *   and nothing is set aside for it. The mapping's handle is let go at once: the view holds what it needs. */
+static inline void* sys_os__file__map(sys_os__file file, uint64_t offset, size_t bytes, size_t guard) {
+    (void)guard;
+    const HANDLE mapping = CreateFileMappingW((HANDLE)(intptr_t)file, 0, PAGE_WRITECOPY, 0u, 0u, 0);
+    if (mapping == 0) return 0;
+    void* view = MapViewOfFile(mapping, FILE_MAP_COPY, (DWORD)(offset >> 32), (DWORD)offset, bytes);
+    (void)CloseHandle(mapping);
+    return view;
+}
+static inline void sys_os__file__unmap(void* at, size_t bytes, size_t guard) { (void)bytes; (void)guard; (void)UnmapViewOfFile(at); }
 
 /* ⛳ A CPU'S NUMBER IS ITS GROUP'S TIMES 64 PLUS ITS PLACE IN THE GROUP: Windows counts processors in groups of up to
  *   64, and a thread runs within one group. A set handed to a thread is its lowest group's part. */
@@ -327,6 +402,9 @@ static inline long sys_os__cpu__l2_bytes(void) {
     free(info);
     return l2;
 }
+/* ⛳ Not read here: a job object's hard cap on its CPU rate (`JobObjectCpuRateControlInformation`) would be Windows' limit,
+ *   and no machine this family is tested on sets one, so nothing counts as limiting the process. */
+static inline int sys_os__cpus__quota(void) { return 0; }
 
 /* ⛳ OPENCL'S LOADER NAMES THE GPUS: every vendor's driver installs `OpenCL.dll` and its own part behind it, and a card
  *   is named by its OpenCL device name, the name the OpenCL families look for — an AMD card's is its `gfx`. NVIDIA's

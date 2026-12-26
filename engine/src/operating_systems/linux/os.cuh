@@ -88,6 +88,20 @@ static inline bool sys_os__path__is_directory(const char* path) {
     struct stat st;
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
+static inline bool sys_os__path__named(const char* path) {
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+/* realpath into a buffer of the system's own length, then copied where it fits */
+static inline bool sys_os__path__resolve(const char* path, char* out, size_t out_bytes) {
+    char* resolved = realpath(path, 0);
+    if (resolved == 0) return false;
+    const size_t n = strlen(resolved);
+    const bool fits = n < out_bytes;
+    if (fits) memcpy(out, resolved, n + 1u);
+    free(resolved);
+    return fits;
+}
 static inline uintptr_t sys_os__library__base_of(const void* address) {
     Dl_info info;
     return dladdr(address, &info) ? (uintptr_t)info.dli_fbase : 0u;
@@ -107,6 +121,13 @@ static inline __attribute__((always_inline)) void sys_os__file__close(sys_os__fi
 static inline __attribute__((always_inline)) int64_t sys_os__file__read_at(sys_os__file file, void* to, size_t bytes,
                                                                            uint64_t offset) {
     return pread(file, to, bytes, (off_t)offset);
+}
+
+static inline sys_os__file sys_os__file__create(const char* path) {
+    return open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+}
+static inline int64_t sys_os__file__write_at(sys_os__file file, const void* from, size_t bytes, uint64_t offset) {
+    return pwrite(file, from, bytes, (off_t)offset);
 }
 
 static inline void* sys_os__memory__map(size_t bytes) {
@@ -132,6 +153,54 @@ static inline void* sys_os__memory__aligned(size_t alignment, size_t bytes) {
     return posix_memalign(&at, alignment, bytes) == 0 ? at : 0;
 }
 static inline void sys_os__memory__aligned_free(void* at) { free(at); }
+
+static inline size_t sys_os__memory__page_bytes(void) {
+    const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? (size_t)page : (size_t)4096;
+}
+/* No access and `MAP_NORESERVE`: address space only, nothing counted against the system's commit until `commit` */
+static inline void* sys_os__memory__reserve(size_t bytes) {
+    void* base = mmap(0, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return base == MAP_FAILED ? 0 : base;
+}
+static inline void sys_os__memory__release(void* base, size_t bytes) { (void)munmap(base, bytes); }
+static inline bool sys_os__memory__commit(void* at, size_t bytes) { return mprotect(at, bytes, PROT_READ | PROT_WRITE) == 0; }
+/* `MADV_POPULATE_WRITE` (Linux 5.14) backs every page now and answers ENOMEM where the system has not the memory, rather
+ * than a touch the out-of-memory killer answers. An older kernel refuses the advice (EINVAL), and the pages are touched
+ * instead: the same pages backed, a shortage there the killer's again. */
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+static inline bool sys_os__memory__populate(void* at, size_t bytes) {
+    if (madvise(at, bytes, MADV_POPULATE_WRITE) == 0) return true;
+    if (errno != EINVAL) return false;
+    const size_t page = sys_os__memory__page_bytes();
+    for (size_t i = 0; i < bytes; i += page) ((volatile char*)at)[i] = 0;
+    return true;
+}
+static inline bool sys_os__memory__huge_pages(void* at, size_t bytes) { return madvise(at, bytes, MADV_HUGEPAGE) == 0; }
+static inline bool sys_os__memory__lock(void* at, size_t bytes) { return mlock(at, bytes) == 0; }
+static inline void sys_os__memory__unlock(void* at, size_t bytes) { (void)munlock(at, bytes); }
+static inline int64_t sys_os__file__size(sys_os__file file) {
+    struct stat st;
+    return fstat(file, &st) == 0 ? (int64_t)st.st_size : -1;
+}
+static inline size_t sys_os__file__map_granularity(void) { return sys_os__memory__page_bytes(); }
+/* The span and its guards reserved together, then the file's pages laid over the middle (`MAP_FIXED` replaces the
+ * reservation's pages there), so the guards are the reservation's untouched ends. */
+static inline void* sys_os__file__map(sys_os__file file, uint64_t offset, size_t bytes, size_t guard) {
+    char* whole = (char*)sys_os__memory__reserve(bytes + 2u * guard);
+    if (whole == 0) return 0;
+    void* span = mmap(whole + guard, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, file, (off_t)offset);
+    if (span == MAP_FAILED) {
+        sys_os__memory__release(whole, bytes + 2u * guard);
+        return 0;
+    }
+    return span;
+}
+static inline void sys_os__file__unmap(void* at, size_t bytes, size_t guard) {
+    sys_os__memory__release((char*)at - guard, bytes + 2u * guard);
+}
 
 static inline void sys_os__cpus__clear(sys_os__cpus* set) { CPU_ZERO(set); }
 static inline void sys_os__cpus__add(sys_os__cpus* set, int cpu) { CPU_SET(cpu, set); }
@@ -194,6 +263,69 @@ static inline int sys_os__cpu__capacity(int cpu) {
     return khz > 0 ? khz : -1;
 }
 static inline long sys_os__cpu__l2_bytes(void) { return sysconf(_SC_LEVEL2_CACHE_SIZE); }
+/* ⛳ THE LIMIT IS THE CGROUP'S: version 2's `cpu.max` ("quota period" in microseconds, or "max") on the process's own group
+ *   and every group above it, the tightest counting; else version 1's `cpu.cfs_quota_us` over `cpu.cfs_period_us` (-1 the
+ *   quota when none) on the group the `cpu` controller names, or its hierarchy's root. Inside a container the root is the
+ *   container's own group. */
+static inline long sys_os__zzprivate_quota_at(const char* folder) {
+    char path[1200], text[128];
+    snprintf(path, sizeof path, "%s/cpu.max", folder);
+    FILE* f = fopen(path, "r");
+    if (f != 0) {
+        long quota = 0, period = 0;
+        const bool read = fgets(text, sizeof text, f) != 0;
+        fclose(f);
+        if (read && sscanf(text, "%ld %ld", &quota, &period) == 2 && quota > 0 && period > 0) return quota / period > 0 ? quota / period : 1;
+        return 0;
+    }
+    long quota = -1, period = 0;
+    snprintf(path, sizeof path, "%s/cpu.cfs_quota_us", folder);
+    if ((f = fopen(path, "r")) != 0) { if (fscanf(f, "%ld", &quota) != 1) quota = -1; fclose(f); }
+    snprintf(path, sizeof path, "%s/cpu.cfs_period_us", folder);
+    if ((f = fopen(path, "r")) != 0) { if (fscanf(f, "%ld", &period) != 1) period = 0; fclose(f); }
+    return quota > 0 && period > 0 ? (quota / period > 0 ? quota / period : 1) : 0;
+}
+static inline int sys_os__cpus__quota(void) {
+    char line[1024], unified[1024] = "", cpu_group[1024] = "";
+    FILE* f = fopen("/proc/self/cgroup", "r");
+    if (f == 0) return 0;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\n")] = 0;
+        char* controllers = strchr(line, ':');
+        char* group = controllers ? strchr(controllers + 1, ':') : 0;
+        if (group == 0) continue;
+        *group++ = 0; ++controllers;
+        if (controllers[0] == 0) { snprintf(unified, sizeof unified, "%s", group); continue; }
+        /* version 1: the hierarchy whose controllers include `cpu` itself, not only `cpuset` or `cpuacct` */
+        for (char* c = strtok(controllers, ","); c != 0; c = strtok(0, ","))
+            if (strcmp(c, "cpu") == 0) snprintf(cpu_group, sizeof cpu_group, "%s", group);
+    }
+    fclose(f);
+    long tightest = 0;
+    char folder[1100];
+    if (unified[0] != 0 || cpu_group[0] == 0) {
+        /* version 2: the group and each one above it, up to the root */
+        char walk[1024];
+        snprintf(walk, sizeof walk, "%s", unified[0] != 0 ? unified : "/");
+        for (;;) {
+            snprintf(folder, sizeof folder, "/sys/fs/cgroup%s", strcmp(walk, "/") == 0 ? "" : walk);
+            const long q = sys_os__zzprivate_quota_at(folder);
+            if (q > 0 && (tightest == 0 || q < tightest)) tightest = q;
+            char* slash = strrchr(walk, '/');
+            if (slash == 0 || strcmp(walk, "/") == 0) break;
+            if (slash == walk) walk[1] = 0; else *slash = 0;
+        }
+    }
+    if (tightest == 0 && cpu_group[0] != 0) {
+        const char* roots[2] = { "/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct" };
+        for (int r = 0; r < 2 && tightest == 0; ++r) {
+            snprintf(folder, sizeof folder, "%s%s", roots[r], strcmp(cpu_group, "/") == 0 ? "" : cpu_group);
+            tightest = sys_os__zzprivate_quota_at(folder);
+            if (tightest == 0) tightest = sys_os__zzprivate_quota_at(roots[r]);
+        }
+    }
+    return tightest > 0x7fffffffL ? 0x7fffffff : (int)tightest;
+}
 
 /* Always inline, as the file's calls are: `MEASURED`, left to GCC the engine module's pybind setup compiled differently.
  * Spelled through a name, so a definition below reads as one. */

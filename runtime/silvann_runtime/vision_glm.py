@@ -30,11 +30,10 @@ import io
 import json
 import math
 import os
-import pickle
 
 import numpy as np
 
-from .model_folder import Refused
+from .model_folder import NL, Refused
 from .vision import MAX_VIDEO_TOKENS, Frames, Image, Video, as_picture, decoded, frames_of
 
 # the original repository's processor_config.json `image_processor`, which the packs do not carry
@@ -128,7 +127,7 @@ class GlmVision:
     def _weights(self):
         """The tower's weights from global.pkl, decoded once, as float32 (about 1.2 GB)."""
         if self._w is None:
-            g = pickle.load(open(os.path.join(self.folder.path, "global.pkl"), "rb"))
+            g = NL.read_records(self.folder.path, "global")
             w = {}
             for name in [k for k in g if k.startswith("model.visual.")]:
                 w[name[len("model.visual."):]] = decoded(g.pop(name)).astype(np.float32)

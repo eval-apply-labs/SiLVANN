@@ -153,6 +153,18 @@ static __device__ inline bool nn__expert__evict(uint64_t layer, uint64_t type, u
  * recursing on a device with no stack to spare. */
 static __device__ SYS__NOINLINE void nn__weights__zzpackage_release_internal(sys__heap_node* head,
                                                                            uint64_t* releaser_stack);
+/* What an `nn__element_cache` hands over when its last hold goes: its region, onto the chain the release loop drains. */
+static __device__ SYS__NOINLINE void nn__element_cache__zzpackage_release_internal(sys__heap_node* head,
+                                                                                  uint64_t* releaser_stack);
+/* `(nn__element_cache__create region mode slices collections)` — a worker's cache of elements made over a region. */
+static sys__heap_node nn_abi__element_cache__create(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__element_cache__create);
+/* `(nn__element_cache__slot cache layer type place)` — a slot of the cache given to a row's place, its view answered. */
+static sys__heap_node nn_abi__element_cache__slot(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__element_cache__slot);
+/* `(nn__element_cache__create_row cache layer type count)` — the cache's row [layer][type] of count empty places made. */
+static sys__heap_node nn_abi__element_cache__create_row(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__element_cache__create_row);
 
 /* The LRU's two ends of one (layer, type) band, as EXPERT IDS. False when that band holds nothing
  * resident. */

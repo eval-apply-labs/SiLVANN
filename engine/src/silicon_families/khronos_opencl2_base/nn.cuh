@@ -236,6 +236,7 @@ static inline void nn_khronos_opencl2_base__silicon__launch(const void* kernel, 
     if (ok) {
         const size_t global = (size_t)blocks * (size_t)threads, local = (size_t)threads;
         ok = clEnqueueNDRangeKernel(q, k, 1u, 0, &global, &local, 0u, 0, 0) == CL_SUCCESS;
+        khronos_opencl2_base__zzpackage_queued = 1u;   /* the calling verb returns before the card has run it (▶ sys.cuh) */
     }
     sys_os__lock__give(&s->lock);
     if (!ok) {

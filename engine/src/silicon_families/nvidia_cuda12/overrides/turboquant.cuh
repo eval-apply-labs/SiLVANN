@@ -192,6 +192,220 @@ static void nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_sum_tq_tqfp
     nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out, gate, values, weight, residual, rows, columns, overflowed);
 }
 
+/* ⭐⭐ A LIST OF PRODUCTS IN ONE LAUNCH (§2b): the gemv above over every entry's rows, matrix after matrix, each entry
+ *   with its own input and its own out, its answer through the entry's final steps (nn's `nn_base__products__finish`)
+ *   before its one store — the dot the gemv's to the bit, the scale and the steps nn's, so the door answers nn's bytes.
+ *   An entry that does not fit (4 or 8 bits, a row's units even, codes and `x` on sixteen bytes) goes to nn's body with
+ *   the others that do not, in a second launch. */
+typedef struct nvidia_cuda12__products_job {
+    nn__products list;
+    uint64_t first[NN__PRODUCTS__MAX + 1u];     /* each entry's first row in the walk */
+    unsigned int* over;
+} nvidia_cuda12__products_job;
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_UP_BOUNDS void nvidia_cuda12__zzprivate_products_gemv(nvidia_cuda12__products_job j) {
+    __shared__ float lev4[16], lev8[256];
+    const uint32_t lane = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
+    const uint32_t jl = lane % NVIDIA_CUDA12__ZZPACKAGE_WARP, warps = lanes / NVIDIA_CUDA12__ZZPACKAGE_WARP;
+    for (uint32_t e = lane; e < 256u; e += lanes) {
+        lev8[e] = nn__silicon__half_to_float(nn_base__turboquant__levels(8u)[e]);
+        if (e < 16u) lev4[e] = nn__silicon__half_to_float(nn_base__turboquant__levels(4u)[e]);
+    }
+    __syncthreads();
+    const uint64_t total = j.first[j.list.count];
+    for (uint64_t t = (uint64_t)nn__silicon__block() * warps + lane / NVIDIA_CUDA12__ZZPACKAGE_WARP; t < total;
+         t += (uint64_t)nn__silicon__blocks() * warps) {
+        uint64_t i = 0u;
+        while (t >= j.first[i + 1u]) ++i;
+        const uint64_t r = t - j.first[i], D = j.list.d[i], units = j.list.columns[i] * D / 32u;
+        float a[2];
+        const float sc = jl == 0u ? nvidia_cuda12__zzprivate_scale((const uint8_t*)(uintptr_t)j.list.luts[i], r) : 1.0f;
+        nvidia_cuda12__zzprivate_up_walk((uint32_t)D, (const uint8_t*)(uintptr_t)j.list.codes[i] + r * units * 4u,
+                                         (const uint16_t*)(uintptr_t)j.list.x[i], units, jl, lev4, lev8, a);
+        const float dot = nvidia_cuda12__zzpackage_up_tree(a);
+        if (jl == 0u) {
+            bool hit = false;
+            ((uint16_t*)(uintptr_t)j.list.out[i])[r] = nn_base__products__finish(&j.list, i, r, nn_base__float__multiply(dot, sc), &hit);
+            if (hit) *j.over = NN__KERNELS__OVERFLOWED;
+        }
+    }
+}
+
+static void nn_nvidia_cuda12__vector__products_tq_tqfp16_fp16(nn__products list, unsigned int* overflowed) {
+    nvidia_cuda12__products_job j = {};
+    nn__products rest = {};
+    for (uint64_t i = 0u; i < list.count && i < NN__PRODUCTS__MAX; ++i) {
+        const uint64_t D = list.d[i];
+        const bool fits = (D == 4u || D == 8u) && list.columns[i] != 0u && (list.columns[i] * D) % 64u == 0u
+                       && list.codes[i] % 16u == 0u && list.x[i] % 16u == 0u;
+        nn__products* to = fits ? &j.list : &rest;
+        const uint64_t k = to->count++;
+        to->codes[k] = list.codes[i]; to->luts[k] = list.luts[i]; to->rows[k] = list.rows[i]; to->columns[k] = list.columns[i];
+        to->d[k] = D; to->x[k] = list.x[i]; to->out[k] = list.out[i];
+        for (uint64_t s = 0u; s < NN__PRODUCTS__STEPS; ++s) {
+            to->step[k * NN__PRODUCTS__STEPS + s] = list.step[i * NN__PRODUCTS__STEPS + s];
+            to->operand[k * NN__PRODUCTS__STEPS + s] = list.operand[i * NN__PRODUCTS__STEPS + s];
+        }
+    }
+    if (j.list.count != 0u) {
+        j.first[0] = 0u;
+        for (uint64_t i = 0u; i < j.list.count; ++i) j.first[i + 1u] = j.first[i] + j.list.rows[i];
+        j.over = overflowed;
+        const uint64_t total = j.first[j.list.count];
+        if (total != 0u) {
+            const uint64_t want = (total + 7u) / 8u;
+            const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+            void* args[] = { &j };
+            const size_t sizes[] = { sizeof j };
+            nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_products_gemv, "nvidia_cuda12__zzprivate_products_gemv", blocks, 256u,
+                                args, sizes, 1u);
+        }
+    }
+    if (rest.count != 0u) nn_base__vector__products_tq_tqfp16_fp16(rest, overflowed);
+}
+
+/* ══ ⭐⭐ THE TYPED LIST (`nn__vector__products`, §2 – §5): its exact and fast float entries in one launch ════════════════════
+ * The list's plan is made at its first call from the table's RAM mirror and kept on the card in the table's slot: a record an
+ *   entry the kernel takes — `b`'s first row and its scales, its shape and width, `a`'s first element, where row `r`'s answer
+ *   goes and in which format, its steps' place, its first row in the walk — the records' sentinel after them, then the places of
+ *   the entries it does not take. The kernel is the list door's above: a warp a row, the gemv's walk and tree to the bit (NN-290's
+ *   order), the row's scale unfused, the entry's steps by nn's `nn_base__products__apply`, one store by the out's format (halves,
+ *   floats, or halves into the entry's scratch for a quantised out) — nn's bytes. Taken: the exact and the fast float contracts
+ *   (a GEMV's fast float answer is the exact one), `b` tq4 or tq8 with whole 64-bit rows and no column view, codes and `a` on 16
+ *   bytes; everything else — the int8 entries, the routed ones, the views — nn's body over their places, then nn's quantising
+ *   pass where an out is quantised. */
+typedef struct nvidia_cuda12__typed_record {
+    uint64_t codes, luts, rows, columns, d, x;
+    uint64_t out, out_format, out_width, steps_at, steps, first;
+} nvidia_cuda12__typed_record;
+#define NVIDIA_CUDA12__ZZPRIVATE_TYPED_MARK 0xC0DA0001ull           /* the plan in a table's slot is this kernel's */
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_UP_BOUNDS void nvidia_cuda12__zzprivate_typed_gemv(const nvidia_cuda12__typed_record* plan, uint64_t count,
+                                                                                            const nn__products_step* steps, unsigned int* over) {
+    __shared__ float lev4[16], lev8[256];
+    const uint32_t lane = (uint32_t)nn__silicon__lane(), lanes = (uint32_t)nn__silicon__lanes();
+    const uint32_t jl = lane % NVIDIA_CUDA12__ZZPACKAGE_WARP, warps = lanes / NVIDIA_CUDA12__ZZPACKAGE_WARP;
+    for (uint32_t e = lane; e < 256u; e += lanes) {
+        lev8[e] = nn__silicon__half_to_float(nn_base__turboquant__levels(8u)[e]);
+        if (e < 16u) lev4[e] = nn__silicon__half_to_float(nn_base__turboquant__levels(4u)[e]);
+    }
+    __syncthreads();
+    const uint64_t total = plan[count].first;
+    for (uint64_t t = (uint64_t)nn__silicon__block() * warps + lane / NVIDIA_CUDA12__ZZPACKAGE_WARP; t < total;
+         t += (uint64_t)nn__silicon__blocks() * warps) {
+        uint64_t lo = 0u, hi = count;                 /* the record whose rows hold row t: the last whose first is at most t */
+        while (hi - lo > 1u) { const uint64_t mid = (lo + hi) / 2u; if (plan[mid].first <= t) lo = mid; else hi = mid; }
+        const nvidia_cuda12__typed_record* rec = plan + lo;
+        const uint64_t r = t - rec->first, D = rec->d, units = rec->columns * D / 32u;
+        float a[2];
+        const float sc = jl == 0u ? nvidia_cuda12__zzprivate_scale((const uint8_t*)(uintptr_t)rec->luts, r) : 1.0f;
+        nvidia_cuda12__zzprivate_up_walk((uint32_t)D, (const uint8_t*)(uintptr_t)rec->codes + r * units * 4u, (const uint16_t*)(uintptr_t)rec->x, units,
+                                         jl, lev4, lev8, a);
+        const float dot = nvidia_cuda12__zzpackage_up_tree(a);
+        if (jl == 0u) {
+            const bool floats = rec->out_format == NN__DATATYPE_FP32;
+            const uint64_t at = rec->out + r * (floats ? 4u : 2u);
+            float v = nn_base__float__multiply(dot, sc);
+            bool hit = false;
+            for (uint64_t k = 0u; k < rec->steps; ++k) {
+                const uint64_t kind = steps[rec->steps_at + k].kind, parameter = steps[rec->steps_at + k].parameter;
+                float old = 0.0f;
+                if (kind == NN__PRODUCTS__STEP_ACCUMULATE || kind == NN__PRODUCTS__STEP_DECAY)
+                    old = floats ? *(const float*)(uintptr_t)at : nn__silicon__half_to_float(*(const uint16_t*)(uintptr_t)at);
+                v = nn_base__products__apply(kind, parameter, 0u, r, rec->out_width, old, v, &hit);
+            }
+            if (floats) *(float*)(uintptr_t)at = v;
+            else *(uint16_t*)(uintptr_t)at = nn_base__half__from_float(v, over);
+            if (hit) *over = NN__KERNELS__OVERFLOWED;
+        }
+    }
+}
+/* Whether the kernel takes entry `e`, and its width. */
+static inline bool nvidia_cuda12__zzprivate_typed_takes(const nn__products_entry* e, uint64_t* d) {
+    const uint64_t bf = e->b.format, af = e->a.format, columns = e->b.columns;
+    if (e->contract == NN__PRODUCTS__CONTRACT_FAST_INT8 || e->pairs != 0u || e->group != 0u) return false;
+    if (e->live != 0u || e->state != 0u || e->b.scales_stride != 0u || e->a.rows != 1u || e->causal_group != 0u || e->transposed != 0u)
+        return false;   /* a KV cache's head, a softmax's, a GEMM's, a causal or a transposed entry: nn's body */
+    *d = bf == NN__DATATYPE_TQ4 ? 4u : bf == NN__DATATYPE_TQ8 ? 8u : 0u;
+    if (*d == 0u || (af != NN__DATATYPE_FP16 && af != NN__DATATYPE_TQFP16) || e->b.column_start != 0u || e->a.column_start != 0u) return false;
+    if (columns == 0u || (columns * *d) % 64u != 0u || e->b.rows == 0u || e->b.stride != columns * *d / 8u || e->a.columns != columns) return false;
+    const uint64_t codes = e->b.at + e->b.row_start * e->b.stride, x = e->a.at + e->a.row_start * e->a.stride;
+    return codes % 16u == 0u && x % 16u == 0u;
+}
+static inline bool nvidia_cuda12__zzprivate_typed_quantised(uint64_t format) {
+    return format == NN__DATATYPE_TQINT8 || format == NN__DATATYPE_TQ4 || format == NN__DATATYPE_TQ8;
+}
+/* The plan on the card: the records, the sentinel, then the rest's places. False where the card had no room (nothing kept). */
+static bool nvidia_cuda12__zzprivate_typed_plan(nn__products_table* table, uint64_t taken, uint64_t rest_count) {
+    const uint64_t records_bytes = (taken + 1u) * sizeof(nvidia_cuda12__typed_record), bytes = records_bytes + (rest_count + 1u) * sizeof(uint64_t);
+    uint8_t* ram = (uint8_t*)calloc(1u, (size_t)bytes);
+    if (ram == 0) return false;
+    nvidia_cuda12__typed_record* recs = (nvidia_cuda12__typed_record*)ram;
+    uint64_t* rest = (uint64_t*)(ram + records_bytes);
+    uint64_t k = 0u, n = 0u, first = 0u;
+    for (uint64_t i = 0u; i < table->count; ++i) {
+        const nn__products_entry* e = &((const nn__products_entry*)(uintptr_t)table->entries_ram)[i];
+        uint64_t d = 0u;
+        if (!nvidia_cuda12__zzprivate_typed_takes(e, &d)) { rest[n++] = i; continue; }
+        nvidia_cuda12__typed_record* r = &recs[k++];
+        const bool quantised = nvidia_cuda12__zzprivate_typed_quantised(e->out.format);
+        r->codes = e->b.at + e->b.row_start * e->b.stride;
+        r->luts = e->b.scales + e->b.row_start * 2u;
+        r->rows = e->b.rows; r->columns = e->b.columns; r->d = d;
+        r->x = e->a.at + e->a.row_start * e->a.stride;
+        r->out_format = quantised ? NN__DATATYPE_FP16 : e->out.format;
+        r->out = quantised ? e->scratch : e->out.at + e->out.row_start * e->out.stride + e->out.column_start * (e->out.format == NN__DATATYPE_FP32 ? 4u : 2u);
+        r->out_width = e->out.columns;
+        r->steps_at = e->steps_at; r->steps = e->steps; r->first = first;
+        first += e->b.rows;
+    }
+    recs[k].first = first;
+    void* card = 0;
+    if (!sys_nvidia_cuda12__memory__allocate(&card, (size_t)bytes) || cudaMemcpy(card, ram, (size_t)bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (card != 0) sys_nvidia_cuda12__memory__free(card);
+        free(ram);
+        return false;
+    }
+    free(ram);
+    table->plan_at = (uint64_t)(uintptr_t)card;
+    table->plan_bytes = bytes;
+    table->plan_family = NVIDIA_CUDA12__ZZPRIVATE_TYPED_MARK;
+    return true;
+}
+static void nn_nvidia_cuda12__vector__products(nn__products_table* table, unsigned int* overflowed) {
+    if (table == 0 || table->count == 0u) return;
+    uint64_t taken = 0u, rows = 0u;
+    bool quantised = false;
+    for (uint64_t i = 0u; i < table->count; ++i) {      /* a pass over the RAM mirror each call: what the plan holds */
+        const nn__products_entry* e = &((const nn__products_entry*)(uintptr_t)table->entries_ram)[i];
+        uint64_t d = 0u;
+        if (nvidia_cuda12__zzprivate_typed_quantised(e->out.format)) quantised = true;
+        if (nvidia_cuda12__zzprivate_typed_takes(e, &d)) { ++taken; rows += e->b.rows; }
+    }
+    const nn__products_entry* entries = (const nn__products_entry*)(uintptr_t)table->entries;
+    const nn__products_step* steps = (const nn__products_step*)(uintptr_t)table->steps;
+    const nn__operand* matrices = (const nn__operand*)(uintptr_t)table->matrices;
+    if (taken == 0u || (table->plan_family != NVIDIA_CUDA12__ZZPRIVATE_TYPED_MARK
+                        && (table->plan_at != 0u || !nvidia_cuda12__zzprivate_typed_plan(table, taken, table->count - taken)))) {
+        nn_base__vector__products_entries(entries, 0, table->count, steps, matrices, overflowed);
+        if (quantised) nn_base__vector__products_quantise(entries, 0, table->count, overflowed);
+        if (table->softmax != 0u) nn_base__vector__products_softmax(entries, 0, table->count, overflowed);
+        return;
+    }
+    const nvidia_cuda12__typed_record* plan = (const nvidia_cuda12__typed_record*)(uintptr_t)table->plan_at;
+    if (rows != 0u) {
+        const uint64_t want = (rows + 7u) / 8u;
+        const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+        uint64_t count = taken;
+        void* args[] = { &plan, &count, &steps, &overflowed };
+        const size_t sizes[] = { sizeof plan, sizeof count, sizeof steps, sizeof overflowed };
+        nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_typed_gemv, "nvidia_cuda12__zzprivate_typed_gemv", blocks, 256u, args, sizes, 4u);
+    }
+    const uint64_t rest = table->count - taken;
+    if (rest != 0u) nn_base__vector__products_entries(entries, (const uint64_t*)(uintptr_t)(table->plan_at + (taken + 1u) * sizeof(nvidia_cuda12__typed_record)),
+                                                      rest, steps, matrices, overflowed);
+    if (quantised) nn_base__vector__products_quantise(entries, 0, table->count, overflowed);
+    if (table->softmax != 0u) nn_base__vector__products_softmax(entries, 0, table->count, overflowed);
+}
+
 /* ⭐ THE GROUPS OVER `n` INPUTS — `x`'s rows `cols` apart, their answers `out_stride` apart, or with `out_stride` 0 each
  *   group's answers one input after another (the rows verbs' layout) — a draft's check: several positions through every
  *   matrix of a step at once. Here an input at a time through the one-input door above, so each answer is that door's to

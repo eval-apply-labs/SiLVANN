@@ -45,6 +45,16 @@
     /* ⭐ A MATRIX — its planes held, its rows, columns and datatype recorded: ▶ `contracts/objects/matrix.cuh`.     */ \
     X(PKG,  3, "nn__matrix",          NN__KIND__MATRIX)                                                \
     /* ⭐ A TURBOQUANT VECTOR — the matrix's layout, one row: ▶ `contracts/objects/matrix.cuh`.                        */ \
-    X(PKG,  4, "nn__vector",          NN__KIND__VECTOR)
+    X(PKG,  4, "nn__vector",          NN__KIND__VECTOR)                                                \
+    /* ⭐ A TYPED LIST OF PRODUCTS — its table on the worker and in RAM, held until released: ▶ `contracts/objects/products.cuh`. */ \
+    X(PKG,  5, "nn__products",        NN__KIND__PRODUCTS)                                              \
+    /* ⭐ A WORKER'S CACHE OF ELEMENTS — its arena a region it holds: ▶ `contracts/objects/expert.cuh` (v4 part 3, M4).           */ \
+    X(PKG,  6, "nn__element_cache",   NN__KIND__ELEMENT_CACHE)                                         \
+    /* ⭐ A KV CACHE THAT OWNS ITS LENGTH, AND A HEAD'S VIEW OF ONE: ▶ `contracts/objects/kv_cache.cuh` (v4 part 2, block 4).    */ \
+    /*   Numbered from 16, clear of the kinds part 3 adds after 6.                                                              */ \
+    X(PKG, 16, "nn__kv_cache",        NN__KIND__KV_CACHE)                                              \
+    X(PKG, 17, "nn__kv_cache_view",   NN__KIND__KV_CACHE_VIEW)                                         \
+    /* ⭐ A MATRIX'S VIEW — a block of its rows and columns: ▶ `contracts/objects/products.cuh` (v4 part 2, block 5).           */ \
+    X(PKG, 18, "nn__matrix_view",     NN__KIND__MATRIX_VIEW)
 
 #endif /* SILVANN__PACKAGES_NN_CONTRACTS_MACROS_LANGUAGE_CONTRACT__KINDS_CUH */

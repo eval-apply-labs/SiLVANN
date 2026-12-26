@@ -252,6 +252,11 @@ static inline bool sys_khronos_opencl2_base__memory__write(void* to, const void*
  *   turn ends in an error, and the machine stays up. A device's flag and not a thread's: the thread that collects a
  *   program's answer waits for each worker's device, and is not always the thread that launched there. */
 static volatile unsigned int khronos_opencl2_base__zzprivate_launch_refused[KHRONOS_OPENCL2_BASE__DEVICES_MAX];
+/* ⭐ THE CALLING THREAD'S QUEUED WORD (⚖ 2026-12-24, ▶ sys's `sys__release_defer`): set whenever this family queues work on
+ *   a card for the calling thread — a launch, a fill, a copy queued — so the verb that called knows it returned before the
+ *   card did its work; the engine clears it. A thread's, as a launch is the calling thread's. */
+static __thread uint32_t khronos_opencl2_base__zzpackage_queued = 0u;
+static inline uint32_t* sys_khronos_opencl2_base__device__queued_word(void) { return &khronos_opencl2_base__zzpackage_queued; }
 static inline void khronos_opencl2_base__zzpackage_launch_refused(uint32_t card) {
     if (card < KHRONOS_OPENCL2_BASE__DEVICES_MAX) khronos_opencl2_base__zzprivate_launch_refused[card] = 1u;
 }
@@ -367,5 +372,108 @@ static inline bool sys_khronos_opencl2_base__side_channel__read_queued(void* to,
 }
 static inline bool sys_khronos_opencl2_base__side_channel__mark_record(void* mark, void* channel) { (void)mark; (void)channel; return false; }
 static inline bool sys_khronos_opencl2_base__mark__reached(void* mark) { (void)mark; return false; }
+
+/* ── A REGION OF THE CARD'S MEMORY (v4 part 3, R2; ▶ sys's `contracts/abi/gpu.cuh`) ────────────────────────────────────
+ * The bound card's whole memory, the largest one allocation (`CL_DEVICE_MAX_MEM_ALLOC_SIZE`: a region larger is several
+ * pieces) and the alignment of a buffer's base (`CL_DEVICE_MEM_BASE_ADDR_ALIGN`, in bits). What is free: AMD's runtime says
+ * (`cl_amd_device_attribute_query`'s CL_DEVICE_GLOBAL_FREE_MEMORY_AMD, KiB); elsewhere OpenCL does not, and the whole card is
+ * taken for free — `ASSUMED`: another program holding the card falsifies it, and the allocation then refuses (MENR). An
+ * address in a piece is an SVM pointer, so a carve is an offset from it — no sub-buffer is made. The free wait: the card's
+ * queue finished (`clFinish`). */
+#define KHRONOS_OPENCL2_BASE__GLOBAL_FREE_MEMORY_AMD 0x4039
+static inline bool sys_khronos_opencl2_base__memory__card_room(uint64_t* free_bytes, uint64_t* total_bytes, uint64_t* piece_most,
+                                                               uint64_t* alignment) {
+    khronos_opencl2_base__state* s = khronos_opencl2_base__zzpackage_up();
+    const uint32_t card = khronos_opencl2_base__zzprivate_bound;
+    if (s == 0 || card >= s->count) return false;
+    cl_ulong total = 0u, most = 0u;
+    cl_uint align_bits = 0u;
+    if (clGetDeviceInfo(s->device[card], CL_DEVICE_GLOBAL_MEM_SIZE, sizeof total, &total, 0) != CL_SUCCESS
+        || clGetDeviceInfo(s->device[card], CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof most, &most, 0) != CL_SUCCESS
+        || clGetDeviceInfo(s->device[card], CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof align_bits, &align_bits, 0) != CL_SUCCESS)
+        return false;
+    size_t free_kib[2] = {0u, 0u};
+    const bool said = clGetDeviceInfo(s->device[card], KHRONOS_OPENCL2_BASE__GLOBAL_FREE_MEMORY_AMD, sizeof free_kib, free_kib, 0)
+                      == CL_SUCCESS && free_kib[0] != 0u;
+    *free_bytes = said ? (uint64_t)free_kib[0] * 1024u : (uint64_t)total;
+    *total_bytes = (uint64_t)total;
+    *piece_most = (uint64_t)most;
+    *alignment = align_bits / 8u > 256u ? (uint64_t)(align_bits / 8u) : 256u;
+    return true;
+}
+static inline bool sys_khronos_opencl2_base__device__idle(void) {
+    cl_command_queue q = khronos_opencl2_base__zzpackage_queue();
+    return q != 0 && clFinish(q) == CL_SUCCESS;
+}
+
+/* ── ⭐ THE STEPS: WHAT THE LATE RELEASER FREES A CARD'S REGION BY (v4 part 3, M4; ▶ sys's `cpu/region.cuh`) ──────────────
+ * A step is a marker enqueued on the bound card's queue (`clEnqueueMarkerWithWaitList`, flushed so it is submitted), numbered
+ * from 1 a card — the one queue holds every launch and queued copy of this family; a side channel's copies wait for
+ * themselves. Step k is reached once its marker's `CL_EVENT_COMMAND_EXECUTION_STATUS` is `CL_COMPLETE` (or an error: a
+ * marker that failed will not complete). A card keeps its steps in a ring; a step past its room waits for the oldest. */
+#define KHRONOS_OPENCL2_BASE__ZZPRIVATE_STEPS 64u
+typedef struct khronos_opencl2_base__card_steps {
+    cl_event marker[KHRONOS_OPENCL2_BASE__ZZPRIVATE_STEPS];
+    uint64_t marked;                                                                    /* the last step numbered */
+    uint64_t reached;                                                                   /* the last step known reached */
+} khronos_opencl2_base__card_steps;
+static khronos_opencl2_base__card_steps khronos_opencl2_base__zzprivate_steps[KHRONOS_OPENCL2_BASE__DEVICES_MAX];
+static sys_os__lock khronos_opencl2_base__zzprivate_steps_lock = SYS_OS__LOCK_INIT;
+
+/* The oldest step not known reached, waited for (`wait`) or asked (no wait): true once it is reached. Under the lock. */
+static inline bool khronos_opencl2_base__zzprivate_step_reached(khronos_opencl2_base__card_steps* s, bool wait) {
+    const unsigned k = (unsigned)((s->reached + 1u) % KHRONOS_OPENCL2_BASE__ZZPRIVATE_STEPS);
+    cl_event e = s->marker[k];
+    if (e != 0) {
+        if (wait) (void)clWaitForEvents(1u, &e);
+        cl_int status = CL_QUEUED;
+        if (clGetEventInfo(e, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof status, &status, 0) == CL_SUCCESS
+            && status > CL_COMPLETE) return false;
+        (void)clReleaseEvent(e);
+        s->marker[k] = 0;
+    }
+    s->reached += 1u;
+    return true;
+}
+static inline bool sys_khronos_opencl2_base__step__mark(uint64_t* step) {
+    cl_command_queue q = khronos_opencl2_base__zzpackage_queue();
+    const uint32_t card = khronos_opencl2_base__zzprivate_bound;
+    if (q == 0 || card >= KHRONOS_OPENCL2_BASE__DEVICES_MAX) return false;
+    khronos_opencl2_base__card_steps* s = &khronos_opencl2_base__zzprivate_steps[card];
+    sys_os__lock__take(&khronos_opencl2_base__zzprivate_steps_lock);
+    if (s->marked - s->reached >= KHRONOS_OPENCL2_BASE__ZZPRIVATE_STEPS - 1u)
+        (void)khronos_opencl2_base__zzprivate_step_reached(s, true);                  /* the ring full: its oldest waited for */
+    const unsigned k = (unsigned)((s->marked + 1u) % KHRONOS_OPENCL2_BASE__ZZPRIVATE_STEPS);
+    cl_event e = 0;
+    const bool marked = clEnqueueMarkerWithWaitList(q, 0u, 0, &e) == CL_SUCCESS && clFlush(q) == CL_SUCCESS;
+    if (marked) {
+        s->marker[k] = e;
+        s->marked += 1u;
+        *step = s->marked;
+    } else if (e != 0) {
+        (void)clReleaseEvent(e);
+    }
+    sys_os__lock__give(&khronos_opencl2_base__zzprivate_steps_lock);
+    return marked;
+}
+static inline bool sys_khronos_opencl2_base__step__completed(uint64_t* step) {
+    const uint32_t card = khronos_opencl2_base__zzprivate_bound;
+    if (card >= KHRONOS_OPENCL2_BASE__DEVICES_MAX) return false;
+    khronos_opencl2_base__card_steps* s = &khronos_opencl2_base__zzprivate_steps[card];
+    sys_os__lock__take(&khronos_opencl2_base__zzprivate_steps_lock);
+    while (s->reached < s->marked && khronos_opencl2_base__zzprivate_step_reached(s, false)) {}
+    *step = s->reached;
+    sys_os__lock__give(&khronos_opencl2_base__zzprivate_steps_lock);
+    return true;
+}
+static inline bool sys_khronos_opencl2_base__step__wait(uint64_t step) {
+    const uint32_t card = khronos_opencl2_base__zzprivate_bound;
+    if (card >= KHRONOS_OPENCL2_BASE__DEVICES_MAX) return false;
+    khronos_opencl2_base__card_steps* s = &khronos_opencl2_base__zzprivate_steps[card];
+    sys_os__lock__take(&khronos_opencl2_base__zzprivate_steps_lock);
+    while (s->reached < step && s->reached < s->marked) (void)khronos_opencl2_base__zzprivate_step_reached(s, true);
+    sys_os__lock__give(&khronos_opencl2_base__zzprivate_steps_lock);
+    return true;
+}
 
 #endif /* SILVANN__SILICON_FAMILIES_KHRONOS_OPENCL2_BASE_SYS_CUH */

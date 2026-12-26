@@ -78,6 +78,18 @@ static __device__ inline float nn_base__float__add(float a, float b) {
     return a + b;
 #endif
 }
+/* A quotient, rounded once to the nearest — what `/` is on every compiler here at its default flags. On CUDA it is
+ *   written `__fdiv_rn`, the same rounding, because nvcc 13.1 to 13.5 compiles a plain `/` in nn's int8 GEMV body so that
+ *   each block's loop starts a stride late and its last pass reads past the matrix (`MEASURED` on a GB10, sm_121 and sm_120:
+ *   13.0.3 and 12.9.1 correct, 13.1.2 to 13.5.1 an invalid read; with `__fdiv_rn` 13.3's whole bench 872 · 0 —
+ *   measurements/2026-12-22_six_arm_gb10_rental.md, its nvidia_repro/). A division is never fused, so elsewhere it is plain. */
+static __device__ inline float nn_base__float__divide(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fdiv_rn(a, b);
+#else
+    return a / b;
+#endif
+}
 /* ...and a fused multiply-add, `a · b + c` rounded once — NN-274's leaves (⚖ 2026-12-14 *"yes, rewrite it with FMA leaves of
  *   4 and the tree"*) — said in each compiler's own words, never left to its contraction: on a processor without FMA (Ivy
  *   Bridge, `x86_base`) the library's `fmaf`, which rounds once all the same. */

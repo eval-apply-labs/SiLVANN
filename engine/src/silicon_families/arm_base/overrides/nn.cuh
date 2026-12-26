@@ -14,10 +14,9 @@
  * every family built from this source has them, and a family's own (`arm_gb10/overrides/`) are put in after. ⛳ EVERY ONE
  * FALLS BACK TO nn's GENERIC DOOR for what it does not cover — another width, a row not a whole number of 32 columns — so
  * an override can only be faster, never different in what it accepts.
- * ⭐ `x86_avx2`'s exact route, in NEON: `x` widened to floats once a call; at 4 bits a byte's two codes split, each code's
- *   level found by `tbl` — its half's two bytes, from two tables of sixteen — the halves widened and multiplied on; at 8
- *   bits the levels a table of 256 floats; at 16 a code is the weight. The products are nn's; the order they are added in
- *   is not, so an answer is within the bench's bound of nn's, not its bytes. */
+ * ⭐ The exact GEMV and its groups, the typed list's exact rows and the expert GEMM sum in NN-290's order, unit partials at
+ *   P = 64 (▶ "THE EXACT GEMV's SUM IN NN-290's ORDER" below): `x` laid once a call in a load's order, a load's codes
+ *   looked up as their levels column by column across its four units — nn's bytes. */
 
 /* ── ⚗ EXPERIMENTAL — `SILVANN_ARM_INT8=1`: THE EXACT GEMV IN nn's INT8 ARITHMETIC ─────────────────────────────────────
  * One matrix at 4 and 8 bits (the head) handed to this family's int8 gemv (▶ "THE GEMV IN INTEGERS" below): `x` in blocks
@@ -42,18 +41,18 @@ typedef struct arm_base__gemv_call {
     const float* xf; unsigned int* over;
 } arm_base__gemv_call;
 
-static inline float arm_base__zzprivate_row_scale(const uint8_t* luts, uint64_t r) {
+static inline float arm_base__zzpackage_row_scale(const uint8_t* luts, uint64_t r) {
     return nn__silicon__half_to_float((uint16_t)((uint32_t)luts[r * 2u] | ((uint32_t)luts[r * 2u + 1u] << 8)));
 }
 /* The block's rows: an even share of them, by the pool's block number. */
-static inline void arm_base__zzprivate_rows(uint64_t rows, uint64_t* r0, uint64_t* r1) {
+static inline void arm_base__zzpackage_rows(uint64_t rows, uint64_t* r0, uint64_t* r1) {
     const uint64_t b = nn__silicon__block(), n = nn__silicon__blocks();
     *r0 = rows * b / n; *r1 = rows * (b + 1u) / n;
 }
 
 /* The 4-bit levels as two tables of sixteen bytes — each level's half, its low byte and its high. */
 typedef struct arm_base__tables4 { uint8x16_t lo, hi; } arm_base__tables4;
-static inline arm_base__tables4 arm_base__zzprivate_tables4(void) {
+static inline arm_base__tables4 arm_base__zzpackage_tables4(void) {
     const uint16_t* lev = nn_base__turboquant__levels(4u);
     uint8_t lo[16], hi[16];
     for (int i = 0; i < 16; ++i) { lo[i] = (uint8_t)lev[i]; hi[i] = (uint8_t)(lev[i] >> 8); }
@@ -61,118 +60,52 @@ static inline arm_base__tables4 arm_base__zzprivate_tables4(void) {
     return t;
 }
 
-/* ⭐ ONE ORDER FOR EVERY DOT: of each 32 columns, columns 4e .. 4e + 3 go to running sum `e` (eight of four lanes), and the
- *   eight are added up as below — the gemvs' dots (4, 8 and 16 bits) and the expert GEMM's tiles alike, so a row's dot with
- *   `x` is the same bits however it is reached. */
-static inline float arm_base__zzprivate_sum8(float32x4_t a0, float32x4_t a1, float32x4_t a2, float32x4_t a3, float32x4_t a4,
-                                             float32x4_t a5, float32x4_t a6, float32x4_t a7) {
-    return vaddvq_f32(vaddq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)), vaddq_f32(vaddq_f32(a4, a5), vaddq_f32(a6, a7))));
-}
-/* A row of 4-bit codes against `x` as floats: 32 columns a step, sixteen bytes of codes, eight running sums. */
-static inline float arm_base__zzprivate_dot4(const uint8_t* row, const float* xf, uint64_t cols, arm_base__tables4 t) {
-    const uint8x16_t fifteen = vdupq_n_u8(15u);
-    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
-    for (uint64_t k = 0; k < cols; k += 32u) {
-        const uint8x16_t v = vld1q_u8(row + k / 2u);
-        const uint8x16_t lo = vandq_u8(v, fifteen), hi = vshrq_n_u8(v, 4);
-        const uint8x16_t i0 = vzip1q_u8(lo, hi), i1 = vzip2q_u8(lo, hi);            /* columns 0..15, 16..31 */
-        const uint8x16_t bl0 = vqtbl1q_u8(t.lo, i0), bh0 = vqtbl1q_u8(t.hi, i0);
-        const uint8x16_t bl1 = vqtbl1q_u8(t.lo, i1), bh1 = vqtbl1q_u8(t.hi, i1);
-        const float16x8_t h0 = vreinterpretq_f16_u8(vzip1q_u8(bl0, bh0)), h1 = vreinterpretq_f16_u8(vzip2q_u8(bl0, bh0));
-        const float16x8_t h2 = vreinterpretq_f16_u8(vzip1q_u8(bl1, bh1)), h3 = vreinterpretq_f16_u8(vzip2q_u8(bl1, bh1));
-        a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(h0)), vld1q_f32(xf + k));
-        a1 = vfmaq_f32(a1, vcvt_high_f32_f16(h0),          vld1q_f32(xf + k + 4u));
-        a2 = vfmaq_f32(a2, vcvt_f32_f16(vget_low_f16(h1)), vld1q_f32(xf + k + 8u));
-        a3 = vfmaq_f32(a3, vcvt_high_f32_f16(h1),          vld1q_f32(xf + k + 12u));
-        a4 = vfmaq_f32(a4, vcvt_f32_f16(vget_low_f16(h2)), vld1q_f32(xf + k + 16u));
-        a5 = vfmaq_f32(a5, vcvt_high_f32_f16(h2),          vld1q_f32(xf + k + 20u));
-        a6 = vfmaq_f32(a6, vcvt_f32_f16(vget_low_f16(h3)), vld1q_f32(xf + k + 24u));
-        a7 = vfmaq_f32(a7, vcvt_high_f32_f16(h3),          vld1q_f32(xf + k + 28u));
-    }
-    return arm_base__zzprivate_sum8(a0, a1, a2, a3, a4, a5, a6, a7);
-}
-
 /* The 8-bit levels as floats, made once. */
 static float arm_base__zzprivate_levels8[256];
-static sys_os__once arm_base__zzprivate_levels8_once = SYS_OS__ONCE_INIT;
-static void arm_base__zzprivate_levels8_make(void) {
+static sys_os__once arm_base__zzpackage_levels8_once = SYS_OS__ONCE_INIT;
+static void arm_base__zzpackage_levels8_make(void) {
     const uint16_t* lev = nn_base__turboquant__levels(8u);
     for (int i = 0; i < 256; ++i) arm_base__zzprivate_levels8[i] = nn__silicon__half_to_float(lev[i]);
-}
-/* A row of 8-bit codes: a level a code from the table, 32 columns a step, eight running sums. */
-static inline float arm_base__zzprivate_dot8(const uint8_t* row, const float* xf, uint64_t cols) {
-    const float* lev = arm_base__zzprivate_levels8;
-    float32x4_t a[8];
-    for (int e = 0; e < 8; ++e) a[e] = vdupq_n_f32(0.0f);
-    for (uint64_t k = 0; k < cols; k += 32u)
-        for (int e = 0; e < 8; ++e) {
-            const uint8_t* c = row + k + 4u * (uint64_t)e;
-            const float wv[4] = { lev[c[0]], lev[c[1]], lev[c[2]], lev[c[3]] };
-            a[e] = vfmaq_f32(a[e], vld1q_f32(wv), vld1q_f32(xf + k + 4u * (uint64_t)e));
-        }
-    return arm_base__zzprivate_sum8(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
-}
-/* A row of halves, the weights themselves (the routers), no scale: 32 columns a step, eight running sums. */
-static inline float arm_base__zzprivate_dot16(const uint16_t* row, const float* xf, uint64_t cols) {
-    float32x4_t a[8];
-    for (int e = 0; e < 8; ++e) a[e] = vdupq_n_f32(0.0f);
-    for (uint64_t k = 0; k < cols; k += 32u)
-        for (int h = 0; h < 4; ++h) {
-            const float16x8_t v = vreinterpretq_f16_u16(vld1q_u16(row + k + 8u * (uint64_t)h));
-            a[2 * h]     = vfmaq_f32(a[2 * h],     vcvt_f32_f16(vget_low_f16(v)), vld1q_f32(xf + k + 8u * (uint64_t)h));
-            a[2 * h + 1] = vfmaq_f32(a[2 * h + 1], vcvt_high_f32_f16(v),          vld1q_f32(xf + k + 8u * (uint64_t)h + 4u));
-        }
-    return arm_base__zzprivate_sum8(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
-}
-
-static void arm_base__zzprivate_exact(void* a) {
-    const arm_base__gemv_call* c = (const arm_base__gemv_call*)a;
-    const arm_base__tables4 t = arm_base__zzprivate_tables4();
-    uint64_t r0, r1; arm_base__zzprivate_rows(c->rows, &r0, &r1);
-    for (uint64_t r = r0; r < r1; ++r) {
-        const uint8_t* row = c->weights + r * c->row_bytes;
-        const float sum = c->d == 4u ? arm_base__zzprivate_dot4(row, c->xf, c->cols, t) * arm_base__zzprivate_row_scale(c->luts, r)
-                        : c->d == 8u ? arm_base__zzprivate_dot8(row, c->xf, c->cols) * arm_base__zzprivate_row_scale(c->luts, r)
-                                     : arm_base__zzprivate_dot16((const uint16_t*)(const void*)row, c->xf, c->cols);
-        c->out[r] = nn_base__half__from_float(sum, c->over);
-    }
 }
 
 /* ── the call's own scratch: x widened, grown as needed, one a calling thread ─────────────────────────────────────
  * ⛔ AND GIVEN BACK WHEN ITS THREAD ENDS, as `x86_avx2`'s: the engine runs a launch's blocks on threads it starts for
  *   that launch, so a scratch kept past one is lost; a key's destructor frees it as the thread ends. */
-static __thread float*   arm_base__zzprivate_xf = 0;
+static __thread float*   arm_base__zzpackage_xf = 0;
 static __thread uint64_t arm_base__zzprivate_x_room = 0;
 static sys_os__key  arm_base__zzprivate_scratch_key;
 static sys_os__once arm_base__zzprivate_scratch_once = SYS_OS__ONCE_INIT;
-static __thread int8_t*  arm_base__zzprivate_xq = 0;     /* the int8 gemv's quantised `x` and its scales (▶ below) */
-static __thread float*   arm_base__zzprivate_xs = 0;
+static __thread int8_t*  arm_base__zzpackage_xq = 0;     /* the int8 gemv's quantised `x` and its scales (▶ below) */
+static __thread float*   arm_base__zzpackage_xs = 0;
 static __thread uint64_t arm_base__zzprivate_q_room = 0;
 static __thread float*   arm_base__zzprivate_wf = 0;     /* the expert GEMM's decoded rows, a pool thread's (▶ below) */
 static __thread uint64_t arm_base__zzprivate_w_room = 0;
+static __thread float*   arm_base__zzprivate_xl[3] = { 0, 0, 0 };   /* `x` laid for 4, 8 and 16 bits (▶ `arm_base__zzpackage_lay`) */
+static __thread uint64_t arm_base__zzprivate_xl_room = 0;
 static void arm_base__zzprivate_scratch_free(void* held) {
     (void)held;
-    sys_os__memory__aligned_free(arm_base__zzprivate_xf);
-    sys_os__memory__aligned_free(arm_base__zzprivate_xq); sys_os__memory__aligned_free(arm_base__zzprivate_xs);
+    sys_os__memory__aligned_free(arm_base__zzpackage_xf);
+    sys_os__memory__aligned_free(arm_base__zzpackage_xq); sys_os__memory__aligned_free(arm_base__zzpackage_xs);
     sys_os__memory__aligned_free(arm_base__zzprivate_wf);
-    arm_base__zzprivate_xf = 0; arm_base__zzprivate_x_room = 0;
-    arm_base__zzprivate_xq = 0; arm_base__zzprivate_xs = 0; arm_base__zzprivate_q_room = 0;
-    arm_base__zzprivate_wf = 0; arm_base__zzprivate_w_room = 0;
+    for (int i = 0; i < 3; ++i) { sys_os__memory__aligned_free(arm_base__zzprivate_xl[i]); arm_base__zzprivate_xl[i] = 0; }
+    arm_base__zzpackage_xf = 0; arm_base__zzprivate_x_room = 0;
+    arm_base__zzpackage_xq = 0; arm_base__zzpackage_xs = 0; arm_base__zzprivate_q_room = 0;
+    arm_base__zzprivate_wf = 0; arm_base__zzprivate_w_room = 0; arm_base__zzprivate_xl_room = 0;
 }
 static void arm_base__zzprivate_scratch_key_make(void) {
     (void)sys_os__key__make(&arm_base__zzprivate_scratch_key, arm_base__zzprivate_scratch_free);
 }
-static inline bool arm_base__zzprivate_x_room_for(uint64_t cols) {
+static inline bool arm_base__zzpackage_x_room_for(uint64_t cols) {
     if (cols <= arm_base__zzprivate_x_room) return true;
     sys_os__once__run(&arm_base__zzprivate_scratch_once, arm_base__zzprivate_scratch_key_make);
     sys_os__key__set(arm_base__zzprivate_scratch_key, (void*)1);
-    sys_os__memory__aligned_free(arm_base__zzprivate_xf);
-    arm_base__zzprivate_xf = (float*)sys_os__memory__aligned(64, ((cols * 4u + 63u) / 64u) * 64u);
-    arm_base__zzprivate_x_room = arm_base__zzprivate_xf ? cols : 0u;
+    sys_os__memory__aligned_free(arm_base__zzpackage_xf);
+    arm_base__zzpackage_xf = (float*)sys_os__memory__aligned(64, ((cols * 4u + 63u) / 64u) * 64u);
+    arm_base__zzprivate_x_room = arm_base__zzpackage_xf ? cols : 0u;
     return arm_base__zzprivate_x_room != 0u;
 }
 /* `n` halves of `x` widened into `to`. */
-static inline void arm_base__zzprivate_widen(const uint16_t* x, float* to, uint64_t n) {
+static inline void arm_base__zzpackage_widen(const uint16_t* x, float* to, uint64_t n) {
     uint64_t k = 0;
     for (; k + 8u <= n; k += 8u) {
         const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(x + k));
@@ -182,16 +115,196 @@ static inline void arm_base__zzprivate_widen(const uint16_t* x, float* to, uint6
     for (; k < n; ++k) to[k] = nn__silicon__half_to_float(x[k]);
 }
 /* `n` halves of `x` widened into the scratch. */
-static inline void arm_base__zzprivate_widen_x(const uint16_t* x, uint64_t n) { arm_base__zzprivate_widen(x, arm_base__zzprivate_xf, n); }
+static inline void arm_base__zzpackage_widen_x(const uint16_t* x, uint64_t n) { arm_base__zzpackage_widen(x, arm_base__zzpackage_xf, n); }
 /* How many blocks to cut a call's rows into: a few a thread, so a slow one does not hold the rest. ⛔ NEVER NONE: an empty
  * pool (a busy machine's) is the caller running the blocks itself, as `x86_avx2`'s. */
-static inline uint32_t arm_base__zzprivate_blocks_for(uint64_t rows) {
+static inline uint32_t arm_base__zzpackage_blocks_for(uint64_t rows) {
     const uint32_t threads = arm_base__zzpackage_threads();
     const uint64_t want = 4ull * (threads > 0u ? threads : 1u);
     return (uint32_t)(rows < want ? rows : want);
 }
 
-/* ⭐ THE EXACT GEMV: 4, 8 and 16 bits with whole 32-column runs; anything else is the generic door. */
+/* ══ ⭐⭐ THE EXACT GEMV's SUM IN NN-290's ORDER — UNIT PARTIALS AT P = 64 (NN-317) ══════════════════════════════════════
+ * ⚖ 2026-12-18 *"go with P=64"*: a row's 4-byte units — 8 columns at 4 bits, 4 at 8, 2 at 16 — dealt round-robin to 64
+ *   partials, unit u to partial u mod 64; each partial a chain of fused multiply-adds from +0 over its units in order, a
+ *   unit's columns in order; then partial[i] += partial[i + h] for h = 32, 16, 8, 4, 2, 1; × the row's scale (none at 16
+ *   bits), rounded to a half once — nn's `nn__turboquant__zzpackage_row_dot`, and its bytes. A level and an `x` are
+ *   halves, so a product is exact in floats and the fused multiply-add rounds the add alone.
+ * ⛳ A LOAD'S LANES ARE ITS PARTIALS: the codes lie row-major, a 16-byte load of a row is 4 consecutive units, and load n
+ *   feeds partial vector n mod 16 — lane j of vector v partial 4v + j — so a row is read as it lies and each lane's chain
+ *   is one partial's. A load's codes are put column-major (a column's codes of its 4 units side by side) and looked up as
+ *   their levels — at 4 bits by `tbl` as halves, at 8 from a table of floats — so a column is one vector of 4 floats; `x`
+ *   is laid once a call in the same order (▶ `arm_base__zzpackage_lay`), so a column's `x` is one vector load.
+ * ⛳ THE TREE: vector v += vector v + h / 4 for h = 32, 16, 8, 4; then a vector's lanes j += j + 2; then lane 0 + lane 1.
+ * ⛳ 8 BITS: a column's 4 levels are read from the table of 256 floats one by one, as the GEMV before the ruling read
+ *   them — on the GB10's Cortex-A725 `tbl`'s tables of 64 (the 256 halves' bytes in sixteen registers) ran at 0.66 of
+ *   that, the scalar reads at 1.06 (and 1.06 on the X925), the same bytes (`MEASURED`, a one-thread microbench of the row
+ *   kernels, measurements/2026-12-24_arm_exact_order_gb10_rental.md). */
+#define ARM_BASE__ZZPRIVATE_PV 16u                                   /* the partial vectors: 64 partials of 4 lanes */
+#define ARM_BASE__ZZPRIVATE_INLINED __attribute__((always_inline))   /* a kernel inlined into its caller */
+/* `x`'s halves laid for a `d`-bit row's loads: `to[(n·k + i)·4 + j] = x[(4n + j)·k + i]`, `k = 32 / d` columns a unit —
+ *   for load n and a unit's column i, its 4 units' values side by side. */
+static inline void arm_base__zzpackage_lay(const uint16_t* x, float* to, uint64_t cols, uint64_t d) {
+    const uint64_t k = 32u / d, run = 4u * k;
+    for (uint64_t g = 0; g < cols; g += run)
+        for (uint64_t i = 0; i < k; ++i)
+            for (uint64_t j = 0; j < 4u; ++j) to[g + 4u * i + j] = nn__silicon__half_to_float(x[g + j * k + i]);
+}
+static inline uint32_t arm_base__zzpackage_xl_index(uint64_t d) { return d == 4u ? 0u : d == 8u ? 1u : 2u; }
+/* The calling thread's room for `n` laid values at each width, grown as needed. */
+static inline bool arm_base__zzpackage_xl_room_for(uint64_t n) {
+    if (n <= arm_base__zzprivate_xl_room) return true;
+    sys_os__once__run(&arm_base__zzprivate_scratch_once, arm_base__zzprivate_scratch_key_make);
+    sys_os__key__set(arm_base__zzprivate_scratch_key, (void*)1);
+    bool held = true;
+    for (int i = 0; i < 3; ++i) {
+        sys_os__memory__aligned_free(arm_base__zzprivate_xl[i]);
+        arm_base__zzprivate_xl[i] = (float*)sys_os__memory__aligned(64, ((n * 4u + 63u) / 64u) * 64u);
+        held = held && arm_base__zzprivate_xl[i] != 0;
+    }
+    arm_base__zzprivate_xl_room = held ? n : 0u;
+    return held;
+}
+/* `segments` runs of `cols` halves at `x` laid for width `d` into the thread's room, segment `s` at `s · cols`. */
+static inline const float* arm_base__zzpackage_lay_x(const uint16_t* x, uint64_t segments, uint64_t cols, uint64_t d) {
+    float* to = arm_base__zzprivate_xl[arm_base__zzpackage_xl_index(d)];
+    for (uint64_t s = 0; s < segments; ++s) arm_base__zzpackage_lay(x + s * cols, to + s * cols, cols, d);
+    return to;
+}
+
+/* The levels as the row kernels read them: the 4-bit levels' halves' low and high bytes for `tbl`, and the 8-bit levels
+ *   as floats (`arm_base__zzprivate_levels8`), made once. */
+typedef struct arm_base__ruled_tables {
+    uint8x16_t lo4, hi4;
+    const float* levels8;
+} arm_base__ruled_tables;
+static arm_base__ruled_tables arm_base__zzpackage_ruled;
+static sys_os__once arm_base__zzprivate_ruled_once = SYS_OS__ONCE_INIT;
+static void arm_base__zzprivate_ruled_make(void) {
+    sys_os__once__run(&arm_base__zzpackage_levels8_once, arm_base__zzpackage_levels8_make);
+    const arm_base__tables4 t4 = arm_base__zzpackage_tables4();
+    arm_base__ruled_tables t;
+    t.lo4 = t4.lo; t.hi4 = t4.hi; t.levels8 = arm_base__zzprivate_levels8;
+    arm_base__zzpackage_ruled = t;
+}
+/* The tables made; whether a width is summed here (4, 8 and 16). */
+static inline bool arm_base__zzpackage_ruled_fits(uint64_t d) {
+    sys_os__once__run(&arm_base__zzprivate_ruled_once, arm_base__zzprivate_ruled_make);
+    return d == 4u || d == 8u || d == 16u;
+}
+
+/* Load `p`'s 4-bit codes (16 bytes, 4 units) as their 8 columns: `w[i]` column i's levels in the 4 units. A unit's byte b
+ *   holds columns 2b (its low nibble) and 2b + 1; the load's bytes put column-major first (byte 4j + b to 4b + j), its low
+ *   nibbles are then columns 0, 2, 4, 6 and its high nibbles 1, 3, 5, 7, each 4 units side by side. */
+static inline ARM_BASE__ZZPRIVATE_INLINED void arm_base__zzprivate_columns4(const uint8_t* p, const arm_base__ruled_tables* t, float32x4_t* w) {
+    static const uint8_t order[16] = { 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15 };
+    const uint8x16_t v = vqtbl1q_u8(vld1q_u8(p), vld1q_u8(order));
+    const uint8x16_t even = vandq_u8(v, vdupq_n_u8(15u)), odd = vshrq_n_u8(v, 4);
+    const uint8x16_t le = vqtbl1q_u8(t->lo4, even), he = vqtbl1q_u8(t->hi4, even), lo = vqtbl1q_u8(t->lo4, odd), ho = vqtbl1q_u8(t->hi4, odd);
+    const float16x8_t a = vreinterpretq_f16_u8(vzip1q_u8(le, he)), b = vreinterpretq_f16_u8(vzip2q_u8(le, he));   /* 0, 2 | 4, 6 */
+    const float16x8_t c = vreinterpretq_f16_u8(vzip1q_u8(lo, ho)), d = vreinterpretq_f16_u8(vzip2q_u8(lo, ho));   /* 1, 3 | 5, 7 */
+    w[0] = vcvt_f32_f16(vget_low_f16(a)); w[2] = vcvt_high_f32_f16(a); w[4] = vcvt_f32_f16(vget_low_f16(b)); w[6] = vcvt_high_f32_f16(b);
+    w[1] = vcvt_f32_f16(vget_low_f16(c)); w[3] = vcvt_high_f32_f16(c); w[5] = vcvt_f32_f16(vget_low_f16(d)); w[7] = vcvt_high_f32_f16(d);
+}
+/* Load `p`'s 8-bit codes (16 bytes, 4 units) as their 4 columns: unit j's column i is byte 4j + i, its level read from the
+ *   table of floats. */
+static inline ARM_BASE__ZZPRIVATE_INLINED void arm_base__zzprivate_columns8(const uint8_t* p, const arm_base__ruled_tables* t, float32x4_t* w) {
+    const float* lev = t->levels8;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const float column[4] = { lev[p[i]], lev[p[4u + i]], lev[p[8u + i]], lev[p[12u + i]] };
+        w[i] = vld1q_f32(column);
+    }
+}
+/* Loads `p` and `p + 16` of halves (each 4 units of 2 columns): `w[0]`, `w[1]` the first load's columns 0 and 1,
+ *   `w[2]`, `w[3]` the second's. */
+static inline ARM_BASE__ZZPRIVATE_INLINED void arm_base__zzprivate_columns16(const uint8_t* p, float32x4_t* w) {
+    const uint16x8_t a = vld1q_u16((const uint16_t*)(const void*)p), b = vld1q_u16((const uint16_t*)(const void*)(p + 16u));
+    const float16x8_t first = vreinterpretq_f16_u16(vuzp1q_u16(a, b)), second = vreinterpretq_f16_u16(vuzp2q_u16(a, b));
+    w[0] = vcvt_f32_f16(vget_low_f16(first)); w[1] = vcvt_f32_f16(vget_low_f16(second));
+    w[2] = vcvt_high_f32_f16(first);          w[3] = vcvt_high_f32_f16(second);
+}
+/* The fixed halving tree over the 16 partial vectors; partial 0 the sum. */
+static inline float arm_base__zzpackage_tree(float32x4_t* acc) {
+    for (uint32_t h = ARM_BASE__ZZPRIVATE_PV / 2u; h >= 1u; h /= 2u)
+        for (uint32_t i = 0; i < h; ++i) acc[i] = vaddq_f32(acc[i], acc[i + h]);
+    const float32x2_t pair = vadd_f32(vget_low_f32(acc[0]), vget_high_f32(acc[0]));
+    return nn_base__float__add(vget_lane_f32(pair, 0), vget_lane_f32(pair, 1));
+}
+/* ⭐ A ROW's DOT IN nn's ORDER, before its scale: `loads` loads of 16 bytes from `row`, against `xl` laid for its width. */
+static inline ARM_BASE__ZZPRIVATE_INLINED float arm_base__zzprivate_row4(const uint8_t* row, const float* xl, uint64_t loads,
+                                                                          const arm_base__ruled_tables* t) {
+    float32x4_t acc[ARM_BASE__ZZPRIVATE_PV];
+    for (uint32_t v = 0; v < ARM_BASE__ZZPRIVATE_PV; ++v) acc[v] = vdupq_n_f32(0.0f);
+    for (uint64_t n0 = 0; n0 < loads; n0 += ARM_BASE__ZZPRIVATE_PV) {
+#pragma GCC unroll 16
+        for (uint32_t v = 0; v < ARM_BASE__ZZPRIVATE_PV; ++v) {
+            const uint64_t n = n0 + v;
+            if (n >= loads) break;
+            float32x4_t w[8];
+            arm_base__zzprivate_columns4(row + 16u * n, t, w);
+            const float* x = xl + 32u * n;
+#pragma GCC unroll 8
+            for (uint32_t i = 0; i < 8u; ++i) acc[v] = vfmaq_f32(acc[v], w[i], vld1q_f32(x + 4u * i));
+        }
+    }
+    return arm_base__zzpackage_tree(acc);
+}
+static inline ARM_BASE__ZZPRIVATE_INLINED float arm_base__zzprivate_row8(const uint8_t* row, const float* xl, uint64_t loads,
+                                                                          const arm_base__ruled_tables* t) {
+    float32x4_t acc[ARM_BASE__ZZPRIVATE_PV];
+    for (uint32_t v = 0; v < ARM_BASE__ZZPRIVATE_PV; ++v) acc[v] = vdupq_n_f32(0.0f);
+    for (uint64_t n0 = 0; n0 < loads; n0 += ARM_BASE__ZZPRIVATE_PV) {
+#pragma GCC unroll 16
+        for (uint32_t v = 0; v < ARM_BASE__ZZPRIVATE_PV; ++v) {
+            const uint64_t n = n0 + v;
+            if (n >= loads) break;
+            float32x4_t w[4];
+            arm_base__zzprivate_columns8(row + 16u * n, t, w);
+            const float* x = xl + 16u * n;
+#pragma GCC unroll 4
+            for (uint32_t i = 0; i < 4u; ++i) acc[v] = vfmaq_f32(acc[v], w[i], vld1q_f32(x + 4u * i));
+        }
+    }
+    return arm_base__zzpackage_tree(acc);
+}
+static inline ARM_BASE__ZZPRIVATE_INLINED float arm_base__zzprivate_row16(const uint8_t* row, const float* xl, uint64_t loads) {
+    float32x4_t acc[ARM_BASE__ZZPRIVATE_PV];
+    for (uint32_t v = 0; v < ARM_BASE__ZZPRIVATE_PV; ++v) acc[v] = vdupq_n_f32(0.0f);
+    for (uint64_t n0 = 0; n0 < loads; n0 += ARM_BASE__ZZPRIVATE_PV) {
+#pragma GCC unroll 8
+        for (uint32_t v = 0; v < ARM_BASE__ZZPRIVATE_PV; v += 2u) {   /* a row's loads are a whole number of 4 (whole 32 columns) */
+            const uint64_t n = n0 + v;
+            if (n >= loads) break;
+            float32x4_t w[4];
+            arm_base__zzprivate_columns16(row + 16u * n, w);
+            const float* x = xl + 8u * n;
+            acc[v] = vfmaq_f32(acc[v], w[0], vld1q_f32(x));
+            acc[v] = vfmaq_f32(acc[v], w[1], vld1q_f32(x + 4u));
+            acc[v + 1u] = vfmaq_f32(acc[v + 1u], w[2], vld1q_f32(x + 8u));
+            acc[v + 1u] = vfmaq_f32(acc[v + 1u], w[3], vld1q_f32(x + 12u));
+        }
+    }
+    return arm_base__zzpackage_tree(acc);
+}
+/* A `d`-bit row of `cols` columns (whole runs of 32) against `xl`, laid for `d`: its dot in nn's order, before its scale. */
+static inline float arm_base__zzpackage_ruled_dot(uint64_t d, const uint8_t* row, const float* xl, uint64_t cols, const arm_base__ruled_tables* t) {
+    const uint64_t loads = cols * d / 128u;
+    return d == 4u ? arm_base__zzprivate_row4(row, xl, loads, t) : d == 8u ? arm_base__zzprivate_row8(row, xl, loads, t)
+                   : arm_base__zzprivate_row16(row, xl, loads);
+}
+
+/* The plain GEMV's rows: each a half of its dot times its scale (none at 16 bits), nn's last step. */
+static void arm_base__zzprivate_exact(void* a) {
+    const arm_base__gemv_call* c = (const arm_base__gemv_call*)a;
+    const arm_base__ruled_tables t = arm_base__zzpackage_ruled;
+    uint64_t r0, r1; arm_base__zzpackage_rows(c->rows, &r0, &r1);
+    for (uint64_t r = r0; r < r1; ++r) {
+        const float dot = arm_base__zzpackage_ruled_dot(c->d, c->weights + r * c->row_bytes, c->xf, c->cols, &t);
+        c->out[r] = nn_base__half__from_float(c->d == 16u ? dot : nn_base__float__multiply(dot, arm_base__zzpackage_row_scale(c->luts, r)), c->over);
+    }
+}
+
+/* ⭐ THE EXACT GEMV: 4, 8 and 16 bits with whole 32-column runs, in nn's order (▶ above); anything else is the generic door. */
 static void nn_arm_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(uint16_t* out, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
                                                uint64_t l_room, const uint16_t* x, uint64_t d, uint64_t rows, uint64_t cols,
                                                unsigned int* over) {
@@ -199,69 +312,82 @@ static void nn_arm_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(uint16_t*
         nn_arm_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(out, weights, w_room, luts, l_room, x, d, rows, cols, over); return;
     }
     const uint64_t row_bytes = nn__turboquant__row_bytes(d, cols);
-    const bool fits = (d == 4u || d == 8u || d == 16u) && cols % 32u == 0u && row_bytes != 0u && rows <= w_room / row_bytes
-                   && (d == 16u || rows <= l_room / 2u) && arm_base__zzprivate_x_room_for(cols);
+    const bool fits = arm_base__zzpackage_ruled_fits(d) && cols % 32u == 0u && row_bytes != 0u && rows <= w_room / row_bytes
+                   && (d == 16u || rows <= l_room / 2u) && arm_base__zzpackage_xl_room_for(cols);
     if (!fits) { nn_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(out, weights, w_room, luts, l_room, x, d, rows, cols, over); return; }
-    sys_os__once__run(&arm_base__zzprivate_levels8_once, arm_base__zzprivate_levels8_make);
     (void)arm_base__zzpackage_start();
-    arm_base__zzprivate_widen_x(x, cols);
-    arm_base__gemv_call c = { out, weights, luts, row_bytes, rows, cols, d, arm_base__zzprivate_xf, over };
-    arm_base__zzpackage_run_every(arm_base__zzprivate_blocks_for(rows), arm_base__zzprivate_exact, &c);
+    arm_base__gemv_call c = { out, weights, luts, row_bytes, rows, cols, d, arm_base__zzpackage_lay_x(x, 1u, cols, d), over };
+    arm_base__zzpackage_run_every(arm_base__zzpackage_blocks_for(rows), arm_base__zzprivate_exact, &c);
 }
 
 /* ── THE GROUPED GEMVS: several matrices' rows against one `x` (the gate and up), and every matrix's row `r` weighted
- *   onto the residual (the down) — `x86_avx2`'s two bodies, the rows through the dots above. */
+ *   onto the residual (the down) — `x86_avx2`'s two bodies, the rows through the ruled dot above, so a group's row is the
+ *   one-matrix GEMV's bytes; the down's sum nn's order: `fma(dot · scale, w, sum)` from +0 over the groups in order, then
+ *   the residual plus the sum, rounded once. */
 typedef struct arm_base__groups_call {
-    uint16_t* out; nn__matrix_groups g; const float* xf; const uint16_t* w; const uint16_t* residual;
+    uint16_t* out; nn__matrix_groups g; const float* xl[3]; const uint16_t* w; const uint16_t* residual;
     uint64_t rows, cols; unsigned int* over;
 } arm_base__groups_call;
 
-static inline float arm_base__zzprivate_group_row(const nn__matrix_groups* g, uint64_t i, uint64_t r, const float* xf,
-                                                  uint64_t cols, arm_base__tables4 t) {
+/* Group `i`'s row `r` against `xl` (laid for the group's width): its dot times its scale. */
+static inline float arm_base__zzprivate_group_row(const nn__matrix_groups* g, uint64_t i, uint64_t r, const float* xl,
+                                                  uint64_t cols, const arm_base__ruled_tables* t) {
     const uint8_t* row = (const uint8_t*)(uintptr_t)g->codes[i] + r * (cols * g->d[i] / 8u);
-    const float dot = g->d[i] == 4u ? arm_base__zzprivate_dot4(row, xf, cols, t) : arm_base__zzprivate_dot8(row, xf, cols);
-    return dot * arm_base__zzprivate_row_scale((const uint8_t*)(uintptr_t)g->luts[i], r);
+    return nn_base__float__multiply(arm_base__zzpackage_ruled_dot(g->d[i], row, xl, cols, t),
+                                    arm_base__zzpackage_row_scale((const uint8_t*)(uintptr_t)g->luts[i], r));
 }
 /* the gate_ups: every group's rows, one `x`, the flat row range of this block */
 static void arm_base__zzprivate_groups(void* a) {
     const arm_base__groups_call* c = (const arm_base__groups_call*)a;
-    const arm_base__tables4 t = arm_base__zzprivate_tables4();
-    uint64_t t0, t1; arm_base__zzprivate_rows(c->rows, &t0, &t1);
+    const arm_base__ruled_tables t = arm_base__zzpackage_ruled;
+    uint64_t t0, t1; arm_base__zzpackage_rows(c->rows, &t0, &t1);
     uint64_t i = 0u, base = 0u;
     for (uint64_t k = t0; k < t1; ++k) {
         while (k >= base + c->g.rows[i]) { base += c->g.rows[i]; ++i; }
         const uint64_t r = k - base;
-        c->out[c->g.out_at[i] + r] = nn_base__half__from_float(arm_base__zzprivate_group_row(&c->g, i, r, c->xf, c->cols, t), c->over);
+        c->out[c->g.out_at[i] + r] = nn_base__half__from_float(
+            arm_base__zzprivate_group_row(&c->g, i, r, c->xl[arm_base__zzpackage_xl_index(c->g.d[i])], c->cols, &t), c->over);
     }
 }
-/* the downs: every group's row `r` weighted onto the residual */
+/* the downs: every group's row `r` weighted onto the residual, group `i`'s `x` at `i · cols` */
 static void arm_base__zzprivate_groups_sum(void* a) {
     const arm_base__groups_call* c = (const arm_base__groups_call*)a;
-    const arm_base__tables4 t = arm_base__zzprivate_tables4();
-    uint64_t r0, r1; arm_base__zzprivate_rows(c->rows, &r0, &r1);
+    const arm_base__ruled_tables t = arm_base__zzpackage_ruled;
+    uint64_t r0, r1; arm_base__zzpackage_rows(c->rows, &r0, &r1);
     for (uint64_t r = r0; r < r1; ++r) {
         float sum = 0.0f;
         for (uint64_t i = 0u; i < c->g.count; ++i)
-            sum += arm_base__zzprivate_group_row(&c->g, i, r, c->xf + i * c->cols, c->cols, t) * nn__silicon__half_to_float(c->w[c->g.out_at[i]]);
-        c->out[r] = nn_base__half__from_float(nn__silicon__half_to_float(c->residual[r]) + sum, c->over);
+            sum = nn_base__float__multiply_add(
+                arm_base__zzprivate_group_row(&c->g, i, r, c->xl[arm_base__zzpackage_xl_index(c->g.d[i])] + i * c->cols, c->cols, &t),
+                nn__silicon__half_to_float(c->w[c->g.out_at[i]]), sum);
+        c->out[r] = nn_base__half__from_float(nn_base__float__add(nn__silicon__half_to_float(c->residual[r]), sum), c->over);
     }
 }
 static inline bool arm_base__zzprivate_groups_fit(const nn__matrix_groups* g, uint64_t cols) {
     if (g->count == 0u || g->count > NN__MATRIX_GROUPS__MAX || cols == 0u || cols % 32u != 0u) return false;
-    for (uint64_t i = 0u; i < g->count; ++i) if ((g->d[i] != 4u && g->d[i] != 8u) || g->rows[i] == 0u) return false;
+    for (uint64_t i = 0u; i < g->count; ++i)
+        if ((g->d[i] != 4u && g->d[i] != 8u) || !arm_base__zzpackage_ruled_fits(g->d[i]) || g->rows[i] == 0u) return false;
     return true;
 }
+/* `x` laid for every width among the groups, `segments` runs of `cols` (group `i`'s at `i · cols`, or one shared). */
+static inline void arm_base__zzprivate_groups_lay(arm_base__groups_call* c, const nn__matrix_groups* g, const uint16_t* x, uint64_t segments,
+                                                  uint64_t cols) {
+    for (uint64_t d = 4u; d <= 8u; d *= 2u) {
+        bool used = false;
+        for (uint64_t i = 0u; i < g->count; ++i) used = used || g->d[i] == d;
+        c->xl[arm_base__zzpackage_xl_index(d)] = used ? arm_base__zzpackage_lay_x(x, segments, cols, d) : 0;
+    }
+}
 static void nn_arm_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols, unsigned int* over) {
-    if (!arm_base__zzprivate_groups_fit(&g, cols) || !arm_base__zzprivate_x_room_for(cols)) {
+    if (!arm_base__zzprivate_groups_fit(&g, cols) || !arm_base__zzpackage_xl_room_for(cols)) {
         nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, g, x, cols, over); return;
     }
-    sys_os__once__run(&arm_base__zzprivate_levels8_once, arm_base__zzprivate_levels8_make);
     (void)arm_base__zzpackage_start();
-    arm_base__zzprivate_widen_x(x, cols);
     uint64_t total = 0u;
     for (uint64_t i = 0u; i < g.count; ++i) total += g.rows[i];
-    arm_base__groups_call c = { out, g, arm_base__zzprivate_xf, 0, 0, total, cols, over };
-    arm_base__zzpackage_run_every(arm_base__zzprivate_blocks_for(total), arm_base__zzprivate_groups, &c);
+    arm_base__groups_call c = { out, g, { 0, 0, 0 }, 0, 0, total, cols, over };
+    arm_base__zzprivate_groups_lay(&c, &g, x, 1u, cols);
+    arm_base__zzpackage_run_every(arm_base__zzpackage_blocks_for(total), arm_base__zzprivate_groups, &c);
 }
 /* The groups over `n` inputs: each input through the one-input door above, as `x86_avx2`'s — each answer that door's bytes. */
 static void nn_arm_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups g, const uint16_t* x, uint64_t cols,
@@ -274,21 +400,20 @@ static void nn_arm_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16(uint16_t
 }
 static void nn_arm_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups g, const uint16_t* x, const uint16_t* w,
                                                const uint16_t* residual, uint64_t rows, uint64_t cols, unsigned int* over) {
-    if (!arm_base__zzprivate_groups_fit(&g, cols) || !arm_base__zzprivate_x_room_for(g.count * cols)) {
+    if (!arm_base__zzprivate_groups_fit(&g, cols) || !arm_base__zzpackage_xl_room_for(g.count * cols)) {
         nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out, g, x, w, residual, rows, cols, over); return;
     }
-    sys_os__once__run(&arm_base__zzprivate_levels8_once, arm_base__zzprivate_levels8_make);
     (void)arm_base__zzpackage_start();
-    arm_base__zzprivate_widen_x(x, g.count * cols);
-    arm_base__groups_call c = { out, g, arm_base__zzprivate_xf, w, residual, rows, cols, over };
-    arm_base__zzpackage_run_every(arm_base__zzprivate_blocks_for(rows), arm_base__zzprivate_groups_sum, &c);
+    arm_base__groups_call c = { out, g, { 0, 0, 0 }, w, residual, rows, cols, over };
+    arm_base__zzprivate_groups_lay(&c, &g, x, g.count, cols);
+    arm_base__zzpackage_run_every(arm_base__zzpackage_blocks_for(rows), arm_base__zzprivate_groups_sum, &c);
 }
 /* The weighted sum over `length` inputs (NN-238, the shared down over a chunk's rows), a door a width: each input through
  *   the one-input door above, as `x86_avx2`'s — `out`, `values`, `weight` and `residual` each `k` strides on (in halves), a
  *   `weight_stride` 0 one weight for all; input `k` that door's bytes, as nn's contract asks, and `length` inputs the cost
  *   of `length` one-input calls. One body answers both widths' doors: the one-input door reads each group's width from the
  *   groups. */
-static void arm_base__zzprivate_grouped_sum_inputs(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate, const uint16_t* values,
+static void arm_base__zzpackage_grouped_sum_inputs(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate, const uint16_t* values,
                                                    uint64_t values_stride, const uint16_t* weight, uint64_t weight_stride,
                                                    const uint16_t* residual, uint64_t residual_stride, uint64_t rows, uint64_t columns,
                                                    uint64_t length, unsigned int* overflowed) {
@@ -303,7 +428,7 @@ static void nn_arm_base__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16(uin
                                                                           const uint16_t* residual, uint64_t residual_stride,
                                                                           uint64_t rows, uint64_t columns, uint64_t length,
                                                                           unsigned int* overflowed) {
-    arm_base__zzprivate_grouped_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual, residual_stride,
+    arm_base__zzpackage_grouped_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual, residual_stride,
                                            rows, columns, length, overflowed);
 }
 static void nn_arm_base__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate,
@@ -312,19 +437,20 @@ static void nn_arm_base__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16(uin
                                                                           const uint16_t* residual, uint64_t residual_stride,
                                                                           uint64_t rows, uint64_t columns, uint64_t length,
                                                                           unsigned int* overflowed) {
-    arm_base__zzprivate_grouped_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual, residual_stride,
+    arm_base__zzpackage_grouped_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual, residual_stride,
                                            rows, columns, length, overflowed);
 }
 
 /* ── ⭐⭐ THE EXPERT-MAJOR GEMM — `nn__expert__rows`, `nn__expert__rows_sum`, `nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16`: a prompt's routed experts ──────────
- * nn's definitions (`kernels.cuh`), `x86_avx2`'s body in NEON. A pool block takes a run of a matrix's rows and decodes them
- * three at a time into floats — the levels the gemvs find — in its thread's scratch; each pair's `x` was widened to floats
- * once for the call. The three rows meet four pairs at a time in eight passes: pass `e` takes, of each 32 columns, the four
- * a gemv's sum `e` takes (▶ `arm_base__zzprivate_sum8`), so a (row, pair)'s eight sums, and their adding up, are the
- * gemv's and its answer the gemv's bits — twelve sums in flight, a load of a row serving four products and a load of a
- * pair's `x` three. One block owns a row for every pair, so the sums need no lock. The pairs go in blocks whose `x` fits
- * half the L2, each through every row of the run before the next. 4, 8 and 16 bits (16 the routers': a code is the
- * weight, no scale), whole runs of 32 columns up to 32,768; anything else is the generic door. */
+ * nn's definitions (`kernels.cuh`), `x86_avx2`'s body in NEON, each answer the exact GEMV's bytes (NN-290's order, ▶ above).
+ * A pool block takes a run of a matrix's rows and decodes them three at a time into floats in its loads' order (▶
+ * `arm_base__zzprivate_decode_ruled`) in its thread's scratch; each pair's `x` was laid in the same order once for the call.
+ * The three rows meet four pairs at a time, a partial vector at a time: for partial vector p, the loads p, p + 16, … of
+ * each row and pair, their columns in order — the GEMV's chains — twelve sums in flight, a load of a row serving four
+ * products and a load of a pair's `x` three; then each (row, pair)'s 16 partial vectors through the GEMV's tree. One block
+ * owns a row for every pair, so the sums need no lock. The pairs go in blocks whose `x` fits half the L2, each through
+ * every row of the run before the next. 4, 8 and 16 bits (16 the routers': a code is the weight, no scale), whole runs of
+ * 32 columns up to 32,768; anything else is the generic door. */
 #define ARM_BASE__ZZPRIVATE_GEMM_COLS 32768u
 #define ARM_BASE__ZZPRIVATE_TILE_ROWS 3u
 
@@ -336,15 +462,15 @@ typedef struct arm_base__rows_call {
 } arm_base__rows_call;
 
 /* The L2 a core reports, 512 KiB where it reports none — read once. */
-static uint64_t arm_base__zzprivate_l2 = 512u * 1024u;
+static uint64_t arm_base__zzpackage_l2 = 512u * 1024u;
 static sys_os__once arm_base__zzprivate_l2_once = SYS_OS__ONCE_INIT;
 static void arm_base__zzprivate_l2_read(void) {
     const long l2 = sys_os__cpu__l2_bytes();
-    if (l2 > 0) arm_base__zzprivate_l2 = (uint64_t)l2;
+    if (l2 > 0) arm_base__zzpackage_l2 = (uint64_t)l2;
 }
 /* How many pairs a block of them holds: their `x` half the L2, four at least, in fours. */
 static inline uint64_t arm_base__zzprivate_pair_block(uint64_t cols) {
-    const uint64_t fit = arm_base__zzprivate_l2 / 2u / (cols * 4u);
+    const uint64_t fit = arm_base__zzpackage_l2 / 2u / (cols * 4u);
     return fit < 4u ? 4u : fit - fit % 4u;
 }
 /* A pool thread's room for `n` decoded floats, grown as needed; none when it cannot be had. */
@@ -357,8 +483,8 @@ static inline float* arm_base__zzprivate_rows_room(uint64_t n) {
     arm_base__zzprivate_w_room = arm_base__zzprivate_wf ? n : 0u;
     return arm_base__zzprivate_wf;
 }
-/* A matrix row decoded into `wf`, `cols` floats — each level as the gemv's dot multiplies it. */
-static inline void arm_base__zzprivate_decode_row(uint64_t d, const uint8_t* row, uint64_t cols, float* wf, arm_base__tables4 t) {
+/* A matrix row decoded into `wf`, `cols` floats in column order — fastGEMMfloat's slices (▶ fast.cuh). */
+static inline void arm_base__zzpackage_decode_row(uint64_t d, const uint8_t* row, uint64_t cols, float* wf, arm_base__tables4 t) {
     if (d == 16u) {
         const uint16_t* h = (const uint16_t*)(const void*)row;
         for (uint64_t k = 0; k < cols; k += 8u) {
@@ -386,46 +512,70 @@ static inline void arm_base__zzprivate_decode_row(uint64_t d, const uint8_t* row
         for (uint64_t k = 0; k < cols; ++k) wf[k] = lev[row[k]];
     }
 }
-/* `NR` decoded rows against `N` pairs' `x`, in the eight passes: `v[a][q]` row `a`'s dot with pair `q`. Called with
- * literal `NR` and `N` and always inlined, so each call's sums stay in registers. */
-#define ARM_BASE__ZZPRIVATE_INLINED __attribute__((always_inline))
+/* A row decoded into `wf` for the ruled tile: its levels as floats in its loads' order — load n's column i, its 4 units
+ *   side by side, at `(n · k + i) · 4` floats, `k = 32 / d` — as the GEMV meets them. */
+static inline void arm_base__zzprivate_decode_ruled(uint64_t d, const uint8_t* row, uint64_t cols, float* wf, const arm_base__ruled_tables* t) {
+    const uint64_t loads = cols * d / 128u;
+    float32x4_t w[8];
+    if (d == 4u) {
+        for (uint64_t n = 0; n < loads; ++n) {
+            arm_base__zzprivate_columns4(row + 16u * n, t, w);
+            for (uint32_t i = 0; i < 8u; ++i) vst1q_f32(wf + 32u * n + 4u * i, w[i]);
+        }
+    } else if (d == 8u) {
+        for (uint64_t n = 0; n < loads; ++n) {
+            arm_base__zzprivate_columns8(row + 16u * n, t, w);
+            for (uint32_t i = 0; i < 4u; ++i) vst1q_f32(wf + 16u * n + 4u * i, w[i]);
+        }
+    } else {
+        for (uint64_t n = 0; n < loads; n += 2u) {
+            arm_base__zzprivate_columns16(row + 16u * n, w);
+            for (uint32_t i = 0; i < 4u; ++i) vst1q_f32(wf + 8u * n + 4u * i, w[i]);
+        }
+    }
+}
+/* `NR` decoded rows against `N` pairs' laid `x`, a partial vector at a time (▶ above): `v[a][q]` row `a`'s dot with pair
+ * `q`, `per` floats a load. Called with literal `NR` and `N` and always inlined, so each call's sums stay in registers. */
 static inline ARM_BASE__ZZPRIVATE_INLINED void arm_base__zzprivate_tile(const float* const* w, uint64_t NR, const float* const* xq,
-                                                                           uint64_t N, uint64_t cols, float v[3][4]) {
-    float32x4_t keep[8][3][4];
-    for (uint64_t e = 0; e < 8u; ++e) {
+                                                                           uint64_t N, uint64_t loads, uint64_t per, float v[3][4]) {
+    float32x4_t keep[ARM_BASE__ZZPRIVATE_PV][3][4];
+    for (uint64_t p = 0; p < ARM_BASE__ZZPRIVATE_PV; ++p) {
         float32x4_t s[3][4];
         for (uint64_t a = 0; a < NR; ++a) for (uint64_t q = 0; q < N; ++q) s[a][q] = vdupq_n_f32(0.0f);
-        for (uint64_t k = 4u * e; k < cols; k += 32u) {
-            float32x4_t wv[3];
-            for (uint64_t a = 0; a < NR; ++a) wv[a] = vld1q_f32(w[a] + k);
-            for (uint64_t q = 0; q < N; ++q) {
-                const float32x4_t x = vld1q_f32(xq[q] + k);
-                for (uint64_t a = 0; a < NR; ++a) s[a][q] = vfmaq_f32(s[a][q], wv[a], x);
+        for (uint64_t n = p; n < loads; n += ARM_BASE__ZZPRIVATE_PV)
+            for (uint64_t f = n * per; f < (n + 1u) * per; f += 4u) {
+                float32x4_t wv[3];
+                for (uint64_t a = 0; a < NR; ++a) wv[a] = vld1q_f32(w[a] + f);
+                for (uint64_t q = 0; q < N; ++q) {
+                    const float32x4_t x = vld1q_f32(xq[q] + f);
+                    for (uint64_t a = 0; a < NR; ++a) s[a][q] = vfmaq_f32(s[a][q], wv[a], x);
+                }
             }
-        }
-        for (uint64_t a = 0; a < NR; ++a) for (uint64_t q = 0; q < N; ++q) keep[e][a][q] = s[a][q];
+        for (uint64_t a = 0; a < NR; ++a) for (uint64_t q = 0; q < N; ++q) keep[p][a][q] = s[a][q];
     }
     for (uint64_t a = 0; a < NR; ++a)
-        for (uint64_t q = 0; q < N; ++q)
-            v[a][q] = arm_base__zzprivate_sum8(keep[0][a][q], keep[1][a][q], keep[2][a][q], keep[3][a][q],
-                                               keep[4][a][q], keep[5][a][q], keep[6][a][q], keep[7][a][q]);
+        for (uint64_t q = 0; q < N; ++q) {
+            float32x4_t acc[ARM_BASE__ZZPRIVATE_PV];
+            for (uint64_t p = 0; p < ARM_BASE__ZZPRIVATE_PV; ++p) acc[p] = keep[p][a][q];
+            v[a][q] = arm_base__zzpackage_tree(acc);
+        }
 }
-static inline void arm_base__zzprivate_tile_any(const float* const* w, uint64_t nr, const float* const* xq, uint64_t n, uint64_t cols,
-                                                float v[3][4]) {
+static inline void arm_base__zzprivate_tile_any(const float* const* w, uint64_t nr, const float* const* xq, uint64_t n, uint64_t loads,
+                                                uint64_t per, float v[3][4]) {
 #define ARM_BASE__ZZPRIVATE_TILE_N(NR)                                                                                       \
     switch (n) {                                                                                                             \
-    case 4u: arm_base__zzprivate_tile(w, NR, xq, 4u, cols, v); break;                                                        \
-    case 3u: arm_base__zzprivate_tile(w, NR, xq, 3u, cols, v); break;                                                        \
-    case 2u: arm_base__zzprivate_tile(w, NR, xq, 2u, cols, v); break;                                                        \
-    default: arm_base__zzprivate_tile(w, NR, xq, 1u, cols, v); break;                                                        \
+    case 4u: arm_base__zzprivate_tile(w, NR, xq, 4u, loads, per, v); break;                                                  \
+    case 3u: arm_base__zzprivate_tile(w, NR, xq, 3u, loads, per, v); break;                                                  \
+    case 2u: arm_base__zzprivate_tile(w, NR, xq, 2u, loads, per, v); break;                                                  \
+    default: arm_base__zzprivate_tile(w, NR, xq, 1u, loads, per, v); break;                                                  \
     }
     if (nr == 3u)      { ARM_BASE__ZZPRIVATE_TILE_N(3u) }
     else if (nr == 2u) { ARM_BASE__ZZPRIVATE_TILE_N(2u) }
     else               { ARM_BASE__ZZPRIVATE_TILE_N(1u) }
 #undef ARM_BASE__ZZPRIVATE_TILE_N
 }
-static inline float arm_base__zzprivate_gemm_scale(const uint8_t* luts, uint64_t d, uint64_t r) {
-    return d == 16u ? 1.0f : arm_base__zzprivate_row_scale(luts, r);
+static inline float arm_base__zzpackage_gemm_scale(const uint8_t* luts, uint64_t d, uint64_t r) {
+    return d == 16u ? 1.0f : arm_base__zzpackage_row_scale(luts, r);
 }
 /* A pair's product with a row, weighted into the running sum or rounded into `out` — nn's last step. */
 static inline void arm_base__zzprivate_put(float v, const uint32_t* rows, const uint16_t* w, uint64_t j, uint64_t out_rows, uint64_t r,
@@ -434,24 +584,21 @@ static inline void arm_base__zzprivate_put(float v, const uint32_t* rows, const 
     if (out) out[at] = nn_base__half__from_float(v, over);
     else acc[at] += v * nn__silicon__half_to_float(w[rows[2u * j]]);
 }
-/* Rows `r0 .. r1` of one matrix against its `count` pairs (pair `j`'s `x` at `xf + j·cols`): the pairs a block at a time,
- * the rows three at a time — or, with no room for their floats, each (row, pair) the gemv's dot from the codes. */
-static inline void arm_base__zzprivate_matrix_rows(uint64_t d, const uint8_t* codes, const uint8_t* luts, const float* xf,
+/* Rows `r0 .. r1` of one matrix against its `count` pairs (pair `j`'s `x` laid at `xl + j·cols`): the pairs a block at a
+ * time, the rows three at a time — or, with no room for their floats, each (row, pair) the GEMV's dot from the codes. */
+static inline void arm_base__zzprivate_matrix_rows(uint64_t d, const uint8_t* codes, const uint8_t* luts, const float* xl,
                                                    const uint32_t* rows, const uint16_t* w, uint64_t count, uint64_t cols,
                                                    uint64_t out_rows, uint64_t r0, uint64_t r1, uint16_t* out, float* acc,
-                                                   unsigned int* over, arm_base__tables4 t) {
-    const uint64_t row_bytes = cols * d / 8u, block = arm_base__zzprivate_pair_block(cols);
+                                                   unsigned int* over, const arm_base__ruled_tables* t) {
+    const uint64_t row_bytes = cols * d / 8u, block = arm_base__zzprivate_pair_block(cols), loads = cols * d / 128u, per = 128u / d;
     float* room = count != 0u ? arm_base__zzprivate_rows_room(ARM_BASE__ZZPRIVATE_TILE_ROWS * cols) : 0;
     if (!room) {
         for (uint64_t r = r0; r < r1; ++r) {
             const uint8_t* row = codes + r * row_bytes;
-            const float scale = arm_base__zzprivate_gemm_scale(luts, d, r);
-            for (uint64_t j = 0; j < count; ++j) {
-                const float* x = xf + j * cols;
-                const float v = d == 4u ? arm_base__zzprivate_dot4(row, x, cols, t) : d == 8u ? arm_base__zzprivate_dot8(row, x, cols)
-                              : arm_base__zzprivate_dot16((const uint16_t*)(const void*)row, x, cols);
-                arm_base__zzprivate_put(v * scale, rows, w, j, out_rows, r, out, acc, over);
-            }
+            const float scale = arm_base__zzpackage_gemm_scale(luts, d, r);
+            for (uint64_t j = 0; j < count; ++j)
+                arm_base__zzprivate_put(nn_base__float__multiply(arm_base__zzpackage_ruled_dot(d, row, xl + j * cols, cols, t), scale),
+                                        rows, w, j, out_rows, r, out, acc, over);
         }
         return;
     }
@@ -462,54 +609,56 @@ static inline void arm_base__zzprivate_matrix_rows(uint64_t d, const uint8_t* co
             const float* wf[3] = { room, room, room };
             float scale[3] = { 0.0f, 0.0f, 0.0f };
             for (uint64_t a = 0; a < nr; ++a) {
-                arm_base__zzprivate_decode_row(d, codes + (r + a) * row_bytes, cols, room + a * cols, t);
+                arm_base__zzprivate_decode_ruled(d, codes + (r + a) * row_bytes, cols, room + a * cols, t);
                 wf[a] = room + a * cols;
-                scale[a] = arm_base__zzprivate_gemm_scale(luts, d, r + a);
+                scale[a] = arm_base__zzpackage_gemm_scale(luts, d, r + a);
             }
             for (uint64_t j = j0; j < j0 + m; j += 4u) {
                 const uint64_t n = j0 + m - j < 4u ? j0 + m - j : 4u;
-                const float* xq[4] = { xf + j * cols, xf + (j + (n > 1u ? 1u : 0u)) * cols, xf + (j + (n > 2u ? 2u : 0u)) * cols,
-                                       xf + (j + (n > 3u ? 3u : 0u)) * cols };
+                const float* xq[4] = { xl + j * cols, xl + (j + (n > 1u ? 1u : 0u)) * cols, xl + (j + (n > 2u ? 2u : 0u)) * cols,
+                                       xl + (j + (n > 3u ? 3u : 0u)) * cols };
                 float v[3][4];
-                arm_base__zzprivate_tile_any(wf, nr, xq, n, cols, v);
+                arm_base__zzprivate_tile_any(wf, nr, xq, n, loads, per, v);
                 for (uint64_t a = 0; a < nr; ++a)
-                    for (uint64_t q = 0; q < n; ++q) arm_base__zzprivate_put(v[a][q] * scale[a], rows, w, j + q, out_rows, r + a, out, acc, over);
+                    for (uint64_t q = 0; q < n; ++q)
+                        arm_base__zzprivate_put(nn_base__float__multiply(v[a][q], scale[a]), rows, w, j + q, out_rows, r + a, out, acc, over);
             }
         }
     }
 }
 static void arm_base__zzprivate_expert_rows(void* a) {
     const arm_base__rows_call* c = (const arm_base__rows_call*)a;
-    const arm_base__tables4 t = arm_base__zzprivate_tables4();
-    uint64_t r0, r1; arm_base__zzprivate_rows(c->out_rows, &r0, &r1);
+    const arm_base__ruled_tables t = arm_base__zzpackage_ruled;
+    uint64_t r0, r1; arm_base__zzpackage_rows(c->out_rows, &r0, &r1);
     if (r0 < r1)
         arm_base__zzprivate_matrix_rows(c->d, c->weights, c->luts, c->xf, c->rows, c->w, c->count, c->cols, c->out_rows, r0, r1,
-                                        c->out, c->acc, c->over, t);
+                                        c->out, c->acc, c->over, &t);
 }
 /* The block's share of every group's rows, laid end to end: each group's part of it at once. */
 static void arm_base__zzprivate_expert_groups(void* a) {
     const arm_base__rows_call* c = (const arm_base__rows_call*)a;
-    const arm_base__tables4 t = arm_base__zzprivate_tables4();
-    uint64_t t0, t1; arm_base__zzprivate_rows(c->total, &t0, &t1);
+    const arm_base__ruled_tables t = arm_base__zzpackage_ruled;
+    uint64_t t0, t1; arm_base__zzpackage_rows(c->total, &t0, &t1);
     uint64_t i = 0u, base = 0u;
     while (t0 < t1) {
         while (t0 >= base + c->g.out_rows[i]) { base += c->g.out_rows[i]; ++i; }
         const uint64_t end = base + c->g.out_rows[i] < t1 ? base + c->g.out_rows[i] : t1;
         arm_base__zzprivate_matrix_rows(c->g.d[i], (const uint8_t*)(uintptr_t)c->g.codes[i], (const uint8_t*)(uintptr_t)c->g.luts[i],
                                         c->xf + c->xf_at[i], c->rows + 2u * c->g.pairs_at[i], 0, c->g.pairs[i], c->cols,
-                                        c->g.out_rows[i], t0 - base, end - base, c->out + c->g.out_at[i], 0, c->over, t);
+                                        c->g.out_rows[i], t0 - base, end - base, c->out + c->g.out_at[i], 0, c->over, &t);
         t0 = end;
     }
 }
-/* Pairs' `x` rows widened to floats, pair `j` at `xf + j·cols`. */
-static inline void arm_base__zzprivate_widen_pairs(float* xf, const uint16_t* x, const uint32_t* rows, uint64_t count, uint64_t cols) {
-    for (uint64_t j = 0; j < count; ++j) arm_base__zzprivate_widen(x + (uint64_t)rows[2u * j] * cols, xf + j * cols, cols);
+/* Pairs' `x` rows laid for a `d`-bit matrix, pair `j` at `xl + j·cols`. */
+static inline void arm_base__zzprivate_lay_pairs(float* xl, const uint16_t* x, const uint32_t* rows, uint64_t count, uint64_t cols, uint64_t d) {
+    for (uint64_t j = 0; j < count; ++j) arm_base__zzpackage_lay(x + (uint64_t)rows[2u * j] * cols, xl + j * cols, cols, d);
 }
-static inline bool arm_base__zzprivate_gemm_fit(uint64_t d, uint64_t cols) {
-    return (d == 4u || d == 8u || d == 16u) && cols != 0u && cols % 32u == 0u && cols <= ARM_BASE__ZZPRIVATE_GEMM_COLS;
+static inline bool arm_base__zzpackage_gemm_fit(uint64_t d, uint64_t cols) {
+    return (d == 4u || d == 8u || d == 16u) && arm_base__zzpackage_ruled_fits(d) && cols != 0u && cols % 32u == 0u
+        && cols <= ARM_BASE__ZZPRIVATE_GEMM_COLS;
 }
-static inline void arm_base__zzprivate_gemm_ready(void) {
-    sys_os__once__run(&arm_base__zzprivate_levels8_once, arm_base__zzprivate_levels8_make);
+static inline void arm_base__zzpackage_gemm_ready(void) {
+    sys_os__once__run(&arm_base__zzpackage_levels8_once, arm_base__zzpackage_levels8_make);
     sys_os__once__run(&arm_base__zzprivate_l2_once, arm_base__zzprivate_l2_read);
     (void)arm_base__zzpackage_start();
 }
@@ -517,51 +666,51 @@ static void nn_arm_base__expert__rows(uint16_t* out, const uint8_t* weights, uin
                                            const uint16_t* x, const uint32_t* rows, uint64_t count, uint64_t d, uint64_t out_rows,
                                            uint64_t cols, unsigned int* over) {
     const uint64_t row_bytes = cols * d / 8u;
-    if (!arm_base__zzprivate_gemm_fit(d, cols) || count == 0u || out_rows > w_room / row_bytes || (d != 16u && out_rows > l_room / 2u)
-     || !arm_base__zzprivate_x_room_for(count * cols)) {
+    if (!arm_base__zzpackage_gemm_fit(d, cols) || count == 0u || out_rows > w_room / row_bytes || (d != 16u && out_rows > l_room / 2u)
+     || !arm_base__zzpackage_x_room_for(count * cols)) {
         nn_base__expert__rows(out, weights, w_room, luts, l_room, x, rows, count, d, out_rows, cols, over); return;
     }
-    arm_base__zzprivate_gemm_ready();
-    arm_base__zzprivate_widen_pairs(arm_base__zzprivate_xf, x, rows, count, cols);
+    arm_base__zzpackage_gemm_ready();
+    arm_base__zzprivate_lay_pairs(arm_base__zzpackage_xf, x, rows, count, cols, d);
     arm_base__rows_call c = {};
-    c.out = out; c.weights = weights; c.luts = luts; c.xf = arm_base__zzprivate_xf; c.rows = rows;
+    c.out = out; c.weights = weights; c.luts = luts; c.xf = arm_base__zzpackage_xf; c.rows = rows;
     c.count = count; c.d = d; c.out_rows = out_rows; c.cols = cols; c.over = over;
-    arm_base__zzpackage_run(arm_base__zzprivate_blocks_for(out_rows), arm_base__zzprivate_expert_rows, &c);
+    arm_base__zzpackage_run(arm_base__zzpackage_blocks_for(out_rows), arm_base__zzprivate_expert_rows, &c);
 }
 static void nn_arm_base__expert__rows_sum(float* acc, const uint8_t* weights, uint64_t w_room, const uint8_t* luts, uint64_t l_room,
                                                const uint16_t* x, const uint32_t* rows, const uint16_t* w, uint64_t count, uint64_t d,
                                                uint64_t out_rows, uint64_t cols) {
     const uint64_t row_bytes = cols * d / 8u;
-    if (!arm_base__zzprivate_gemm_fit(d, cols) || count == 0u || out_rows > w_room / row_bytes || (d != 16u && out_rows > l_room / 2u)
-     || !arm_base__zzprivate_x_room_for(count * cols)) {
+    if (!arm_base__zzpackage_gemm_fit(d, cols) || count == 0u || out_rows > w_room / row_bytes || (d != 16u && out_rows > l_room / 2u)
+     || !arm_base__zzpackage_x_room_for(count * cols)) {
         nn_base__expert__rows_sum(acc, weights, w_room, luts, l_room, x, rows, w, count, d, out_rows, cols); return;
     }
-    arm_base__zzprivate_gemm_ready();
-    arm_base__zzprivate_widen_pairs(arm_base__zzprivate_xf, x, rows, count, cols);
+    arm_base__zzpackage_gemm_ready();
+    arm_base__zzprivate_lay_pairs(arm_base__zzpackage_xf, x, rows, count, cols, d);
     arm_base__rows_call c = {};
-    c.acc = acc; c.weights = weights; c.luts = luts; c.xf = arm_base__zzprivate_xf; c.rows = rows; c.w = w;
+    c.acc = acc; c.weights = weights; c.luts = luts; c.xf = arm_base__zzpackage_xf; c.rows = rows; c.w = w;
     c.count = count; c.d = d; c.out_rows = out_rows; c.cols = cols;
-    arm_base__zzpackage_run(arm_base__zzprivate_blocks_for(out_rows), arm_base__zzprivate_expert_rows, &c);
+    arm_base__zzpackage_run(arm_base__zzpackage_blocks_for(out_rows), arm_base__zzprivate_expert_rows, &c);
 }
 static void nn_arm_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16(uint16_t* out, nn__expert_groups g, const uint16_t* x, const uint32_t* rows, uint64_t cols,
                                              unsigned int* over) {
     bool fit = g.count != 0u && g.count <= NN__EXPERT_GROUPS__MAX;
     uint64_t total = 0u, pairs = 0u;
     for (uint64_t i = 0u; fit && i < g.count; ++i) {
-        fit = arm_base__zzprivate_gemm_fit(g.d[i], cols) && g.out_rows[i] != 0u;
+        fit = arm_base__zzpackage_gemm_fit(g.d[i], cols) && g.out_rows[i] != 0u;
         total += g.out_rows[i]; pairs += g.pairs[i];
     }
-    if (!fit || !arm_base__zzprivate_x_room_for(pairs * cols)) { nn_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16(out, g, x, rows, cols, over); return; }
-    arm_base__zzprivate_gemm_ready();
+    if (!fit || !arm_base__zzpackage_x_room_for(pairs * cols)) { nn_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16(out, g, x, rows, cols, over); return; }
+    arm_base__zzpackage_gemm_ready();
     arm_base__rows_call c = {};
     uint64_t placed = 0u;
     for (uint64_t i = 0u; i < g.count; ++i) {
         c.xf_at[i] = placed * cols;
-        arm_base__zzprivate_widen_pairs(arm_base__zzprivate_xf + placed * cols, x, rows + 2u * g.pairs_at[i], g.pairs[i], cols);
+        arm_base__zzprivate_lay_pairs(arm_base__zzpackage_xf + placed * cols, x, rows + 2u * g.pairs_at[i], g.pairs[i], cols, g.d[i]);
         placed += g.pairs[i];
     }
-    c.out = out; c.xf = arm_base__zzprivate_xf; c.rows = rows; c.cols = cols; c.over = over; c.g = g; c.total = total;
-    arm_base__zzpackage_run(arm_base__zzprivate_blocks_for(total), arm_base__zzprivate_expert_groups, &c);
+    c.out = out; c.xf = arm_base__zzpackage_xf; c.rows = rows; c.cols = cols; c.over = over; c.g = g; c.total = total;
+    arm_base__zzpackage_run(arm_base__zzpackage_blocks_for(total), arm_base__zzprivate_expert_groups, &c);
 }
 
 /* ── THE GEMV IN INTEGERS — `nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16` ───────────────────────────────────────
@@ -579,14 +728,14 @@ static inline void arm_base__int8_levels32(const uint8_t* codes, int8x16_t t8, i
     *b = vqtbl1q_s8(t8, vzip2q_u8(lo, hi));
 }
 /* The call's quantised `x` and its scales, a calling thread's, grown as needed (freed with the widened `x`). */
-static inline bool arm_base__zzprivate_q_room_for(uint64_t values) {
+static inline bool arm_base__zzpackage_q_room_for(uint64_t values) {
     if (values <= arm_base__zzprivate_q_room) return true;
     sys_os__once__run(&arm_base__zzprivate_scratch_once, arm_base__zzprivate_scratch_key_make);
     sys_os__key__set(arm_base__zzprivate_scratch_key, (void*)1);
-    sys_os__memory__aligned_free(arm_base__zzprivate_xq); sys_os__memory__aligned_free(arm_base__zzprivate_xs);
-    arm_base__zzprivate_xq = (int8_t*)sys_os__memory__aligned(64, ((values + 63u) / 64u) * 64u);
-    arm_base__zzprivate_xs = (float*)sys_os__memory__aligned(64, ((values / 32u * 4u + 64u) / 64u) * 64u);   /* a scale a 32 */
-    arm_base__zzprivate_q_room = arm_base__zzprivate_xq && arm_base__zzprivate_xs ? values : 0u;
+    sys_os__memory__aligned_free(arm_base__zzpackage_xq); sys_os__memory__aligned_free(arm_base__zzpackage_xs);
+    arm_base__zzpackage_xq = (int8_t*)sys_os__memory__aligned(64, ((values + 63u) / 64u) * 64u);
+    arm_base__zzpackage_xs = (float*)sys_os__memory__aligned(64, ((values / 32u * 4u + 64u) / 64u) * 64u);   /* a scale a 32 */
+    arm_base__zzprivate_q_room = arm_base__zzpackage_xq && arm_base__zzpackage_xs ? values : 0u;
     return arm_base__zzprivate_q_room != 0u;
 }
 typedef struct arm_base__gemv_i8_call {
@@ -660,27 +809,27 @@ static inline float arm_base__zzprivate_dot_i8_8(const uint8_t* row, const int8_
 }
 /* `n` halves of `x` quantised into the call's scratch a block of 32 at a time, as nn's int8 gemv says. */
 static inline bool arm_base__zzprivate_quantise_x32(const uint16_t* x, uint64_t n) {
-    if (!arm_base__zzprivate_q_room_for(n)) return false;
+    if (!arm_base__zzpackage_q_room_for(n)) return false;
     for (uint64_t b = 0; b < n / 32u; ++b)
-        arm_base__zzprivate_xs[b] = nn_base__turboquant__quantise(x, b * 32u, (uint32_t*)(void*)(arm_base__zzprivate_xq + b * 32u));
+        arm_base__zzpackage_xs[b] = nn_base__turboquant__quantise(x, b * 32u, (uint32_t*)(void*)(arm_base__zzpackage_xq + b * 32u));
     return true;
 }
 static void arm_base__zzprivate_rows_i8_4(void* a) {
     const arm_base__gemv_i8_call* c = (const arm_base__gemv_i8_call*)a;
     const int8x16_t t8 = arm_base__int8_levels();
-    uint64_t r0, r1; arm_base__zzprivate_rows(c->rows, &r0, &r1);
+    uint64_t r0, r1; arm_base__zzpackage_rows(c->rows, &r0, &r1);
     for (uint64_t r = r0; r < r1; ++r) {
         const float part = arm_base__zzprivate_dot_i8_4(c->weights + r * (c->cols / 2u), c->xq, c->xs, c->cols, t8);
-        c->out[r] = nn_base__half__from_float(part * arm_base__zzprivate_row_scale(c->luts, r) / 127.0f, c->over);
+        c->out[r] = nn_base__half__from_float(part * arm_base__zzpackage_row_scale(c->luts, r) / 127.0f, c->over);
     }
 }
 static void arm_base__zzprivate_rows_i8_8(void* a) {
     const arm_base__gemv_i8_call* c = (const arm_base__gemv_i8_call*)a;
     const arm_base__int8_tables8 t = arm_base__int8_levels8();
-    uint64_t r0, r1; arm_base__zzprivate_rows(c->rows, &r0, &r1);
+    uint64_t r0, r1; arm_base__zzpackage_rows(c->rows, &r0, &r1);
     for (uint64_t r = r0; r < r1; ++r) {
         const float part = arm_base__zzprivate_dot_i8_8(c->weights + r * c->cols, c->xq, c->xs, c->cols, &t);
-        c->out[r] = nn_base__half__from_float(part * arm_base__zzprivate_row_scale(c->luts, r) / 127.0f, c->over);
+        c->out[r] = nn_base__half__from_float(part * arm_base__zzpackage_row_scale(c->luts, r) / 127.0f, c->over);
     }
 }
 static void nn_arm_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(uint16_t* out, const uint8_t* weights, uint64_t w_room, const uint8_t* luts,
@@ -694,9 +843,9 @@ static void nn_arm_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(uint
         nn_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(out, weights, w_room, luts, l_room, x, d, rows, cols, over); return;
     }
     arm_base__gemv_i8_call c = {};
-    c.out = out; c.weights = weights; c.luts = luts; c.xq = arm_base__zzprivate_xq; c.xs = arm_base__zzprivate_xs;
+    c.out = out; c.weights = weights; c.luts = luts; c.xq = arm_base__zzpackage_xq; c.xs = arm_base__zzpackage_xs;
     c.rows = rows; c.cols = cols; c.over = over;
-    arm_base__zzpackage_run_every(arm_base__zzprivate_blocks_for(rows), d == 8u ? arm_base__zzprivate_rows_i8_8 : arm_base__zzprivate_rows_i8_4,
+    arm_base__zzpackage_run_every(arm_base__zzpackage_blocks_for(rows), d == 8u ? arm_base__zzprivate_rows_i8_8 : arm_base__zzprivate_rows_i8_4,
                             &c);
 }
 
@@ -789,7 +938,7 @@ typedef struct arm_base__hblocks_call {
 } arm_base__hblocks_call;
 static void arm_base__zzprivate_hblocks(void* a) {
     const arm_base__hblocks_call* c = (const arm_base__hblocks_call*)a;
-    uint64_t q0, q1; arm_base__zzprivate_rows(c->n / c->block, &q0, &q1);
+    uint64_t q0, q1; arm_base__zzpackage_rows(c->n / c->block, &q0, &q1);
     const uint32_t B = (uint32_t)c->block;
     const float norm = 1.0f / sqrtf((float)B);
     float v[512] __attribute__((aligned(16)));
@@ -811,40 +960,47 @@ static void nn_arm_base__vector__hadamard_blocks(uint16_t* out, const uint16_t* 
     }
     (void)arm_base__zzpackage_start();
     arm_base__hblocks_call c = { out, in, sign, n, block, inverse, over };
-    arm_base__zzpackage_run(arm_base__zzprivate_blocks_for(n / block), arm_base__zzprivate_hblocks, &c);
+    arm_base__zzpackage_run(arm_base__zzpackage_blocks_for(n / block), arm_base__zzprivate_hblocks, &c);
 }
 
-/* ── THE HYPER-CONNECTIONS' LOGITS IN DOUBLE — `nn__vector__attention_hyper_connection_logits_fp32`, DeepSeek's mixing a block ─────────────────────────
- * nn's definition (`kernels.cuh`): each row's logit `dot(fn_row, streams) / sqrt(mean(streams²) + eps)` over the streams'
- * `mult · hidden` floats. nn's body sums in floats, ~5e-5 of the largest off the sums in double at 20,480 (`MEASURED` on
- * the GB10, the door bench: its one failure through the generic body); `x86_avx2`'s sums in double. Here as there: a pool
- * block a row, its two sums — the squares and the dot — doubles over two lanes and four sums each (a half's float and a
- * stream's float multiply exactly in one), folded in one order, the logit rounded to a float once. */
+/* ── THE HYPER-CONNECTIONS' LOGITS — `nn__vector__attention_hyper_connection_logits_fp32`, DeepSeek's mixing a block ───────────────────────────────
+ * nn's definition (`kernels.cuh`): each row's logit `dot(fn_row, streams) · 1 / sqrt(mean(streams²) + eps)` over the
+ *   streams' `mult · hidden` floats, both sums NN-290's 1a order — a float operand's unit one element, element i to
+ *   partial i mod 64, each partial a chain of fused multiply-adds from +0, the fixed halving tree — so nn's bytes. A pool
+ *   block a row: a load of 4 floats feeds partial vector (load mod 16) as the GEMV's does (▶ above), the elements past the
+ *   last whole load onto their partials one at a time, then the tree. */
 typedef struct arm_base__hyper_logits_call {
-    float* lg; const float* streams; const uint16_t* fn; uint64_t n; double eps;
+    float* lg; const float* streams; const uint16_t* fn; uint64_t n; float eps;
 } arm_base__hyper_logits_call;
+/* `Σ a_i · b_i` over `n` elements in 1a's order: `b` floats, `a` halves (`ah`) or the same floats (`ah` 0: the squares). */
+static inline float arm_base__zzprivate_partials_sum(const uint16_t* ah, const float* b, uint64_t n) {
+    float32x4_t acc[ARM_BASE__ZZPRIVATE_PV];
+    for (uint32_t v = 0; v < ARM_BASE__ZZPRIVATE_PV; ++v) acc[v] = vdupq_n_f32(0.0f);
+    const uint64_t loads = n / 4u;
+    for (uint64_t n0 = 0; n0 < loads; n0 += ARM_BASE__ZZPRIVATE_PV) {
+#pragma GCC unroll 16
+        for (uint32_t v = 0; v < ARM_BASE__ZZPRIVATE_PV; ++v) {
+            const uint64_t l = n0 + v;
+            if (l >= loads) break;
+            const float32x4_t x = vld1q_f32(b + 4u * l);
+            const float32x4_t y = ah ? vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(ah + 4u * l))) : x;
+            acc[v] = vfmaq_f32(acc[v], y, x);
+        }
+    }
+    float part[4u * ARM_BASE__ZZPRIVATE_PV];
+    for (uint32_t v = 0; v < ARM_BASE__ZZPRIVATE_PV; ++v) vst1q_f32(part + 4u * v, acc[v]);
+    for (uint64_t i = 4u * loads; i < n; ++i)
+        part[i % (4u * ARM_BASE__ZZPRIVATE_PV)] = nn_base__float__multiply_add(ah ? nn__silicon__half_to_float(ah[i]) : b[i], b[i],
+                                                                               part[i % (4u * ARM_BASE__ZZPRIVATE_PV)]);
+    for (uint32_t h = 2u * ARM_BASE__ZZPRIVATE_PV; h >= 1u; h /= 2u)
+        for (uint32_t i = 0; i < h; ++i) part[i] = nn_base__float__add(part[i], part[i + h]);
+    return part[0];
+}
 /* One row of the map against one position's streams: the logit. */
-static inline float arm_base__zzprivate_hyper_logit(const float* s, const uint16_t* f, uint64_t n, double eps) {
-    float64x2_t q[4], d[4];
-    for (int k = 0; k < 4; ++k) { q[k] = vdupq_n_f64(0.0); d[k] = vdupq_n_f64(0.0); }
-    uint64_t i = 0u;
-    for (; i + 8u <= n; i += 8u) {
-        const float32x4_t s0 = vld1q_f32(s + i), s1 = vld1q_f32(s + i + 4u);
-        const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(f + i));
-        const float32x4_t f0 = vcvt_f32_f16(vget_low_f16(h)), f1 = vcvt_high_f32_f16(h);
-        const float64x2_t sv[4] = { vcvt_f64_f32(vget_low_f32(s0)), vcvt_high_f64_f32(s0), vcvt_f64_f32(vget_low_f32(s1)), vcvt_high_f64_f32(s1) };
-        const float64x2_t fv[4] = { vcvt_f64_f32(vget_low_f32(f0)), vcvt_high_f64_f32(f0), vcvt_f64_f32(vget_low_f32(f1)), vcvt_high_f64_f32(f1) };
-        for (int k = 0; k < 4; ++k) { q[k] = vfmaq_f64(q[k], sv[k], sv[k]); d[k] = vfmaq_f64(d[k], fv[k], sv[k]); }
-    }
-    const float64x2_t qs = vaddq_f64(vaddq_f64(q[0], q[1]), vaddq_f64(q[2], q[3]));
-    const float64x2_t ds = vaddq_f64(vaddq_f64(d[0], d[1]), vaddq_f64(d[2], d[3]));
-    double sq = vgetq_lane_f64(qs, 0) + vgetq_lane_f64(qs, 1), dot = vgetq_lane_f64(ds, 0) + vgetq_lane_f64(ds, 1);
-    for (; i < n; ++i) {
-        const double v = s[i];
-        sq += v * v;
-        dot += (double)nn__silicon__half_to_float(f[i]) * v;
-    }
-    return (float)(dot / sqrt(sq / (double)n + eps));
+static inline float arm_base__zzprivate_hyper_logit(const float* s, const uint16_t* f, uint64_t n, float eps) {
+    const float sq = arm_base__zzprivate_partials_sum(0, s, n), dot = arm_base__zzprivate_partials_sum(f, s, n);
+    const float inv = 1.0f / nn__silicon__sqrtf(nn_base__float__add(sq / (float)n, eps));
+    return nn_base__float__multiply(dot, inv);
 }
 static void arm_base__zzprivate_hyper_logits_fp32(void* a) {
     const arm_base__hyper_logits_call* c = (const arm_base__hyper_logits_call*)a;
@@ -858,15 +1014,15 @@ static void nn_arm_base__vector__attention_hyper_connection_logits_fp32(float* l
         nn_base__vector__attention_hyper_connection_logits_fp32(lg, streams, fn, hidden, mult, norm_eps); return;
     }
     (void)arm_base__zzpackage_start();
-    arm_base__hyper_logits_call c = { lg, streams, fn, mult * hidden, (double)norm_eps };
+    arm_base__hyper_logits_call c = { lg, streams, fn, mult * hidden, norm_eps };
     arm_base__zzpackage_run((uint32_t)rows, arm_base__zzprivate_hyper_logits_fp32, &c);
 }
 
 /* The same for `rows` positions, a pool block a (position, row of the map): each logit the one-position door's to the
- * bit — `REASONED` from the one body both call; `x86_avx2`'s twin is `MEASURED` (test/src_nn_rows_words.py, node-01),
- * this one has run on no ARM machine. */
+ * bit and nn's body's — `MEASURED` on the GB10, the door bench's rows' logits (37 rows of 24, both families,
+ * measurements/2026-12-24_arm_exact_order_gb10_rental.md). */
 typedef struct arm_base__hyper_logits_rows_call {
-    float* lg; const float* streams; const uint16_t* fn; uint64_t n; double eps; uint64_t mix; uint64_t lg_stride;
+    float* lg; const float* streams; const uint16_t* fn; uint64_t n; float eps; uint64_t mix; uint64_t lg_stride;
 } arm_base__hyper_logits_rows_call;
 static void arm_base__zzprivate_hyper_logits_rows_fp32(void* a) {
     const arm_base__hyper_logits_rows_call* c = (const arm_base__hyper_logits_rows_call*)a;
@@ -879,7 +1035,7 @@ static void nn_arm_base__matrix__attention_hyper_connection_logits_fp32(float* l
         nn_base__matrix__attention_hyper_connection_logits_fp32(lg, streams, fn, hidden, mult, norm_eps, rows, lg_stride); return;
     }
     (void)arm_base__zzpackage_start();
-    arm_base__hyper_logits_rows_call c = { lg, streams, fn, mult * hidden, (double)norm_eps, NN__HYPER__MIX(mult), lg_stride };
+    arm_base__hyper_logits_rows_call c = { lg, streams, fn, mult * hidden, norm_eps, NN__HYPER__MIX(mult), lg_stride };
     arm_base__zzpackage_run((uint32_t)(rows * NN__HYPER__MIX(mult)), arm_base__zzprivate_hyper_logits_rows_fp32, &c);
 }
 
@@ -889,17 +1045,22 @@ static void nn_arm_base__matrix__attention_hyper_connection_logits_fp32(float* l
 #include "primitives.cuh"   /* the norms */
 #include "vector.cuh"       /* the zero and the add */
 
+/* ══ ⭐⭐ NN-314's PRODUCTS — fastGEMMint8 and fastGEMVint8 (▶ int8.cuh), fastGEMMfloat (▶ fast.cuh), the arms in front of the
+ *   exact doors (▶ arms.cuh), and the typed list (▶ products.cuh) ══ */
+#include "arms.cuh"
+#include "products.cuh"
+
 /* Every door above into nn's table — in place of its generic body. */
 static inline void arm_base__override_doors(nn__dispatcher* nn) {
-    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16            = nn_arm_base__vector__matrix_multiply_vector_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16     = nn_arm_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16;
-    nn->nn__matrix__matrix_multiply_grouped_tq_tqfp16_fp16   = nn_arm_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16 = nn_arm_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16;
-    nn->nn__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16;
-    nn->nn__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16;
-    nn->nn__expert__rows                = nn_arm_base__expert__rows;
-    nn->nn__expert__rows_sum            = nn_arm_base__expert__rows_sum;
-    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16              = nn_arm_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16            = nn_arm_base__vector__matrix_multiply_vector_arm;
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16     = nn_arm_base__vector__matrix_multiply_vector_grouped_arm;
+    nn->nn__matrix__matrix_multiply_grouped_tq_tqfp16_fp16   = nn_arm_base__matrix__matrix_multiply_grouped_arm;
+    nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16 = nn_arm_base__vector__matrix_multiply_vector_grouped_sum_arm;
+    nn->nn__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_grouped_sum_tq8_arm;
+    nn->nn__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_grouped_sum_tq4_arm;
+    nn->nn__expert__rows                = nn_arm_base__expert__rows_arm;
+    nn->nn__expert__rows_sum            = nn_arm_base__expert__rows_sum_arm;
+    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16              = nn_arm_base__matrix__matrix_multiply_grouped_pairs_arm;
     nn->nn__vector__attention_hyper_connection_logits_fp32          = nn_arm_base__vector__attention_hyper_connection_logits_fp32;
     nn->nn__matrix__attention_hyper_connection_logits_fp32          = nn_arm_base__matrix__attention_hyper_connection_logits_fp32;
     nn->nn__vector__hadamard_rotate            = nn_arm_base__vector__hadamard_rotate;
@@ -924,6 +1085,20 @@ static inline void arm_base__override_doors(nn__dispatcher* nn) {
     nn->nn__matrix__rmsnorm_fp32_fp16_fp16          = nn_arm_base__matrix__rmsnorm_fp32_fp16_fp16;
     nn->nn__vector__zero                = nn_arm_base__vector__zero;
     nn->nn__vector__add_fp16_fp16_fp16                 = nn_arm_base__vector__add_fp16_fp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16;
+    nn->nn__expert__rows_sum_fast_int8_tq8                    = nn_arm_base__expert__rows_sum_fast_int8_tq8;
+    nn->nn__expert__rows_sum_fast_int8_tq4                    = nn_arm_base__expert__rows_sum_fast_int8_tq4;
+    nn->nn__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16             = nn_arm_base__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16     = nn_arm_base__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16 = nn_arm_base__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_fp16_fp16_fp16 = nn_arm_base__matrix__matrix_multiply_fast_fp16_fp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_tq8_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_fast_tq8_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_tq4_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_fast_tq4_tqfp16_fp16;
+    nn->nn__expert__rows_sum_fast_tq8                    = nn_arm_base__expert__rows_sum_fast_tq8;
+    nn->nn__expert__rows_sum_fast_tq4                    = nn_arm_base__expert__rows_sum_fast_tq4;
+    nn->nn__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16 = nn_arm_base__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16;
+    nn->nn__vector__products = nn_arm_base__vector__products;
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_ARM_BASE_OVERRIDES_NN_CUH */

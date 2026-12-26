@@ -2211,12 +2211,128 @@ static void nn_nvidia_cuda12__vector__attention_score(float* scores, const uint1
     nn__silicon__launch((const void*)nvidia_cuda12__zzprivate_latent_scores, "nvidia_cuda12__zzprivate_latent_scores", blocks, 256u,
                         args, sizes, 7u);
 }
+/* ⭐ A SMALL GROUP'S SCORES, ROWS AT ONCE, IN nn's ORDER — the rows door's queries each over keys of its own (QSA's chosen
+ *   rows: Qwen 4's 16 query heads over 2 kv heads of 256, a group of 8), which the latent kernel below, a warp 32 query
+ *   heads, does not fit. nn's body gives an item a (row, kv head, eight positions, query head) and walks each dot on one
+ *   lane: `MEASURED` 7.0 s of the card's 26.8 s in Qwen 4 35B's 20k prompt (nsys on the precision's 5060 Ti,
+ *   measurements/2026-12-25_q4_small_group_scores_rows_precision.md). Here a warp takes a (row, kv head) and 32 positions,
+ *   the group's queries held in its registers as floats; at each position every lane reads its runs of two halves of the
+ *   key row once for the whole group, and each dot is nn's (NN-290 1a, ▶ `nn__reduce__zzprivate_dot_halves`): lane i
+ *   chains units i, i + 64, … (nn's partial i) and units i + 32, i + 96, … (its partial i + 32) by nn's fused
+ *   multiply-add, each element onto its unit's chain in order from +0; the two added, then the halving tree 16 … 1 by the
+ *   warp's shuffles, lane i with lane i ^ h — for i below h nn's add of partial i and i + h, above it the same two values
+ *   the other way round, which IEEE's add gives the same — so every lane ends with nn's sum, and the scores are nn's to
+ *   the bit. A warp takes `tw` positions, 32 where the launch has warps enough for the card (eight a multiprocessor)
+ *   and fewer until it has (a few short rows: `MEASURED` the bench's 4 rows of 77, 16 heads over one of 64, 63.4 µs at 32
+ *   against nn's 44.8); lane j keeps position t0 + j's scores and writes them a query head's row at a time. A key row of
+ *   `D = 64·KD` halves, KD 1, 2, 4 or 8, and a group of at most 32 / KD heads (the queries' 64 floats a lane). */
+template <uint32_t KD>
+static __global__ NVIDIA_CUDA12__ZZPRIVATE_ATT_BOUNDS void nvidia_cuda12__zzprivate_small_group_scores_rows(float* scores, uint64_t p_row,
+                                                                                 const uint16_t* query, uint64_t q_row, const uint16_t* keys,
+                                                                                 uint64_t k_row, const uint32_t* lens, uint64_t query_heads,
+                                                                                 uint64_t key_value_heads, uint64_t most, uint64_t rows, uint32_t tw) {
+    const uint32_t W = NVIDIA_CUDA12__ZZPACKAGE_WARP, GM = 32u / KD, D = 64u * KD;
+    const uint32_t lane = (uint32_t)nn__silicon__lane() % W, warps = (uint32_t)nn__silicon__lanes() / W;
+    const uint64_t group = query_heads / key_value_heads, row = key_value_heads * D, tiles = (most + tw - 1u) / tw;
+    const uint64_t per = key_value_heads * tiles;
+    const float scale = 1.0f / nn__silicon__sqrtf((float)D);
+    for (uint64_t task = (uint64_t)nn__silicon__block() * warps + (uint32_t)nn__silicon__lane() / W; task < rows * per;
+         task += (uint64_t)nn__silicon__blocks() * warps) {
+        const uint64_t u = task / per, rem = task % per, g = rem / tiles, t0 = (rem % tiles) * tw, length = (uint64_t)lens[u];
+        if (t0 >= length) continue;
+        /* head hg's runs at 2·lane + 64·k of its row, k below KD, as floats */
+        float q[32u / KD][2u * KD];
+#pragma unroll
+        for (uint32_t hg = 0u; hg < GM; ++hg) {
+#pragma unroll
+            for (uint32_t k = 0u; k < KD; ++k) {
+                const uint32_t two = hg < group
+                    ? *(const uint32_t*)(const void*)(query + u * q_row + (g * group + hg) * D + 2u * lane + 64u * k) : 0u;
+                q[hg][2u * k] = nn__silicon__half_to_float((uint16_t)(two & 0xFFFFu));
+                q[hg][2u * k + 1u] = nn__silicon__half_to_float((uint16_t)(two >> 16));
+            }
+        }
+        float mine[32u / KD];
+#pragma unroll
+        for (uint32_t hg = 0u; hg < GM; ++hg) mine[hg] = 0.0f;
+        const uint32_t span = length - t0 < tw ? (uint32_t)(length - t0) : tw;
+        for (uint32_t j = 0u; j < span; ++j) {
+            const uint16_t* kr = keys + u * k_row + (t0 + j) * row + g * D + 2u * lane;
+            float kf[2u * KD];
+#pragma unroll
+            for (uint32_t k = 0u; k < KD; ++k) {
+                const uint32_t two = *(const uint32_t*)(const void*)(kr + 64u * k);
+                kf[2u * k] = nn__silicon__half_to_float((uint16_t)(two & 0xFFFFu));
+                kf[2u * k + 1u] = nn__silicon__half_to_float((uint16_t)(two >> 16));
+            }
+#pragma unroll
+            for (uint32_t hg = 0u; hg < GM; ++hg) {
+                if (hg < group) {
+                    float lo = 0.0f, hi = 0.0f;
+#pragma unroll
+                    for (uint32_t k = 0u; k < KD; ++k) {
+                        if (k % 2u == 0u) {
+                            lo = nn_base__float__multiply_add(q[hg][2u * k], kf[2u * k], lo);
+                            lo = nn_base__float__multiply_add(q[hg][2u * k + 1u], kf[2u * k + 1u], lo);
+                        } else {
+                            hi = nn_base__float__multiply_add(q[hg][2u * k], kf[2u * k], hi);
+                            hi = nn_base__float__multiply_add(q[hg][2u * k + 1u], kf[2u * k + 1u], hi);
+                        }
+                    }
+                    float p = nn_base__float__add(lo, hi);
+#pragma unroll
+                    for (uint32_t h = 16u; h >= 1u; h >>= 1) p = nn_base__float__add(p, __shfl_xor_sync(0xFFFFFFFFu, p, (int)h));
+                    if (lane == j) mine[hg] = p * scale;
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t hg = 0u; hg < GM; ++hg)
+            if (hg < group && lane < span) scores[u * p_row + (g * group + hg) * length + t0 + lane] = mine[hg];
+    }
+}
+/* The bound card's multiprocessors, asked once a card (1 where the runtime does not say). */
+#define NVIDIA_CUDA12__ZZPRIVATE_SG_CARDS 64
+static inline uint64_t nvidia_cuda12__zzprivate_small_group_sms(void) {
+    static int known[NVIDIA_CUDA12__ZZPRIVATE_SG_CARDS];
+    int dev = 0, m = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= NVIDIA_CUDA12__ZZPRIVATE_SG_CARDS) return 1u;
+    if (known[dev] == 0) known[dev] = cudaDeviceGetAttribute(&m, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && m > 0 ? m : 1;
+    return (uint64_t)known[dev];
+}
+static inline bool nvidia_cuda12__zzprivate_small_group_rows_launch(float* scores, uint64_t p_row, const uint16_t* query, uint64_t q_row,
+                                                                    const uint16_t* keys, uint64_t k_row, const uint32_t* lens,
+                                                                    uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension,
+                                                                    uint64_t most, uint64_t rows) {
+    const uint64_t KD = head_dimension / 64u;
+    if (rows == 0u || most == 0u || key_value_heads == 0u || query_heads % key_value_heads != 0u || head_dimension % 64u != 0u
+     || (KD != 1u && KD != 2u && KD != 4u && KD != 8u) || (query_heads / key_value_heads) * KD > 32u || q_row % 2u != 0u
+     || k_row % 2u != 0u || ((uint64_t)(uintptr_t)query) % 4u != 0u || ((uint64_t)(uintptr_t)keys) % 4u != 0u)
+        return false;
+    /* 32 positions a warp, halved while the launch has fewer warps than eight a multiprocessor */
+    const uint64_t enough = 8u * nvidia_cuda12__zzprivate_small_group_sms();
+    uint32_t tw = NVIDIA_CUDA12__ZZPACKAGE_WARP;
+    while (tw > 1u && rows * key_value_heads * ((most + tw - 1u) / tw) < enough) tw /= 2u;
+    const uint64_t warps = rows * key_value_heads * ((most + tw - 1u) / tw), want = (warps + 7u) / 8u;
+    const uint32_t blocks = want < NN__KERNELS__BLOCKS_MAX ? (uint32_t)want : NN__KERNELS__BLOCKS_MAX;
+    void* args[] = { &scores, &p_row, &query, &q_row, &keys, &k_row, &lens, &query_heads, &key_value_heads, &most, &rows, &tw };
+    const size_t sizes[] = { sizeof scores, sizeof p_row, sizeof query, sizeof q_row, sizeof keys, sizeof k_row, sizeof lens,
+                             sizeof query_heads, sizeof key_value_heads, sizeof most, sizeof rows, sizeof tw };
+    const void* k = KD == 1u ? (const void*)nvidia_cuda12__zzprivate_small_group_scores_rows<1u>
+                  : KD == 2u ? (const void*)nvidia_cuda12__zzprivate_small_group_scores_rows<2u>
+                  : KD == 4u ? (const void*)nvidia_cuda12__zzprivate_small_group_scores_rows<4u>
+                             : (const void*)nvidia_cuda12__zzprivate_small_group_scores_rows<8u>;
+    nn__silicon__launch(k, "nvidia_cuda12__zzprivate_small_group_scores_rows", blocks, 256u, args, sizes, 12u);
+    return true;
+}
 static void nn_nvidia_cuda12__matrix__attention_score(float* scores, uint64_t p_row, const uint16_t* query, uint64_t q_row,
                                                                   const uint16_t* keys, uint64_t k_row, const uint32_t* lens, uint64_t query_heads,
                                                                   uint64_t key_value_heads, uint64_t head_dimension, uint64_t most, uint64_t rows) {
     if (rows == 0u || most == 0u || q_row % 8u != 0u || k_row % 8u != 0u
         || !nvidia_cuda12__zzprivate_latent_scores_fit(query, keys, query_heads, key_value_heads, head_dimension)) {
-        nn_base__matrix__attention_score(scores, p_row, query, q_row, keys, k_row, lens, query_heads, key_value_heads, head_dimension, most, rows);
+        if (!nvidia_cuda12__zzprivate_small_group_rows_launch(scores, p_row, query, q_row, keys, k_row, lens, query_heads, key_value_heads,
+                                                              head_dimension, most, rows))
+            nn_base__matrix__attention_score(scores, p_row, query, q_row, keys, k_row, lens, query_heads, key_value_heads, head_dimension, most, rows);
         return;
     }
     const uint64_t tiles = rows * key_value_heads * ((query_heads / key_value_heads + 63u) / 64u) * ((most + 63u) / 64u);
@@ -2462,8 +2578,11 @@ static __global__ NVIDIA_CUDA12__ZZPRIVATE_MERGE_BOUNDS void nvidia_cuda12__zzpr
         if (lane == 0u) { ma = first[h * w]; la = first[h * w + 1ull]; mb = second[h * w]; lb = second[h * w + 1ull]; }
         ma = __shfl_sync(0xFFFFFFFFu, ma, 0);
         mb = __shfl_sync(0xFFFFFFFFu, mb, 0);
-        const float m = ma > mb ? ma : mb;
-        const float fa = nn__silicon__expf(ma - m), fb = nn__silicon__expf(mb - m);
+        la = __shfl_sync(0xFFFFFFFFu, la, 0);
+        lb = __shfl_sync(0xFFFFFFFFu, lb, 0);
+        /* an empty residual (`l` 0) the other's answer: its factor 0, the other's 1 (▶ ruling 7) */
+        const float m = la == 0.0f ? mb : lb == 0.0f ? ma : ma > mb ? ma : mb;
+        const float fa = la == 0.0f ? 0.0f : nn__silicon__expf(ma - m), fb = lb == 0.0f ? 0.0f : nn__silicon__expf(mb - m);
         for (uint64_t e = lane; e < head_dimension; e += NVIDIA_CUDA12__ZZPACKAGE_WARP)
             into[h * w + 2ull + e] = first[h * w + 2ull + e] * fa + second[h * w + 2ull + e] * fb;
         if (lane == 0u) {

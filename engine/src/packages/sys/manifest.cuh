@@ -23,6 +23,8 @@
 #include "cpu/dictionary__impl.cuh"
 #include "cpu/system_register__impl.cuh"
 #include "cpu/opcodes/opcodes_abi.cuh"
+#include "cpu/opcodes/memory__abi.cuh"
+#include "cpu/opcodes/loader__abi.cuh"
 #include "cpu/abi_surface__impl.cuh"    /* its C interface, as data for a host language to bind */
 
 /* The second half of the roll call. A package that declared everything and defined nothing compiles

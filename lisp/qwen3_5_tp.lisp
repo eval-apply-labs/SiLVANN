@@ -95,6 +95,7 @@
     (while '(< i RUN) '(begin (mixer_tp i pos h) (mlp_tp i) (set! i (+ i 1))))
     (set! s 1)
     (while '(< s CARDS) '(begin (sys__answer__wait (nth TP_ASKED s)) (set! s (+ s 1))))
+    (sys__release_defer__release_queue)                ; a token's deferred holds, card 0's (▶ sys's `sys__release_defer`)
     (type x)))
 
 
@@ -134,6 +135,7 @@
                   (nn__vector__mlp (nth H_OF (sys__worker__id)) (nth (nth MLP_OF (sys__worker__id)) (nth TP_I (sys__worker__id)))
                                   (nth X_OF (sys__worker__id)) (nth H_OF (sys__worker__id)) GROUP))
               (sys__node_array__set TP_I (sys__worker__id) (+ (nth TP_I (sys__worker__id)) 1))))
+    (sys__release_defer__release_queue)                ; this card's deferred holds, a token's or a chunk's (▶ sys's `sys__release_defer`)
     (type x)))
 
 ;; ── a prompt's chunk as rows: card 0 embeds them, hands every other card its rows, and runs its own ────────────────────
@@ -145,7 +147,9 @@
           (ai_qwen_3__attention_tiered_rows xs (nth MIXER_ROWS i) first h1s n GROUP)
           (ai_qwen_3__attention_rows xs (nth MIXER_ROWS i) first h1s n GROUP))))
 
-(defun (rows first n)
+;; a prompt's chunk over the group — llm_base's `decode_rows`, whose `rows` releases the chunk's deferred holds after it,
+;; as `position` releases a token's after `decode` (▶ lisp/llm_base.lisp)
+(defun (decode_rows first n)
   (let ((i 0) (s 1))
     (sys__node_array__set TP_POS 0 first)
     (sys__node_array__set TP_N 0 n)
@@ -154,6 +158,7 @@
     (while '(< i RUN) '(begin (mixer_rows_tp i first n) (mlp_rows_tp i n) (set! i (+ i 1))))
     (set! s 1)
     (while '(< s CARDS) '(begin (sys__answer__wait (nth TP_ASKED s)) (set! s (+ s 1))))
+    (sys__release_defer__release_queue)                ; a chunk's deferred holds, card 0's
     (type xs)))
 
 ;; every other card: zeros where card 0 has the chunk's embeddings, the group's reduce of them its rows, then its layers
@@ -178,6 +183,7 @@
                   (nn__matrix__mlp (nth H1S_OF (sys__worker__id)) (nth (nth MLP_ROWS_OF (sys__worker__id)) (nth TP_I (sys__worker__id)))
                                  (nth XS_OF (sys__worker__id)) (nth TP_N 0) GROUP))
               (sys__node_array__set TP_I (sys__worker__id) (+ (nth TP_I (sys__worker__id)) 1))))
+    (sys__release_defer__release_queue)                ; this card's deferred holds, a token's or a chunk's (▶ sys's `sys__release_defer`)
     (type x)))
 
 ;; what a card's closure form sees: the closure starter bindings, the bindings as they stand

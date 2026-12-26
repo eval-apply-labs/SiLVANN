@@ -22,11 +22,11 @@ What this class makes for the verbs:
 """
 import json
 import os
-import pickle
 
 import numpy as np
 
 from .model_folder import NL, Refused, program_file
+from .family_base import _half, expert_type, layer_lines
 
 # the block's matrices, by the pack's names, in the table's order
 MATRICES = (("attn.to_q.weight", "q"), ("attn.to_k.weight", "k"), ("attn.to_v.weight", "v"), ("attn.to_out.0.weight", "out"),
@@ -89,9 +89,6 @@ class Encoder:
         return rows, np.zeros(len(rows), bool)
 
 
-def _half(a):
-    return np.asarray(a, dtype="<f2").tobytes()
-
 
 def _plane(align, size):
     return (size + align - 1) // align * align
@@ -119,7 +116,7 @@ class QwenImage:
         self.MAX_ROWS, self.PREFIX_MAX, self.CHUNK, self.MAX_STEPS = int(max_rows), int(prefix_max), int(chunk), int(max_steps)
         if self.PREFIX_MAX >= self.MAX_ROWS:
             raise Refused("the prompt's most rows (%d) leave no room for a picture in %d" % (self.PREFIX_MAX, self.MAX_ROWS))
-        self.global_ = pickle.load(open(os.path.join(folder, "global.pkl"), "rb"))
+        self.global_ = NL.read_records(folder, "global")
         g = self.global_
         self.CONTEXT, self.CHANNELS = c["context_in_dim"], c["in_channels"]
         self.FREQ = int(g["time_text_embed.timestep_embedder.linear_1.weight"]["original_shape"][1])
@@ -191,23 +188,15 @@ class QwenImage:
     def device_params(self):
         """The boot's device section: small buffer pools — every row the verb reads is in a slot — and the collections, a
         layer a block (the index's layers are the blocks this machine holds)."""
-        types = "".join("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:%d\n"
-                        % (t, p.up_bytes, t, p.down_bytes, t, k) for t, p, k in self.collections)
+        types = "".join(expert_type(t, p.up_bytes, p.down_bytes, k) for t, p, k in self.collections)
         return ("nn__buffer_resid__size_bytes:1048576\nnn__buffer_resid__qty:2\n"
                 "nn__buffer_main__size_bytes:1048576\nnn__buffer_main__qty:2\n"
                 "nn__buffer_attn_out__size_bytes:1048576\nnn__buffer_attn_out__qty:2\n"
                 "nn__buffer_logits__size_bytes:1048576\nnn__buffer_logits__qty:1\n"
                 "nn__buffer_partials__size_bytes:1048576\nnn__buffer_partials__qty:1\n"
-                "nn__expert_cache_l1__size_mb:%d\n"
-                "nn__cartridge_sink__tokens:1\nnn__cartridge_sink__bytes_per_token_layer:64\n"
-                "nn__cartridge_tq4__tokens:1\nnn__cartridge_tq4__bytes_per_token_layer:64\n"
-                "nn__cartridge_tq6__tokens:1\nnn__cartridge_tq6__bytes_per_token_layer:64\n"
-                "nn__cartridge_fp32__tokens:1\nnn__cartridge_fp32__bytes_per_token_layer:64\n"
-                "nn__model__kv_cache_layers_fullattn:%d\nnn__model__kv_cache_layers_deltanet:0\n"
-                "nn__conversation__text_size_kb:4\nnn__deltanet_state__bytes_per_layer:64\n"
-                "nn__model__layer_types:%s\nnn__expert__types:%d\n%s"
-                % ((self.arena + (256 << 20)) >> 20, len(self.run_blocks), "f" * len(self.run_blocks), len(self.collections),
-                   types))
+                "nn__expert_cache_l1__size_mb:%d\n" % ((self.arena + (256 << 20)) >> 20)
+                + layer_lines(len(self.run_blocks), 0, "f" * len(self.run_blocks))
+                + "nn__expert__types:%d\n%s" % (len(self.collections), types))
 
     # ── ② the load ─────────────────────────────────────────────────────────────────────────────────────────────────
     def _order(self):

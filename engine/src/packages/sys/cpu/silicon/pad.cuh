@@ -36,8 +36,9 @@ typedef struct sys__pad {
     unsigned device;
     unsigned chunks;
     uint64_t chunk_bytes;
-    void*    base;
-    void*    base_card;
+    void*    base;          /* the region's pages, where the host reaches them */
+    void*    base_card;     /* ...and where the card does */
+    uint64_t region;        /* the region of the registered class it is over, held by the pad (▶ memory__abi.cuh) */
     bool     marks;         /* the family has marks; without, a copy is done when its call returns */
     void*    compute[2];    /* two marks on the card's compute queue, recorded by `mark_compute` */
     sys__pinned_ram_pad__chunk chunk[SYS__PAD__CHUNKS_MAX];
@@ -84,8 +85,7 @@ static void sys__pinned_ram_pad__zzprivate_drop(sys__pad* p) {
         if (y->channel != 0) sys__side_channel__close(p->family, y->channel);
         y->channel = 0;
     }
-    if (p->base != 0) sys__host_ram__free(p->family, p->base);
-    const sys__pad none = {};
+    const sys__pad none = {};       /* the memory is the region's: it goes with the region's last hold */
     *p = none;
 }
 
@@ -106,11 +106,15 @@ static inline bool sys__pinned_ram_pad__zzprivate_reach(sys__pad* p, unsigned wa
     return ok;
 }
 
-/* ⭐ A CARD'S PAD OPENED — `up` chunks up and `down` down, each `chunk_bytes`, pinned at once — on the card's own worker.
- * The same shape again is the pad already there; another shape replaces it once nothing holds it. */
-static bool sys__pinned_ram_pad__open(sys__silicon_family__id family, unsigned device, unsigned up, unsigned down, uint64_t chunk_bytes) {
+/* ⭐ A CARD'S PAD OPENED — `up` chunks up and `down` down, each `chunk_bytes` — over memory the card reaches already: `host`
+ * where the host reaches it and `card` where the card does (a region of the registered class, ▶ memory__abi.cuh, v4 part 3
+ * M4), on the card's own worker. The same shape again is the pad already there, over the memory it has; another shape
+ * replaces it once nothing holds it. */
+static bool sys__pinned_ram_pad__open(sys__silicon_family__id family, unsigned device, unsigned up, unsigned down, uint64_t chunk_bytes,
+                                      void* host, void* card) {
     const unsigned chunks = up + down;
-    if (up == 0u || down == 0u || chunks > SYS__PAD__CHUNKS_MAX || chunk_bytes == 0ull || (chunk_bytes & 4095ull) != 0ull)
+    if (up == 0u || down == 0u || chunks > SYS__PAD__CHUNKS_MAX || chunk_bytes == 0ull || (chunk_bytes & 4095ull) != 0ull
+        || host == 0 || card == 0)
         return false;
     sys__pad* p = sys__pinned_ram_pad__of(family, device);
     if (p != 0 && p->way[SYS__PAD__UP].count == up && p->way[SYS__PAD__DOWN].count == down && p->chunk_bytes == chunk_bytes)
@@ -128,7 +132,9 @@ static bool sys__pinned_ram_pad__open(sys__silicon_family__id family, unsigned d
     if (p == 0) return false;
     if (p->base != 0) sys__pinned_ram_pad__zzprivate_drop(p);
     p->family = family; p->device = device; p->chunks = chunks; p->chunk_bytes = chunk_bytes;
-    bool ok = sys__host_ram__allocate_mapped(family, &p->base, &p->base_card, (size_t)(chunks * chunk_bytes));
+    p->base = host;
+    p->base_card = card;
+    bool ok = true;
     for (unsigned w = 0u; w < 2u && ok; ++w) ok = sys__side_channel__open(family, &p->way[w].channel);
     /* marks where the family has them: the first refused says it has none */
     p->marks = ok && sys__mark__open(family, &p->way[0].mark[0]);

@@ -30,11 +30,10 @@ import io
 import json
 import math
 import os
-import pickle
 
 import numpy as np
 
-from .model_folder import Refused
+from .model_folder import NL, Refused
 
 # the Qwen 3.5 repositories' preprocessor_config.json, which the packs do not carry (one for the three sizes)
 PROCESSOR = {"min_pixels": 65536, "max_pixels": 16777216, "image_mean": (0.5, 0.5, 0.5), "image_std": (0.5, 0.5, 0.5)}
@@ -135,7 +134,7 @@ class Vision:
     def _weights(self):
         """The tower's weights from global.pkl, decoded once, as floats."""
         if self._w is None:
-            g = pickle.load(open(os.path.join(self.folder.path, "global.pkl"), "rb"))
+            g = NL.read_records(self.folder.path, "global")
             w = {}
             for name in [k for k in g if k.startswith("model.visual.")]:
                 w[name[len("model.visual."):]] = decoded(g.pop(name)).astype(np.float32)

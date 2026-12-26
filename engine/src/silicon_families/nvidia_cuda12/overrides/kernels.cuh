@@ -6,6 +6,7 @@
 
 /* What this file needs, named where a reader — and an editor — can follow it. */
 #include <stdint.h>
+#include <stdlib.h>         /* getenv, for the order's arm */
 
 #define NVIDIA_CUDA12__ZZPACKAGE_WARP 32u
 
@@ -130,6 +131,37 @@ static __device__ __forceinline__ void nvidia_cuda12__zzpackage_levels4_pairs(ui
     }
     h[0] = __byte_perm(lo[0], hi[0], 0x5140u); h[1] = __byte_perm(lo[0], hi[0], 0x7362u);
     h[2] = __byte_perm(lo[1], hi[1], 0x5140u); h[3] = __byte_perm(lo[1], hi[1], 0x7362u);
+}
+
+/* ⭐ THE TILES' ORDER (NN-328): tile `b` of a GEMM of `bands` bands of matrix rows by `along` tiles of pairs, as `*band`, `*at`. The
+ *   bands go in groups of `group`; within a group the band moves fastest, then the pairs' tile, so the blocks running at once
+ *   share a few bands' rows and a few tiles of `x`, and each tile of `x` is read once a group, not once a band. `group` 1 is
+ *   the bands one at a time with the pairs fastest. The order decides only which block answers a tile when, never a tile's
+ *   sums, so every group gives the same bytes. `MEASURED` the reason (the Precision, RTX 5060 Ti, Nsight Compute, NN-328): with
+ *   the pairs fastest, wo_b's 5,120 × 8,192 at 8,192 pairs read 5.3 GB from DRAM a call in the fast tile and 2.6 GB in the int8
+ *   tile — its `x` once a band — against 0.76 and 0.06 GB at 2,048 pairs, where `x` sits in the 32 MB L2. */
+static __host__ __device__ __forceinline__ void nvidia_cuda12__zzpackage_tile_at(uint64_t b, uint64_t along, uint64_t bands, uint64_t group,
+                                                                                 uint64_t* at, uint64_t* band) {
+    const uint64_t g = group > 0u ? group : 1u, per = g * along, first = (b / per) * g;
+    const uint64_t here = bands - first < g ? bands - first : g, i = b % per;
+    *band = first + i % here; *at = i / here;
+}
+/* The group for a GEMM whose `x` is `x_bytes` over `bands` bands: 1 while all of `x` fits in three quarters of the card's L2 — the
+ *   pairs fastest then read each operand once, `x` staying while each band's rows go past them in the rest — else 4 bands.
+ *   `MEASURED` (the Precision, RTX 5060 Ti, 32 MB of L2, PEAK_SWEEP's seven shapes at 512 – 16,384 pairs,
+ *   measurements/2026-12-23_nn328_cuda_large_precision.md): against the best of the groups 1, 4, 8, 16 and half the L2's worth of
+ *   bands at each of the 84 points, this rule is within 4 % everywhere; `x` the whole L2 with the pairs fastest, 0.89; half the
+ *   L2's worth of bands, 32 – 102, as little as 0.54. The L2 asked once a device. */
+static inline uint64_t nvidia_cuda12__zzpackage_tile_group(uint64_t x_bytes, uint64_t bands) {
+    static int known[64], l2[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 1u;
+    if (!known[dev]) {
+        if (cudaDeviceGetAttribute(&l2[dev], cudaDevAttrL2CacheSize, dev) != cudaSuccess) l2[dev] = 0;
+        known[dev] = 1;
+    }
+    uint64_t g = l2[dev] > 0 && x_bytes > (uint64_t)l2[dev] / 4u * 3u ? 4u : 1u;
+    return g < bands ? g : (bands > 0u ? bands : 1u);
 }
 
 /* ⭐ SIXTEEN BYTES INTO SHARED MEMORY WITHOUT A REGISTER — `cp.async`, Ampere's (`sm_80`) and on: the copy is issued and

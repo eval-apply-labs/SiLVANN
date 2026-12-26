@@ -17,12 +17,15 @@
 #include "kda.cuh"
 #include "hyper.cuh"
 #include "gated.cuh"
+#include "int8_fast.cuh"
 
 /* Into nn's table, once, when the family is first asked for it. */
 static inline void nvidia_cuda12__override_doors(nn__dispatcher* nn) {
-    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16            = nn_nvidia_cuda12__vector__matrix_multiply_vector_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16     = nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16 = nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16            = nn_nvidia_cuda12__vector__matrix_multiply_vector_tq_tqfp16_fp16_armed;
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16     = nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16_armed;
+    nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16 = nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16_armed;
+    nn->nn__vector__products_tq_tqfp16_fp16 = nn_nvidia_cuda12__vector__products_tq_tqfp16_fp16;
+    nn->nn__vector__products = nn_nvidia_cuda12__vector__products;
     nn->nn__vector__hadamard_rotate      = nn_nvidia_cuda12__vector__hadamard_rotate;
     nn->nn__vector__hadamard_blocks      = nn_nvidia_cuda12__vector__hadamard_blocks;
     nn->nn__matrix__hadamard_ladder = nn_nvidia_cuda12__matrix__hadamard_ladder;
@@ -52,10 +55,24 @@ static inline void nvidia_cuda12__override_doors(nn__dispatcher* nn) {
     nn->nn__matrix__attention_set                   = nn_nvidia_cuda12__matrix__attention_set;
     nn->nn__matrix__attention_limits                = nn_nvidia_cuda12__matrix__attention_limits;
     nn->nn__result__argmax_fp16               = nn_nvidia_cuda12__result__argmax_fp16;
-    nn->nn__expert__rows          = nn_nvidia_cuda12__expert__rows;
-    nn->nn__expert__rows_sum      = nn_nvidia_cuda12__expert__rows_sum;
-    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16        = nn_nvidia_cuda12__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16;
+    nn->nn__expert__rows          = nn_nvidia_cuda12__expert__rows_armed;
+    nn->nn__expert__rows_sum      = nn_nvidia_cuda12__expert__rows_sum_armed;
+    nn->nn__expert__rows_sum_grouped = nn_nvidia_cuda12__expert__rows_sum_grouped_armed;
+    nn->nn__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16 = nn_nvidia_cuda12__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16 = nn_nvidia_cuda12__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16;
+    nn->nn__expert__rows_sum_fast_int8_tq8 = nn_nvidia_cuda12__expert__rows_sum_fast_int8_tq8;
+    nn->nn__expert__rows_sum_fast_int8_tq4 = nn_nvidia_cuda12__expert__rows_sum_fast_int8_tq4;
+    nn->nn__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16 = nn_nvidia_cuda12__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16 = nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16 = nn_nvidia_cuda12__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16        = nn_nvidia_cuda12__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16_armed;
     nn->nn__expert__rows_reduce   = nn_nvidia_cuda12__expert__rows_reduce;
+    nn->nn__matrix__matrix_multiply_fast_fp16_fp16_fp16 = nn_nvidia_cuda12__matrix__matrix_multiply_fast_fp16_fp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_tq8_tqfp16_fp16 = nn_nvidia_cuda12__matrix__matrix_multiply_fast_tq8_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_tq4_tqfp16_fp16 = nn_nvidia_cuda12__matrix__matrix_multiply_fast_tq4_tqfp16_fp16;
+    nn->nn__expert__rows_sum_fast_tq8 = nn_nvidia_cuda12__expert__rows_sum_fast_tq8;
+    nn->nn__expert__rows_sum_fast_tq4 = nn_nvidia_cuda12__expert__rows_sum_fast_tq4;
+    nn->nn__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16 = nn_nvidia_cuda12__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16;
     nn->nn__convolution__unfold_rows          = nn_nvidia_cuda12__convolution__unfold_rows;
     nn->nn__convolution__step_rows    = nn_nvidia_cuda12__convolution__step_rows;
     nn->nn__vector__top_k         = nn_nvidia_cuda12__vector__top_k;
@@ -84,6 +101,7 @@ static inline void nvidia_cuda12__override_doors(nn__dispatcher* nn) {
     nn->nn__vector__attention_hyper_connection_post_fp32               = nn_nvidia_cuda12__vector__attention_hyper_connection_post_fp32;
     nn->nn__matrix__attention_hyper_connection_post                    = nn_nvidia_cuda12__matrix__attention_hyper_connection_post;
     nn->nn__matrix__attention_hyper_connection_post_fp32               = nn_nvidia_cuda12__matrix__attention_hyper_connection_post_fp32;
+    nn->nn__vector__engram_gate_fp32                                   = nn_nvidia_cuda12__vector__engram_gate_fp32;
     nn->nn__vector__attention_index_scores                  = nn_nvidia_cuda12__vector__attention_index_scores;
     nn->nn__matrix__attention_index_scores             = nn_nvidia_cuda12__matrix__attention_index_scores;
     nn->nn__vector__attention_index_select                  = nn_nvidia_cuda12__vector__attention_index_select;

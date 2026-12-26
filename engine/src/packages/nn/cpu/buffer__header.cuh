@@ -80,6 +80,9 @@ static __device__ inline bool nn__buffer__zzpackage_carve(uint64_t span_at, uint
 static __device__ SYS__NOINLINE void nn__buffer__zzpackage_release_internal(sys__heap_node* head,
                                                                           uint64_t* releaser_stack);
 
+/* `(nn__buffer__create_block class region bytes count)` — a buffer class made by the program over a region. */
+static sys__heap_node nn_abi__buffer__create_block(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx);
+SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__buffer__create_block);
 /* `(nn__buffer__getnew  size)` — the smallest class that fits, or an error. */
 static __device__ SYS__NOINLINE void nn_abi__buffer__getnew(sys__heap_node* base, uint64_t form);
 SYS__ENGINE__ABI__ENTRY_DECLARE(nn_abi__buffer__getnew);

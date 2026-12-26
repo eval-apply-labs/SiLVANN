@@ -66,6 +66,17 @@ typedef struct {
     sys__heap_node* heap_host;
     sys__heap_node* heap_card;
     uint64_t        heap_nodes;
+    /* ⭐ WHICH CALLS DEFER — THE CALL DECIDES (⚖ 2026-12-24 *"for the async commands i would like to pass the release
+     *   deferral current list, so if it needs a later release it will place itself there, if it is synchronous it will
+     *   not use it and if it async but has no release deferral list it will wait synchronously until it is done"*).
+     *   `queued` is the calling thread's word its family sets whenever it queues work on the bound card — a launch, a
+     *   fill, a queued copy (`sys__device__queued_word`); null where the family queues none (the processors finish a
+     *   verb's work before it returns). `release_defer` is the worker's current deferral list — the slot of the
+     *   thread's `sys__release_defer` list — or null for none. The bridge hands both to every verb and reads the word
+     *   after the call: nothing queued, the form's holds go as they always went; queued with a list, they are moved
+     *   onto it; queued with none, the call waits for its card before it returns (▶ `sys__release_defer`). */
+    uint32_t*       queued;
+    uint64_t*       release_defer;
 } sys__engine__ctx;
 
 #endif /* SILVANN__PACKAGES_SYS_CONTRACTS_OBJECTS_VERB_ABI_CUH */

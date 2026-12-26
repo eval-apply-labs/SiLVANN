@@ -46,7 +46,7 @@ static inline float x86_avx2__zzpackage_row_scale(const uint8_t* scales, uint64_
     return _cvtsh_ss((uint16_t)((uint32_t)scales[r * 2u] | ((uint32_t)scales[r * 2u + 1u] << 8)));
 }
 /* A GEMM row's scale: its own, or none at 16 bits, where a code is the weight (the routers). */
-static inline float x86_avx2__zzprivate_gemm_scale(const uint8_t* scales, uint64_t d, uint64_t r) {
+static inline float x86_avx2__zzpackage_gemm_scale(const uint8_t* scales, uint64_t d, uint64_t r) {
     return d == 16u ? 1.0f : x86_avx2__zzpackage_row_scale(scales, r);
 }
 static inline void x86_avx2__zzpackage_write(const x86_avx2__gemv_call* c, uint64_t r, float sum) {
@@ -96,9 +96,9 @@ static void x86_avx2__zzprivate_int8_4(void* a) {
 }
 
 /* ── the call's own scratch: x widened or quantised, grown as needed, one a calling thread ─────────── */
-static __thread float*  x86_avx2__zzprivate_xf = 0;
-static __thread int8_t* x86_avx2__zzprivate_xq = 0;
-static __thread float*  x86_avx2__zzprivate_xs = 0;
+static __thread float*  x86_avx2__zzpackage_xf = 0;
+static __thread int8_t* x86_avx2__zzpackage_xq = 0;
+static __thread float*  x86_avx2__zzpackage_xs = 0;
 static __thread uint64_t x86_avx2__zzprivate_x_room = 0;
 static __thread float*   x86_avx2__zzprivate_rows_room = 0;
 static __thread uint64_t x86_avx2__zzprivate_rows_room_n = 0;
@@ -112,10 +112,10 @@ static sys_os__key   x86_avx2__zzprivate_scratch_key;
 static sys_os__once x86_avx2__zzprivate_scratch_once = SYS_OS__ONCE_INIT;
 static void x86_avx2__zzprivate_scratch_free(void* held) {
     (void)held;
-    sys_os__memory__aligned_free(x86_avx2__zzprivate_xf);
-    sys_os__memory__aligned_free(x86_avx2__zzprivate_xq); sys_os__memory__aligned_free(x86_avx2__zzprivate_xs);
+    sys_os__memory__aligned_free(x86_avx2__zzpackage_xf);
+    sys_os__memory__aligned_free(x86_avx2__zzpackage_xq); sys_os__memory__aligned_free(x86_avx2__zzpackage_xs);
     sys_os__memory__aligned_free(x86_avx2__zzprivate_rows_room);
-    x86_avx2__zzprivate_xf = 0; x86_avx2__zzprivate_xq = 0; x86_avx2__zzprivate_xs = 0;
+    x86_avx2__zzpackage_xf = 0; x86_avx2__zzpackage_xq = 0; x86_avx2__zzpackage_xs = 0;
     x86_avx2__zzprivate_x_room = 0; x86_avx2__zzprivate_rows_room = 0; x86_avx2__zzprivate_rows_room_n = 0;
 }
 static void x86_avx2__zzprivate_scratch_key_make(void) {
@@ -126,15 +126,15 @@ static inline void x86_avx2__zzprivate_scratch_held(void) {
     sys_os__key__set(x86_avx2__zzprivate_scratch_key, (void*)1);
 }
 
-static inline bool x86_avx2__zzprivate_x_room_for(uint64_t columns) {
+static inline bool x86_avx2__zzpackage_x_room_for(uint64_t columns) {
     if (columns <= x86_avx2__zzprivate_x_room) return true;
     x86_avx2__zzprivate_scratch_held();
-    sys_os__memory__aligned_free(x86_avx2__zzprivate_xf);
-    sys_os__memory__aligned_free(x86_avx2__zzprivate_xq); sys_os__memory__aligned_free(x86_avx2__zzprivate_xs);
-    x86_avx2__zzprivate_xf = (float*)sys_os__memory__aligned(64, ((columns * 4u + 63u) / 64u) * 64u);
-    x86_avx2__zzprivate_xq = (int8_t*)sys_os__memory__aligned(64, ((columns + 63u) / 64u) * 64u);
-    x86_avx2__zzprivate_xs = (float*)sys_os__memory__aligned(64, ((columns / 32u * 4u + 64u) / 64u) * 64u);
-    x86_avx2__zzprivate_x_room = (x86_avx2__zzprivate_xf && x86_avx2__zzprivate_xq && x86_avx2__zzprivate_xs)
+    sys_os__memory__aligned_free(x86_avx2__zzpackage_xf);
+    sys_os__memory__aligned_free(x86_avx2__zzpackage_xq); sys_os__memory__aligned_free(x86_avx2__zzpackage_xs);
+    x86_avx2__zzpackage_xf = (float*)sys_os__memory__aligned(64, ((columns * 4u + 63u) / 64u) * 64u);
+    x86_avx2__zzpackage_xq = (int8_t*)sys_os__memory__aligned(64, ((columns + 63u) / 64u) * 64u);
+    x86_avx2__zzpackage_xs = (float*)sys_os__memory__aligned(64, ((columns / 32u * 4u + 64u) / 64u) * 64u);
+    x86_avx2__zzprivate_x_room = (x86_avx2__zzpackage_xf && x86_avx2__zzpackage_xq && x86_avx2__zzpackage_xs)
                                ? columns : 0u;
     return x86_avx2__zzprivate_x_room != 0u;
 }
@@ -159,7 +159,7 @@ static inline float* x86_avx2__zzprivate_rows_scratch(uint64_t floats) {
  *   12 experts 1024 x 2048, 16 pairs): 250 GFLOP/s generic, 294 tuned. Tuning orders and picks instructions; any processor
  *   with the four extensions runs the code. */
 #define X86_AVX2__ZZPRIVATE_AVX512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,tune=skylake-avx512")))
-static bool x86_avx2__zzprivate_wide = false;    /* the processor has AVX-512 F, BW, VL and DQ, and it was not refused */
+static bool x86_avx2__zzpackage_wide = false;    /* the processor has AVX-512 F, BW, VL and DQ, and it was not refused */
 static bool x86_avx2__zzprivate_wide8 = false;   /* ...and the 8-bit levels are symmetric, as the 8-bit bodies need */
 static X86_AVX2__ZZPRIVATE_AVX512 void x86_avx2__zzprivate_exact_512(void* a);
 static X86_AVX2__ZZPRIVATE_AVX512 void x86_avx2__zzprivate_groups_512(void* a);
@@ -172,14 +172,14 @@ static X86_AVX2__ZZPRIVATE_AVX512 void x86_avx2__zzprivate_expert_groups_512(voi
 #define X86_AVX2__ZZPRIVATE_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,tune=skylake-avx512")))
 #define X86_AVX2__ZZPRIVATE_I8_512(name)  x86_avx2__zzpackage_##name##_512
 #define X86_AVX2__ZZPRIVATE_I8_VNNI(name) x86_avx2__zzpackage_##name##_vnni
-static bool x86_avx2__zzprivate_vnni = false;    /* ...and AVX-512 VNNI, and `SILVANN_CPU_VNNI` is not `0` */
+static bool x86_avx2__zzpackage_vnni = false;    /* ...and AVX-512 VNNI, and `SILVANN_CPU_VNNI` is not `0` */
 static X86_AVX2__ZZPRIVATE_AVX512 void X86_AVX2__ZZPRIVATE_I8_512(int8_4)(void* a);
 static X86_AVX2__ZZPRIVATE_VNNI void X86_AVX2__ZZPRIVATE_I8_VNNI(int8_4)(void* a);
 static X86_AVX2__ZZPRIVATE_AVX512 void x86_avx2__zzprivate_split_512(float* to, const uint16_t* x, uint64_t n);
 
 /* `n` halves of `x` widened into `xf`. */
 static inline void x86_avx2__zzprivate_widen_x(const uint16_t* values, uint64_t length) {
-    for (uint64_t k = 0; k < length; ++k) x86_avx2__zzprivate_xf[k] = _cvtsh_ss(values[k]);
+    for (uint64_t k = 0; k < length; ++k) x86_avx2__zzpackage_xf[k] = _cvtsh_ss(values[k]);
 }
 /* How many blocks to cut a call's rows into: a few a thread, so a slow one does not hold the rest.
  * ⛔⛔ NEVER NONE: a socket's pool is sized at boot to the cores then free, and on a busy machine that is ZERO — its
@@ -187,7 +187,7 @@ static inline void x86_avx2__zzprivate_widen_x(const uint16_t* values, uint64_t 
  *   beside a busy card or busy CPUs, GLM's experts on the CPUs were silently skipped — the layer added whatever its
  *   output buffer held — and the decode came out different, and exactly repeatable, against a quiet boot's. With an
  *   empty pool the caller runs the blocks itself (▶ `x86_avx2__zzprivate_run_body`), slowly and correctly. */
-static inline uint32_t x86_avx2__zzprivate_blocks_for(uint64_t rows) {
+static inline uint32_t x86_avx2__zzpackage_blocks_for(uint64_t rows) {
     const uint32_t threads = x86_avx2__zzpackage_threads();
     const uint64_t want = 4ull * (threads > 0u ? threads : 1u);
     return (uint32_t)(rows < want ? rows : want);
@@ -197,7 +197,7 @@ static inline uint32_t x86_avx2__zzprivate_blocks_for(uint64_t rows) {
 #define X86_AVX2__ZZPRIVATE_UNIT     64u
 #define X86_AVX2__ZZPRIVATE_UNIT_512 64u
 static inline uint64_t x86_avx2__zzprivate_unit(void) {
-    return x86_avx2__zzprivate_wide ? X86_AVX2__ZZPRIVATE_UNIT_512 : X86_AVX2__ZZPRIVATE_UNIT;
+    return x86_avx2__zzpackage_wide ? X86_AVX2__ZZPRIVATE_UNIT_512 : X86_AVX2__ZZPRIVATE_UNIT;
 }
 static inline uint64_t x86_avx2__zzprivate_units(uint64_t rows, uint64_t unit) { return (rows + unit - 1u) / unit; }
 /* The plain GEMV's unit on AVX-512. */
@@ -271,16 +271,16 @@ static void nn_x86_avx2__vector__matrix_multiply_vector_tq_tqfp16_fp16(uint16_t*
     const uint64_t row_bytes = nn__turboquant__row_bytes(bits, columns);
     const bool fits = (bits == 4u || bits == 8u || bits == 16u) && columns % 32u == 0u && row_bytes % 16u == 0u
                    && row_bytes != 0u && rows <= weights_room / row_bytes && (bits == 16u || rows <= scales_room / 2u)
-                   && x86_avx2__zzprivate_x_room_for(columns);
+                   && x86_avx2__zzpackage_x_room_for(columns);
     if (!fits) { nn_base__vector__matrix_multiply_vector_tq_tqfp16_fp16(out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed); return; }
     x86_avx2__zzpackage_start();
     x86_avx2__zzprivate_widen_x(values, columns);
-    x86_avx2__zzprivate_up_lay(x86_avx2__zzprivate_xf, 1u, columns, (uint32_t)bits);
-    x86_avx2__gemv_call c = { out, weights, scales, row_bytes, rows, columns, bits, x86_avx2__zzprivate_xf, 0, 0, overflowed };
+    x86_avx2__zzprivate_up_lay(x86_avx2__zzpackage_xf, 1u, columns, (uint32_t)bits);
+    x86_avx2__gemv_call c = { out, weights, scales, row_bytes, rows, columns, bits, x86_avx2__zzpackage_xf, 0, 0, overflowed };
     for (int i = 0; i < 3; ++i) c.up[i] = x86_avx2__zzprivate_up_x[i];
-    const uint64_t unit = x86_avx2__zzprivate_wide ? x86_avx2__zzprivate_exact_unit_512() : X86_AVX2__ZZPRIVATE_UNIT;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(x86_avx2__zzprivate_units(rows, unit)),
-                            x86_avx2__zzprivate_wide ? x86_avx2__zzprivate_exact_512 : x86_avx2__zzprivate_exact, &c);
+    const uint64_t unit = x86_avx2__zzpackage_wide ? x86_avx2__zzprivate_exact_unit_512() : X86_AVX2__ZZPRIVATE_UNIT;
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(x86_avx2__zzprivate_units(rows, unit)),
+                            x86_avx2__zzpackage_wide ? x86_avx2__zzprivate_exact_512 : x86_avx2__zzprivate_exact, &c);
 }
 
 /* A block `x[0..n)` quantised into `q` as nn's definition says — its largest magnitude over 127 the scale, each element
@@ -312,7 +312,7 @@ static inline float x86_avx2__zzprivate_quantise_run(const uint16_t* values, int
 /* `x` quantised a block of 32 at a time into the call's scratch, as nn's int8 gemv says. */
 static inline void x86_avx2__zzprivate_quantise_x(const uint16_t* values, uint64_t columns) {
     for (uint64_t b = 0; b < columns / 32u; ++b)
-        x86_avx2__zzprivate_xs[b] = x86_avx2__zzprivate_quantise_run(values + b * 32u, x86_avx2__zzprivate_xq + b * 32u, 32u);
+        x86_avx2__zzpackage_xs[b] = x86_avx2__zzprivate_quantise_run(values + b * 32u, x86_avx2__zzpackage_xq + b * 32u, 32u);
 }
 
 /* ⭐ THE int8 GEMV: 4 bits (the levels through one `pshufb`); anything else is the generic door. x is
@@ -323,13 +323,13 @@ static void nn_x86_avx2__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(uint
     const uint64_t row_bytes = nn__turboquant__row_bytes(bits, columns);
     const bool fits = bits == 4u && columns % 32u == 0u && row_bytes % 16u == 0u
                    && row_bytes != 0u && rows <= weights_room / row_bytes && rows <= scales_room / 2u
-                   && x86_avx2__zzprivate_x_room_for(columns);
+                   && x86_avx2__zzpackage_x_room_for(columns);
     if (!fits) { nn_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16(out, weights, weights_room, scales, scales_room, values, bits, rows, columns, overflowed); return; }
     x86_avx2__zzpackage_start();
     x86_avx2__zzprivate_quantise_x(values, columns);
-    x86_avx2__gemv_call c = { out, weights, scales, row_bytes, rows, columns, bits, 0, x86_avx2__zzprivate_xq, x86_avx2__zzprivate_xs, overflowed };
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(rows),
-                            x86_avx2__zzprivate_vnni ? X86_AVX2__ZZPRIVATE_I8_VNNI(int8_4) : x86_avx2__zzprivate_wide ? X86_AVX2__ZZPRIVATE_I8_512(int8_4)
+    x86_avx2__gemv_call c = { out, weights, scales, row_bytes, rows, columns, bits, 0, x86_avx2__zzpackage_xq, x86_avx2__zzpackage_xs, overflowed };
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(rows),
+                            x86_avx2__zzpackage_vnni ? X86_AVX2__ZZPRIVATE_I8_VNNI(int8_4) : x86_avx2__zzpackage_wide ? X86_AVX2__ZZPRIVATE_I8_512(int8_4)
                             : x86_avx2__zzprivate_int8_4, &c);
 }
 
@@ -369,7 +369,7 @@ static inline float x86_avx2__zzprivate_dot8(const uint8_t* row, const float* xf
     }
     return x86_avx2__zzpackage_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
 }
-static inline void x86_avx2__zzprivate_tables4(__m256i* tlo, __m256i* thi) {
+static inline void x86_avx2__zzpackage_tables4(__m256i* tlo, __m256i* thi) {
     const uint16_t* lev = nn_base__turboquant__levels(4u);
     uint8_t lo_b[16], hi_b[16];
     for (int i = 0; i < 16; ++i) { lo_b[i] = (uint8_t)lev[i]; hi_b[i] = (uint8_t)(lev[i] >> 8); }
@@ -548,18 +548,18 @@ static inline bool x86_avx2__zzprivate_groups_fit(const nn__matrix_groups* gate,
     return true;
 }
 static void nn_x86_avx2__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, uint64_t columns, unsigned int* overflowed) {
-    if (!x86_avx2__zzprivate_groups_fit(&gate, columns) || !x86_avx2__zzprivate_x_room_for(columns)) {
+    if (!x86_avx2__zzprivate_groups_fit(&gate, columns) || !x86_avx2__zzpackage_x_room_for(columns)) {
         nn_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16(out, gate, values, columns, overflowed); return;
     }
     x86_avx2__zzpackage_start();
     x86_avx2__zzprivate_widen_x(values, columns);
     { uint32_t ds = 0u; for (uint64_t i = 0u; i < gate.count; ++i) ds |= (uint32_t)gate.d[i];
-      x86_avx2__zzprivate_up_lay(x86_avx2__zzprivate_xf, 1u, columns, ds); }
+      x86_avx2__zzprivate_up_lay(x86_avx2__zzpackage_xf, 1u, columns, ds); }
     uint64_t units = 0u;
     for (uint64_t i = 0u; i < gate.count; ++i) units += x86_avx2__zzprivate_units(gate.rows[i], x86_avx2__zzprivate_unit());
-    x86_avx2__groups_call c = { out, gate, x86_avx2__zzprivate_xf, 0, 0, 0, columns, overflowed };
+    x86_avx2__groups_call c = { out, gate, x86_avx2__zzpackage_xf, 0, 0, 0, columns, overflowed };
     for (int i = 0; i < 3; ++i) c.up[i] = x86_avx2__zzprivate_up_x[i];
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(units), x86_avx2__zzprivate_wide ? x86_avx2__zzprivate_groups_512 : x86_avx2__zzprivate_groups, &c);
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(units), x86_avx2__zzpackage_wide ? x86_avx2__zzprivate_groups_512 : x86_avx2__zzprivate_groups, &c);
 }
 
 /* ⭐ THE GROUPS OVER `n` INPUTS (NN-161): each input through the one-input door above — input `k` at `x + k·cols`, its
@@ -575,23 +575,23 @@ static void nn_x86_avx2__matrix__matrix_multiply_grouped_tq_tqfp16_fp16(uint16_t
 }
 static void nn_x86_avx2__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values, const uint16_t* weight,
                                                const uint16_t* residual, uint64_t rows, uint64_t columns, unsigned int* overflowed) {
-    if (!x86_avx2__zzprivate_groups_fit(&gate, columns) || !x86_avx2__zzprivate_x_room_for(gate.count * columns)) {
+    if (!x86_avx2__zzprivate_groups_fit(&gate, columns) || !x86_avx2__zzpackage_x_room_for(gate.count * columns)) {
         nn_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16(out, gate, values, weight, residual, rows, columns, overflowed); return;
     }
     x86_avx2__zzpackage_start();
     x86_avx2__zzprivate_widen_x(values, gate.count * columns);
     { uint32_t ds = 0u; for (uint64_t i = 0u; i < gate.count; ++i) ds |= (uint32_t)gate.d[i];
-      x86_avx2__zzprivate_up_lay(x86_avx2__zzprivate_xf, gate.count, columns, ds); }
-    x86_avx2__groups_call c = { out, gate, x86_avx2__zzprivate_xf, weight, residual, rows, columns, overflowed };
+      x86_avx2__zzprivate_up_lay(x86_avx2__zzpackage_xf, gate.count, columns, ds); }
+    x86_avx2__groups_call c = { out, gate, x86_avx2__zzpackage_xf, weight, residual, rows, columns, overflowed };
     for (int i = 0; i < 3; ++i) c.up[i] = x86_avx2__zzprivate_up_x[i];
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(x86_avx2__zzprivate_units(rows, x86_avx2__zzprivate_unit())),
-                            x86_avx2__zzprivate_wide ? x86_avx2__zzprivate_groups_sum_512 : x86_avx2__zzprivate_groups_sum, &c);
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(x86_avx2__zzprivate_units(rows, x86_avx2__zzprivate_unit())),
+                            x86_avx2__zzpackage_wide ? x86_avx2__zzprivate_groups_sum_512 : x86_avx2__zzprivate_groups_sum, &c);
 }
 /* ⭐ THE WEIGHTED SUM OVER `length` INPUTS (NN-238, the shared down over a chunk's rows): each input through the one-input
  *   door above, `out`, `values`, `weight` and `residual` each `k` strides on — input `k` the one-input door's bytes, as nn's
  *   contract asks, and `length` inputs the cost of `length` one-input calls. One body answers both widths' doors: the
  *   one-input door reads each group's width from the groups. */
-static void x86_avx2__zzprivate_groups_sum_inputs(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate, const uint16_t* values,
+static void x86_avx2__zzpackage_groups_sum_inputs(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate, const uint16_t* values,
                                                   uint64_t values_stride, const uint16_t* weight, uint64_t weight_stride,
                                                   const uint16_t* residual, uint64_t residual_stride, uint64_t rows, uint64_t columns,
                                                   uint64_t length, unsigned int* overflowed) {
@@ -604,14 +604,14 @@ static void nn_x86_avx2__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16(uin
                                                                             uint64_t values_stride, const uint16_t* weight, uint64_t weight_stride,
                                                                             const uint16_t* residual, uint64_t residual_stride, uint64_t rows,
                                                                             uint64_t columns, uint64_t length, unsigned int* overflowed) {
-    x86_avx2__zzprivate_groups_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual, residual_stride,
+    x86_avx2__zzpackage_groups_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual, residual_stride,
                                           rows, columns, length, overflowed);
 }
 static void nn_x86_avx2__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16(uint16_t* out, uint64_t out_stride, nn__matrix_groups gate, const uint16_t* values,
                                                                             uint64_t values_stride, const uint16_t* weight, uint64_t weight_stride,
                                                                             const uint16_t* residual, uint64_t residual_stride, uint64_t rows,
                                                                             uint64_t columns, uint64_t length, unsigned int* overflowed) {
-    x86_avx2__zzprivate_groups_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual, residual_stride,
+    x86_avx2__zzpackage_groups_sum_inputs(out, out_stride, gate, values, values_stride, weight, weight_stride, residual, residual_stride,
                                           rows, columns, length, overflowed);
 }
 
@@ -662,9 +662,9 @@ static inline void x86_avx2__zzprivate_quantise_vectors(const uint16_t* values, 
         uint32_t largest = 0u;
         for (uint32_t k = 0u; k < 8u; ++k) largest = lanes[k] > largest ? lanes[k] : largest;
         const float m = nn_base__expert__int8_vector_largest(largest), inverse = nn_base__expert__int8_vector_inverse(m);
-        x86_avx2__zzprivate_xs[i] = m;
+        x86_avx2__zzpackage_xs[i] = m;
         const __m256 inv = _mm256_set1_ps(inverse), half = _mm256_set1_ps(0.5f), sign = _mm256_set1_ps(-0.0f);
-        int8_t* q = x86_avx2__zzprivate_xq + i * columns;
+        int8_t* q = x86_avx2__zzpackage_xq + i * columns;
         for (uint64_t c = 0u; c < columns; c += 8u) {
             const __m256 t = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(v + c))), inv);
             const __m256i r = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_andnot_ps(sign, t), half));
@@ -723,39 +723,39 @@ static void x86_avx2__zzprivate_groups_sum_i8v(void* a) {
 }
 static void nn_x86_avx2__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
                                                                                        uint64_t columns, unsigned int* overflowed) {
-    if (!x86_avx2__zzprivate_groups_i8_fit(&gate, columns) || !x86_avx2__zzprivate_x_room_for(columns)) {
+    if (!x86_avx2__zzprivate_groups_i8_fit(&gate, columns) || !x86_avx2__zzpackage_x_room_for(columns)) {
         nn_base__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16(out, gate, values, columns, overflowed); return;
     }
     x86_avx2__zzpackage_start();
     x86_avx2__zzprivate_quantise_vectors(values, 1u, columns);
     uint64_t total = 0u;
     for (uint64_t i = 0u; i < gate.count; ++i) total += gate.rows[i];
-    x86_avx2__groups_i8_call c = { out, gate, x86_avx2__zzprivate_xq, x86_avx2__zzprivate_xs, 0, 0, total, columns, overflowed };
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(total), x86_avx2__zzprivate_groups_i8v, &c);
+    x86_avx2__groups_i8_call c = { out, gate, x86_avx2__zzpackage_xq, x86_avx2__zzpackage_xs, 0, 0, total, columns, overflowed };
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(total), x86_avx2__zzprivate_groups_i8v, &c);
 }
 static void nn_x86_avx2__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16(uint16_t* out, nn__matrix_groups gate, const uint16_t* values,
                                                                                            const uint16_t* weight, const uint16_t* residual, uint64_t rows,
                                                                                            uint64_t columns, unsigned int* overflowed) {
-    if (!x86_avx2__zzprivate_groups_i8_fit(&gate, columns) || !x86_avx2__zzprivate_x_room_for(gate.count * columns)) {
+    if (!x86_avx2__zzprivate_groups_i8_fit(&gate, columns) || !x86_avx2__zzpackage_x_room_for(gate.count * columns)) {
         nn_base__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16(out, gate, values, weight, residual, rows, columns, overflowed); return;
     }
     x86_avx2__zzpackage_start();
     x86_avx2__zzprivate_quantise_vectors(values, gate.count, columns);
-    x86_avx2__groups_i8_call c = { out, gate, x86_avx2__zzprivate_xq, x86_avx2__zzprivate_xs, weight, residual, rows, columns, overflowed, 0 };
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(rows), x86_avx2__zzprivate_groups_sum_i8v, &c);
+    x86_avx2__groups_i8_call c = { out, gate, x86_avx2__zzpackage_xq, x86_avx2__zzpackage_xs, weight, residual, rows, columns, overflowed, 0 };
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(rows), x86_avx2__zzprivate_groups_sum_i8v, &c);
 }
 static void nn_x86_avx2__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16(float* products, nn__matrix_groups gate, const uint16_t* values,
                                                                                                 const uint16_t* weight, uint64_t slots, uint64_t stride,
                                                                                                 uint64_t first, uint64_t rows, uint64_t columns) {
-    if (!x86_avx2__zzprivate_groups_i8_fit(&gate, columns) || !x86_avx2__zzprivate_x_room_for(gate.count * columns)) {
+    if (!x86_avx2__zzprivate_groups_i8_fit(&gate, columns) || !x86_avx2__zzpackage_x_room_for(gate.count * columns)) {
         nn_base__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16(products, gate, values, weight, slots, stride, first, rows, columns);
         return;
     }
     for (uint64_t i = 0u; i < gate.count; ++i) products[slots * stride + gate.out_at[i]] = _cvtsh_ss(weight[gate.out_at[i]]);   /* the weights beside */
     x86_avx2__zzpackage_start();
     x86_avx2__zzprivate_quantise_vectors(values, gate.count, columns);
-    x86_avx2__groups_i8_call c = { 0, gate, x86_avx2__zzprivate_xq, x86_avx2__zzprivate_xs, weight, 0, rows, columns, 0, products, stride, first };
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(rows), x86_avx2__zzprivate_groups_sum_i8v, &c);
+    x86_avx2__groups_i8_call c = { 0, gate, x86_avx2__zzpackage_xq, x86_avx2__zzpackage_xs, weight, 0, rows, columns, 0, products, stride, first };
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(rows), x86_avx2__zzprivate_groups_sum_i8v, &c);
 }
 
 /* ── THE ROTATION: an fp32 butterfly a 512-block, a block a pool block, rounded to a half once ───────────── */
@@ -948,6 +948,71 @@ static void nn_x86_avx2__vector__clamp_silu_multiply(uint16_t* act, const uint16
     x86_avx2__swiglu_call c = { act, gu, pairs, length, limit, overflowed };
     x86_avx2__zzpackage_run((uint32_t)((pairs * length + X86_AVX2__ZZPRIVATE_SWIGLU_RUN - 1u) / X86_AVX2__ZZPRIVATE_SWIGLU_RUN),
                             x86_avx2__zzprivate_swiglu_clamped, &c);
+}
+
+/* ⭐ THE PLAIN SWIGLUS AND THE COPY, A RUN OF ELEMENTS A POOL BLOCK (NN-323). nn's bodies give element `i` to block
+ *   `i mod blocks` — on a card neighbouring lanes take neighbouring elements, so a wave writes in order — and a block here
+ *   is a thread, so every line of the output was written by as many threads as it has elements: 32 halves, 32 writers,
+ *   each taking the line from the last. `MEASURED` on the EPYC 9755's socket 0 (`SILVANN_X86_PROFILE=1`, the 4B's
+ *   prompt, measurements/2026-12-22_x86_pool_epyc9755.md): nn's `vector__silu_multiply` over 512 rows of 9216 took 5.5 ms
+ *   a call at 32 threads and 30 ms at 127, and its `vector__copy` 0.75 and 8.4 ms. Here a block takes a run of
+ *   X86_AVX2__ZZPRIVATE_SWIGLU_RUN elements in order (a copy X86_AVX2__ZZPRIVATE_RUN_HALVES), each element computed as nn's
+ *   body computes it, with nn's own conversions and exponential, in the same order — so the bytes are nn's body's. */
+typedef struct x86_avx2__silu_call {
+    uint16_t* out; const uint16_t* gate; const uint16_t* up; uint64_t pairs, n; unsigned int* over;
+} x86_avx2__silu_call;
+/* Elements [first, end) of `pairs` swiglus of `n`: element i is pair i / n's, its gate at `gate + p·stride + j` and its up
+ *   at `up + p·stride + j` — the vector's (one pair, the stride unused) or the matrix's (gate and up side by side). */
+static inline void x86_avx2__zzprivate_silu_run(const x86_avx2__silu_call* c, uint64_t stride, uint64_t first, uint64_t end) {
+    for (uint64_t i = first; i < end;) {
+        const uint64_t p = i / c->n, stop = (p + 1u) * c->n < end ? (p + 1u) * c->n : end;
+        const uint16_t* g = c->gate + p * stride - p * c->n;
+        const uint16_t* u = c->up + p * stride - p * c->n;
+        for (; i < stop; ++i) {
+            const float raw     = nn__silicon__half_to_float(g[i]);
+            const float clamped = (raw < -88.0f) ? -88.0f : ((raw > 88.0f) ? 88.0f : raw);
+            const float silu    = clamped / (1.0f + nn_base__float__exp(-clamped));
+            c->out[i] = nn_base__half__from_float(silu * nn__silicon__half_to_float(u[i]), c->over);
+        }
+    }
+}
+static void x86_avx2__zzprivate_silu_vector(void* a) {
+    const x86_avx2__silu_call* c = (const x86_avx2__silu_call*)a;
+    const uint64_t all = c->n, first = (uint64_t)nn__silicon__block() * X86_AVX2__ZZPRIVATE_SWIGLU_RUN;
+    x86_avx2__zzprivate_silu_run(c, 0u, first, first + X86_AVX2__ZZPRIVATE_SWIGLU_RUN < all ? first + X86_AVX2__ZZPRIVATE_SWIGLU_RUN : all);
+}
+static void x86_avx2__zzprivate_silu_matrix(void* a) {
+    const x86_avx2__silu_call* c = (const x86_avx2__silu_call*)a;
+    const uint64_t all = c->pairs * c->n, first = (uint64_t)nn__silicon__block() * X86_AVX2__ZZPRIVATE_SWIGLU_RUN;
+    x86_avx2__zzprivate_silu_run(c, 2u * c->n, first, first + X86_AVX2__ZZPRIVATE_SWIGLU_RUN < all ? first + X86_AVX2__ZZPRIVATE_SWIGLU_RUN : all);
+}
+static void nn_x86_avx2__vector__silu_multiply(uint16_t* out, const uint16_t* gate, const uint16_t* up, uint64_t length,
+                                               unsigned int* overflowed) {
+    if (length == 0u) { nn_base__vector__silu_multiply(out, gate, up, length, overflowed); return; }
+    x86_avx2__silu_call c = { out, gate, up, 1u, length, overflowed };
+    x86_avx2__zzpackage_run((uint32_t)((length + X86_AVX2__ZZPRIVATE_SWIGLU_RUN - 1u) / X86_AVX2__ZZPRIVATE_SWIGLU_RUN),
+                            x86_avx2__zzprivate_silu_vector, &c);
+}
+static void nn_x86_avx2__matrix__silu_multiply(uint16_t* out, const uint16_t* gu, uint64_t pairs, uint64_t length,
+                                               unsigned int* overflowed) {
+    if (pairs == 0u || length == 0u) { nn_base__matrix__silu_multiply(out, gu, pairs, length, overflowed); return; }
+    x86_avx2__silu_call c = { out, gu, gu + length, pairs, length, overflowed };
+    x86_avx2__zzpackage_run((uint32_t)((pairs * length + X86_AVX2__ZZPRIVATE_SWIGLU_RUN - 1u) / X86_AVX2__ZZPRIVATE_SWIGLU_RUN),
+                            x86_avx2__zzprivate_silu_matrix, &c);
+}
+static void x86_avx2__zzprivate_copy(void* a) {
+    const x86_avx2__pointwise_call* c = (const x86_avx2__pointwise_call*)a;
+    const uint64_t first = (uint64_t)nn__silicon__block() * X86_AVX2__ZZPRIVATE_RUN_HALVES;
+    const uint64_t end = first + X86_AVX2__ZZPRIVATE_RUN_HALVES < c->n ? first + X86_AVX2__ZZPRIVATE_RUN_HALVES : c->n;
+    memcpy(c->z + first, c->x + first, (size_t)(2u * (end - first)));
+}
+static void nn_x86_avx2__vector__copy(uint16_t* out, const uint16_t* in, uint64_t length) {
+    if (length <= X86_AVX2__ZZPRIVATE_CALLER_HALVES || (out < in + length && in < out + length)) {
+        nn_base__vector__copy(out, in, length);
+        return;
+    }
+    x86_avx2__pointwise_call c = { out, in, 0, length, 0 };
+    x86_avx2__zzpackage_run((uint32_t)((length + X86_AVX2__ZZPRIVATE_RUN_HALVES - 1u) / X86_AVX2__ZZPRIVATE_RUN_HALVES), x86_avx2__zzprivate_copy, &c);
 }
 
 /* ── THE DELTANET STEP: a head a pool block, eight of its state's columns at a time ──────────────────────── */
@@ -1185,14 +1250,14 @@ static void nn_x86_avx2__deltanet__conv_step(uint16_t* out, uint16_t* window, co
  *   prompt tiles, 256 rows: 0.06-0.12 TFLOP/s against the experts' 0.22). A block of pairs whose `x` fits half the L2
  *   (as the processor reports it, 256 KiB where it does not), at least twelve, goes through every row of the block's run
  *   before the next; a row's dots are the same arithmetic, so the answer is the same bits. */
-static uint64_t x86_avx2__zzprivate_l2 = 256u * 1024u;
+static uint64_t x86_avx2__zzpackage_l2 = 256u * 1024u;
 /* ⛳ THE INT8 GEMM'S ROW OF LEVELS ON THE STACK AT THE ROW'S OWN WIDTH (`cols` bytes): a frame of the widest row would be
  *   probed a page at a time on every call where GCC's stack-clash protection is on (by default here), and a buffer a thread
  *   in its place was slower — the int8 GEMM's weighted sums 368 -> 574 us (`MEASURED`, the sweep). The float GEMM's six
  *   decoded rows, 768 KiB at the widest, take the thread's scratch (`x86_avx2__zzprivate_rows_scratch`), fetched once a
  *   tile. */
 static inline uint64_t x86_avx2__zzprivate_pair_block(uint64_t columns) {
-    const uint64_t fit = x86_avx2__zzprivate_l2 / 2u / (columns * 4u);
+    const uint64_t fit = x86_avx2__zzpackage_l2 / 2u / (columns * 4u);
     return fit < 12u ? 12u : fit - fit % 12u;
 }
 
@@ -1204,7 +1269,7 @@ typedef struct x86_avx2__rows_call {
 } x86_avx2__rows_call;
 
 /* Row `r` of a matrix decoded into `wf`, `cols` floats. */
-static inline void x86_avx2__zzprivate_decode_row(uint64_t d, const uint8_t* row, uint64_t columns, float* wf, __m256i tlo, __m256i thi) {
+static inline void x86_avx2__zzpackage_decode_row(uint64_t d, const uint8_t* row, uint64_t columns, float* wf, __m256i tlo, __m256i thi) {
     if (d == 16u) {
         for (uint64_t k = 0; k < columns; k += 8u)
             _mm256_store_ps(wf + k, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row + 2u * k))));
@@ -1260,7 +1325,7 @@ static inline void x86_avx2__zzprivate_row_pairs(uint64_t d, const uint8_t* row,
         }
         return;
     }
-    x86_avx2__zzprivate_decode_row(d, row, columns, wf, tlo, thi);
+    x86_avx2__zzpackage_decode_row(d, row, columns, wf, tlo, thi);
     for (uint64_t j = 0; j < count; ++j)
         x86_avx2__zzprivate_put(x86_avx2__zzprivate_dotf(wf, xf + j * columns, columns) * scale, rows, weight, j, out_rows, r, out, acc, overflowed);
 }
@@ -1299,7 +1364,7 @@ static inline void x86_avx2__zzprivate_rows3_pairs(uint64_t d, const uint8_t* co
     }
     const float* wf[3];
     for (uint64_t a = 0; a < X86_AVX2__ZZPRIVATE_TILE_ROWS2; ++a) {
-        x86_avx2__zzprivate_decode_row(d, row[a], columns, room + a * columns, tlo, thi);
+        x86_avx2__zzpackage_decode_row(d, row[a], columns, room + a * columns, tlo, thi);
         wf[a] = room + a * columns;
     }
     for (uint64_t j = 0; j < count; j += 4u) {
@@ -1317,7 +1382,7 @@ static inline void x86_avx2__zzprivate_rows3_pairs(uint64_t d, const uint8_t* co
 }
 static void x86_avx2__zzprivate_expert_rows(void* a) {
     const x86_avx2__rows_call* c = (const x86_avx2__rows_call*)a;
-    __m256i tlo, thi; x86_avx2__zzprivate_tables4(&tlo, &thi);
+    __m256i tlo, thi; x86_avx2__zzpackage_tables4(&tlo, &thi);
     const uint64_t b = nn__silicon__block(), n = nn__silicon__blocks();
     const uint64_t r0 = c->out_rows * b / n, r1 = c->out_rows * (b + 1u) / n, row_bytes = c->cols * c->d / 8u;
     const uint64_t block = x86_avx2__zzprivate_pair_block(c->cols);
@@ -1327,19 +1392,19 @@ static void x86_avx2__zzprivate_expert_rows(void* a) {
         for (; r + X86_AVX2__ZZPRIVATE_TILE_ROWS2 <= r1; r += X86_AVX2__ZZPRIVATE_TILE_ROWS2) {
             const uint8_t* row[3]; float scale[3];
             for (uint64_t a = 0; a < X86_AVX2__ZZPRIVATE_TILE_ROWS2; ++a) {
-                row[a] = c->weights + (r + a) * row_bytes; scale[a] = x86_avx2__zzprivate_gemm_scale(c->luts, c->d, r + a);
+                row[a] = c->weights + (r + a) * row_bytes; scale[a] = x86_avx2__zzpackage_gemm_scale(c->luts, c->d, r + a);
             }
             x86_avx2__zzprivate_rows3_pairs(c->d, row, scale, c->xf + j0 * c->cols, c->rows + 2u * j0, c->w, m, c->cols, c->out_rows, r,
                                             c->out, c->acc, c->over, tlo, thi);
         }
         for (; r < r1; ++r)
-            x86_avx2__zzprivate_row_pairs(c->d, c->weights + r * row_bytes, x86_avx2__zzprivate_gemm_scale(c->luts, c->d, r), c->xf + j0 * c->cols,
+            x86_avx2__zzprivate_row_pairs(c->d, c->weights + r * row_bytes, x86_avx2__zzpackage_gemm_scale(c->luts, c->d, r), c->xf + j0 * c->cols,
                                           c->rows + 2u * j0, c->w, m, c->cols, c->out_rows, r, c->out, c->acc, c->over, tlo, thi);
     }
 }
 static void x86_avx2__zzprivate_expert_groups(void* a) {
     const x86_avx2__rows_call* c = (const x86_avx2__rows_call*)a;
-    __m256i tlo, thi; x86_avx2__zzprivate_tables4(&tlo, &thi);
+    __m256i tlo, thi; x86_avx2__zzpackage_tables4(&tlo, &thi);
     const uint64_t b = nn__silicon__block(), n = nn__silicon__blocks();
     const uint64_t t0 = c->total * b / n, t1 = c->total * (b + 1u) / n;
     uint64_t i = 0u, base = 0u;
@@ -1351,13 +1416,13 @@ static void x86_avx2__zzprivate_expert_groups(void* a) {
         if (t + X86_AVX2__ZZPRIVATE_TILE_ROWS2 <= t1 && r + X86_AVX2__ZZPRIVATE_TILE_ROWS2 <= c->g.out_rows[i]) {   /* three rows of one matrix */
             const uint8_t* row[3]; float scale[3];
             for (uint64_t a = 0; a < X86_AVX2__ZZPRIVATE_TILE_ROWS2; ++a) {
-                row[a] = codes + (r + a) * row_bytes; scale[a] = x86_avx2__zzprivate_gemm_scale(luts, c->g.d[i], r + a);
+                row[a] = codes + (r + a) * row_bytes; scale[a] = x86_avx2__zzpackage_gemm_scale(luts, c->g.d[i], r + a);
             }
             x86_avx2__zzprivate_rows3_pairs(c->g.d[i], row, scale, c->xf + c->xf_at[i], c->rows + 2u * c->g.pairs_at[i], 0, c->g.pairs[i],
                                             c->cols, c->g.out_rows[i], r, c->out + c->g.out_at[i], 0, c->over, tlo, thi);
             t += X86_AVX2__ZZPRIVATE_TILE_ROWS2;
         } else {
-            x86_avx2__zzprivate_row_pairs(c->g.d[i], codes + r * row_bytes, x86_avx2__zzprivate_gemm_scale(luts, c->g.d[i], r), c->xf + c->xf_at[i],
+            x86_avx2__zzprivate_row_pairs(c->g.d[i], codes + r * row_bytes, x86_avx2__zzpackage_gemm_scale(luts, c->g.d[i], r), c->xf + c->xf_at[i],
                                           c->rows + 2u * c->g.pairs_at[i], 0, c->g.pairs[i], c->cols, c->g.out_rows[i], r,
                                           c->out + c->g.out_at[i], 0, c->over, tlo, thi);
             t += 1u;
@@ -1370,7 +1435,7 @@ static inline void x86_avx2__zzprivate_widen_pairs(float* xf, const uint16_t* va
                                                    uint64_t columns) {
     for (uint64_t j = 0; j < count; ++j) {
         const uint16_t* xr = values + (uint64_t)rows[2u * j] * columns;
-        if (x86_avx2__zzprivate_wide && d == 4u) { x86_avx2__zzprivate_split_512(xf + j * columns, xr, columns); continue; }
+        if (x86_avx2__zzpackage_wide && d == 4u) { x86_avx2__zzprivate_split_512(xf + j * columns, xr, columns); continue; }
         for (uint64_t k = 0; k < columns; k += 8u)
             _mm256_storeu_ps(xf + j * columns + k, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(xr + k))));
     }
@@ -1383,32 +1448,32 @@ static void nn_x86_avx2__expert__rows(uint16_t* out, const uint8_t* weights, uin
                                            uint64_t columns, unsigned int* overflowed) {
     const uint64_t row_bytes = columns * d / 8u;
     if (!x86_avx2__zzprivate_gemm_fit(d, columns) || count == 0u || out_rows > weights_room / row_bytes || (d != 16u && out_rows > scales_room / 2u)
-     || !x86_avx2__zzprivate_x_room_for(count * columns)) {
+     || !x86_avx2__zzpackage_x_room_for(count * columns)) {
         nn_base__expert__rows(out, weights, weights_room, scales, scales_room, values, rows, count, d, out_rows, columns, overflowed); return;
     }
     x86_avx2__zzpackage_start();
-    x86_avx2__zzprivate_widen_pairs(x86_avx2__zzprivate_xf, values, rows, count, d, columns);
+    x86_avx2__zzprivate_widen_pairs(x86_avx2__zzpackage_xf, values, rows, count, d, columns);
     x86_avx2__rows_call c = {};
-    c.out = out; c.weights = weights; c.luts = scales; c.xf = x86_avx2__zzprivate_xf; c.rows = rows;
+    c.out = out; c.weights = weights; c.luts = scales; c.xf = x86_avx2__zzpackage_xf; c.rows = rows;
     c.count = count; c.d = d; c.out_rows = out_rows; c.cols = columns; c.over = overflowed;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(out_rows),
-                            x86_avx2__zzprivate_wide ? x86_avx2__zzprivate_expert_rows_512 : x86_avx2__zzprivate_expert_rows, &c);
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(out_rows),
+                            x86_avx2__zzpackage_wide ? x86_avx2__zzprivate_expert_rows_512 : x86_avx2__zzprivate_expert_rows, &c);
 }
 static void nn_x86_avx2__expert__rows_sum(float* acc, const uint8_t* weights, uint64_t weights_room, const uint8_t* scales, uint64_t scales_room,
                                                const uint16_t* values, const uint32_t* rows, const uint16_t* weight, uint64_t count, uint64_t d,
                                                uint64_t out_rows, uint64_t columns) {
     const uint64_t row_bytes = columns * d / 8u;
     if (!x86_avx2__zzprivate_gemm_fit(d, columns) || count == 0u || out_rows > weights_room / row_bytes || (d != 16u && out_rows > scales_room / 2u)
-     || !x86_avx2__zzprivate_x_room_for(count * columns)) {
+     || !x86_avx2__zzpackage_x_room_for(count * columns)) {
         nn_base__expert__rows_sum(acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns); return;
     }
     x86_avx2__zzpackage_start();
-    x86_avx2__zzprivate_widen_pairs(x86_avx2__zzprivate_xf, values, rows, count, d, columns);
+    x86_avx2__zzprivate_widen_pairs(x86_avx2__zzpackage_xf, values, rows, count, d, columns);
     x86_avx2__rows_call c = {};
-    c.acc = acc; c.weights = weights; c.luts = scales; c.xf = x86_avx2__zzprivate_xf; c.rows = rows; c.w = weight;
+    c.acc = acc; c.weights = weights; c.luts = scales; c.xf = x86_avx2__zzpackage_xf; c.rows = rows; c.w = weight;
     c.count = count; c.d = d; c.out_rows = out_rows; c.cols = columns;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(out_rows),
-                            x86_avx2__zzprivate_wide ? x86_avx2__zzprivate_expert_rows_512 : x86_avx2__zzprivate_expert_rows, &c);
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(out_rows),
+                            x86_avx2__zzpackage_wide ? x86_avx2__zzprivate_expert_rows_512 : x86_avx2__zzprivate_expert_rows, &c);
 }
 static void nn_x86_avx2__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16(uint16_t* out, nn__expert_groups gate, const uint16_t* values, const uint32_t* rows, uint64_t columns,
                                              unsigned int* overflowed) {
@@ -1418,18 +1483,18 @@ static void nn_x86_avx2__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16(ui
         fit = x86_avx2__zzprivate_gemm_fit(gate.d[i], columns) && gate.out_rows[i] != 0u;
         total += gate.out_rows[i]; pairs += gate.pairs[i];
     }
-    if (!fit || !x86_avx2__zzprivate_x_room_for(pairs * columns)) { nn_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16(out, gate, values, rows, columns, overflowed); return; }
+    if (!fit || !x86_avx2__zzpackage_x_room_for(pairs * columns)) { nn_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16(out, gate, values, rows, columns, overflowed); return; }
     x86_avx2__zzpackage_start();
     x86_avx2__rows_call c = {};
     uint64_t placed = 0u;
     for (uint64_t i = 0u; i < gate.count; ++i) {
         c.xf_at[i] = placed * columns;
-        x86_avx2__zzprivate_widen_pairs(x86_avx2__zzprivate_xf + placed * columns, values, rows + 2u * gate.pairs_at[i], gate.pairs[i], gate.d[i], columns);
+        x86_avx2__zzprivate_widen_pairs(x86_avx2__zzpackage_xf + placed * columns, values, rows + 2u * gate.pairs_at[i], gate.pairs[i], gate.d[i], columns);
         placed += gate.pairs[i];
     }
-    c.out = out; c.xf = x86_avx2__zzprivate_xf; c.rows = rows; c.cols = columns; c.over = overflowed; c.g = gate; c.total = total;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(total),
-                            x86_avx2__zzprivate_wide ? x86_avx2__zzprivate_expert_groups_512 : x86_avx2__zzprivate_expert_groups, &c);
+    c.out = out; c.xf = x86_avx2__zzpackage_xf; c.rows = rows; c.cols = columns; c.over = overflowed; c.g = gate; c.total = total;
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(total),
+                            x86_avx2__zzpackage_wide ? x86_avx2__zzprivate_expert_groups_512 : x86_avx2__zzprivate_expert_groups, &c);
 }
 
 /* ── THE EXPERT-MAJOR GEMM IN int8 WITH ONE SCALE A VECTOR — nn's A GEMM doors (`…_int8_tq4_…`) (NN-272's A, ▶
@@ -1545,9 +1610,9 @@ static void x86_avx2__zzprivate_expert_groups_i8v(void* a) {
  *   -> 51 us; the weighted sum 2048 x 512 of 19 pairs 241-246 -> 135-138 us. A block's rows are whole rows, so the
  *   answer is the same bits however many there are. */
 #define X86_AVX2__ZZPRIVATE_INT8_ROUND (1ull << 19)        /* products a thread a round */
-static inline uint32_t x86_avx2__zzprivate_int8_blocks(uint64_t rows, uint64_t products) {
+static inline uint32_t x86_avx2__zzpackage_int8_blocks(uint64_t rows, uint64_t products) {
     const uint32_t found = x86_avx2__zzpackage_threads();
-    const uint64_t threads = found > 0u ? found : 1u;       /* never none: ▶ `x86_avx2__zzprivate_blocks_for` */
+    const uint64_t threads = found > 0u ? found : 1u;       /* never none: ▶ `x86_avx2__zzpackage_blocks_for` */
     uint64_t rounds = products / (threads * X86_AVX2__ZZPRIVATE_INT8_ROUND);
     rounds = rounds < 1u ? 1u : (rounds > 4u ? 4u : rounds);
     return (uint32_t)(rows < threads * rounds ? rows : threads * rounds);
@@ -1565,14 +1630,14 @@ static inline bool x86_avx2__zzprivate_quantise_pairs_vector(x86_avx2__int8_call
         if ((uint64_t)rows[2u * j] < lo) lo = rows[2u * j];
         if ((uint64_t)rows[2u * j] + 1u > hi) hi = (uint64_t)rows[2u * j] + 1u;
     }
-    if (pairs == 0u || !x86_avx2__zzprivate_x_room_for((hi - lo) * columns)) return false;
-    c->x = values; c->xq = x86_avx2__zzprivate_xq; c->xs = x86_avx2__zzprivate_xs; c->cols = columns; c->x0 = lo; c->nx = hi - lo;
+    if (pairs == 0u || !x86_avx2__zzpackage_x_room_for((hi - lo) * columns)) return false;
+    c->x = values; c->xq = x86_avx2__zzpackage_xq; c->xs = x86_avx2__zzpackage_xs; c->cols = columns; c->x0 = lo; c->nx = hi - lo;
     if (c->nx * columns <= X86_AVX2__ZZPRIVATE_INT8_QUANTISE_HERE) {
         for (uint64_t r = 0u; r < c->nx; ++r)
             c->xs[r] = x86_avx2__zzprivate_quantise_one(values + (lo + r) * columns, c->xq + r * columns, columns);
         return true;
     }
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(c->nx), x86_avx2__zzprivate_quantise_rows_vector, c);
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(c->nx), x86_avx2__zzprivate_quantise_rows_vector, c);
     return true;
 }
 static inline bool x86_avx2__zzprivate_int8_vector_fit(uint64_t d, uint64_t columns) {
@@ -1590,7 +1655,7 @@ static void nn_x86_avx2__expert__rows_sum_int8_tq4(float* acc, const uint8_t* we
         nn_base__expert__rows_sum_int8_tq4(acc, weights, weights_room, scales, scales_room, values, rows, weight, count, d, out_rows, columns); return;
     }
     c.acc = acc; c.weights = weights; c.luts = scales; c.rows = rows; c.w = weight; c.count = count; c.out_rows = out_rows;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_int8_blocks(out_rows, out_rows * count * columns), x86_avx2__zzprivate_expert_rows_i8v, &c);
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_int8_blocks(out_rows, out_rows * count * columns), x86_avx2__zzprivate_expert_rows_i8v, &c);
 }
 static void nn_x86_avx2__matrix__matrix_multiply_grouped_pairs_int8_tq4_tqfp16_fp16(uint16_t* out, nn__expert_groups gate, const uint16_t* values,
                                                                                       const uint32_t* rows, uint64_t columns, unsigned int* overflowed) {
@@ -1607,7 +1672,7 @@ static void nn_x86_avx2__matrix__matrix_multiply_grouped_pairs_int8_tq4_tqfp16_f
         nn_base__matrix__matrix_multiply_grouped_pairs_int8_tq4_tqfp16_fp16(out, gate, values, rows, columns, overflowed); return;
     }
     c.out = out; c.rows = rows; c.g = gate; c.total = total; c.over = overflowed;
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_int8_blocks(total, products), x86_avx2__zzprivate_expert_groups_i8v, &c);
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_int8_blocks(total, products), x86_avx2__zzprivate_expert_groups_i8v, &c);
 }
 
 /* ── THE ROTATION A HEAD AT A TIME — `nn__vector__hadamard_blocks`, a butterfly a block ─────────────────────────────────────────
@@ -1645,7 +1710,7 @@ static void nn_x86_avx2__vector__hadamard_blocks(uint16_t* out, const uint16_t* 
         return;
     }
     x86_avx2__hblocks_call c = { out, in, sign, length, block, inverse, overflowed };
-    x86_avx2__zzpackage_run(x86_avx2__zzprivate_blocks_for(length / block), x86_avx2__zzprivate_hblocks, &c);
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(length / block), x86_avx2__zzprivate_hblocks, &c);
 }
 
 /* ══ ⭐⭐ THE SAME DOORS ON AVX-512 — installed over the AVX2 bodies when the processor has AVX-512 F, BW, VL and DQ ═════════
@@ -2153,12 +2218,12 @@ static X86_AVX2__ZZPRIVATE_AVX512 void x86_avx2__zzprivate_expert_rows_512(void*
         for (; r + X86_AVX2__ZZPRIVATE_TILE_ROWS <= r1; r += X86_AVX2__ZZPRIVATE_TILE_ROWS) {
             const uint8_t* row[6]; float scale[6];
             for (uint64_t a = 0; a < X86_AVX2__ZZPRIVATE_TILE_ROWS; ++a) {
-                row[a] = c->weights + (r + a) * row_bytes; scale[a] = x86_avx2__zzprivate_gemm_scale(c->luts, c->d, r + a);
+                row[a] = c->weights + (r + a) * row_bytes; scale[a] = x86_avx2__zzpackage_gemm_scale(c->luts, c->d, r + a);
             }
             x86_avx2__zzprivate_rows6_pairs_512(c->d, row, scale, xf, rows, c->w, m, c->cols, c->out_rows, r, c->out, c->acc, c->over, t4, t8);
         }
         for (; r < r1; ++r)
-            x86_avx2__zzprivate_row_pairs_512(c->d, c->weights + r * row_bytes, x86_avx2__zzprivate_gemm_scale(c->luts, c->d, r), xf, rows, c->w,
+            x86_avx2__zzprivate_row_pairs_512(c->d, c->weights + r * row_bytes, x86_avx2__zzpackage_gemm_scale(c->luts, c->d, r), xf, rows, c->w,
                                               m, c->cols, c->out_rows, r, c->out, c->acc, c->over, t4, t8);
     }
 }
@@ -2176,13 +2241,13 @@ static X86_AVX2__ZZPRIVATE_AVX512 void x86_avx2__zzprivate_expert_groups_512(voi
         if (t + X86_AVX2__ZZPRIVATE_TILE_ROWS <= t1 && r + X86_AVX2__ZZPRIVATE_TILE_ROWS <= c->g.out_rows[i]) {   /* six rows of one matrix */
             const uint8_t* row[6]; float scale[6];
             for (uint64_t a = 0; a < X86_AVX2__ZZPRIVATE_TILE_ROWS; ++a) {
-                row[a] = codes + (r + a) * row_bytes; scale[a] = x86_avx2__zzprivate_gemm_scale(luts, c->g.d[i], r + a);
+                row[a] = codes + (r + a) * row_bytes; scale[a] = x86_avx2__zzpackage_gemm_scale(luts, c->g.d[i], r + a);
             }
             x86_avx2__zzprivate_rows6_pairs_512(c->g.d[i], row, scale, c->xf + c->xf_at[i], c->rows + 2u * c->g.pairs_at[i], 0, c->g.pairs[i],
                                                 c->cols, c->g.out_rows[i], r, c->out + c->g.out_at[i], 0, c->over, t4, t8);
             t += X86_AVX2__ZZPRIVATE_TILE_ROWS;
         } else {
-            x86_avx2__zzprivate_row_pairs_512(c->g.d[i], codes + r * row_bytes, x86_avx2__zzprivate_gemm_scale(luts, c->g.d[i], r), c->xf + c->xf_at[i],
+            x86_avx2__zzprivate_row_pairs_512(c->g.d[i], codes + r * row_bytes, x86_avx2__zzpackage_gemm_scale(luts, c->g.d[i], r), c->xf + c->xf_at[i],
                                               c->rows + 2u * c->g.pairs_at[i], 0, c->g.pairs[i], c->cols, c->g.out_rows[i], r,
                                               c->out + c->g.out_at[i], 0, c->over, t4, t8);
             t += 1u;
@@ -2447,13 +2512,13 @@ static inline void x86_avx2__zzprivate_attend_mix_run(x86_avx2__attend_call* c) 
 static inline bool x86_avx2__zzprivate_attend_fit(uint64_t query_heads, uint64_t key_value_heads, uint64_t head_dimension, uint64_t length, uint64_t d) {
     return key_value_heads != 0u && query_heads % key_value_heads == 0u && head_dimension != 0u && head_dimension % 32u == 0u
         && head_dimension <= X86_AVX2__ZZPRIVATE_ATTEND_WIDTH && length != 0u && (d == 0u || d == 4u || d == 8u)
-        && x86_avx2__zzprivate_x_room_for(query_heads * head_dimension);
+        && x86_avx2__zzpackage_x_room_for(query_heads * head_dimension);
 }
 /* The weights: the scores on the pool, then a block a query head for the softmax's first half. */
 static inline void x86_avx2__zzprivate_attend_weights(x86_avx2__attend_call* c, const uint16_t* query) {
     x86_avx2__zzpackage_start();
-    for (uint64_t i = 0; i < c->q_heads * c->head_dim; ++i) x86_avx2__zzprivate_xf[i] = _cvtsh_ss(query[i]);
-    c->qf = x86_avx2__zzprivate_xf;
+    for (uint64_t i = 0; i < c->q_heads * c->head_dim; ++i) x86_avx2__zzpackage_xf[i] = _cvtsh_ss(query[i]);
+    c->qf = x86_avx2__zzpackage_xf;
     const uint64_t runs = (c->length + X86_AVX2__ZZPRIVATE_ATTEND_SPAN - 1u) / X86_AVX2__ZZPRIVATE_ATTEND_SPAN;
     x86_avx2__zzpackage_run((uint32_t)(c->kv_heads * runs), x86_avx2__zzprivate_attend_scores, c);
     x86_avx2__zzpackage_run((uint32_t)c->q_heads, x86_avx2__zzprivate_attend_softmax, c);
@@ -2572,12 +2637,12 @@ static inline bool x86_avx2__zzprivate_causal_fit(uint64_t query_heads, uint64_t
 }
 static void nn_x86_avx2__matrix__attention_causal_scores_grouped(float* scores, const uint16_t* query, const uint16_t* keys, uint64_t query_heads,
                                                                uint64_t key_value_heads, uint64_t head_dimension, uint64_t first, uint64_t rows) {
-    if (!x86_avx2__zzprivate_causal_fit(query_heads, key_value_heads, head_dimension) || rows == 0u || !x86_avx2__zzprivate_x_room_for(rows * query_heads * head_dimension)) {
+    if (!x86_avx2__zzprivate_causal_fit(query_heads, key_value_heads, head_dimension) || rows == 0u || !x86_avx2__zzpackage_x_room_for(rows * query_heads * head_dimension)) {
         nn_base__matrix__attention_causal_scores_grouped(scores, query, keys, query_heads, key_value_heads, head_dimension, first, rows); return;
     }
     x86_avx2__zzpackage_start();
-    for (uint64_t i = 0; i < rows * query_heads * head_dimension; ++i) x86_avx2__zzprivate_xf[i] = _cvtsh_ss(query[i]);
-    x86_avx2__causal_call c = { scores, x86_avx2__zzprivate_xf, keys, 0, 0, 0, query_heads, key_value_heads, head_dimension, first, rows, first + rows };
+    for (uint64_t i = 0; i < rows * query_heads * head_dimension; ++i) x86_avx2__zzpackage_xf[i] = _cvtsh_ss(query[i]);
+    x86_avx2__causal_call c = { scores, x86_avx2__zzpackage_xf, keys, 0, 0, 0, query_heads, key_value_heads, head_dimension, first, rows, first + rows };
     const uint64_t runs = (first + rows + X86_AVX2__ZZPRIVATE_ATTEND_SPAN - 1u) / X86_AVX2__ZZPRIVATE_ATTEND_SPAN;
     x86_avx2__zzpackage_run((uint32_t)(key_value_heads * runs), x86_avx2__zzprivate_causal_scores, &c);
 }
@@ -2659,6 +2724,163 @@ static void nn_x86_avx2__vector__top_k(uint64_t* values, uint64_t stride, uint16
     for (uint64_t r = 0u; r < k; ++r) weights[r] = nn_base__half__from_float(nn__silicon__expf(picked[r] - picked[0]) / sum, &unreported);
 }
 
+/* ══ ⭐⭐ NN-314's PRODUCTS — fastGEMMint8 and fastGEMVint8 (▶ int8.cuh), fastGEMMfloat (▶ fast.cuh), and the arms in front of the
+ *   exact doors (▶ arms.cuh) ══ */
+#include "arms.cuh"
+
+/* ══ ⭐⭐ THE TYPED LIST OF PRODUCTS — `nn__vector__products` (src/docs/design/nn_six_products_contracts.md §2, §2b, §4, §5) ══
+ * nn's definition (`nn_base__vector__products_entries_body`), in the list's order, so two entries adding into one out land in
+ *   it — a run of exact entries over one input in one launch where none reads what another writes (▶ `products_joins`):
+ *   exact and fast float  a plain entry whose `b` is tq4, tq8 or halves in whole 32-column runs and whose `a` is halves: its rows
+ *                         a unit of 64 a pool block, each the exact GEMV's row in NN-290's order (▶ `up_row_il2`) through the
+ *                         view's stride, times the row's scale unfused (none for halves) — a GEMV's fast float answer is the
+ *                         exact one (§7);
+ *   fast int8             a plain entry whose `b` is tq4 or tq8 in whole rows and whose `a` is halves: fastGEMVint8 (▶ int8.cuh);
+ *   then each answer through the entry's steps and its one store (▶ `x86_avx2__zzpackage_products_finish`). Anything else — a
+ *   routed entry, a column view of `b` for int8, a tqint8 operand, another width — is nn's body over the entry's place. Where an
+ *   out is quantised, nn's second pass after every entry. */
+#define X86_AVX2__ZZPRIVATE_PRODUCTS_RUN 8u      /* entries a launch at the most */
+typedef struct x86_avx2__products_job {
+    const nn__products_entry* e;
+    const uint8_t* codes; const uint8_t* scales; uint64_t stride, rows, d, units;
+} x86_avx2__products_job;
+typedef struct x86_avx2__products_call {
+    x86_avx2__products_job job[X86_AVX2__ZZPRIVATE_PRODUCTS_RUN]; uint64_t count;
+    const nn__products_step* steps; const float* up[3]; uint64_t cols; unsigned int* over;
+} x86_avx2__products_call;
+/* A pool block: a run of the call's units of 64 rows, every entry's one after another, each row the exact GEMV's. */
+static void x86_avx2__zzprivate_products_exact(void* a) {
+    const x86_avx2__products_call* c = (const x86_avx2__products_call*)a;
+    float lf[16]; const uint16_t* lv = nn_base__turboquant__levels(4u);
+    for (int i = 0; i < 16; ++i) lf[i] = _cvtsh_ss(lv[i]);
+    const __m256 l0 = _mm256_loadu_ps(lf), l1 = _mm256_loadu_ps(lf + 8);
+    uint64_t units = 0u;
+    for (uint64_t i = 0u; i < c->count; ++i) units += x86_avx2__zzprivate_units(c->job[i].rows, X86_AVX2__ZZPRIVATE_UNIT);
+    uint64_t t0, t1; x86_avx2__zzprivate_block_units(units, &t0, &t1);
+    uint64_t i = 0u, base = 0u;
+    for (uint64_t t = t0; t < t1; ++t) {
+        while (t >= base + x86_avx2__zzprivate_units(c->job[i].rows, X86_AVX2__ZZPRIVATE_UNIT)) {
+            base += x86_avx2__zzprivate_units(c->job[i].rows, X86_AVX2__ZZPRIVATE_UNIT); ++i;
+        }
+        const x86_avx2__products_job* j = &c->job[i];
+        const float* xp = c->up[x86_avx2__zzprivate_up_index(j->d)];
+        for (uint64_t r = (t - base) * X86_AVX2__ZZPRIVATE_UNIT; r < (t - base + 1u) * X86_AVX2__ZZPRIVATE_UNIT && r < j->rows; ++r) {
+            const float dot = x86_avx2__zzprivate_up_row_il2(j->d, j->codes + r * j->stride, xp, j->units, l0, l1);
+            const float scaled = j->d == 16u ? dot : nn_base__float__multiply(dot, nn__silicon__half_to_float(
+                                     (uint16_t)((uint32_t)j->scales[r * 2u] | ((uint32_t)j->scales[r * 2u + 1u] << 8))));
+            x86_avx2__zzpackage_products_finish(j->e, c->steps, 0u, 0u, r, scaled, c->over);
+        }
+    }
+}
+/* An entry's `b` width for the exact rows: 4, 8 or 16 where it fits them (whole 32-column runs, `a` halves of `b`'s width), else 0. */
+static inline uint64_t x86_avx2__zzprivate_products_exact_width(const nn__products_entry* e) {
+    if (e->pairs != 0u || e->a.format != NN__DATATYPE_FP16 || e->b.rows == 0u || e->contract == NN__PRODUCTS__CONTRACT_FAST_INT8) return 0u;
+    if (e->live != 0u || e->state != 0u || e->b.scales_stride != 0u || e->a.rows != 1u || e->causal_group != 0u || e->transposed != 0u)
+        return 0u;   /* a KV cache's head, a softmax's, a GEMM's, a causal or a transposed entry: nn's body */
+    const uint64_t columns = e->b.columns;
+    const uint64_t d = e->b.format == NN__DATATYPE_TQ4 ? 4u : e->b.format == NN__DATATYPE_TQ8 ? 8u : e->b.format == NN__DATATYPE_FP16 ? 16u : 0u;
+    if (d == 0u || columns == 0u || columns % 32u != 0u || columns > X86_AVX2__ZZPRIVATE_GEMM_COLS || e->a.columns != columns) return 0u;
+    return nn__turboquant__row_bytes(d, columns) % 16u == 0u ? d : 0u;
+}
+/* The bytes an entry's out may write: its parent's rows from the view's first. */
+static inline void x86_avx2__zzprivate_products_out_span(const nn__products_entry* e, uint64_t* from, uint64_t* to) {
+    *from = e->out.at + e->out.row_start * e->out.stride;
+    *to = e->out.at + e->out.height * e->out.stride;
+    if (e->scratch != 0u) { if (e->scratch < *from) *from = e->scratch; }
+}
+/* ⛳ ENTRIES OVER ONE `x` IN ONE LAUNCH: a run of exact entries reading the same input — a site's projections — lays `x` once
+ *   and deals all their rows to the pool, as the grouped GEMV deals its groups'. Each entry's answers are its own, so a run
+ *   gives the bits entry by entry gives, where no entry of it reads what an earlier one of it writes: a run takes no step that
+ *   reads its out (accumulate, decay), and an entry joins only where its input and its steps' vectors lie past every out the
+ *   run writes. */
+static inline bool x86_avx2__zzprivate_products_joins(const x86_avx2__products_call* c, const nn__products_entry* e, const nn__products_step* steps,
+                                                      uint64_t x_at) {
+    for (uint64_t k = 0u; k < e->steps; ++k) {
+        const uint64_t kind = steps[e->steps_at + k].kind;
+        if (kind == NN__PRODUCTS__STEP_ACCUMULATE || kind == NN__PRODUCTS__STEP_DECAY) return false;
+    }
+    for (uint64_t i = 0u; i < c->count; ++i) {
+        uint64_t from = 0u, to = 0u;
+        x86_avx2__zzprivate_products_out_span(c->job[i].e, &from, &to);
+        if (x_at < to && x_at + 2u * e->a.columns > from) return false;
+        for (uint64_t k = 0u; k < e->steps; ++k) {
+            const uint64_t kind = steps[e->steps_at + k].kind, p = steps[e->steps_at + k].parameter;
+            const bool vector = kind == NN__PRODUCTS__STEP_BIAS || kind == NN__PRODUCTS__STEP_SCALE_FEATURE || kind == NN__PRODUCTS__STEP_SCALE_POSITION
+                             || kind == NN__PRODUCTS__STEP_GATE_SIGMOID || kind == NN__PRODUCTS__STEP_GATE_SILU || kind == NN__PRODUCTS__STEP_GATE;
+            if (vector && p >= from && p < to) return false;
+        }
+    }
+    return true;
+}
+/* The run of exact entries from `k` over one `x`: laid once, every row on the pool. Answers the entries it took (0: none). */
+static inline uint64_t x86_avx2__zzprivate_products_exact_run(const nn__products_entry* entries, uint64_t k, uint64_t count, const nn__products_step* steps,
+                                                              unsigned int* overflowed) {
+    const nn__products_entry* first = &entries[k];
+    const uint64_t columns = first->b.columns;
+    const uint64_t x_at = x86_avx2__zzpackage_products_row(&first->a, 0u);
+    if (x86_avx2__zzprivate_products_exact_width(first) == 0u || !x86_avx2__zzpackage_x_room_for(columns)) return 0u;
+    x86_avx2__products_call c = {};
+    uint32_t ds = 0u;
+    for (uint64_t n = k; n < count && c.count < X86_AVX2__ZZPRIVATE_PRODUCTS_RUN; ++n) {
+        const nn__products_entry* e = &entries[n];
+        const uint64_t d = x86_avx2__zzprivate_products_exact_width(e);
+        if (d == 0u || e->b.columns != columns || x86_avx2__zzpackage_products_row(&e->a, 0u) != x_at) break;
+        if (c.count != 0u && !x86_avx2__zzprivate_products_joins(&c, e, steps, x_at)) break;
+        x86_avx2__products_job* j = &c.job[c.count++];
+        j->e = e; j->d = d; j->rows = e->b.rows; j->stride = e->b.stride; j->units = nn__turboquant__row_bytes(d, columns) / 4u;
+        j->codes = (const uint8_t*)(uintptr_t)x86_avx2__zzpackage_products_row(&e->b, 0u);
+        j->scales = d == 16u ? 0 : (const uint8_t*)(uintptr_t)e->b.scales + 2u * e->b.row_start;
+        ds |= (uint32_t)d;
+    }
+    x86_avx2__zzpackage_start();
+    x86_avx2__zzprivate_widen_x((const uint16_t*)(uintptr_t)x_at, columns);
+    x86_avx2__zzprivate_up_lay(x86_avx2__zzpackage_xf, 1u, columns, ds);
+    for (int i = 0; i < 3; ++i) c.up[i] = x86_avx2__zzprivate_up_x[i];
+    c.steps = steps; c.cols = columns; c.over = overflowed;
+    uint64_t units = 0u;
+    for (uint64_t i = 0u; i < c.count; ++i) units += x86_avx2__zzprivate_units(c.job[i].rows, X86_AVX2__ZZPRIVATE_UNIT);
+    x86_avx2__zzpackage_run(x86_avx2__zzpackage_blocks_for(units), x86_avx2__zzprivate_products_exact, &c);
+    return c.count;
+}
+/* An int8 entry by fastGEMVint8 where it takes it: `b` tq4 or tq8 in whole rows, `a` halves. True where it ran. */
+static inline bool x86_avx2__zzprivate_products_int8(const nn__products_entry* e, const nn__products_step* steps, unsigned int* overflowed) {
+    if (e->pairs != 0u || e->a.format != NN__DATATYPE_FP16 || e->b.rows == 0u || e->contract != NN__PRODUCTS__CONTRACT_FAST_INT8) return false;
+    if (e->live != 0u || e->state != 0u || e->b.scales_stride != 0u || e->a.rows != 1u || e->causal_group != 0u || e->transposed != 0u)
+        return false;   /* a KV cache's head, a softmax's, a GEMM's, a causal or a transposed entry: nn's body */
+    const uint64_t columns = e->b.columns, d = e->b.format == NN__DATATYPE_TQ4 ? 4u : e->b.format == NN__DATATYPE_TQ8 ? 8u : 0u;
+    if (d == 0u || e->a.columns != columns || e->b.column_start != 0u || e->b.stride != nn__turboquant__row_bytes(d, columns)) return false;
+    x86_avx2__tqint8_gemv_call c = {};
+    c.m[0].codes = (const uint8_t*)(uintptr_t)x86_avx2__zzpackage_products_row(&e->b, 0u);
+    c.m[0].luts = (const uint8_t*)(uintptr_t)e->b.scales + 2u * e->b.row_start;
+    c.m[0].rows = e->b.rows; c.m[0].d = d; c.m[0].out_at = 0u; c.count = 1u;
+    c.entry = e; c.steps = steps; c.over = overflowed;
+    return x86_avx2__zzpackage_tqint8_gemv(&c, (const uint16_t*)(uintptr_t)x86_avx2__zzpackage_products_row(&e->a, 0u), columns, false, false);
+}
+static void nn_x86_avx2__vector__products(nn__products_table* table, unsigned int* overflowed) {
+    const nn__products_entry* entries = (const nn__products_entry*)(uintptr_t)table->entries_ram;
+    const nn__products_step* steps = (const nn__products_step*)(uintptr_t)table->steps_ram;
+    bool quantised = false;
+    for (uint64_t k = 0u; k < table->count; ++k) {
+        const uint64_t f = entries[k].out.format;
+        quantised = quantised || f == NN__DATATYPE_TQINT8 || f == NN__DATATYPE_TQ4 || f == NN__DATATYPE_TQ8;
+    }
+    for (uint64_t k = 0u; k < table->count;) {
+        const nn__products_entry* e = &entries[k];
+        const uint64_t took = x86_avx2__zzprivate_products_exact_run(entries, k, table->count, steps, overflowed);
+        if (took != 0u) { k += took; continue; }
+        if (x86_avx2__zzprivate_products_int8(e, steps, overflowed)) { ++k; continue; }
+        x86_avx2__zzpackage_arm_say("a typed list's entry", e->pairs != 0u ? "routed: nn's body" : "its operands: nn's body", e->b.format, e->b.rows,
+                                    e->b.columns);
+        const uint64_t chosen = k;
+        nn_base__vector__products_entries((const nn__products_entry*)(uintptr_t)table->entries, &chosen, 1u, (const nn__products_step*)(uintptr_t)table->steps,
+                                          (const nn__operand*)(uintptr_t)table->matrices, overflowed);
+        ++k;
+    }
+    if (quantised) nn_base__vector__products_quantise((const nn__products_entry*)(uintptr_t)table->entries, 0, table->count, overflowed);
+    if (table->softmax != 0u) nn_base__vector__products_softmax((const nn__products_entry*)(uintptr_t)table->entries, 0, table->count, overflowed);
+}
+
+
 /* Whether the AVX-512 bodies go in: the processor has the four extensions they are compiled for, and
  * `SILVANN_CPU_AVX512` is not `0`; the 8-bit ones also need the levels symmetric; the int8 ones' VNNI build, VNNI too
  * and `SILVANN_CPU_VNNI` not `0`. */
@@ -2667,15 +2889,15 @@ static inline void x86_avx2__zzprivate_install_wide(void) {
     for (int i = 0; i < 16; ++i) x86_avx2__zzprivate_levels4[i] = _cvtsh_ss(lev[i]);
     const char* want = getenv("SILVANN_CPU_AVX512");
     __builtin_cpu_init();
-    x86_avx2__zzprivate_wide = !(want != 0 && want[0] == '0')
+    x86_avx2__zzpackage_wide = !(want != 0 && want[0] == '0')
                             && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")
                             && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq");
     const uint16_t* lev8 = nn_base__turboquant__levels(8u);
     bool symmetric = true;
     for (int i = 0; i < 128; ++i) symmetric = symmetric && lev8[255 - i] == (uint16_t)(lev8[i] ^ 0x8000u);
-    x86_avx2__zzprivate_wide8 = x86_avx2__zzprivate_wide && symmetric;
+    x86_avx2__zzprivate_wide8 = x86_avx2__zzpackage_wide && symmetric;
     const char* vnni = getenv("SILVANN_CPU_VNNI");
-    x86_avx2__zzprivate_vnni = x86_avx2__zzprivate_wide && !(vnni != 0 && vnni[0] == '0') && __builtin_cpu_supports("avx512vnni");
+    x86_avx2__zzpackage_vnni = x86_avx2__zzpackage_wide && !(vnni != 0 && vnni[0] == '0') && __builtin_cpu_supports("avx512vnni");
 }
 
 /* Into nn's table, once, when the family is first asked for it. */
@@ -2683,15 +2905,16 @@ static inline void x86_avx2__override_doors(nn__dispatcher* nn) {
     const uint16_t* lev = nn_base__turboquant__levels(8u);
     for (int i = 0; i < 256; ++i) x86_avx2__zzprivate_levels8[i] = _cvtsh_ss(lev[i]);
     x86_avx2__zzprivate_install_wide();
+    x86_avx2__zzpackage_install_tqint8();
     const long l2 = sys_os__cpu__l2_bytes();   /* the core's L2, for the GEMM's blocks of pairs */
-    if (l2 > 0) x86_avx2__zzprivate_l2 = (uint64_t)l2;
-    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16      = nn_x86_avx2__vector__matrix_multiply_vector_tq_tqfp16_fp16;
+    if (l2 > 0) x86_avx2__zzpackage_l2 = (uint64_t)l2;
+    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16      = nn_x86_avx2__vector__matrix_multiply_vector_arm;
     nn->nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16 = nn_x86_avx2__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16     = nn_x86_avx2__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16;
-    nn->nn__matrix__matrix_multiply_grouped_tq_tqfp16_fp16   = nn_x86_avx2__matrix__matrix_multiply_grouped_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16 = nn_x86_avx2__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16;
-    nn->nn__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16 = nn_x86_avx2__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16;
-    nn->nn__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16 = nn_x86_avx2__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16     = nn_x86_avx2__vector__matrix_multiply_vector_grouped_arm;
+    nn->nn__matrix__matrix_multiply_grouped_tq_tqfp16_fp16   = nn_x86_avx2__matrix__matrix_multiply_grouped_arm;
+    nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16 = nn_x86_avx2__vector__matrix_multiply_vector_grouped_sum_arm;
+    nn->nn__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16 = nn_x86_avx2__matrix__matrix_multiply_grouped_sum_tq8_arm;
+    nn->nn__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16 = nn_x86_avx2__matrix__matrix_multiply_grouped_sum_tq4_arm;
     nn->nn__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16     = nn_x86_avx2__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16 = nn_x86_avx2__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16 = nn_x86_avx2__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16;
@@ -2702,6 +2925,9 @@ static inline void x86_avx2__override_doors(nn__dispatcher* nn) {
     nn->nn__vector__zero          = nn_x86_avx2__vector__zero;
     nn->nn__vector__add_fp16_fp16_fp16           = nn_x86_avx2__vector__add_fp16_fp16_fp16;
     nn->nn__vector__clamp_silu_multiply       = nn_x86_avx2__vector__clamp_silu_multiply;
+    nn->nn__vector__silu_multiply             = nn_x86_avx2__vector__silu_multiply;
+    nn->nn__matrix__silu_multiply             = nn_x86_avx2__matrix__silu_multiply;
+    nn->nn__vector__copy                      = nn_x86_avx2__vector__copy;
     nn->nn__vector__hadamard_blocks      = nn_x86_avx2__vector__hadamard_blocks;
     nn->nn__vector__delta_update_readout_rmsnorm_gate        = nn_x86_avx2__vector__delta_update_readout_rmsnorm_gate;
     nn->nn__matrix__delta_update_readout_rmsnorm_gate_silu       = nn_x86_avx2__matrix__delta_update_readout_rmsnorm_gate_silu;
@@ -2710,9 +2936,9 @@ static inline void x86_avx2__override_doors(nn__dispatcher* nn) {
     nn->nn__deltanet__conv_step_rows  = nn_x86_avx2__deltanet__conv_step_rows;
     nn->nn__vector__attention_hyper_connection_logits_fp32    = nn_x86_avx2__vector__attention_hyper_connection_logits_fp32;
     nn->nn__matrix__attention_hyper_connection_logits_fp32    = nn_x86_avx2__matrix__attention_hyper_connection_logits_fp32;
-    nn->nn__expert__rows          = nn_x86_avx2__expert__rows;
-    nn->nn__expert__rows_sum      = nn_x86_avx2__expert__rows_sum;
-    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16        = nn_x86_avx2__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16;
+    nn->nn__expert__rows          = nn_x86_avx2__expert__rows_arm;
+    nn->nn__expert__rows_sum      = nn_x86_avx2__expert__rows_sum_arm;
+    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16        = nn_x86_avx2__matrix__matrix_multiply_grouped_pairs_arm;
     nn->nn__vector__attention_weights         = nn_x86_avx2__vector__attention_weights;
     nn->nn__vector__attention_residual_mix    = nn_x86_avx2__vector__attention_residual_mix;
     nn->nn__vector__attention_weights_tq      = nn_x86_avx2__vector__attention_weights_tq;
@@ -2721,6 +2947,20 @@ static inline void x86_avx2__override_doors(nn__dispatcher* nn) {
     nn->nn__matrix__attention_causal_mix            = nn_x86_avx2__matrix__attention_causal_mix;
     nn->nn__vector__attention_mix                   = nn_x86_avx2__vector__attention_mix;
     nn->nn__vector__top_k                    = nn_x86_avx2__vector__top_k;
+    nn->nn__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16 = nn_x86_avx2__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16 = nn_x86_avx2__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16;
+    nn->nn__expert__rows_sum_fast_int8_tq8                    = nn_x86_avx2__expert__rows_sum_fast_int8_tq8;
+    nn->nn__expert__rows_sum_fast_int8_tq4                    = nn_x86_avx2__expert__rows_sum_fast_int8_tq4;
+    nn->nn__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16             = nn_x86_avx2__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16     = nn_x86_avx2__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16 = nn_x86_avx2__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_fp16_fp16_fp16 = nn_x86_avx2__matrix__matrix_multiply_fast_fp16_fp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_tq8_tqfp16_fp16 = nn_x86_avx2__matrix__matrix_multiply_fast_tq8_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_tq4_tqfp16_fp16 = nn_x86_avx2__matrix__matrix_multiply_fast_tq4_tqfp16_fp16;
+    nn->nn__expert__rows_sum_fast_tq8                    = nn_x86_avx2__expert__rows_sum_fast_tq8;
+    nn->nn__expert__rows_sum_fast_tq4                    = nn_x86_avx2__expert__rows_sum_fast_tq4;
+    nn->nn__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16 = nn_x86_avx2__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16;
+    nn->nn__vector__products = nn_x86_avx2__vector__products;
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_X86_AVX2_OVERRIDES_NN_CUH */

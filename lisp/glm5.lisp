@@ -204,6 +204,7 @@
 (defun (layers_f pos)
   (let ((i 0))
     (while '(< i RUN) '(begin (layer i pos) (set! i (+ i 1))))
+    (sys__release_defer__release_queue)                ; a token's deferred holds (▶ sys's `sys__release_defer`)
     (type streams)))
 
 ;; a token's position: its row of the embedding into the streams, then the layers
@@ -349,6 +350,7 @@
   (let ((i 0))
     (sys__node_array__set nrows 0 n)
     (while '(< i RUN) '(begin (rows_layer i first n) (set! i (+ i 1))))
+    (sys__release_defer__release_queue)                ; a chunk's deferred holds
     (type srows)))
 
 

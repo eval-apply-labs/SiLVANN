@@ -712,8 +712,9 @@ static uint64_t ai_baidu__ernie_5_5__layer__zzprivate_compressed_rows(ai_baidu__
     /* every row's heads over the ring as its own row left it and the pooled latents, with their sink, into its row of
      * `mixed_rotated`, free until the output's rotation. In blocks of rows, as many as the rotary scores' room holds the
      * keys of and the scores' room the scores of: each row's keys gathered in the ring's place order
-     * (`nn__matrix__attention_ring_gather`), its scores over them a row at a time — the one-row door, whose kernel its
-     * length chooses — then the block's softmaxes and mixes at once, each the one-row door's bits; the ring written after,
+     * (`nn__matrix__attention_ring_gather`, which writes each row's count), then the block's scores, softmaxes and mixes
+     * at once, each row over its own count and each the one-row door's bits (▶ nn's `nn__matrix__attention_score`, whose
+     * item is the one-row door's); the ring written after,
      * the chunk's last `WN` rows into their places. Where not one row's fit, a row at a time over the ring itself, its
      * latent written as its row is reached. Then every row's heads mixed at once by the head mix — its lengths all
      * `heads`, written where the groups' pairs go after. */
@@ -738,11 +739,8 @@ static uint64_t ai_baidu__ernie_5_5__layer__zzprivate_compressed_rows(ai_baidu__
             nn->nn__matrix__attention_ring_gather((uint16_t*)(uintptr_t)(keys), keys_row, (uint32_t*)(uintptr_t)(lens), (const uint16_t*)(uintptr_t)(cache),
                                     (const uint16_t*)(uintptr_t)(key_value), (const uint16_t*)(uintptr_t)(cache + 2u * WN * HD), WN, R, HD, first,
                                     first + u0, most, b);
-            for (uint64_t t = u0; t < u0 + b; ++t) {
-                const uint64_t pos = first + t, attend = (pos + 1u < WN ? pos + 1u : WN) + (pos + 1u) / R;
-                nn->nn__vector__attention_score((float*)(uintptr_t)(scores + 4u * (t - u0) * scores_row), (uint16_t*)(uintptr_t)(query + 2u * t * QW),
-                                      (uint16_t*)(uintptr_t)(keys + 2u * (t - u0) * keys_row), heads, 1u, HD, attend);
-            }
+            nn->nn__matrix__attention_score((float*)(uintptr_t)(scores), scores_row, (const uint16_t*)(uintptr_t)(query + 2u * u0 * QW), QW,
+                                            (const uint16_t*)(uintptr_t)(keys), keys_row, (const uint32_t*)(uintptr_t)(lens), heads, 1u, HD, most, b);
             nn->nn__matrix__attention_softmax_sink((float*)(uintptr_t)(scores), scores_row, (const uint32_t*)(uintptr_t)(lens),
                                      (const uint16_t*)(uintptr_t)(AI_BAIDU__ERNIE_5_5__LAYER__ZZPRIVATE_L(SINK)), heads, b);
             nn->nn__matrix__attention_mix((uint16_t*)(uintptr_t)(mixed_rotated + 2u * u0 * QW), QW, (const float*)(uintptr_t)(scores), scores_row,
@@ -880,9 +878,9 @@ static uint64_t ai_baidu__ernie_5_5__layer__zzprivate_sparse_rows(ai_baidu__erni
      * is past WINDOW + SELECTED positions, every row's index heads, turned the same way, and their weights. */
     if (indexed) {
         ai_baidu__ernie_5_5__layer__zzprivate_rows_times_at(s, AI_BAIDU__ERNIE_5_5__LAYER__INDEX_KEY, s->layer_v[AI_BAIDU__ERNIE_5_5__LAYER__INDEX_BITS], hr, index_key, pairs, n, ID, H);
-        for (uint64_t t = 0u; t < n; ++t)
-            nn->nn__vector__layernorm((uint16_t*)(uintptr_t)(index_keys + 2u * (first + t) * ID), (const uint16_t*)(uintptr_t)(index_key + 2u * t * ID),
-                            (const uint16_t*)(uintptr_t)(AI_BAIDU__ERNIE_5_5__LAYER__ZZPRIVATE_L(INDEX_NORM)), (const uint16_t*)(uintptr_t)(AI_BAIDU__ERNIE_5_5__LAYER__ZZPRIVATE_L(INDEX_NORM_BIAS)), ID, 1e-6f, s->over);
+        nn->nn__matrix__layernorm((uint16_t*)(uintptr_t)(index_keys + 2u * first * ID), (const uint16_t*)(uintptr_t)(index_key),
+                                  (const uint16_t*)(uintptr_t)(AI_BAIDU__ERNIE_5_5__LAYER__ZZPRIVATE_L(INDEX_NORM)),
+                                  (const uint16_t*)(uintptr_t)(AI_BAIDU__ERNIE_5_5__LAYER__ZZPRIVATE_L(INDEX_NORM_BIAS)), ID, n, ID, ID, 1e-6f, s->over);
         nn->nn__matrix__rotate_halves((uint16_t*)(uintptr_t)(index_keys + 2u * first * ID), (const uint16_t*)(uintptr_t)(index_keys + 2u * first * ID),
                             (const float*)(uintptr_t)(turn), n, 1u, ID, ID, RD, s->over);
     }

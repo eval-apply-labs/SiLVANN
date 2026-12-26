@@ -64,10 +64,12 @@ static __device__ inline uint32_t amd_rocm_base__zzpackage_levels4(const uint32_
     return (low & ~top) | (high & top);
 }
 
-/* Four int8 products summed onto `c`: `v_dot4_i32_i8`, which gfx906 and gfx908 have, or RDNA's `v_dot4_i32_iu8` with both
- *   operands signed (the Radeons `amd_rocm10` takes); any other target sums the four itself, to the same integer. */
+/* Four int8 products summed onto `c`: `v_dot4_i32_i8`, which gfx906, gfx908, gfx90a, gfx942 and gfx950 have, or RDNA's
+ *   `v_dot4_i32_iu8` with both operands signed (the Radeons `amd_rocm10` takes); any other target sums the four itself, to the
+ *   same integer. `MEASURED` (hipcc 7.14, compile only, 2026-12-22): `__builtin_amdgcn_sdot4` builds for gfx90a, gfx942 and
+ *   gfx950. */
 static __device__ inline int32_t amd_rocm_base__zzpackage_dot4(uint32_t first, uint32_t second, int32_t c) {
-#if defined(__gfx906__) || defined(__gfx908__)
+#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__)
     return __builtin_amdgcn_sdot4((int)first, (int)second, c, false);
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_sudot4(true, (int)first, true, (int)second, c, false);
@@ -121,6 +123,28 @@ static inline uint32_t amd_rocm_base__zzpackage_compute_units(void) {
     return seen_units;
 }
 
+/* Whether the bound card has the 32 × 32 matrix instructions the wide tiles are built for (gfx90a, gfx942, gfx950), asked once
+ *   a device by its `gcnArchName`; and with it, whether its CU's shared memory is 64 KB or less (`small`, gfx90a and gfx942; 160
+ *   KB on gfx950), where the tiles take their smaller shapes (▶ int8.cuh's `wide8_64`, expert.cuh's `tile_large`). */
+static inline bool amd_rocm_base__zzpackage_matrix_card(bool* small) {
+    static thread_local int seen_device = -1;
+    static thread_local bool seen = false, seen_small = false;
+    int device = 0;
+    (void)hipGetDevice(&device);
+    if (device != seen_device) {
+        hipDeviceProp_t p;
+        seen = hipGetDeviceProperties(&p, device) == hipSuccess
+            && (strncmp(p.gcnArchName, "gfx90a", 6) == 0 || strncmp(p.gcnArchName, "gfx942", 6) == 0 || strncmp(p.gcnArchName, "gfx950", 6) == 0);
+        seen_small = seen && p.maxSharedMemoryPerMultiProcessor <= 65536u;
+        seen_device = device;
+    }
+    if (small) *small = seen_small;
+    return seen;
+}
+/* ⭐ TWO WAVES A SIMD: a kernel's registers held to 256 a lane, for the tiles of which two blocks share a CU where its shared
+ *   memory is 64 KB (▶ `matrix_card`). */
+#define AMD_ROCM_BASE__ZZPACKAGE_TWO_WAVES __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2)))
+
 /* ⭐ THE BLOCKS THE CARD HOLDS AT ONCE for `kernel` — its occupancy times the device's compute units. A row kernel
  *   loads its lanes' `x` once a wave before its first row, so a grid larger than the card holds pays that load again
  *   for every wave that follows, for a row or two each. `MEASURED` (test/src_gemv_27b_bench.cpp, MI50): the 27B's
@@ -142,6 +166,18 @@ static inline uint32_t amd_rocm_base__zzpackage_resident(const void* kernel, uin
     return blocks;
 }
 
+/* ⭐ WHICH OF A TILE'S TWO SHAPES TAKES `tiles` TILES — `halved`, its slice half the columns, of which the card holds twice the
+ *   blocks at once, or `whole`: the halved one wherever its rounds are as full as the whole one's or fuller. A round is the blocks
+ *   the card holds at once, and the last round's empty places are lost; with no more tiles than CUs, the whole one, as a CU's second
+ *   block would have no tile. `MEASURED` the MI300X (304 CUs, the GEMM timer's int8 and fast float doors,
+ *   measurements/2026-12-23_cdna_tiles_mi300x.md): the halved one 1.07 – 1.28 times as fast at 320, 1,024 and 1,152 tiles (608
+ *   and 304 places, the rounds as full), 3 – 4 % slower at 640 (608 places: two rounds, the second 32 tiles). */
+static inline bool amd_rocm_base__zzpackage_rounds_halved(uint64_t tiles, const void* halved, const void* whole) {
+    if (tiles <= (uint64_t)amd_rocm_base__zzpackage_compute_units()) return false;
+    const uint64_t h = amd_rocm_base__zzpackage_resident(halved, 256u, 0), w = amd_rocm_base__zzpackage_resident(whole, 256u, 0);
+    return h * ((tiles + h - 1u) / h) <= w * ((tiles + w - 1u) / w);
+}
+
 /* ⭐ A KERNEL WRITTEN FOR ONE ROW, OVER `rows` ROWS IN ONE LAUNCH — the grid's second dimension a row: row `r`'s blocks see
  *   `blockIdx.y` r, and the first dimension as `nn__silicon__block` and `nn__silicon__blocks` (▶ ../nn.cuh), so each row's
  *   blocks do what the one-row launch's `blocks` do, the same work to the same lanes. A launch refused is said and
@@ -150,6 +186,7 @@ static inline void amd_rocm_base__zzpackage_launch_rows(const void* kernel, cons
                                                         uint32_t threads, void** args) {
     if (blocks == 0u || rows == 0u) return;
     const hipError_t e = hipLaunchKernel(kernel, dim3(blocks, rows), dim3(threads), args, 0, 0);
+    amd_rocm_base__zzpackage_queued = 1u;   /* the calling verb returns before the card has run it (▶ sys.cuh) */
     if (e != hipSuccess) {
         fprintf(stderr, AMD_ROCM_BASE__NAME ": %s did not launch (%u by %u blocks of %u): %s\n", name, blocks, rows, threads, hipGetErrorString(e));
         amd_rocm_base__zzpackage_launch_refused();

@@ -32,8 +32,6 @@ ones (d = 16: the routers, the maps, the norms) take it as it is.
 import contextlib
 import json
 import os
-import pickle
-import threading
 
 import numpy as np
 
@@ -43,18 +41,15 @@ from .generate import GENERATE_MOST, STOPS_MOST, Generates
 from .autotune import card_memory
 from .machine import CPU_FAMILIES, EngineError, OPENCL1_FAMILIES, own_memory
 from .model_folder import NL, NoRoom, Refused
+from .family_base import _half, expert_type, layer_lines, ram_buffers, rotation_signs, Planes, Seats
 
 ARCHITECTURES = ("glm5_next_text",)
 CARD, CPU = 0, 1
 EXPERT = "mlp.experts.%d.%s_proj.weight"
 
 
-def _half(a):
-    return np.asarray(a, dtype="<f2").tobytes()
-
-
-class Glm5(Generates):
-    PROGRAM = ("glm5", "glm5_cpu", "sampling", "generate")    # the model folder's lisp/ files (▶ `ModelFolder.program`)
+class Glm5(Seats, Planes, Generates):
+    PROGRAM = ("glm5", "glm5_cpu", "glm5_mtp", "sampling", "generate")   # the model folder's lisp/ files (▶ `ModelFolder.program`)
     SAMPLES_ON_CARD = True          # `head_sample` — ▶ `sampling`
 
     def __init__(self, folder, machine, max_context=2048, layers=None, grid=True, fused=True, sockets=None, experts_int8=None,
@@ -93,7 +88,7 @@ class Glm5(Generates):
         #   this, never loaded: `eh_proj` over [enorm(the next token's embedding) | hnorm(the model's hidden)], a DSA
         #   attention and an MoE on one plain residual (no hyper-connection of its own), `shared_head.norm`, the model's
         #   head — the token after next, a draft the model then checks. Held with the layers (its weights, its latent
-        #   cache, its experts), run by its own program (`mtp`), never by the layers' loop. ▶ `_mtp_procedures`
+        #   cache, its experts), run by its own program (`mtp`), never by the layers' loop. ▶ lisp/glm5_mtp.lisp
         self.MTP = None
         # ⚖ 2026-10-19: *"make mtp a options field (no or yes, defaults no)"*
         if isinstance(mtp, str):
@@ -127,7 +122,7 @@ class Glm5(Generates):
         if mtp_hidden not in ("hn", "hm"):
             raise Refused("mtp_hidden is 'hn' or 'hm', not %r" % (mtp_hidden,))
         self.MTP_HIDDEN = mtp_hidden
-        g = pickle.load(open(os.path.join(folder.path, "global.pkl"), "rb"))
+        g = NL.read_records(folder.path, "global")
         self.global_ = g
         self.head_rec, self.emb_rec = g["lm_head.weight"], g["model.language_model.embed_tokens.weight"]
         self.VOCAB = int(self.head_rec["rows"])
@@ -579,8 +574,7 @@ class Glm5(Generates):
 
     @staticmethod
     def _section(big, arena, types, kinds, many=128, bigs=3, mains=2, work=0, works=1):
-        typed = "".join("nn__expert__type%d__up_bytes:%d\nnn__expert__type%d__down_bytes:%d\nnn__expert__type%d__slots:%d\n"
-                        % (t, p.up_bytes, t, p.down_bytes, t, n) for t, p, n in types)
+        typed = "".join(expert_type(t, p.up_bytes, p.down_bytes, n) for t, p, n in types)
         n_d = kinds.count("d")
         return ("nn__buffer_resid__size_bytes:2097152\nnn__buffer_resid__qty:8\n"
                 "nn__buffer_main__size_bytes:4194304\nnn__buffer_main__qty:%d\n"
@@ -588,15 +582,9 @@ class Glm5(Generates):
                 "nn__buffer_logits__size_bytes:%d\nnn__buffer_logits__qty:%d\n"
                 "nn__buffer_partials__size_bytes:%d\nnn__buffer_partials__qty:%d\n"
                 "nn__expert_cache_l1__size_mb:%d\n"
-                "nn__cartridge_sink__tokens:1\nnn__cartridge_sink__bytes_per_token_layer:64\n"
-                "nn__cartridge_tq4__tokens:1\nnn__cartridge_tq4__bytes_per_token_layer:64\n"
-                "nn__cartridge_tq6__tokens:1\nnn__cartridge_tq6__bytes_per_token_layer:64\n"
-                "nn__cartridge_fp32__tokens:1\nnn__cartridge_fp32__bytes_per_token_layer:64\n"
-                "nn__model__kv_cache_layers_fullattn:%d\nnn__model__kv_cache_layers_deltanet:%d\n"
-                "nn__conversation__text_size_kb:4\nnn__deltanet_state__bytes_per_layer:64\n"
-                "nn__model__layer_types:%s\nnn__expert__types:%d\n%s"
-                % (mains, many, big, bigs, work or 1048576, works if work else 8, (arena + (256 << 20)) >> 20, len(kinds) - n_d, n_d,
-                   kinds, len(types), typed))
+                % (mains, many, big, bigs, work or 1048576, works if work else 8, (arena + (256 << 20)) >> 20)
+                + layer_lines(len(kinds) - n_d, n_d, kinds)
+                + "nn__expert__types:%d\n%s" % (len(types), typed))
 
     def workers(self):
         cards = self.CARD_IDS if self.NCARDS > 1 else range(self.P)       # a conversation a card's, or a group's
@@ -633,9 +621,7 @@ class Glm5(Generates):
         if self.LEND:                                  # the links for the slots the tier may be lent (▶ nn's `__lendable`)
             card += "nn__expert__type%d__lendable:%d\n" % (self.T_CEXP, self.LEND["regions"] * self.LEND["most"])
         # the embedding table's RAM class — ⛳ with the other two RAM classes, which nn takes all or none of
-        ram = ("nn__ram_buffer_result__size_bytes:64\nnn__ram_buffer_result__qty:1\n"
-               "nn__ram_buffer_experts__size_bytes:64\nnn__ram_buffer_experts__qty:1\n"
-               "nn__ram_buffer_table__size_bytes:%d\nnn__ram_buffer_table__qty:1\n" % self.TABLE_BYTES)
+        ram = ram_buffers(self.TABLE_BYTES)
         card += ram.replace("size_bytes:%d\n" % self.TABLE_BYTES, "size_bytes:256\n") if self.EMBED_CPU else ram
         # ⛳ a section with no collection is refused, so a run with no MoE layer gives the CPU one of a single slot
         out = {CARD: card}
@@ -888,15 +874,6 @@ class Glm5(Generates):
             self.CH, fixed=self.CARD_LINE, pool=list(range(self.EXPERTS)))
         self.EXPERT_LINE = self.CALIBRATION["line"]
 
-    def _int_array(self, name, values):
-        """A node array of integers, bound by name — filled a hundred at a time, as a program must fit one heap chunk."""
-        m = self.m
-        m.node_array(name, len(values))
-        for at in range(0, len(values), 100):
-            m.must("(begin %s (< 0 1))" % " ".join("(sys__node_array__set %s %d %d)" % (name, i, v)
-                                                     for i, v in enumerate(values[at:at + 100], at)),
-                   "the array %s" % name, "sys__value_true")
-
     # ── the latent cache's unreached rows lent to the tier (NN-93) ─────────────────────────────────────────────
     # ⚖ 2026-10-17: *"progressively shrink the l1 cache as the context grows, maybe in chunks of 8k tokens... this way we
     # dont need the users to set a max tokens or to size the l1 cache at all"*. An MLA layer's latents are the context's
@@ -1073,8 +1050,7 @@ class Glm5(Generates):
     def _card_buffers(self):
         m, H, KW = self.m, self.H, self.KW
         self.at = {}                   # a buffer's address by name, for reading one back
-        signs = 1.0 - 2.0 * np.unpackbits(np.frombuffer(self.global_["__signs__"]["plane"], dtype=np.uint8),
-                                          bitorder="little").astype(np.float64)
+        signs = rotation_signs(self.global_)
         self.signs = signs
         final_w = np.frombuffer(np.asarray(self.global_["model.language_model.norm.weight"]["vbr_data"]).tobytes(),
                                 dtype="<f2").astype(np.float64)[:H]
@@ -1107,7 +1083,7 @@ class Glm5(Generates):
             # the MTP layer's: its input's two halves and their rotation, its one residual, its head's norm and rotation
             for nm, n in (("mcat", 2 * H), ("mcatr", 2 * H), ("mres", H), ("mhn", H), ("mhnr", H)):
                 self.at[nm] = m.vector(n, "fp16", nm)
-            # ⭐ A DRAFT'S CHECK, TWO POSITIONS A LAYER (▶ `_check_procedures`): the second position's streams, handed input and
+            # ⭐ A DRAFT'S CHECK, TWO POSITIONS A LAYER (▶ lisp/glm5_mtp.lisp `check`): the second position's streams, handed input and
             #   routed sum, its MoE sites' own scratch (a site's carry lives in it from the router to the close), the head's
             #   state at each of the two positions — and each KDA layer's state and window as they were after the first
             #   position, given back when the draft is refused
@@ -1372,11 +1348,6 @@ class Glm5(Generates):
             return "(nn__element_cache__view %d %d %d %d %d)" % (l, self.T_KV, seat, p.at_up_data, self.C_BYTES)
         return "(nn__element_cache__view %d %d %d (sys__add %d %s) %d)" % (l, self.T_KV, seat, p.at_up_data, at, size)
 
-    @staticmethod
-    def seat_name(name, seat):
-        """Seat `seat`'s own name for a buffer, a table or an array: seat 0's is the name itself."""
-        return name if seat == 0 else "%s_s%d" % (name, seat)
-
     # what a section on a seat binds (▶ glm5.lisp's two seats): the names its programs read a conversation's state by —
     #   and the sampler's recent tokens, so a seat's draw reads its own conversation's
     SEAT_NAMES = ("streams", "handed_input", "picks", "AT", "MO", "seen")
@@ -1384,25 +1355,6 @@ class Glm5(Generates):
     SEATS_ON_A_CARD = True              # multi_user "yes" on one card seats two (▶ `with_cards`)
     CONVERSATION_A_CARD = True          # multi_user "yes" over several cards a conversation a card (`cards`); "no" a group
     TIER_A_CARD = True                  # ...each card a tier of its own for its conversation (NN-166, ▶ `_load_seat_cards`)
-
-    @property
-    def SEAT(self):
-        """The seat `on_seat` chose on this thread, 0 where it chose none: with a conversation a card each seat's thread
-        steps its own (▶ `ALONE`)."""
-        return getattr(self.__dict__.setdefault("_seat_thread", threading.local()), "seat", 0)
-
-    @SEAT.setter
-    def SEAT(self, seat):
-        self.__dict__.setdefault("_seat_thread", threading.local()).seat = seat
-
-    def place(self, seat):
-        """Seat `seat`'s card (its worker) and its seat on that card."""
-        return divmod(seat, self.CARD_SEATS)
-
-    @staticmethod
-    def view_of(seat):
-        """The view seat `seat`'s programs run in, with a conversation a card (▶ `_load_seat_cards`)."""
-        return "names_s%d" % seat
 
     @contextlib.contextmanager
     def _as_card_of(self, seat):
@@ -1461,17 +1413,6 @@ class Glm5(Generates):
         with self._as_card_of(seat):
             for (at, _), blob in zip([r for r in self.seat_state_regions(length, seat) if r[1]], blobs):
                 self.m.write(at, blob)
-
-    @contextlib.contextmanager
-    def on_seat(self, seat):
-        """What runs inside runs on seat `seat`'s conversation — its reset, its prompt, its steps — and on seat 0 again after."""
-        if not 0 <= seat < self.SEATS:
-            raise Refused("seat %r of %d" % (seat, self.SEATS))
-        was, self.SEAT = self.SEAT, seat
-        try:
-            yield self
-        finally:
-            self.SEAT = was
 
     def gemv(self, l, n, x, out):
         """`out = W x` for a layer's matrix — its input rotated unless the matrix is lossless."""
@@ -1572,17 +1513,6 @@ class Glm5(Generates):
                                    else self.BACKING[(t["slots"]["worker"], l)] for l in self.run_layers if self.moe[l]}
                          if t.get("slots") and self.T_STREAM is not None else None)
 
-    def _slice_plane(self, name):
-        """A part of the slice (▶ `_plan`'s SLICE) as a plane of its slot: a view the rows' words read and write."""
-        at, size = self.SLICE[name]
-        return "(nn__element_cache__view 0 %d 0 %d %d)" % (self.T_SLICE, at, size)
-
-    def _slice_vector(self, name):
-        """A part of the slice the program reads whole, as a vector of its halves over the slot: `part_rows` and
-        `embed_slice` take views of it, and nn's typed verbs refuse a buffer nobody typed (NPDT). Every part the program
-        names — the rows' streams, the handed inputs, the carries, the routed rows — holds halves."""
-        return "(nn__vector__view %s 0 %d nn__vector__datatype__fp16)" % (self._slice_plane(name), self.SLICE[name][1] // 2)
-
     def _from_speeds(self):
         """`card_shared` "auto" in a group and `card_landing` "auto": a CPU pick against a card expert and an expert's
         copy, timed here (▶ `expert_tier.speeds` — the first MoE layer's first experts in RAM on the first socket, the head's
@@ -1674,7 +1604,7 @@ class Glm5(Generates):
                     m.table(n("exks%d" % l), [n("signs"), n("zero_h"), self._slice_plane("scratch")] + cells[3:])
             mats = ["mlp.shared_experts.%s_proj.weight" % n for n in ("gate", "up", "down")]
             # ⛳ a draft's check runs a layer's MoE site for two positions at once: the second its own table over the same
-            #   planes, its scratch its own (`gscratch2`), so the first's carry is not written over (▶ `_check_procedures`)
+            #   planes, its scratch its own (`gscratch2`), so the first's carry is not written over (▶ lisp/glm5_mtp.lisp `ck`)
             #   — and a seat's its own table and scratch, so one seat's carry outlives the other's attention and router
             sites = [(self.seat_name(n("mo%d" % l), seat), self.seat_name(n("gscratch"), seat)) for seat in range(self.CARD_SEATS if k == 0 else 1)]
             for name, scratch in sites + ([("mo%db" % l, "gscratch2")] if self.MTP is not None and l != self.MTP else []):
@@ -1842,6 +1772,30 @@ class Glm5(Generates):
             m.array("EXR", ["EXR_%d" % i for i in socket])
         m.node_array("HERE", 2)             # the layer a socket's closure form runs, and the seat (▶ lisp/glm5_cpu.lisp)
         m.node_array("EMB_TOK", 1)          # the token the first socket decodes the row of (EMBED_ON_CPU)
+        if self.MTP is not None:
+            self._mtp_bindings()
+
+    def _mtp_bindings(self):
+        """What `lisp/glm5_mtp.lisp` reads (▶ its head): the MTP layer's norms' gains and its eh_proj, the head's state a
+        draft reads, and a draft's check's arrays — each layer's second MoE table and its KDA state kept, each socket's
+        answer to the second position and where its share lands."""
+        m, H, l, run = self.m, self.H, self.MTP, self.run_layers
+        r = self.b.record(l, "eh_proj.weight")
+        m.bind_values(dict(MTP_ENORM=self.gain(l, "enorm.weight", H), MTP_HNORM=self.gain(l, "hnorm.weight", H),
+                           MTP_HEAD_NORM=self.gain(l, "shared_head.norm.weight", H),
+                           MTP_EH_DATA=self.plane(l, "eh_proj.weight", "data"),
+                           MTP_EH_LUT=self.plane(l, "eh_proj.weight", "lut") if r.d != 16 else 0,
+                           MTP_EH_ROWS=r.rows, MTP_EH_COLS=r.cols, MTP_EH_BITS=r.d, MTP_HIDDEN=self.MTP_HIDDEN))
+        main = lambda l: l != self.MTP                  # noqa: E731 — the layers a check runs, the MTP layer's not
+        kda = lambda l: main(l) and self.kinds[l] == "d"   # noqa: E731
+        m.array("MOB", ["mo%db" % l if main(l) and self.moe[l] else 0 for l in run])
+        m.array("KB_S", ["kbS%d" % l if kda(l) else 0 for l in run])
+        m.array("KB_W", ["kbW%d" % l if kda(l) else 0 for l in run])
+        m.array("KDA_S", [self.state_bytes(l, "S") if kda(l) else 0 for l in run])
+        m.array("KDA_W", [self.state_bytes(l, "W") if kda(l) else 0 for l in run])
+        if self.CPUS:
+            m.node_array("DRAFT_ASKED", len(self.CPUS))
+            m.array("ROUTED2_INTO", ["routed2" if i == 0 else "routed2_%d" % i for i in range(len(self.CPUS))])
 
     def _procedures(self):
         """The program: `lisp/glm5.lisp`, the sampler's and the sockets' closure forms — or, unfused, `_composed_procedures`.
@@ -1856,8 +1810,10 @@ class Glm5(Generates):
             self.m.load_source(self.folder.program("glm5_cpu"))
         if self.P > 1:
             self._group_procedures()
-        if self.MTP is not None:
-            self._mtp_procedures()
+        if self.MTP is not None:                     # the MTP layer and a draft's check (▶ lisp/glm5_mtp.lisp)
+            if self.CPLAN is not None:
+                raise Refused("a draft's check runs without a card tier of experts, for now")
+            self.m.load_source(self.folder.program("glm5_mtp"))
 
     def _group_layers(self, k):
         """Every layer at the position in TP_POS on card `k` past the first, by its own names: the same sites as card 0's,
@@ -2016,114 +1972,6 @@ class Glm5(Generates):
             out.append("(ai_z__glm_5_3__close_rows %s %s %s %s %s %s%s)"
                        % (n("srows"), n("mo%d" % l), routed, n("carries"), rows, n("rwork"), tp))
         return " ".join(out)
-
-    def _mtp_procedures(self):
-        """`(mtp tok pos)` -> the MTP layer's greedy draft of the token after `tok`: at position `pos` of its own cache,
-        `tok` the token at `pos + 1` and the model's hidden at `pos` the head's state the last `(logits)` left
-        (`MTP_HIDDEN`). Its MoE is the layers' own sockets and tier, at the MTP layer's place in the arrays (RUN). ⛳ It
-        leaves its logits in `logits_h`: the model's head is read first."""
-        m, H, l, s = self.m, self.H, self.MTP, "self_attn."
-        p = lambda n: self.plane(l, n, "data")
-        m.defun("(defun (mtp_input tok hid) (begin (embed_e tok) (nn__vector__rmsnorm e %s %r %s) (nn__vector__rmsnorm hid %s %r %s) "
-                "(nn__hadamard__rotate mcat signs mcatr %d) %s (type mres)))"
-                % (self.gain(l, "enorm.weight", H), self.EPSILON, self.rng("mcat", 0, H), self.gain(l, "hnorm.weight", H),
-                   self.EPSILON, self.rng("mcat", H, H), 2 * H, self.gemv(l, "eh_proj.weight", "mcatr", "mres")))
-        moe = ("(ai_z__glm_5_3__route mres (nth MO i) handed_input picks) "
-               "(if CARD_TIER (ai_z__glm_5_3__experts handed_input picks (nth EXK i) routed_k nn__expert_tier) 0) "
-               "(sockets_start i xf) (ai_z__glm_5_3__shared handed_input (nth MO i)) "
-               "(while '(< s SOCKETS) '(begin (sys__answer__wait (nth ASKED s)) (set! s (+ s 1)))) "
-               "(if CARD_TIER (nn__expert_tier__written nn__expert_tier) 0) (sockets_sum) "
-               "(if CARD_TIER (nn__vector__add routed routed_k routed) 0) (ai_z__glm_5_3__close mres (nth MO i) routed)")
-        # the layer alone — what a prompt's positions give it, its cache's row written, no draft read
-        m.defun("(defun (mtp_cache_from tok pos hid) (let ((i RUN) (s 0)) (mtp_input tok hid) (ai_z__glm_5_3__mla mres (nth AT i) pos) %s "
-                "(type mres)))" % moe)
-        m.defun("(defun (mtp_logits_from tok pos hid) (begin (mtp_cache_from tok pos hid) "
-                "(nn__vector__rmsnorm mres %s %r mhn) (nn__hadamard__rotate mhn signs mhnr %d) "
-                "(nn__turboquant__gemv HEAD_CODES HEAD_SCALES mhnr logits_h VOCAB HIDDEN HEAD_BITS) (type mhn)))"
-                % (self.gain(l, "shared_head.norm.weight", H), self.EPSILON, H))
-        if self.CH:
-            # a prompt row's head state — the streams' mean, the final norm — into hnB, as `(logits)` leaves it for a position
-            MH, rr = self.MULT * H, lambda j: "(nn__vector__view srows (+ (* r %d) %d) %d)" % (self.MULT * H, j * H, H)
-            m.defun("(defun (row_hidden r) (begin (nn__vector__add %s %s hm) %s (nn__vector__scale hm %r hm) "
-                    "(nn__vector__rmsnorm hm fnw %r hn) (nn__vector__copy %s hnB) (type hnB)))"
-                    % (rr(0), rr(1), " ".join("(nn__vector__add hm %s hm)" % rr(j) for j in range(2, self.MULT)),
-                       1.0 / self.MULT, self.EPSILON, self.MTP_HIDDEN))
-        m.defun("(defun (mtp_logits tok pos) (mtp_logits_from tok pos %s))" % self.MTP_HIDDEN)
-        m.defun("(defun (mtp_from tok pos hid) (begin (mtp_logits_from tok pos hid) (nn__result__argmax logits_h res) (nn__result__read res)))")
-        m.defun("(defun (mtp tok pos) (mtp_from tok pos %s))" % self.MTP_HIDDEN)
-        self._check_procedures()
-
-    def _check_procedures(self):
-        """⭐ A DRAFT'S CHECK, TWO POSITIONS A LAYER — composed of the one-position verbs (⚖ 2026-10-19: *"a lisp rewrite to do
-        two straight experts compute in a row rather than verbs"*; a verb of ai_z__glm_5_3 once it stands). `(check a b p q)`:
-        the token `a` at `p` and the draft `b` at `q` = p + 1 through every layer — each layer's attention for `p` then
-        `q` (a KDA layer's state and window kept between the two), both MoE routers, each socket handed `p`'s experts and
-        then `q`'s, each answered as the buffer it computed into, while the card runs both shared experts, both closes —
-        then both heads: CHECK holds the greedy token after each, hnA and hnB the head's state at each (what the MTP layer
-        reads). `(restore)` gives each KDA layer its state as it was after `p`. ⛳ An MLA layer needs nothing given back: a
-        position reads only rows it has written, and `q`'s row is written again when `q` is run for real. MEASURED: ▶
-        test/src_glm5_mtp_generate.py"""
-        m, H, M, CPU0 = self.m, self.H, self.MULT, self.CPUS[0]["w"]
-        if self.CPLAN is not None:
-            raise Refused("a draft's check runs without a card tier of experts, for now")
-        # ⛔ NO BUFFER OR BINDING HERE — this composes programs, and a boot that reads them from programs.lisp never runs it:
-        #   the second position's buffers are `_card_buffers`', its arrays `_bindings`'. MEASURED 2026-10-19: made here, a
-        #   boot whose programs were read had no `routed2_1` and no C_HANDED_INPUT2, and its checks faulted OPCT at the sockets' closure
-        #   form
-        for cpu in self.CPUS:
-            m.act_as(cpu["w"])
-            m.closure_form("xfp", "(let ((s (- (sys__worker__id) 1))) (nn__buffer__copy handed_input (nth C_HANDED_INPUT s) HANDED_INPUT_BYTES) "
-                           "(ai_z__glm_5_3__experts (nth C_HANDED_INPUT s) picks (nth (nth EX s) (nth HERE 0)) (nth C_ROUTED s)) (nth C_ROUTED s))")
-            m.closure_form("xfq", "(let ((s (- (sys__worker__id) 1))) (nn__buffer__copy handed_input2 (nth C_HANDED_INPUT2 s) HANDED_INPUT_BYTES) "
-                           "(ai_z__glm_5_3__experts (nth C_HANDED_INPUT2 s) picks2 (nth (nth EX s) (nth HERE 0)) (nth C_ROUTED2 s)) (nth C_ROUTED2 s))")
-        m.act_as(CARD)
-        m.closure_starter_bindings("names")
-        rng = self.rng
-        m.defun("(defun (embed2 tok) (begin (embed_e tok) %s (type e)))"
-                % " ".join("(nn__vector__add e zero_h %s)" % rng("streams2", j * H, H) for j in range(M)))
-        main = [l for l in self.run_layers if l != self.MTP]
-        for i, l in enumerate(main):
-            if self.kinds[l] == "d":
-                mix = ("(ai_z__glm_5_3__kda streams at%d) (nn__vector__copy %s kbS%d) (nn__vector__copy %s kbW%d) "
-                       "(ai_z__glm_5_3__kda streams2 at%d)" % (l, self.state_bytes(l, "S"), l, self.state_bytes(l, "W"), l, l))
-            else:
-                mix = "(ai_z__glm_5_3__mla streams at%d p) (ai_z__glm_5_3__mla streams2 at%d q)" % (l, l)
-            if self.moe[l]:
-                # every socket asked for `p`'s experts, then every socket for `q`'s: each answer the buffer of one position's
-                #   share, waited on as it is copied across
-                sums = []
-                for k, cpu in enumerate(self.CPUS):
-                    into, into2 = ("routed", "routed2") if k == 0 else ("routed%d" % k, "routed2_%d" % k)
-                    sums.append("(nn__buffer__copy (sys__answer__wait expert_sum%d) %s %d) "
-                                "(nn__buffer__copy (sys__answer__wait draft_sum%d) %s %d)" % (k, into, 2 * H, k, into2, 2 * H))
-                    if k > 0:
-                        sums.append("(nn__vector__add routed %s routed) (nn__vector__add routed2 %s routed2)" % (into, into2))
-                asks = (" ".join("(expert_sum%d (sys__scheduler__add %d names xfp))" % (k, c["w"]) for k, c in enumerate(self.CPUS)) + " "
-                        + " ".join("(draft_sum%d (sys__scheduler__add %d names xfq))" % (k, c["w"]) for k, c in enumerate(self.CPUS)))
-                ffn = ("(ai_z__glm_5_3__route streams mo%d handed_input picks) (ai_z__glm_5_3__route streams2 mo%db handed_input2 picks2) "
-                       "(sys__node_array__set HERE 0 %d) (let (%s) (ai_z__glm_5_3__shared handed_input mo%d) (ai_z__glm_5_3__shared handed_input2 mo%db) %s) "
-                       "(ai_z__glm_5_3__close streams mo%d routed) (ai_z__glm_5_3__close streams2 mo%db routed2)"
-                       % (l, l, i, asks, l, l, " ".join(sums), l, l))
-            else:
-                ffn = "(ai_z__glm_5_3__mlp streams ml%d) (ai_z__glm_5_3__mlp streams2 ml%d)" % (l, l)
-            m.defun("(defun (ck%d p q) (begin %s %s (type streams)))" % (l, mix, ffn))
-
-        def head(buf, cell, keep):
-            mean = ("(nn__vector__add %s %s hm) " % (rng(buf, 0, H), rng(buf, H, H))
-                    + " ".join("(nn__vector__add hm %s hm)" % rng(buf, j * H, H) for j in range(2, M))
-                    + " (nn__vector__scale hm %r hm)" % (1.0 / M))
-            return (mean + " (nn__vector__rmsnorm hm fnw %r hn) (nn__hadamard__rotate hn signs hnr %d) "
-                    "(nn__turboquant__gemv HEAD_CODES HEAD_SCALES hnr logits_h VOCAB HIDDEN HEAD_BITS) "
-                    "(nn__result__argmax logits_h res) (sys__node_array__set CHECK %d (nn__result__read res)) "
-                    "(nn__vector__copy %s %s)" % (self.EPSILON, H, cell, self.MTP_HIDDEN, keep))
-        m.defun("(defun (check_heads) (begin %s %s (type hnB)))" % (head("streams", 0, "hnA"), head("streams2", 1, "hnB")))
-        m.defun("(defun (check a b p q) (begin (embed a) (embed2 b) %s (check_heads) (type streams)))"
-                % " ".join("(ck%d p q)" % l for l in main))
-        for l in main:
-            if self.kinds[l] == "d":
-                m.defun("(defun (rs%d) (begin (nn__vector__copy kbS%d %s) (nn__vector__copy kbW%d %s) (type streams)))"
-                        % (l, l, self.state_bytes(l, "S"), l, self.state_bytes(l, "W")))
-        m.defun("(defun (restore) (begin %s (type streams)))" % " ".join("(rs%d)" % l for l in main if self.kinds[l] == "d"))
 
     # ── a draft's check, from the host ──────────────────────────────────────────────────────────────────────────
     def mtp_prime(self, tokens):

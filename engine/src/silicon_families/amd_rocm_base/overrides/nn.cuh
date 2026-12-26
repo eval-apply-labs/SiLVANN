@@ -16,6 +16,9 @@
 #include "kda.cuh"          /* KDA's steps over a prompt's rows */
 #include "gated.cuh"        /* the gated residual's rank (its activation and rotation in a block) and mean */
 #include "convolution.cuh"  /* the short convolution over a prompt's chunk */
+#include "int8.cuh"         /* fastGEMMint8 and fastGEMVint8 */
+#include "fast.cuh"         /* the fast float GEMM */
+#include "arms.cuh"         /* the int8 and fast float arms before the exact doors */
 #include "doors.cuh"        /* into nn's table */
 
 /* ⛳ `kernels.cuh` FIRST, since every file uses it, and `doors.cuh` LAST, since it names every door. The groups between

@@ -217,8 +217,10 @@ def choose(experts_from, need, video=0):
 #   (`prefers_a`: x86_base and x86_avx2, with AVX-512 or without — ⚖ 2026-12-14, NN-292) and whether a family
 #   answers A's doors (`A_FAMILIES`). The card families that answer them prefer exact on their own: the MI50's A GEMVs are
 #   1.6 – 2.4× its exact ones (measurements/2026-12-09_nn272_int16_prototype_node03.md), the 5060 Ti's prompt GEMM in A
-#   3.5 – 8× its exact one on the tensor cores (measurements/2026-12-09_nn272_cuda_a_precision.md).
-A_FAMILIES = ("x86_base", "x86_avx2", "amd_rocm6_wave64", "amd_rocm10", "nvidia_cuda12", "nvidia_opencl1")
+#   3.5 – 8× its exact one on the tensor cores (measurements/2026-12-09_nn272_cuda_a_precision.md). intel_opencl1_igpu is
+#   nvidia_opencl1's source (khronos_opencl1_base), its prompt GEMM in A on an Arc's matrix engines
+#   (measurements/2026-12-19_arc_xmx_gemm_b70.md).
+A_FAMILIES = ("x86_base", "x86_avx2", "amd_rocm6_wave64", "amd_rocm10", "nvidia_cuda12", "nvidia_opencl1", "intel_opencl1_igpu")
 
 
 def prefers_a(machine):

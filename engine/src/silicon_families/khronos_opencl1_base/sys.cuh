@@ -79,6 +79,8 @@
 #define KHRONOS_OPENCL1_BASE__ALIGN         256ull            /* every span starts on this */
 #define KHRONOS_OPENCL1_BASE__TAG           (1ull << 62)
 #define KHRONOS_OPENCL1_BASE__OFFSET_MASK   ((1ull << 40) - 1ull)
+#define KHRONOS_OPENCL1_BASE__ROOM_STEP     100000000ull      /* what a buffer that will not hold is asked again smaller by */
+#define KHRONOS_OPENCL1_BASE__ROOM_PIECES   64u               /* the most buffers one try of the card's memory makes */
 /* `cl_nv_device_attribute_query`'s two names, as NVIDIA's `cl_ext.h` spells them */
 #define KHRONOS_OPENCL1_BASE__NV_MAJOR      0x4000
 #define KHRONOS_OPENCL1_BASE__NV_MINOR      0x4001
@@ -115,6 +117,8 @@ typedef struct khronos_opencl1_base__state {
     bool                    small_only[KHRONOS_OPENCL1_BASE__DEVICES_MAX];    /* built without the large buffers' option */
     khronos_opencl1_base__arena  arena[KHRONOS_OPENCL1_BASE__DEVICES_MAX][KHRONOS_OPENCL1_BASE__ARENAS];
     uint64_t                generation[KHRONOS_OPENCL1_BASE__DEVICES_MAX];    /* moves when a card's arenas change */
+    uint64_t                room[KHRONOS_OPENCL1_BASE__DEVICES_MAX];          /* what the family may hold, found by trying */
+    bool                    room_known[KHRONOS_OPENCL1_BASE__DEVICES_MAX];    /* ...once tried */
     khronos_opencl1_base__allocation* live;                                   /* every span of card memory not yet given back */
     size_t                  live_count, live_room;
     khronos_opencl1_base__allocation* mapped;                                 /* every span of mapped RAM, the same */
@@ -411,15 +415,21 @@ static inline void* khronos_opencl1_base__zzprivate_allocate(size_t bytes, bool 
 }
 
 /* A span given back, named by its address — or, for mapped RAM, by the program's copy. */
+/* What a family's own copies of a buffer's contents learn when the buffer is released (▶ overrides/doors.cuh's fastGEMMint8
+ *   staging): the released span, called after the allocations' lock is given back; null until something keeps such copies. */
+typedef void (*khronos_opencl1_base__released_hook)(uint64_t at, uint64_t bytes);
+static khronos_opencl1_base__released_hook khronos_opencl1_base__zzpackage_released = 0;
 static inline void khronos_opencl1_base__zzprivate_release(const void* at, bool mapped) {
     khronos_opencl1_base__state* s = khronos_opencl1_base__zzpackage_up();
     if (s == 0 || at == 0) return;
     sys_os__lock__take(&khronos_opencl1_base__zzpackage_lock);
     khronos_opencl1_base__allocation* list = mapped ? s->mapped : s->live;
     size_t* count = mapped ? &s->mapped_count : &s->live_count;
+    uint64_t span_at = 0u, span_bytes = 0u;
     for (size_t i = 0u; i < *count; ++i) {
         const khronos_opencl1_base__allocation l = list[i];
         if (mapped ? (const void*)l.host != at : (const void*)(uintptr_t)l.at != at) continue;
+        span_at = l.at; span_bytes = l.bytes;
         list[i] = list[--*count];
         uint32_t card = 0u, slot = 0u; uint64_t offset = 0u;
         if (mapped && khronos_opencl1_base__zzprivate_where((const void*)(uintptr_t)l.at, &card, &slot, &offset) && card < s->count
@@ -431,6 +441,7 @@ static inline void khronos_opencl1_base__zzprivate_release(const void* at, bool 
         break;
     }
     sys_os__lock__give(&khronos_opencl1_base__zzpackage_lock);
+    if (span_bytes != 0u && khronos_opencl1_base__zzpackage_released) khronos_opencl1_base__zzpackage_released(span_at, span_bytes);
 }
 
 /* ── MAPPED RAM'S TWO COPIES ─────────────────────────────────────────────────────────────────────────── */
@@ -591,6 +602,11 @@ static inline bool sys_khronos_opencl1_base__memory__write(void* to, const void*
  *   turn ends in an error, and the machine stays up. A device's flag and not a thread's: the thread that collects a
  *   program's answer waits for each worker's device, and is not always the thread that launched there. */
 static volatile unsigned int khronos_opencl1_base__zzprivate_launch_refused[KHRONOS_OPENCL1_BASE__DEVICES_MAX];
+/* ⭐ THE CALLING THREAD'S QUEUED WORD (⚖ 2026-12-24, ▶ sys's `sys__release_defer`): set whenever this family queues work on
+ *   a card for the calling thread — a launch, a fill, a copy queued — so the verb that called knows it returned before the
+ *   card did its work; the engine clears it. A thread's, as a launch is the calling thread's. */
+static __thread uint32_t khronos_opencl1_base__zzpackage_queued = 0u;
+static inline uint32_t* sys_khronos_opencl1_base__device__queued_word(void) { return &khronos_opencl1_base__zzpackage_queued; }
 static inline void khronos_opencl1_base__zzpackage_launch_refused(uint32_t card) {
     if (card < KHRONOS_OPENCL1_BASE__DEVICES_MAX) khronos_opencl1_base__zzprivate_launch_refused[card] = 1u;
 }
@@ -605,6 +621,81 @@ static inline bool sys_khronos_opencl1_base__device__completed(void) {
     cl_command_queue q = khronos_opencl1_base__zzpackage_queue();
     const bool waited = q && clFinish(q) == CL_SUCCESS && khronos_opencl1_base__zzprivate_catch_up(s, khronos_opencl1_base__zzprivate_bound);
     return khronos_opencl1_base__zzprivate_launches_stood(khronos_opencl1_base__zzprivate_bound) && waited;
+}
+
+/* ── ⭐ THE STEPS: WHAT THE LATE RELEASER FREES A CARD'S REGION BY (v4 part 3, M4; ▶ sys's `cpu/region.cuh`) ──────────────
+ * A step is a marker enqueued on the bound card's queue (`clEnqueueMarkerWithWaitList`, flushed so it is submitted), numbered
+ * from 1 a card. The card's one in-order queue holds every launch of this family and, before each, the writes that bring
+ * mapped RAM's program copy to the card (`zzpackage_launching`), so a marker is reached once all of them are done. A side
+ * channel's copies and every other copy block until they are done, so they need no marker. Step k is reached once its
+ * marker's `CL_EVENT_COMMAND_EXECUTION_STATUS` is `CL_COMPLETE`, or an error (a marker that failed will not complete).
+ * ⛳ A STEP READS NOTHING BACK: mapped RAM's newer card copies cross back when the program waits for the card
+ *   (`device__completed`'s catch-up), and a region freed at its step has no reader left for them.
+ * ⛳ A runtime with no `clEnqueueMarkerWithWaitList` (OpenCL 1.1) refuses the mark, and a release then waits for the whole
+ *   card (`device__idle`). A card keeps its steps in a ring; a step past its room waits for the oldest. */
+#define KHRONOS_OPENCL1_BASE__ZZPRIVATE_STEPS 64u
+typedef struct khronos_opencl1_base__card_steps {
+    cl_event marker[KHRONOS_OPENCL1_BASE__ZZPRIVATE_STEPS];
+    uint64_t marked;                                                                    /* the last step numbered */
+    uint64_t reached;                                                                   /* the last step known reached */
+} khronos_opencl1_base__card_steps;
+static khronos_opencl1_base__card_steps khronos_opencl1_base__zzprivate_steps[KHRONOS_OPENCL1_BASE__DEVICES_MAX];
+static sys_os__lock khronos_opencl1_base__zzprivate_steps_lock = SYS_OS__LOCK_INIT;
+
+/* The oldest step not known reached, waited for (`wait`) or asked (no wait): true once it is reached. Under the lock. */
+static inline bool khronos_opencl1_base__zzprivate_step_reached(khronos_opencl1_base__card_steps* s, bool wait) {
+    const unsigned k = (unsigned)((s->reached + 1u) % KHRONOS_OPENCL1_BASE__ZZPRIVATE_STEPS);
+    cl_event e = s->marker[k];
+    if (e != 0) {
+        if (wait) (void)clWaitForEvents(1u, &e);
+        cl_int status = CL_QUEUED;
+        if (clGetEventInfo(e, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof status, &status, 0) == CL_SUCCESS
+            && status > CL_COMPLETE) return false;
+        (void)clReleaseEvent(e);
+        s->marker[k] = 0;
+    }
+    s->reached += 1u;
+    return true;
+}
+static inline bool sys_khronos_opencl1_base__step__mark(uint64_t* step) {
+    cl_command_queue q = khronos_opencl1_base__zzpackage_queue();
+    const uint32_t card = khronos_opencl1_base__zzprivate_bound;
+    if (q == 0 || card >= KHRONOS_OPENCL1_BASE__DEVICES_MAX) return false;
+    khronos_opencl1_base__card_steps* s = &khronos_opencl1_base__zzprivate_steps[card];
+    sys_os__lock__take(&khronos_opencl1_base__zzprivate_steps_lock);
+    if (s->marked - s->reached >= KHRONOS_OPENCL1_BASE__ZZPRIVATE_STEPS - 1u)
+        (void)khronos_opencl1_base__zzprivate_step_reached(s, true);                  /* the ring full: its oldest waited for */
+    const unsigned k = (unsigned)((s->marked + 1u) % KHRONOS_OPENCL1_BASE__ZZPRIVATE_STEPS);
+    cl_event e = 0;
+    const bool marked = clEnqueueMarkerWithWaitList(q, 0u, 0, &e) == CL_SUCCESS && clFlush(q) == CL_SUCCESS;
+    if (marked) {
+        s->marker[k] = e;
+        s->marked += 1u;
+        *step = s->marked;
+    } else if (e != 0) {
+        (void)clReleaseEvent(e);
+    }
+    sys_os__lock__give(&khronos_opencl1_base__zzprivate_steps_lock);
+    return marked;
+}
+static inline bool sys_khronos_opencl1_base__step__completed(uint64_t* step) {
+    const uint32_t card = khronos_opencl1_base__zzprivate_bound;
+    if (card >= KHRONOS_OPENCL1_BASE__DEVICES_MAX) return false;
+    khronos_opencl1_base__card_steps* s = &khronos_opencl1_base__zzprivate_steps[card];
+    sys_os__lock__take(&khronos_opencl1_base__zzprivate_steps_lock);
+    while (s->reached < s->marked && khronos_opencl1_base__zzprivate_step_reached(s, false)) {}
+    *step = s->reached;
+    sys_os__lock__give(&khronos_opencl1_base__zzprivate_steps_lock);
+    return true;
+}
+static inline bool sys_khronos_opencl1_base__step__wait(uint64_t step) {
+    const uint32_t card = khronos_opencl1_base__zzprivate_bound;
+    if (card >= KHRONOS_OPENCL1_BASE__DEVICES_MAX) return false;
+    khronos_opencl1_base__card_steps* s = &khronos_opencl1_base__zzprivate_steps[card];
+    sys_os__lock__take(&khronos_opencl1_base__zzprivate_steps_lock);
+    while (s->reached < step && s->reached < s->marked) (void)khronos_opencl1_base__zzprivate_step_reached(s, true);
+    sys_os__lock__give(&khronos_opencl1_base__zzprivate_steps_lock);
+    return true;
 }
 
 /* The side channel: a second queue on the same card, so a copy through it does not wait behind the work
@@ -707,5 +798,96 @@ static inline bool sys_khronos_opencl1_base__side_channel__read_queued(void* to,
 }
 static inline bool sys_khronos_opencl1_base__side_channel__mark_record(void* mark, void* channel) { (void)mark; (void)channel; return false; }
 static inline bool sys_khronos_opencl1_base__mark__reached(void* mark) { (void)mark; return false; }
+
+/* ── A REGION OF THE CARD'S MEMORY (v4 part 3, R2; ▶ sys's `contracts/abi/gpu.cuh`) ────────────────────────────────────
+ * The bound card's free memory (below), its whole memory (`CL_DEVICE_GLOBAL_MEM_SIZE`), the largest one buffer it takes
+ * (`CL_DEVICE_MAX_MEM_ALLOC_SIZE`, as the family read it: a region larger is several pieces, each a span of its own) and the
+ * alignment a span starts on — this family's 256, or `CL_DEVICE_MEM_BASE_ADDR_ALIGN` (bits) where larger. A carve is an offset
+ * in the span's address (an arena and an offset, ▶ the note at the top), so no sub-buffer is made. The free wait: the card's
+ * queue finished (`clFinish`). */
+
+/* The card memory this family holds on `card` now: its arenas' bytes, handed out or not. Under the lock. */
+static inline uint64_t khronos_opencl1_base__zzprivate_held(const khronos_opencl1_base__state* s, uint32_t card) {
+    uint64_t held = 0u;
+    for (uint32_t k = 0u; k < KHRONOS_OPENCL1_BASE__ARENAS; ++k)
+        if (s->arena[card][k].buffer && !s->arena[card][k].host) held += s->arena[card][k].bytes;
+    return held;
+}
+
+/* ⭐ WHAT THE CARD HAS FREE, FOUND BY TRYING (⚖ 2026-12-23 *"no, i'd rather make an attempt at allocating, let it fail and
+ *   then try a smaller in chunks of 100MB"*). OpenCL 1.2 has no query for what is free, and `CL_DEVICE_GLOBAL_MEM_SIZE` counts
+ *   what the card's runtime and every other program hold. So the card's memory the family does not hold is asked for in
+ *   buffers of the card's largest, each filled so the runtime places it (a runtime may make a buffer it has no room for and
+ *   refuse only its first use), and a buffer that will not hold is asked again 100 MB smaller until one does or none is left. What
+ *   held, and what the family held already, is the most the family may hold on the card; every buffer is given back before
+ *   the answer, and the free is that less what the family holds when asked. `MEASURED` on the RTX 5060 Ti (NVIDIA's OpenCL,
+ *   measurements/2026-12-23_part3_r2_cuda_precision.md): 16,619,667,456 bytes said, 16,419,667,456 held — three buffers of
+ *   the largest and the fourth asked twice smaller — in 54 ms at the first ask; a region that much less the family's 1 GiB
+ *   held, and none 100 MB larger. On a queue of its own, made again after a refusal, so the card's queue never sees one.
+ *   False when no queue would stand up. Under the lock. */
+static inline bool khronos_opencl1_base__zzprivate_try_room(khronos_opencl1_base__state* s, uint32_t card, uint64_t total,
+                                                            uint64_t* room) {
+    cl_mem made[KHRONOS_OPENCL1_BASE__ROOM_PIECES];
+    uint32_t count = 0u;
+    cl_int err = CL_SUCCESS;
+    cl_command_queue q = clCreateCommandQueue(s->context[card], s->device[card], 0, &err);
+    if (err != CL_SUCCESS || q == 0) return false;
+    const uint64_t held = khronos_opencl1_base__zzprivate_held(s, card);
+    uint64_t left = total > held ? total - held : 0u, got = 0u;
+    bool short_of = false;
+    while (left > 0u && count < KHRONOS_OPENCL1_BASE__ROOM_PIECES && !short_of && q != 0) {
+        uint64_t want = left < s->largest[card] ? left : s->largest[card];
+        while (want > 0u) {
+            cl_mem b = clCreateBuffer(s->context[card], CL_MEM_READ_WRITE, (size_t)want, 0, &err);
+            if (err == CL_SUCCESS && b != 0 && khronos_opencl1_base__zzprivate_fill(q, b, 0u, (size_t)want)) {
+                made[count++] = b; got += want; left -= want;
+                break;
+            }
+            if (err == CL_SUCCESS && b != 0) (void)clReleaseMemObject(b);
+            (void)clReleaseCommandQueue(q);
+            q = clCreateCommandQueue(s->context[card], s->device[card], 0, &err);
+            if (err != CL_SUCCESS) q = 0;
+            short_of = true;
+            want = q != 0 && want > KHRONOS_OPENCL1_BASE__ROOM_STEP ? want - KHRONOS_OPENCL1_BASE__ROOM_STEP : 0u;
+        }
+    }
+    for (uint32_t i = 0u; i < count; ++i) (void)clReleaseMemObject(made[i]);
+    if (q != 0) { (void)clFinish(q); (void)clReleaseCommandQueue(q); }
+    *room = held + got;
+    return true;
+}
+
+static inline bool sys_khronos_opencl1_base__memory__card_room(uint64_t* free_bytes, uint64_t* total_bytes, uint64_t* piece_most,
+                                                               uint64_t* alignment) {
+    khronos_opencl1_base__state* s = khronos_opencl1_base__zzpackage_up();
+    const uint32_t card = khronos_opencl1_base__zzprivate_bound;
+    if (s == 0 || card >= s->count) return false;
+    cl_ulong total = 0u;
+    cl_uint align_bits = 0u;
+    if (clGetDeviceInfo(s->device[card], CL_DEVICE_GLOBAL_MEM_SIZE, sizeof total, &total, 0) != CL_SUCCESS
+        || clGetDeviceInfo(s->device[card], CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof align_bits, &align_bits, 0) != CL_SUCCESS)
+        return false;
+    sys_os__lock__take(&khronos_opencl1_base__zzpackage_lock);
+    if (!s->room_known[card]) s->room_known[card] = khronos_opencl1_base__zzprivate_try_room(s, card, (uint64_t)total, &s->room[card]);
+    const uint64_t room = s->room[card], held = khronos_opencl1_base__zzprivate_held(s, card);
+    const bool known = s->room_known[card];
+    sys_os__lock__give(&khronos_opencl1_base__zzpackage_lock);
+    if (!known) return false;
+    /* A card the family holds nothing on yet is answered less one arena: the first span on it — the boot's own, its heap and
+     *   nn's pools — makes an arena of the usual size, after the boot has measured the card's budget from this answer.
+     *   `MEASURED` on the RTX 5060 Ti (NVIDIA's OpenCL, measurements/2026-12-24_opencl1_steps_precision.md): 15,659 MiB free
+     *   before the boot, 14,635 after it — one arena held, at a heap of 64 or 256 MiB alike. */
+    const uint64_t usual = KHRONOS_OPENCL1_BASE__ARENA_BYTES < s->largest[card] ? KHRONOS_OPENCL1_BASE__ARENA_BYTES : s->largest[card];
+    const uint64_t counted = held > 0u ? held : usual;
+    *free_bytes = room > counted ? room - counted : 0u;
+    *total_bytes = (uint64_t)total;
+    *piece_most = s->largest[card];
+    *alignment = align_bits / 8u > KHRONOS_OPENCL1_BASE__ALIGN ? (uint64_t)(align_bits / 8u) : KHRONOS_OPENCL1_BASE__ALIGN;
+    return true;
+}
+static inline bool sys_khronos_opencl1_base__device__idle(void) {
+    cl_command_queue q = khronos_opencl1_base__zzpackage_queue();
+    return q != 0 && clFinish(q) == CL_SUCCESS;
+}
 
 #endif /* SILVANN__SILICON_FAMILIES_KHRONOS_OPENCL1_BASE_SYS_CUH */

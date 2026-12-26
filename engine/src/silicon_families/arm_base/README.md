@@ -25,18 +25,21 @@ Raspberry Pi 3) has no Arm family: the host family runs the language and answers
   cores' and the caller's. A machine whose cores are alike is as it was.
 - `overrides/nn.cuh` — the doors that run faster than nn's generic body, every one falling back to it for what it does
   not cover:
-  - the exact GEMVs (`nn__vector__matrix_multiply_vector_tq_tqfp16_fp16`, `_groups`, `_groups_n`, `_groups_sum`) — at 4 bits a byte's two codes split and
-    each level's half found by `tbl` in two tables of sixteen; at 8 a table of 256 floats; at 16 the code is the weight —
-    eight running sums of four lanes, one order for every dot (`arm_base__zzprivate_sum8`); the weighted sum over a chunk's
-    rows (`nn__matrix__matrix_multiply_grouped_sum_tq{8,4}_tqfp16_fp16`, the shared down) through `_groups_sum` an input at a
-    time, each input that door's bytes;
+  - the exact GEMVs (`nn__vector__matrix_multiply_vector_tq_tqfp16_fp16`, `_groups`, `_groups_n`, `_groups_sum`) — NN-290's order
+    (unit partials at P = 64, the fixed halving tree), so nn's bytes: a 16-byte load's 4 units feed a vector of 4 partials,
+    its codes put column-major by `tbl` and looked up as their levels (at 4 bits their halves by `tbl` in two tables of
+    sixteen, at 8 a table of 256 floats, at 16 the code is the weight), `x` laid once a call in the same order;
+    the weighted sum over a chunk's rows (`nn__matrix__matrix_multiply_grouped_sum_tq{8,4}_tqfp16_fp16`, the shared down)
+    through `_groups_sum` an input at a time, each input that door's bytes;
   - the expert-major GEMM (`nn__expert__rows`, `nn__expert__rows_sum`, `nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16`) — a prompt's routed experts: rows decoded
-    once to floats, three rows by four pairs in eight passes, each (row, pair) summed as the gemv sums it, so the gemv's bits;
+    once to floats in the loads' order, three rows by four pairs a partial vector at a time, each (row, pair) summed as the
+    gemv sums it, so the gemv's bits;
   - the GEMV in integers (`nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16`) — `x` quantised once a call as nn's
     definition says, a block's products through Armv8.2's `sdot`: nn's int8 body's bytes;
   - the rotations (`nn__vector__hadamard_rotate`, `nn__matrix__hadamard_ladder`, `nn__vector__hadamard_blocks`) — `x86_avx2`'s butterfly in floats where
     nn's body sums each output over its whole block;
-  - the hyper-connections' logits (`nn__vector__attention_hyper_connection_logits_fp32`) summed in double, as `x86_avx2`'s;
+  - the hyper-connections' logits (`nn__vector__attention_hyper_connection_logits_fp32`, `nn__matrix__…`) — both sums in NN-290's 1a
+    order (an element a unit, 64 partials, the fixed tree), so nn's bytes;
   - and, a file a verb group as nn files them, included before the door table:
     - `attention.cuh` — the decode's weights and mix over the cache (`nn__vector__attention_weights`, `nn__vector__attention_residual_mix`, and
       their TurboQuant tiers' `_tq`) and the prompt's (`nn__matrix__attention_causal_scores_grouped`, `nn__matrix__attention_causal_mix`,

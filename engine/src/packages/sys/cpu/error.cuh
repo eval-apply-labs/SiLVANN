@@ -6,6 +6,7 @@
 #include "heap_node__header.cuh"   /* the node every value in this language is made of */
 #include "heap_object__header.cuh"
 #include "heap__header.cuh"
+#include "stack__header.cuh"          /* how a dying one hands over its sentence */
 #include "../contracts/objects/error.cuh" /* its constants and fault words */
 /* ══ what a computation hands back when it went wrong ════════════════════════════════════════════════
  *
@@ -47,6 +48,7 @@ static __device__ inline uint64_t sys__error__zzpackage_place(uint64_t fault) {
     sys__heap_node* head = sys__heap__make(SYS__KIND__ERROR);
     if (head == 0) return 0ull;                    /* the heap already raised; there is nothing to add */
     head[1].args[SYS__ERROR__CODE] = fault;
+    head[1].args[SYS__ERROR__TEXT] = 0ull;         /* ⛳ written: the room holds whatever its last tenant left */
     return sys__heap__offset(head + 1);
 }
 
@@ -85,6 +87,26 @@ static __device__ inline bool sys__error__is(uint64_t offset) {
 static __device__ inline uint64_t sys__error__code(uint64_t offset) {
     if (!sys__error__is(offset)) return 0ull;
     return sys__heap__object_full_address(offset)->args[SYS__ERROR__CODE];
+}
+
+/* What a dying error hands over: its sentence, onto the chain the release loop drains. */
+static __device__ SYS__NOINLINE void sys__error__zzpackage_release_internal(sys__heap_node* head, uint64_t* releaser_stack) {
+    if (head == 0) return;
+    const uint64_t text = head[1].args[SYS__ERROR__TEXT];
+    head[1].args[SYS__ERROR__TEXT] = 0ull;              /* ⛳ cleared first: a hook must not hand the same hold twice */
+    if (text == 0ull) return;
+    sys__heap_node reference = sys__heap_object__reference_to(text);
+    sys__stack__transfer(releaser_stack, &reference);
+}
+
+/* An error carrying a sentence: `fault` raised, and `text` (a string) held for the host to print. The error's offset with
+ * the making's hold, or 0 where the heap had no room. */
+static __device__ inline uint64_t sys__error__make_with_text(uint64_t fault, uint64_t text) {
+    const uint64_t at = sys__error__make(fault);
+    if (at == 0ull) return 0ull;
+    (void)sys__heap_object__retain(text);
+    sys__heap__object_full_address(at)->args[SYS__ERROR__TEXT] = text;
+    return at;
 }
 
 #endif /* SILVANN__PACKAGES_SYS_CPU_ERROR_CUH */

@@ -241,4 +241,19 @@ static inline bool sys_arm_base__side_channel__read_queued(void* to, const void*
 static inline bool sys_arm_base__side_channel__mark_record(void* mark, void* channel) { (void)channel; return mark != 0; }
 static inline bool sys_arm_base__mark__reached(void* mark) { return mark != 0; }
 
+/* ── A CARD'S MEMORY AS REGIONS (v4 part 3, R2): none here — this family computes on the processors, whose memory is the
+ * host's regions — so a card's region is refused (MECL); and its work is done when the call that asked returns. */
+static inline bool sys_arm_base__memory__card_room(uint64_t* free_bytes, uint64_t* total_bytes, uint64_t* piece_most,
+                                             uint64_t* alignment) {
+    (void)free_bytes; (void)total_bytes; (void)piece_most; (void)alignment;
+    return false;
+}
+static inline bool sys_arm_base__device__idle(void) { return true; }
+/* No steps: a launch here is done when the call that asked for it returns, so nothing waits to be released. */
+static inline bool sys_arm_base__step__mark(uint64_t* step) { (void)step; return false; }
+static inline bool sys_arm_base__step__completed(uint64_t* step) { (void)step; return false; }
+static inline bool sys_arm_base__step__wait(uint64_t step) { (void)step; return true; }
+/* nothing is queued: the blocks have run when the call returns (▶ sys's `sys__device__queued_word`) */
+static inline uint32_t* sys_arm_base__device__queued_word(void) { return 0; }
+
 #endif /* SILVANN__SILICON_FAMILIES_ARM_BASE_PRIMITIVES_SYS_CUH */

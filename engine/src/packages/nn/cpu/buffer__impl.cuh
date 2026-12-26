@@ -10,11 +10,14 @@
 #include "../../sys/cpu/heap__header.cuh"      /* where a buffer_reference node is carved from */
 #include "../../sys/cpu/heap_object__header.cuh" /* holds taken and given back */
 #include "../../sys/cpu/settings.cuh"          /* the sizes, read on the card this time */
+#include "../../sys/cpu/garbage_collection__header.cuh" /* back-pressure: a card's verbs' deferred holds */
+#include <stdio.h>
 #include "../contracts/objects/result.cuh"        /* the refusal the evaluator's read gives */
 #include "../contracts/objects/primitives.cuh"    /* a vector's element types and its shape */
 #include "../../sys/cpu/opcodes/opcodes.cuh"           /* how a verb answers, and how it refuses */
 #include "../../sys/cpu/opcodes/verb_abi.cuh"          /* the worker's context: which family its card is on */
 #include "../../sys/cpu/silicon/silicon_family.cuh"          /* reaching that card */
+#include "../../sys/cpu/region.cuh"                    /* a class made over a region: its span, who reaches it */
 /* ══ THE ACTIVATION BUFFER POOL ══════════════════════════════════════════════════════════════════════
  *
  * ⚖⚖ THE DESIGN IS THE ARCHITECT'S, and it is the SECOND one — the first was a class table of
@@ -116,7 +119,15 @@ static __device__ inline bool nn__buffer__zzpackage_carve(uint64_t span_at, uint
 #define NN__BUFFER__ZZPRIVATE_CARVE_ROW(id, name, konst)                                                \
     if (ok) {                                                                                           \
         uint64_t bytes = 0ull, qty = 0ull;                                                              \
-        if (!sys__settings__size((const uint8_t*)NN__BUFFER__ZZPRIVATE_KEY_SIZE(name),                  \
+        /* a section that names no buffer class carves none (the program carves its own from regions) */ \
+        const bool unnamed = sys__settings__value(sys__settings__published(),                           \
+                                 (const uint8_t*)NN__BUFFER__ZZPRIVATE_KEY_SIZE(name),                  \
+                                 sizeof(NN__BUFFER__ZZPRIVATE_KEY_SIZE(name)) - 1ull) == 0ull           \
+                          && sys__settings__value(sys__settings__published(),                           \
+                                 (const uint8_t*)NN__BUFFER__ZZPRIVATE_KEY_QTY(name),                   \
+                                 sizeof(NN__BUFFER__ZZPRIVATE_KEY_QTY(name)) - 1ull) == 0ull;           \
+        if (unnamed) {                                                                                  \
+        } else if (!sys__settings__size((const uint8_t*)NN__BUFFER__ZZPRIVATE_KEY_SIZE(name),           \
                                  sizeof(NN__BUFFER__ZZPRIVATE_KEY_SIZE(name)) - 1ull, &bytes)           \
             || !sys__settings__count((const uint8_t*)NN__BUFFER__ZZPRIVATE_KEY_QTY(name),               \
                                      sizeof(NN__BUFFER__ZZPRIVATE_KEY_QTY(name)) - 1ull, &qty)) {       \
@@ -196,6 +207,103 @@ static __device__ inline bool nn__buffer__zzpackage_carve(uint64_t span_at, uint
     return ok;
 }
 
+/* ── A CLASS MADE BY THE PROGRAM, OVER A CARVE OF A REGION (v4 part 3, M4) ────────────────────────────────────────────
+ * ⚖ 2026-12-23 *"the buffer classes can exist if they are created from lisp"*: `(nn__buffer__create_block class region bytes
+ * count)` makes a class's block (one a class): `count` buffers of `bytes` laid in `region` from its first byte — each the
+ * node the boot's carve above makes, its class, its owner, its address and, for a RAM class, the program's address of the
+ * same bytes — and the class's free list filled with them, as the carve fills it from the boot's span. The class holds the region for as long as it stands, so the
+ * memory under a buffer outlives every buffer of it; `getnew` and a verb's scratch then take from it as from a class the
+ * boot carved, and a buffer let go goes back to it. A program makes its classes over carves of a card region (the card's
+ * five) and of a registered region (the RAM three), so the boot text names none.
+ * A card class's buffers are the card's alone (no program address), as the carve's are; a RAM class's lie where the
+ * program sees them (a registered region's host pages, a host region's own). */
+static __device__ inline uint64_t nn__buffer__zzprivate_row_made(uint64_t row) {
+    const sys__heap_node held = sys__package__own_row(nn_pkg_id, row);
+    if (held.dtype == SYS__KIND__OBJECT_REFERENCE && held.args[0] != 0ull) return held.args[0];
+    const uint64_t table = sys__node_array__create((uint64_t)NN__BUFFER__ALL_CLASSES);
+    if (table == 0ull) return 0ull;
+    sys__heap_node reference;
+    reference.dtype = SYS__KIND__OBJECT_REFERENCE; reference.num_args = 0u; reference.op_code = 0ull;
+    reference.args[0] = table;
+    const bool set = sys__package__own_row_set(nn_pkg_id, row, &reference);
+    (void)sys__heap_object__release(table);              /* the row holds it now, or nothing does */
+    return set ? table : 0ull;
+}
+
+/* 0 and the class made, or the refusal: a class this build has not, or a RAM class over memory the program does not see
+ * (NBCL); no region (MENO); a region the worker computing now does not reach (NBOW); no bytes or no buffers (OPCT); more
+ * than the region holds (MOOB); a class already made, by the boot or by a program (NBMD). */
+static __device__ inline uint64_t nn__buffer__zzprivate_create_block(uint64_t kind, uint64_t region, uint64_t bytes,
+                                                                     uint64_t count) {
+    if (kind >= (uint64_t)NN__BUFFER__ALL_CLASSES) return NN__BUFFER__FAULT_CLASS;
+    if (!sys_base__region__is(region)) return SYS__MEMORY__FAULT_NOT_REGION;
+    if (bytes == 0ull || count == 0ull || count > 0xFFFFFFFFFFFFFFFFull / bytes) return SYS__OPCODES__FAULT_TYPE;
+    uint64_t at = 0ull, extent = 0ull;
+    sys_base__region__span(region, &at, &extent);
+    if (!sys_base__region__holds(region, at, bytes * count)) return SYS__MEMORY_BOUNDS__FAULT_OUT_OF_BOUNDS;
+    const sys__engine__ctx* ctx = sys__engine__ctx_current();
+    if (!sys_base__region__reachable(region, ctx == 0 ? SYS__SILICON_FAMILY__NONE : ctx->family, ctx == 0 ? 0u : ctx->device))
+        return NN__BUFFER__FAULT_OWNER;
+    const bool ram = kind >= (uint64_t)NN__BUFFER__CLASSES;
+    const uint64_t host_at = ram ? sys_base__region__host_at(region) : 0ull;
+    if (ram && host_at == 0ull) return NN__BUFFER__FAULT_CLASS;
+    if (nn__buffer__sizeof(kind) != 0ull) return NN__BUFFER__FAULT_MADE;
+
+    const uint64_t lists = nn__buffer__zzprivate_row_made((uint64_t)NN__HATCH__BUFFERS);
+    const uint64_t sizes = nn__buffer__zzprivate_row_made((uint64_t)NN__HATCH__BUFFER_SIZEOF);
+    const uint64_t regions = nn__buffer__zzprivate_row_made((uint64_t)NN__HATCH__BUFFER_REGIONS);
+    if (lists == 0ull || sizes == 0ull || regions == 0ull) return NN__BUFFER__FAULT_NO_POOL;
+    const uint64_t list = sys__list__create();
+    if (list == 0ull) return NN__BUFFER__FAULT_NO_POOL;
+    bool ok = true;
+    for (uint64_t i = 0ull; ok && i < count; ++i) {
+        sys__heap_node* made = sys__heap__make(NN__KIND__BUFFER);
+        if (made == 0) { ok = false; break; }
+        made[1].args[NN__BUFFER__AT]      = at + i * bytes;
+        made[1].args[NN__BUFFER__CLASS]   = kind;
+        made[1].args[NN__BUFFER__HOST_AT] = ram ? host_at + i * bytes : 0ull;
+        made[1].args[NN__BUFFER__STAMP]   = 0ull;
+        made[1].args[NN__BUFFER__OWNER]   = (uint64_t)sys__silicon__worker() + 1ull;
+        made[1].args[NN__BUFFER__SHAPE]   = 0ull;
+        const uint64_t where = sys__heap__offset(made + 1);
+        const sys__heap_node reference = sys__heap_object__reference_to(where);
+        ok = sys__sublist__append(list, &reference);       /* the list's own hold; the making's goes back */
+        (void)sys__heap_object__release(where);
+    }
+    sys__heap_node cell;
+    cell.dtype = SYS__KIND__OBJECT_REFERENCE; cell.num_args = 0u; cell.op_code = 0ull;
+    cell.args[0] = region;
+    if (ok) ok = sys__node_array__set(regions, kind, &cell);     /* the class's hold on its region */
+    cell.args[0] = list;
+    if (ok) ok = sys__node_array__set(lists, kind, &cell);
+    (void)sys__heap_object__release(list);
+    if (ok) {
+        sys__heap_node one;
+        one.dtype = SYS__KIND__VALUE_INT; one.num_args = 0u; one.op_code = 0ull;
+        one.args[0] = bytes;
+        ok = sys__node_array__set(sizes, kind, &one);            /* written last: a class stands once it has a size */
+    }
+    return ok ? 0ull : NN__BUFFER__FAULT_NO_POOL;
+}
+
+/* `(nn__buffer__create_block class region bytes:int count:int) -> class` — a buffer class's block made over a region (one
+ * block a class; a class is a number indexing nn's tables, not an object): `count`
+ * buffers of `bytes` laid in it from its first byte, the class's free list filled with them; `class` one of nn's
+ * (`nn__buffer__class__resid` … `nn__buffer__class__table`), a card class over the worker's card memory, a RAM class over
+ * memory the program sees (a registered region), each held by the class for as long as it stands. */
+static sys__heap_node nn_abi__buffer__create_block(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argv[0].dtype != SYS__KIND__VALUE_INT || argv[1].dtype != SYS__KIND__OBJECT_REFERENCE
+        || argv[2].dtype != SYS__KIND__VALUE_INT || argv[3].dtype != SYS__KIND__VALUE_INT)
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const uint64_t fault_reason = nn__buffer__zzprivate_create_block(argv[0].args[0], argv[1].args[0], argv[2].args[0],
+                                                                     argv[3].args[0]);
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    return argv[0];
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__buffer__create_block)
+
 /* ── RELEASE: THE BUFFER GOES HOME ───────────────────────────────────────────────────────────────────
  * ⛳ THE HOOK IS HANDED A HEAD AND THE LIST WANTS A REFERENCE, which is one line of arithmetic — the body
  * node is the head plus one, and its offset is what every other holder of this buffer has been using.
@@ -242,16 +350,22 @@ static __device__ inline uint64_t nn__buffer__zzprivate_take_shaped(uint64_t wan
                                                                     uint64_t last, sys__heap_node* got) {
     uint64_t chosen = last;
     uint64_t chosen_bytes = 0ull;
+    uint64_t made = 0ull;                 /* a class nobody made, by the boot or by a program, is passed over */
     for (uint64_t k = first; k < last; ++k) {
         const uint64_t bytes = nn__buffer__sizeof(k);
-        if (bytes == 0ull) return NN__BUFFER__FAULT_NO_POOL;
+        if (bytes == 0ull) continue;
+        made += 1ull;
         if (bytes < want) continue;
         if (chosen == last || bytes < chosen_bytes) { chosen = k; chosen_bytes = bytes; }
     }
+    if (made == 0ull) return NN__BUFFER__FAULT_NO_POOL;
     if (chosen == last) return NN__BUFFER__FAULT_SIZE;
 
     const uint64_t list = nn__buffer__zzpackage_freelist(chosen);
     if (list == 0ull) return NN__BUFFER__FAULT_NO_POOL;
+    /* ⭐ BACK-PRESSURE: a class emptied by a card's verbs' deferred holds waits for the oldest batch the card has to pass
+     *   and asks again (▶ sys's `sys__release_defer`); empty with nothing deferred, it refuses */
+    while (sys__sublist__empty(list) && sys__release_defer__settle_oldest()) {}
     if (sys__sublist__empty(list)) return NN__BUFFER__FAULT_EXHAUSTED;
     *got = sys__sublist__extract(list, 0ull);
     if (got->dtype != SYS__KIND__OBJECT_REFERENCE) return NN__BUFFER__FAULT_EXHAUSTED;
@@ -274,11 +388,15 @@ static __device__ inline uint64_t nn__buffer__zzprivate_take_from(uint64_t bytes
                                                                   uint64_t last, bool scratch, sys__heap_node* got) {
     if (!scratch) return nn__buffer__zzprivate_take_shaped(bytes, shape, first, last, got);
     uint64_t chosen = (uint64_t)NN__BUFFER__CLASSES, chosen_bytes = 0ull;
-    for (uint64_t k = 0ull; k < (uint64_t)NN__BUFFER__CLASSES; ++k) {
-        const uint64_t size = nn__buffer__sizeof(k);
-        const uint64_t list = nn__buffer__zzpackage_freelist(k);
-        if (size < bytes || list == 0ull || sys__sublist__empty(list)) continue;
-        if (chosen == (uint64_t)NN__BUFFER__CLASSES || size < chosen_bytes) { chosen = k; chosen_bytes = size; }
+    for (bool again = true; again; ) {
+        for (uint64_t k = 0ull; k < (uint64_t)NN__BUFFER__CLASSES; ++k) {
+            const uint64_t size = nn__buffer__sizeof(k);
+            const uint64_t list = nn__buffer__zzpackage_freelist(k);
+            if (size < bytes || list == 0ull || sys__sublist__empty(list)) continue;
+            if (chosen == (uint64_t)NN__BUFFER__CLASSES || size < chosen_bytes) { chosen = k; chosen_bytes = size; }
+        }
+        /* back-pressure, as `take_shaped`'s: every class that holds the bytes empty, the oldest deferred batch waited for */
+        again = chosen == (uint64_t)NN__BUFFER__CLASSES && sys__release_defer__settle_oldest();
     }
     if (chosen == (uint64_t)NN__BUFFER__CLASSES) return NN__BUFFER__FAULT_EXHAUSTED;
     return nn__buffer__zzprivate_take_shaped(bytes, shape, chosen, chosen + 1ull, got);

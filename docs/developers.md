@@ -223,7 +223,8 @@ So another program runs it as it would `java`: it writes forms, reads an answer 
 done. An answer is a value as the reader reads it again (`3`, `2.5`, `#t`, `(1 a (2 b))`), an object by its kind
 (`#<nn__buffer @753>`), an error (`#<error BNDU>`, the machine and its names kept), `#<refused …>` (nothing ran), or
 `#<panic EVNR>` — the machine stopped, every form refused until `,reboot`. SIGINT (Ctrl-C) kills the form running and
-nothing else: it answers `#<error SCKL>`. The commands are `,help`, `,quit`, `,reboot`, `,load FILE`,
+nothing else: it answers `#<error SCKL>`. The commands are `,help`, `,quit`, `,reboot` (`card-budget-margin-mb=N` another
+card budget margin for the new machine), `,load FILE`,
 `,verbs [TEXT]` and `,tools FORM`, which runs the form by the model's tool (below); `--silicon` names another family. nn's buffers come from pools carved once at the boot, so it boots
 none unless asked — `nn__buffer__getnew` answers `#<error NBNP>` — and `--nn` boots small ones (1 MiB at most a buffer),
 `--params FILE` the device parameters a file names. The exit code is the last answer's: 0 a value, 1 an error, 2

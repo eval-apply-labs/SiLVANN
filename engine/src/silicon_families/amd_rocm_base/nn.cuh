@@ -27,6 +27,7 @@ static inline void nn_amd_rocm_base__silicon__launch(const void* kernel, const c
     (void)sizes; (void)count;   /* a launch by pointer needs only the address */
     if (blocks == 0u) return;
     const hipError_t e = hipLaunchKernel(kernel, dim3(blocks), dim3(threads), args, 0, 0);
+    amd_rocm_base__zzpackage_queued = 1u;   /* the calling verb returns before the card has run it (▶ sys.cuh) */
     if (e != hipSuccess) {
         fprintf(stderr, AMD_ROCM_BASE__NAME ": %s did not launch (%u blocks of %u): %s\n", name, blocks, threads, hipGetErrorString(e));
         amd_rocm_base__zzpackage_launch_refused();

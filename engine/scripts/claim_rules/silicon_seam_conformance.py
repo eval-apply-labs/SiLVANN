@@ -12,8 +12,8 @@ _HOST_THREADS = re.compile(r'^\s*#define\s+SYS__SILICON_FAMILY__RUNS_ON_HOST_THR
 #   family first, and a family's answer `sys_<family>__<object>__<method>`. A door of another object is a call this rule
 #   does not read, which `check` reports as a door with no call.
 SYS_DOORS_FILE = 'packages/sys/contracts/abi/gpu.cuh'
-_DOOR_OBJECTS = ('memory', 'host_ram', 'device', 'side_channel', 'file', 'mark')
-_DOOR_ROW = re.compile(r'X\(PKG,\s*(\w+),\s*(sys__\w+),\s*SYS__SILICON_FAMILY__OF_THIS\(\w+\),\s*\(([^)]*)\)\)')
+_DOOR_OBJECTS = ('memory', 'host_ram', 'device', 'side_channel', 'file', 'mark', 'step')
+_DOOR_ROW = re.compile(r'X\(PKG,\s*(\w+\s*\**),\s*(sys__\w+),\s*SYS__SILICON_FAMILY__OF_THIS\(\w+\),\s*\(([^)]*)\)\)')
 _EVALUATOR = 'evaluator'          # sys's cpu/silicon/: the evaluator's own primitives
 _CPU_FAMILIES = ('host',)         # a family whose functions are plain host functions
 SPEC_PHRASE = 'Each is DEFINED by exactly one backend, selected by the build.'

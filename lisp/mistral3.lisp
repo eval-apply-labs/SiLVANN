@@ -1,7 +1,8 @@
 ;; MINISTRAL 3 — Mistral's dense models (the 14B; the 8B and 3B are the same shape), as nn's own words.
 ;;
 ;; A layer is grouped-query attention and a SwiGLU MLP, each behind an RMS norm with a plain gain: no package of its own.
-;; A token is `(begin (position token index) (head))` — its row of the embedding, a table in RAM the card reads in place,
+;; A token is `(begin (position token index) (head))` — llm_base's `position` over this file's `decode` (▶
+;; lisp/llm_base.lisp): its row of the embedding, a table in RAM the card reads in place,
 ;; its angles a row of two tables the boot writes (▶ mistral3.py: YaRN's frequencies and Llama 4's query scale are worked
 ;; out there, the scale folded into the queries' table), and every layer — and an answer is `(generate token index count …)`
 ;; (▶ generate.lisp), that a token at a time until an end token, on the card. A prompt runs as rows, each layer once over a
@@ -11,7 +12,8 @@
 ;; time: a score is a query against a key's row as stored, and a mix of the values' rows comes out turned, to be turned
 ;; back once — nothing is decoded.
 ;;
-;; What the boot binds before this file is read (▶ mistral3.py `_bindings`):
+;; What the boot binds before this file is read (▶ mistral3.py `_bindings`, or mistral3_load.lisp's `(load)` where the
+;; program stands the model up — `boot` "program"):
 ;;   the shape       HIDDEN INTERMEDIATE EPSILON VOCAB RUN Q_HEADS KV_HEADS HEAD_DIM Q_WIDTH KV_WIDTH HIDDEN_BYTES
 ;;                   EMBEDDING — the embedding table in RAM, a TurboQuant matrix of VOCAB rows · HEAD_CODES HEAD_SCALES
 ;;                   HEAD_BITS — the head's matrix
@@ -175,8 +177,8 @@
 
 ;; a prompt's rows `first .. first + count`, PROMPT's tokens embedded in residual_rows: each layer once over all of them —
 ;; nn's attention word, its keys and values into the cache at their positions, then nn's MLP word — the rows back in
-;; residual_rows
-(defun (rows first count)
+;; residual_rows — llm_base's `decode_rows`, whose `rows` releases the chunk's deferred holds after it (▶ lisp/llm_base.lisp)
+(defun (decode_rows first count)
   (let ((layer 0))
     (while '(< layer RUN)
            '(begin (nn__matrix__attention_layer residual_rows (nth ATTENTION layer) first residual_attended_rows count)
@@ -188,8 +190,9 @@
 (defun (angles table index)
   (nn__vector__view table (* index ANGLES_ROW_HALVES) ANGLES_ROW_HALVES))
 
-;; a token at position `index`: its embedding, then every layer — its keys and values the cache's rows of `index`
-(defun (position token index)
+;; a token at position `index`: its embedding, then every layer — its keys and values the cache's rows of `index` —
+;; llm_base's `decode`, whose `position` releases the token's deferred holds after it (▶ lisp/llm_base.lisp)
+(defun (decode token index)
   (begin (embed token)
          (layers index (angles QUERY_ANGLES index) (angles KEY_ANGLES index))))
 

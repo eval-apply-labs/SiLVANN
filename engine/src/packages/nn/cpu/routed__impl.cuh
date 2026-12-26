@@ -759,14 +759,32 @@ static uint64_t nn__routed__rows(sys__engine__ctx* ctx, const nn__dispatcher* nn
         const uint64_t p0 = begin[order[b0]], p1 = begin[order[b1 - 1u]] + picked[order[b1 - 1u]];
         nn__routed__zzprivate_activate(nn, over, r, act + 2u * p0 * I, gu + 4u * p0 * I, p1 - p0);
         nn__routed__zzprivate_rotate(nn, over, r, actr + 2u * p0 * I, act + 2u * p0 * I, p1 - p0);
-        for (uint64_t o = b0; o < b1 && fault == 0u; ++o) {
+        /* the downs: A's an expert a call; else up to twelve experts a call, in the batch's order (▶ nn's
+         *   `nn__expert__rows_sum_grouped`: each pick's sum its own slot, so the groups need no order between them) */
+        for (uint64_t o = b0; o < b1 && fault == 0u && down8v; ++o) {
             const uint64_t e = order[o];
             const uint64_t at = nn__routed__zzprivate_slot_in(r, ring, e);
             if (at == 0ull) { fault = NN__ROUTED__FAULT_EXPERT; break; }
-            (down8v ? (D == 4u ? nn->nn__expert__rows_sum_int8_tq4 : nn->nn__expert__rows_sum_int8_tq8) : nn->nn__expert__rows_sum)((float*)(uintptr_t)acc, (const uint8_t*)(uintptr_t)(at + r->down),
+            (D == 4u ? nn->nn__expert__rows_sum_int8_tq4 : nn->nn__expert__rows_sum_int8_tq8)((float*)(uintptr_t)acc, (const uint8_t*)(uintptr_t)(at + r->down),
                                    r->down_lut - r->down, (const uint8_t*)(uintptr_t)(at + r->down_lut), 2u * H,
                                    (const uint16_t*)(uintptr_t)actr, (const uint32_t*)(uintptr_t)(pairs_at + 8u * (P + begin[e])),
                                    (const uint16_t*)(uintptr_t)wj_at, picked[e], D, H, I);
+        }
+        for (uint64_t o = b0; o < b1 && fault == 0u && !down8v; ) {
+            nn__expert_groups g = {};
+            uint64_t k = 0u;
+            for (; o < b1 && k < NN__EXPERT_GROUPS__MAX; ++o) {
+                const uint64_t e = order[o];
+                const uint64_t at = nn__routed__zzprivate_slot_in(r, ring, e);
+                if (at == 0ull) { fault = NN__ROUTED__FAULT_EXPERT; break; }
+                g.codes[k] = at + r->down; g.luts[k] = at + r->down_lut; g.out_rows[k] = H; g.d[k] = D;
+                g.out_at[k] = 0u; g.pairs_at[k] = begin[e]; g.pairs[k] = picked[e];
+                ++k;
+            }
+            g.count = k;
+            if (k > 0u && fault == 0u)
+                nn->nn__expert__rows_sum_grouped((float*)(uintptr_t)acc, g, (const uint16_t*)(uintptr_t)actr,
+                                                 (const uint32_t*)(uintptr_t)(pairs_at + 8u * P), (const uint16_t*)(uintptr_t)wj_at, I);
         }
         if (stream && fault == 0u && !sys__pinned_ram_pad__mark_compute(pad, turn & 1u)) fault = NN__PRIMITIVES__FAULT_NO_DEVICE;
         if (two && fault == 0u && b1 + batch < used) {

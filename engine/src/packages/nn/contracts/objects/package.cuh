@@ -63,6 +63,12 @@
     X(NN__HATCH__CARTRIDGE_DELTANET) /* a VALUE_INT: the deltanet state region, and its bytes          */ \
     /* ⭐ THE LENT SLOTS (NN-93): a node_array on the types, each entry a node_array of integers — that collection's \
      * slots in memory another collection lent it, ▶ NN__EXPERT__LENT_*. Absent where no collection was lent any. */   \
-    X(NN__HATCH__EXPERT_LENT)        /* a node_array on the types: each entry that collection's lent regions */
+    X(NN__HATCH__EXPERT_LENT)        /* a node_array on the types: each entry that collection's lent regions */ \
+    /* ⭐ THE REGIONS THE PROGRAM MADE ITS BUFFER CLASSES OVER (v4 part 3, M4, `nn__buffer__create_block`): a node_array on \
+     * the buffer types, each entry the region or carve that class's buffers lie in, held for as long as the class is. */ \
+    X(NN__HATCH__BUFFER_REGIONS)     /* a node_array on the buffer types: each entry the region its class lies in */ \
+    /* ⭐ THE ELEMENT CACHE THE PROGRAM MADE (v4 part 3, M4, `nn__element_cache__create`): the object, which holds the region \
+     * its arena is — absent where the boot stood the arena over nn's span. */                                          \
+    X(NN__HATCH__ELEMENT_CACHE)      /* a reference to the worker's nn__element_cache                            */
 
 #endif /* SILVANN__PACKAGES_NN_CONTRACTS_OBJECTS_PACKAGE_CUH */

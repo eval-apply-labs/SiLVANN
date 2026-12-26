@@ -76,6 +76,21 @@
       sys__heap_object__create_refusal, NN__MATRIX__NODES)                                             \
     X(PKG, NN__KIND__VECTOR,          nn__matrix__zzpackage_release_internal,                          \
       SYS__COMPUTING_BASE__OBJECTS,    sys__heap_object__clone__default,                               \
-      sys__heap_object__create_refusal, NN__VECTOR__NODES)
+      sys__heap_object__create_refusal, NN__VECTOR__NODES)                                             \
+    X(PKG, NN__KIND__PRODUCTS,        nn__products__zzpackage_release_internal,                        \
+      SYS__COMPUTING_BASE__OBJECTS,    sys__heap_object__clone__default,                               \
+      sys__heap_object__create_refusal, NN__PRODUCTS__NODES)                                           \
+    X(PKG, NN__KIND__ELEMENT_CACHE,   nn__element_cache__zzpackage_release_internal,                   \
+      SYS__COMPUTING_BASE__OBJECTS,    sys__heap_object__clone__default,                               \
+      sys__heap_object__create_refusal, NN__ELEMENT_CACHE__NODES)                                     \
+    X(PKG, NN__KIND__KV_CACHE,        nn__kv_cache__zzpackage_release_internal,                        \
+      SYS__COMPUTING_BASE__OBJECTS,    sys__heap_object__clone__default,                               \
+      sys__heap_object__create_refusal, NN__KV_CACHE__NODES)                                           \
+    X(PKG, NN__KIND__KV_CACHE_VIEW,   nn__kv_cache_view__zzpackage_release_internal,                   \
+      SYS__COMPUTING_BASE__OBJECTS,    sys__heap_object__clone__default,                               \
+      sys__heap_object__create_refusal, NN__KV_CACHE_VIEW__NODES)                                      \
+    X(PKG, NN__KIND__MATRIX_VIEW,     nn__matrix_view__zzpackage_release_internal,                     \
+      SYS__COMPUTING_BASE__OBJECTS,    sys__heap_object__clone__default,                               \
+      sys__heap_object__create_refusal, NN__MATRIX_VIEW__NODES)
 
 #endif /* SILVANN__PACKAGES_NN_CONTRACTS_MACROS_LANGUAGE_CONTRACT__OBJECTS_CUH */

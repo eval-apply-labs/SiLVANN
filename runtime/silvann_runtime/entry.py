@@ -35,6 +35,7 @@ import json
 import os
 
 from .machine import Machine
+from . import family_base
 from .model_folder import ModelFolder, Refused, retired_options
 
 
@@ -44,12 +45,12 @@ STEPS = ("device_params", "workers", "load_by_card", "load_weights", "load_buffe
 
 
 def family_of(architecture):
-    """The class a model of `architecture` stands up as. Refused for a family v3 holds out of the build, one with no
+    """The class a model of `architecture` stands up as. Refused for a family v4 holds out of the build, one with no
     runtime, and one whose class does not answer `init`'s steps yet."""
     from . import ARCHITECTURES, HELD
     family = ARCHITECTURES.get(architecture)
     if family is None and architecture in HELD:
-        raise Refused("v3 holds the %r family out of the build: nn's composites generate the model families" % architecture)
+        raise Refused("v4 holds the %r family out of the build: nn's composites generate the model families" % architecture)
     if family is None:
         raise Refused("no runtime for a %r model" % architecture)
     missing = [step for step in STEPS if not callable(getattr(family, step, None))]
@@ -63,14 +64,18 @@ def init(engine, folder, family, progress=None, **settings):
     """⭐ THE INIT SCRIPT: the model folder stood up on `engine` as `family`, a step at a time; answers the model, whose
     `step`, `prefill` and `logits` run its program's forms. `settings` are the class's own."""
     model = family(folder, engine.machine, **settings)          # the plan from the folder, and what it refuses
+    engine.machine.file_roots = family_base.file_roots(folder, model)   # where its program may open and write a file
     engine.boot(model.device_params(), workers=model.workers(), bindings=model.BINDINGS)   # the pools carved as planned
     if model.load_by_card(progress):     # several cards, a group's or a conversation a card's: a pass a card of the steps
+        engine.machine.release_deferred()
         return model                     # below, each on its own card (▶ the class's `load_by_card`)
     model.load_weights(progress)         # the collections: the head, the embedding, each layer's matrices, the states' slots
     model.load_buffers(progress)         # the buffers and the verbs' tables; a CPU worker's experts or embedding
     model.load_names()                   # the names the family's lisp/ is written against
     engine.program(model._procedures)    # the family's lisp/ files, read from the folder
+    engine.machine.call_load()           # the program's own (load), where it defines one
     model.load_after_program()           # what reads the program once it stands; the pack's files let go
+    engine.machine.release_deferred()    # what the load queued on the card, its holds cut once the card is past it
     return model
 
 

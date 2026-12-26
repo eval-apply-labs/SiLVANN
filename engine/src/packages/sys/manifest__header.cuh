@@ -48,6 +48,7 @@
 #include "cpu/list__header.cuh"
 #include "cpu/node_array__header.cuh"
 #include "cpu/procedure.cuh"
+#include "cpu/region.cuh"
 #include "cpu/scheduler__header.cuh"
 #include "cpu/opcodes/opcodes.cuh"
 #include "cpu/package__header.cuh"

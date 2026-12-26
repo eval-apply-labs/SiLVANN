@@ -130,6 +130,37 @@ def memory():
     return total, available
 
 
+def ram_budgets(may_take):
+    """{node: bytes} — the budget a region of the host's RAM is bound to on each NUMA node (▶ the engine's
+    `sys__memory__host_ram_<node>__bytes`): the node's free memory and the file pages it can drop, the nodes scaled down
+    together where their sum is over `may_take`, what this process may still take (▶ experts_file.free: a cgroup's limit
+    less what it holds). One node, 0, with all of `may_take`, where the system names no nodes (Windows, a kernel without
+    NUMA)."""
+    root = "/sys/devices/system/node"
+    nodes = {}
+    if not WINDOWS and os.path.isdir(root):
+        for name in sorted(os.listdir(root)):
+            if not (name.startswith("node") and name[4:].isdigit()):
+                continue
+            facts = {}
+            try:
+                with open(os.path.join(root, name, "meminfo")) as f:
+                    for line in f:
+                        parts = line.split()          # "Node 0 MemFree:  600164 kB"
+                        if len(parts) >= 4:
+                            facts[parts[2].rstrip(":")] = int(parts[3]) * 1024
+            except (OSError, ValueError):
+                continue
+            nodes[int(name[4:])] = (facts.get("MemFree", 0) + facts.get("Active(file)", 0)
+                                    + facts.get("Inactive(file)", 0) + facts.get("SReclaimable", 0))
+    if not nodes:
+        return {0: max(0, int(may_take))}
+    total = sum(nodes.values())
+    if total > may_take > 0:
+        nodes = {n: b * may_take // total for n, b in nodes.items()}
+    return nodes
+
+
 def commit():
     """(limit, free) in bytes: what Windows lets its programs commit together — the RAM and the page files as they are
     now — and what of it is not committed yet; None on another system, which has no such limit."""

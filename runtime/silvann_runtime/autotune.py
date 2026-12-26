@@ -79,7 +79,7 @@ NOT_A_CARD = CPU_FAMILIES + ("host", "intel_opencl1_igpu")   # silicon whose poo
                          # device of it whose memory is its own is a card (`machine.own_memory`), and is tried as one;
                          # an NVIDIA card through OpenCL 1.2 (`nvidia_opencl1`, NN-96) is a card
 TIER_MAX_GB = 128        # the binary search's ceiling, past any card's memory
-DISK_CHUNK = 1024        # GLM's prompt rows a step with its experts on the disk (Qwen's chunk is at most 256)
+DISK_CHUNK = 1024        # GLM's prompt rows a step with its experts on the disk (Qwen's chunk is its own option)
 # ⭐ A PROMPT'S EXPERTS STREAMED ONTO THE CARD A SLICE OF ROWS AT A TIME (NN-115, NN-225; ⚖ 2026-11-28 *"the point is to
 #   notify node03 once you get the rates then make this the auto default"* · *"i do think that 4096 is going to be the sweet
 #   spot, for half a gb of vram you almost double the prefill rate"*): where the model takes `stream` and the card holds a
@@ -87,8 +87,13 @@ DISK_CHUNK = 1024        # GLM's prompt rows a step with its experts on the disk
 #   from the disk at 62G (measurements/2026-11-28_glm_stream_precision.md): 20k at 62.4 positions/s with 2,048 rows, 101.5
 #   with 4,096 (the tier 2.0 GB), 172.3 with 10,240 — the CPU's path 11–14
 STREAM_ROWS = 4096
+# ⭐ A SLICE BY MODEL TYPE, for a model whose class its pack's loader defines (▶ model_loader.py — a constant there would
+#   change the loader's bytes, which every person who runs it is asked about again): ERNIE 5.5 16384 (⚖ 2026-12-25 the user:
+#   *"ernie 16384"*). `MEASURED` the precision's 5060 Ti, ERNIE 5.5 Flash 20k cold under 32G, experts from the disk: 4096
+#   132.4 · 8192 167.8 · 16384 187.4 positions/s, the context 504,832 · 385,024 · 120,832
+STREAM_ROWS_OF = {"ernie5_5_moe": 16384}
 FREED_GB = 1             # a card this much emptier than when a kept choice was made chooses again (`_freed`)
-RULES = 14               # the rules' version, in what a kept choice was made for: a change to them chooses again
+RULES = 15               # the rules' version, in what a kept choice was made for: a change to them chooses again
 REGISTER_TABLES = 512    # registered RAM over the card memory that maps it: an 8-byte page-table entry a 4 KiB page.
                          # MEASURED node03 2026-10-26: GLM's 142 GiB registered took 281 MiB more of the MI50 at its peak
                          # (measurements/2026-10-26_v0200_r730_rows_node03.md, vram_register.sh); held beside the margin,
@@ -543,6 +548,17 @@ def _release(engine, silicon):
     return h.hexdigest()[:16]
 
 
+def rates_file(folder, machine):
+    """Where a program's autotune keeps its rates (▶ lisp/autotune.lisp): `autotune_rates_<family>_<digest>` in the model
+    folder, the digest of what autotune.json's choice is kept under that a product's speed turns on — the rules, the
+    silicon family, the cards as their vendor's tool names them and the release (⚖ 2026-12-24 "the rates file keyed by card
+    and release, as autotune.json is") — so a pack moved to another card, or an update, measures again."""
+    where = machine.silicon
+    key = json.dumps({"rules": RULES, "silicon": where, "cards": _vendor_cards()[0],
+                      "release": _release(machine.e.__file__, where)}, sort_keys=True)
+    return os.path.join(os.path.abspath(folder), "autotune_rates_%s_%s" % (where, hashlib.md5(key.encode()).hexdigest()[:12]))
+
+
 def _key(where, cards, max_context, options, video_tokens=None, release=None):
     return json.dumps({"rules": RULES, "silicon": where, "cards": cards, "ram_gb": _ram_gb(), "release": release,
                        "max_context": max_context, "options": options, "video_tokens": video_tokens}, sort_keys=True)
@@ -970,11 +986,17 @@ def _takes_tier(p, options):
         return False
 
 
+def _stream_rows(p):
+    """The rows a slice for this model: its class's own `STREAM_ROWS` where it names one (Qwen 4's program and DeepSeek, ▶
+    qwen4_exp.py, deepseek4.py), else its model type's in STREAM_ROWS_OF, else STREAM_ROWS."""
+    return getattr(p.arch, "STREAM_ROWS", None) or STREAM_ROWS_OF.get(p.folder.architecture, STREAM_ROWS)
+
+
 def _streams(p, options):
     """Whether the model takes `stream` beside these options before its tier is sized — GLM's does; Qwen's refuses one
     without a named `card_experts_gb` (▶ qwen3_5.py's `_plan`), and keeps its prompt as it was."""
     try:
-        p.model(MIN_CONTEXT, dict(options, stream=STREAM_ROWS))
+        p.model(MIN_CONTEXT, dict(options, stream=_stream_rows(p)))
     except Refused:
         return False
     return True
@@ -991,7 +1013,7 @@ def _streams_beside_a_tier(p, options):
     (NN-231), which reads its prompt a chunk at a time with `stream` named; Inkling's only with a tier, so one is given. A
     model that refuses the tier given is asked nothing more: its `stream` is offered as before."""
     try:
-        return _streamed(p, MIN_CONTEXT, dict(options, stream=STREAM_ROWS, card_experts_gb=TIER_MAX_GB))
+        return _streamed(p, MIN_CONTEXT, dict(options, stream=_stream_rows(p), card_experts_gb=TIER_MAX_GB))
     except Refused:
         return True
 
@@ -1001,7 +1023,7 @@ def _streams_with_a_tier(p, options):
     — a Qwen MoE's, whose ring is the tier's own collection (▶ qwen3_5.py's `_plan`): its tier is sized with the stream
     beside it."""
     try:
-        return _streamed(p, MIN_CONTEXT, dict(options, stream=STREAM_ROWS, card_experts_gb=TIER_MAX_GB))
+        return _streamed(p, MIN_CONTEXT, dict(options, stream=_stream_rows(p), card_experts_gb=TIER_MAX_GB))
     except Refused:
         return False
 
@@ -1074,8 +1096,8 @@ def _setup(p, ctx, options, takes, grow=False):
         #   `rows_slice`): STREAM_ROWS a slice, the context sized beside it — the chunks' where it leaves no room for one
         streamed = ""
         if "stream" in takes and "stream" not in options and _streams(p, placed) \
-                and _streamed(p, MIN_CONTEXT, dict(placed, stream=STREAM_ROWS)):
-            placed["stream"], streamed = STREAM_ROWS, ", the prompt read layer-major on every card %d rows a slice" % STREAM_ROWS
+                and _streamed(p, MIN_CONTEXT, dict(placed, stream=_stream_rows(p))):
+            placed["stream"], streamed = _stream_rows(p), ", the prompt read layer-major on every card %d rows a slice" % _stream_rows(p)
         got = sized(placed)
         if got is None and streamed:
             del placed["stream"]
@@ -1175,7 +1197,7 @@ def _setup(p, ctx, options, takes, grow=False):
     streamed = ""
     if "stream" in takes and "stream" not in options and cpu.get("experts_on", "cpu") == "cpu" and _streams(p, cpu) \
             and _streams_beside_a_tier(p, cpu):
-        cpu["stream"], streamed = STREAM_ROWS, ", the prompt's experts streamed onto the card %d rows a slice" % STREAM_ROWS
+        cpu["stream"], streamed = _stream_rows(p), ", the prompt's experts streamed onto the card %d rows a slice" % _stream_rows(p)
     # ⭐ A STREAM BESIDE A NAMED TIER (⚖ 2026-11-30 the architect, of a llama.cpp prompt on an 8 GB card over PCIe 3.0 at
     #   2,384 positions/s: *"maybe we should try a3b and see how far off we are right now"*): a model whose stream is the
     #   tier's own collection (a Qwen MoE's) refuses `stream` above, so it is offered one with its tier, sized beside it.
@@ -1184,7 +1206,7 @@ def _setup(p, ctx, options, takes, grow=False):
     beside = ""
     if "stream" in takes and "stream" not in options and not streamed and cpu.get("experts_on", "cpu") == "cpu" \
             and _streams_with_a_tier(p, cpu):
-        beside = ", the prompt's experts streamed onto the card %d rows a slice" % STREAM_ROWS
+        beside = ", the prompt's experts streamed onto the card %d rows a slice" % _stream_rows(p)
     chunked = ""
     if from_disk and "experts_on" not in takes and "chunk" in takes and "chunk" not in options and "card_experts" not in takes \
             and sized(dict(cpu, chunk=DISK_CHUNK)) is not None:
@@ -1211,9 +1233,9 @@ def _setup(p, ctx, options, takes, grow=False):
         least = getattr(p.model(ctx, dict(opts, card_experts_gb=TIER_MAX_GB)), "TIER_LEAST", 0)
         slotted = dict(opts, card_experts_gb=max(STEP_GB, -(-least // int(STEP_GB * 2**30)) * STEP_GB))
         if beside:
-            most = _most(p, dict(slotted, stream=STREAM_ROWS), ctx)
+            most = _most(p, dict(slotted, stream=_stream_rows(p)), ctx)
             if most is not None:
-                return dict(slotted, stream=STREAM_ROWS), most, beside
+                return dict(slotted, stream=_stream_rows(p)), most, beside
         most = _most(p, slotted, ctx)
         return None if most is None else (slotted, most, "")
 
@@ -1232,9 +1254,9 @@ def _setup(p, ctx, options, takes, grow=False):
         if most is not None:
             lent = dict(cpu, card_experts_gb=least)
             if beside:
-                most_streamed = _most(p, dict(lent, stream=STREAM_ROWS), ctx)
+                most_streamed = _most(p, dict(lent, stream=_stream_rows(p)), ctx)
                 if most_streamed is not None:
-                    lent["stream"], most, chunked = STREAM_ROWS, most_streamed, chunked + beside
+                    lent["stream"], most, chunked = _stream_rows(p), most_streamed, chunked + beside
             return (lent, most, "the experts on the CPU from %s (%s), a tier of %g GB of its own lent the cache's rows a "
                     "conversation has not reached%s" % (where, gb, least, chunked) + computing)
         slot = prompt_slot(cpu)
@@ -1257,9 +1279,9 @@ def _setup(p, ctx, options, takes, grow=False):
             else:
                 hi = mid
         return lo * STEP_GB
-    tier = largest_tier(dict(cpu, stream=STREAM_ROWS)) if beside else 0
+    tier = largest_tier(dict(cpu, stream=_stream_rows(p))) if beside else 0
     if tier:
-        cpu["stream"], chunked = STREAM_ROWS, chunked + beside
+        cpu["stream"], chunked = _stream_rows(p), chunked + beside
     else:
         tier = largest_tier(cpu)
     if not tier:

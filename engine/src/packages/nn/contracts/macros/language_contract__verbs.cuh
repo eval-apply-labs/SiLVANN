@@ -405,7 +405,7 @@
     X(PKG, 163, "nn__vector__softmax_fp16_fp16", nn_abi__vector__softmax_fp16_fp16, NN__VECTOR__SOFTMAX_FP16_FP16) \
     X(PKG, 164, "nn__vector__sigmoid_fp16_fp16", nn_abi__vector__sigmoid_fp16_fp16, NN__VECTOR__SIGMOID_FP16_FP16) \
     X(PKG, 165, "nn__vector__l2_normalize_fp16_fp16", nn_abi__vector__l2_normalize_fp16_fp16, NN__VECTOR__L2_NORMALIZE_FP16_FP16) \
-    X(PKG, 166, "nn__vector__add_fp16_fp16_fp16", nn_abi__vector__add_fp16_fp16_fp16, NN__VECTOR__ADD_FP16_FP16_FP16) \
+    X(PKG, 166, "nn__vector__add_float", nn_abi__vector__add_float, NN__VECTOR__ADD_FLOAT) \
     X(PKG, 167, "nn__vector__pointwise_multiply_fp16_fp16_fp16", nn_abi__vector__pointwise_multiply_fp16_fp16_fp16, NN__VECTOR__POINTWISE_MULTIPLY_FP16_FP16_FP16) \
     X(PKG, 168, "nn__vector__scale_fp16_fp16", nn_abi__vector__scale_fp16_fp16, NN__VECTOR__SCALE_FP16_FP16) \
     X(PKG, 169, "nn__vector__scale_by_element_fp16_fp16_fp16", nn_abi__vector__scale_by_element_fp16_fp16_fp16, NN__VECTOR__SCALE_BY_ELEMENT_FP16_FP16_FP16) \
@@ -454,6 +454,46 @@
     X(PKG, 199, "nn__matrix__convert_tq3_tq3", nn_abi__matrix__convert_tq3_tq3, NN__MATRIX__CONVERT_TQ3_TQ3) \
     X(PKG, 200, "nn__matrix__convert_tq4_tq4", nn_abi__matrix__convert_tq4_tq4, NN__MATRIX__CONVERT_TQ4_TQ4) \
     X(PKG, 201, "nn__matrix__convert_tq5_tq5", nn_abi__matrix__convert_tq5_tq5, NN__MATRIX__CONVERT_TQ5_TQ5) \
-    X(PKG, 202, "nn__matrix__convert_tq8_tq8", nn_abi__matrix__convert_tq8_tq8, NN__MATRIX__CONVERT_TQ8_TQ8)
+    X(PKG, 202, "nn__matrix__convert_tq8_tq8", nn_abi__matrix__convert_tq8_tq8, NN__MATRIX__CONVERT_TQ8_TQ8) \
+    /* ⭐ A LIST OF PRODUCTS, BOUND WHEN THE PROGRAM LOADS — ⚖ 2026-12-21 *"the fastGEMM will be (fastGEMM ((matrix1a     */ \
+    /* matrix2a matrixouta)(matrix1b matrix2b matrixoutb)))"*: a program's init makes a site's list once — its entries, */ \
+    /* their final steps — and a token runs it in one call. With them the every-head words a site's products feed.      */ \
+    /* ▶ `cpu/opcodes/products__abi.cuh`, src/docs/design/nn_six_products_contracts.md §2b.                            */ \
+    X(PKG, 203, "nn__products__new", nn_abi__products__new, NN__PRODUCTS__NEW) \
+    X(PKG, 204, "nn__products__add", nn_abi__products__add, NN__PRODUCTS__ADD) \
+    X(PKG, 205, "nn__products__step", nn_abi__products__step, NN__PRODUCTS__STEP) \
+    X(PKG, 206, "nn__products__run", nn_abi__products__run, NN__PRODUCTS__RUN) \
+    X(PKG, 207, "nn__vector__rotate_halves_heads", nn_abi__vector__rotate_halves_heads, NN__VECTOR__ROTATE_HALVES_HEADS) \
+    X(PKG, 208, "nn__vector__attention_gate", nn_abi__vector__attention_gate, NN__VECTOR__ATTENTION_GATE) \
+    /* ⭐ AND THE LIST AS THE PROGRAM SPELLS IT — ⚖ 2026-12-21 *"yes sys__node_array__of"*: a site's entries as node arrays,  */ \
+    /* lowered once into a list `nn__products__run` runs.                                                             */ \
+    X(PKG, 209, "nn__products__of", nn_abi__products__of, NN__PRODUCTS__OF) \
+    /* What a model's boot from its program calls (v4 part 3, M1): a file's bytes into a buffer, on a card straight from   */ \
+    /* the file; a vector filled with seeded random numbers, an autotune's probe data.                                    */ \
+    X(PKG, 210, "nn__buffer__read_file", nn_abi__buffer__read_file, NN__BUFFER__READ_FILE) \
+    X(PKG, 211, "nn__vector__fill_random", nn_abi__vector__fill_random, NN__VECTOR__FILL_RANDOM) \
+    X(PKG, 212, "nn__vector__fill", nn_abi__vector__fill, NN__VECTOR__FILL) \
+    X(PKG, 213, "nn__vector__signs_from_bits", nn_abi__vector__signs_from_bits, NN__VECTOR__SIGNS_FROM_BITS) \
+    X(PKG, 214, "nn__vector__angle_rows", nn_abi__vector__angle_rows, NN__VECTOR__ANGLE_ROWS) \
+    /* A buffer class made by the program over a carve of a region (v4 part 3, M4; ⚖ 2026-12-23 *"the buffer classes */ \
+    /* can exist if they are created from lisp"*): its buffers laid in the carve, its free list filled.               */ \
+    X(PKG, 215, "nn__buffer__create_block", nn_abi__buffer__create_block, NN__BUFFER__CREATE_BLOCK) \
+    /* A worker's cache of elements made by the program over a region (v4 part 3, M4): the arena its collections lie in. */ \
+    X(PKG, 216, "nn__element_cache__create", nn_abi__element_cache__create, NN__ELEMENT_CACHE__CREATE) \
+    X(PKG, 217, "nn__element_cache__slot", nn_abi__element_cache__slot, NN__ELEMENT_CACHE__SLOT) \
+    X(PKG, 218, "nn__element_cache__create_row", nn_abi__element_cache__create_row, NN__ELEMENT_CACHE__CREATE_ROW) \
+    /* ⭐ THE KV CACHE THAT OWNS ITS LENGTH (v4 part 2, block 4; ⚖ 2026-12-23: the cache owns its live length):          */ \
+    /* a store of positions made at load, written a position at a time, its heads' views a list of products' operands, */ \
+    /* each read up to the length the cache holds. ▶ `cpu/opcodes/kv_cache__abi.cuh`. Part 2's verbs from 240.          */ \
+    X(PKG, 240, "nn__kv_cache__create", nn_abi__kv_cache__create, NN__KV_CACHE__CREATE) \
+    X(PKG, 241, "nn__kv_cache__length", nn_abi__kv_cache__length, NN__KV_CACHE__LENGTH) \
+    X(PKG, 242, "nn__kv_cache__full", nn_abi__kv_cache__full, NN__KV_CACHE__FULL) \
+    X(PKG, 243, "nn__kv_cache__write", nn_abi__kv_cache__write, NN__KV_CACHE__WRITE) \
+    X(PKG, 244, "nn__kv_cache__spill", nn_abi__kv_cache__spill, NN__KV_CACHE__SPILL) \
+    X(PKG, 245, "nn__kv_cache__hold", nn_abi__kv_cache__hold, NN__KV_CACHE__HOLD) \
+    X(PKG, 246, "nn__kv_cache__keys", nn_abi__kv_cache__keys, NN__KV_CACHE__KEYS) \
+    X(PKG, 247, "nn__kv_cache__values", nn_abi__kv_cache__values, NN__KV_CACHE__VALUES) \
+    /* ⭐ A MATRIX'S VIEW, a list of products' operand: a block of its rows and columns (block 5; the contract's §5). */ \
+    X(PKG, 248, "nn__matrix__view", nn_abi__matrix__view, NN__MATRIX__VIEW)
 
 #endif /* SILVANN__PACKAGES_NN_CONTRACTS_MACROS_LANGUAGE_CONTRACT__VERBS_CUH */

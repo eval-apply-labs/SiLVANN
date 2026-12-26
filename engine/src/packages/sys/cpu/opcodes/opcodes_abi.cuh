@@ -18,7 +18,8 @@
 #include "../procedure.cuh"                  /* defun */
 #include "../string.cuh"                     /* a path's bytes, for file open */
 #include "../../contracts/objects/file.cuh"  /* file open's fault word */
-#include "../silicon/pad.cuh"                /* a card's landing pad, for the pad's verbs */
+#include "../file_handles.cuh"               /* the handles a program holds, issued at the open */
+#include "../file_roots.cuh"                 /* the folders a program may open a file under */
 #include "../symbol.cuh"                     /* names by number */
 #include "../system_register__header.cuh"    /* the register verbs */
 #include "../silicon/silicon__header.cuh"    /* the worker a verb runs on */
@@ -267,6 +268,38 @@ static __device__ sys__heap_node sys_abi__int__remainder(const sys__heap_node* a
 
 SYS__ENGINE__ABI__ENTRY(sys_abi__int__quotient)
 SYS__ENGINE__ABI__ENTRY(sys_abi__int__remainder)
+
+/* `(sys__float__of_number n) -> real` — the number as a real: an int converted (the nearest float64, as Python's
+ * `float(n)`), a real itself. A config's `rope_theta` written either way read as one. Anything else refused (TYPE). */
+static __device__ sys__heap_node sys_abi__float__of_number(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argv[0].dtype == SYS__KIND__VALUE_FLOAT) return argv[0];
+    if (argv[0].dtype != SYS__KIND__VALUE_INT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const double value = (double)(int64_t)argv[0].args[0];
+    sys__heap_node real = sys__heap_node__nothing();
+    real.dtype = SYS__KIND__VALUE_FLOAT; real.num_args = 0u; real.op_code = 0ull;
+    memcpy(&real.args[0], &value, sizeof value);
+    return real;
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__float__of_number)
+
+/* `(sys__int__of_number n) -> int` — the number as an int: a real rounded toward zero (as Python's `int(x)`), an int
+ * itself. A real past 64 bits signed, or not a number, refused (TYPE). */
+static __device__ sys__heap_node sys_abi__int__of_number(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argv[0].dtype == SYS__KIND__VALUE_INT) return argv[0];
+    if (argv[0].dtype != SYS__KIND__VALUE_FLOAT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    double value;
+    memcpy(&value, &argv[0].args[0], sizeof value);
+    if (!(value > -9223372036854775808.0 && value < 9223372036854775808.0)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    sys__heap_node whole = sys__heap_node__nothing();
+    whole.dtype = SYS__KIND__VALUE_INT; whole.num_args = 0u; whole.op_code = 0ull;
+    whole.args[0] = (uint64_t)(int64_t)value;
+    return whole;
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__int__of_number)
 SYS__ENGINE__ABI__ENTRY(sys_abi__int__add)
 SYS__ENGINE__ABI__ENTRY(sys_abi__float__add)
 SYS__ENGINE__ABI__ENTRY(sys_abi__int__subtract)
@@ -756,6 +789,25 @@ SYS__ENGINE__FORM__ENTRY(sys_abi__worker__wait_idle)
 
 /* ── THE DICTIONARY'S THREE DOORS ────────────────────────────────────────────────────────────────────── */
 
+/* The key a door looks up: a name by the symbol it spells, however the cell carries it — a quoted name's number where the
+ * environment's width reaches it, its interned string where not, or a string a program made — so a key put in one
+ * environment, or read from a JSON text (▶ `cpu/json.cuh`), is the same key in every other; anything else as
+ * `sys__dictionary__zzpackage_key_of` makes it. */
+static __device__ inline sys__heap_node sys_abi__dictionary__zzprivate_key(const sys__heap_node* cell) {
+    const bool spelled = cell->dtype == SYS__KIND__QUOTED_STRING_NAME
+                      || (cell->dtype == SYS__KIND__OBJECT_REFERENCE && sys__string__is(cell->args[0]));
+    if (!spelled && cell->dtype != SYS__KIND__QUOTED_NAME) return sys__dictionary__zzpackage_key_of(cell);
+    /* ⛳ A NAME'S CELL BUILT AFRESH, every word past its number zero: the comparator reads them all (▶ `key_of`) */
+    const uint64_t symbol = !spelled ? cell->args[0]
+                          : sys__symbol__intern(sys__string__bytes(cell->args[0]), sys__string__length(cell->args[0]), 0);
+    if (symbol == SYS__SYMBOL__NONE) return sys__dictionary__zzpackage_key_of(cell);
+    sys__heap_node key = sys__heap_node__nothing();
+    key.dtype = SYS__KIND__QUOTED_NAME; key.num_args = 0u; key.op_code = 0ull;
+    key.args[0] = symbol;
+    for (uint32_t i = 1u; i < 6u; ++i) key.args[i] = 0ull;
+    return key;
+}
+
 /* `(sys__dictionary__put dict:dictionary key:any value:any) -> truth` — insert the key value pair in the specified
  * dictionary: `#t` when it went in, `#f` on a sealed dictionary or a heap with no room, each raising its own fault. */
 static __device__ sys__heap_node sys_abi__dictionary__put(const sys__heap_node* argv, unsigned argc,
@@ -764,7 +816,7 @@ static __device__ sys__heap_node sys_abi__dictionary__put(const sys__heap_node* 
     if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     if (!sys__heap_node__carries_reference(argv[0].dtype) || !sys__dictionary__is(argv[0].args[0]))
         return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const sys__heap_node key = sys__dictionary__zzpackage_key_of(&argv[1]);
+    const sys__heap_node key = sys_abi__dictionary__zzprivate_key(&argv[1]);
     return sys__opcodes__truth(sys__dictionary__put(argv[0].args[0], &key, &argv[2]));
 }
 SYS__ENGINE__ABI__ENTRY(sys_abi__dictionary__put)
@@ -779,10 +831,26 @@ static __device__ sys__heap_node sys_abi__dictionary__get(const sys__heap_node* 
     if (argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     if (!sys__heap_node__carries_reference(argv[0].dtype) || !sys__dictionary__is(argv[0].args[0]))
         return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const sys__heap_node key = sys__dictionary__zzpackage_key_of(&argv[1]);
+    const sys__heap_node key = sys_abi__dictionary__zzprivate_key(&argv[1]);
     return sys__dictionary__get(argv[0].args[0], &key);   /* held; the bridge gives the hold back */
 }
 SYS__ENGINE__ABI__ENTRY(sys_abi__dictionary__get)
+
+/* `(sys__dictionary__has dict:dictionary key:any) -> truth` — #t where the key holds a value (a value other than
+ * nothing): a program asks before it reads a config's optional key, as Python's `.get(key, default)` does.
+ * ⛔ A first argument that is not a dictionary refuses, as `get` refuses it. */
+static __device__ sys__heap_node sys_abi__dictionary__has(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (!sys__heap_node__carries_reference(argv[0].dtype) || !sys__dictionary__is(argv[0].args[0]))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const sys__heap_node key = sys_abi__dictionary__zzprivate_key(&argv[1]);
+    const sys__heap_node value = sys__dictionary__get(argv[0].args[0], &key);
+    const bool held = value.dtype != SYS__KIND__VALUE_NULL;
+    if (sys__heap_node__carries_reference(value.dtype)) (void)sys__heap_object__release(value.args[0]);
+    return sys__opcodes__truth(held);
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__dictionary__has)
 
 /* `(sys__dictionary__remove dict:dictionary key:any) -> truth` — the key taken out: `#t` when it held a value, `#f`
  * when it held none or the dictionary is sealed (which raises).
@@ -794,10 +862,24 @@ static __device__ sys__heap_node sys_abi__dictionary__remove(const sys__heap_nod
     if (argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     if (!sys__heap_node__carries_reference(argv[0].dtype) || !sys__dictionary__is(argv[0].args[0]))
         return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const sys__heap_node key = sys__dictionary__zzpackage_key_of(&argv[1]);
+    const sys__heap_node key = sys_abi__dictionary__zzprivate_key(&argv[1]);
     return sys__opcodes__truth(sys__dictionary__remove(argv[0].args[0], &key));
 }
 SYS__ENGINE__ABI__ENTRY(sys_abi__dictionary__remove)
+
+/* `(sys__node_array__length array:array) -> int` — how many elements the array holds: a JSON array's (▶
+ * `sys__json__parse`), a list of matrices a program made. Anything but a node array refused (TYPE). */
+static __device__ sys__heap_node sys_abi__node_array__length(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (!sys__heap_node__carries_reference(argv[0].dtype) || !sys__node_array__is(argv[0].args[0]))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    sys__heap_node count = sys__heap_node__nothing();
+    count.dtype = SYS__KIND__VALUE_INT; count.num_args = 0u; count.op_code = 0ull;
+    count.args[0] = sys__node_array__length(argv[0].args[0]);
+    return count;
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__node_array__length)
 
 /* `(sys__node_array__get array:array i:int) -> any` — element `i`, by value, a hold taken for the program.
  * ⛳ A GET TAKES A HOLD, per the array's own
@@ -834,15 +916,113 @@ static __device__ sys__heap_node sys_abi__node_array__set(const sys__heap_node* 
 }
 SYS__ENGINE__ABI__ENTRY(sys_abi__node_array__set)
 
+/* `(sys__node_array__of value…) -> array` — a node array holding its arguments' values in order, one to twelve of them:
+ * the language's list word (⚖ 2026-12-21 *"yes sys__node_array__of"*). The arguments are evaluated as any verb's are, so
+ * `(sys__node_array__of x Wq q)` holds the buffers `x`, `Wq` and `q` name, not their names; a node array of node arrays
+ * is a list of lists. Fixed once made, read by position (`sys__node_array__get`), as every table is. The array takes its
+ * own hold on each value. */
+static __device__ sys__heap_node sys_abi__node_array__of(const sys__heap_node* argv, unsigned argc,
+                                                               sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc == 0u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    const uint64_t array = sys__node_array__create(argc);
+    if (array == 0ull) return sys__heap_node__nothing();             /* the making already raised */
+    for (unsigned i = 0u; i < argc; ++i) {
+        if (!sys__node_array__set(array, i, &argv[i])) {
+            (void)sys__heap_object__release(array);
+            return sys__engine__abi__error(SYS__NODE_ARRAY__FAULT_RANGE);
+        }
+    }
+    return sys__heap_object__reference_to(array);                  /* the making's hold, the verb's to answer */
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__node_array__of)
+
+/* `(sys__node_array__of_list 'values:form) -> array` — a node array holding the values of the quoted list's elements in
+ * order, each evaluated where the call stands, any number of them: a table longer than a verb's twelve operands made in
+ * one call (⚖ 2026-12-23 *"yes to all"*, the starting sheet §8b.5). An element's error is the answer.
+ * ⭐ ONE FORM, AS `while` IS: handed its own form with the quoted list, it keeps the list's picture where the list stood
+ * and lays the list's elements after it to run — a sub-form frozen, as a thawed form's are — so the scan evaluates each
+ * in order and hands the form back with their values; then the form becomes the array of them.
+ * ```
+ *   (of_list '(a (f x) 3))        first entry: the picture kept, a, (f x) and 3 laid on the end
+ *   (of_list <picture> A F 3)     the values: the array (A F 3)
+ * ```
+ * ⛔ A QUOTED LIST, NOT EMPTY — anything else refused (TYPE); an empty list has no picture. */
+static __device__ SYS__NOINLINE void sys_abi__node_array__of_list(sys__heap_node* base, uint64_t form) {
+    (void)base;
+    const uint64_t n = sys__sublist__length(form);
+    if (n < 2ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
+    const sys__heap_node list = sys__sublist__nth(form, 1ull);
+    if (n == 2ull) {
+        uint64_t picture = 0ull;
+        if (list.dtype == SYS__KIND__QUOTED_LIST) {
+            picture = sys__sublist__deep_copy_to_node_array(list.args[0]);
+        } else if (list.dtype == SYS__KIND__QUOTED_ARRAY) {
+            picture = list.args[0];
+            (void)sys__heap_object__retain(picture);
+        }
+        if (picture == 0ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE); return; }
+        const uint64_t run = sys__list__thaw_running(picture);
+        if (run == 0ull) {
+            (void)sys__heap_object__release(picture);
+            sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE);
+            return;
+        }
+        sys__heap_node kept;
+        kept.dtype = SYS__KIND__QUOTED_ARRAY; kept.num_args = 0u; kept.op_code = 0ull; kept.args[0] = picture;
+        (void)sys__sublist__replace(form, 1ull, &kept);
+        (void)sys__heap_object__release(picture);            /* the cell holds it now */
+        bool laid = true;
+        sys__list_walk walk;
+        if (sys__sublist__walk(run, 0ull, &walk)) {
+            for (sys__heap_node* cell = sys__list__walk_cell(&walk); laid && cell != 0;
+                 sys__list__walk_step(&walk), cell = sys__list__walk_cell(&walk))
+                laid = sys__sublist__append(form, cell);
+        }
+        (void)sys__heap_object__release(run);                /* the form holds what it laid */
+        if (!laid) sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY);
+        return;
+    }
+    if (list.dtype != SYS__KIND__QUOTED_ARRAY) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE); return; }
+    const uint64_t array = sys__node_array__create(n - 2ull);
+    if (array == 0ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_ARITY); return; }
+    sys__heap_node answer = sys__heap_object__reference_to(array);   /* the making's hold, or an element's error's */
+    for (uint64_t i = 2ull; i < n; ++i) {
+        const sys__heap_node value = sys__sublist__nth(form, i);
+        if (value.dtype == SYS__KIND__OBJECT_REFERENCE && sys__error__is(value.args[0])) {
+            (void)sys__heap_object__retain(value.args[0]);
+            (void)sys__heap_object__release(array);
+            answer = value;
+            break;
+        }
+        if (!sys__node_array__set(array, i - 2ull, &value)) {
+            (void)sys__heap_object__release(array);
+            sys__opcodes__fails(form, SYS__NODE_ARRAY__FAULT_RANGE);
+            return;
+        }
+    }
+    sys__opcodes__becomes(form, &answer);
+    (void)sys__heap_object__release(answer.args[0]);         /* the form holds it now */
+}
+SYS__ENGINE__FORM__ENTRY(sys_abi__node_array__of_list)
+
 #define SYS__FILE__PATH_MAX 4096u
-/* `(sys__file__open 'path:name) -> int` — a read-only handle on the file, never zero; the worker's family opens it and
- * later reads from it.
+/* `(sys__file__open 'path:name [through_cache:truth]) -> int` — a read-only handle on the file, never zero; the worker's
+ * family opens it and later reads from it — only under a folder the boot named (the model folder, the experts' folders, a
+ * workspace where the boot has one), the path resolved first, every `..` and link followed. A read of whole pages goes
+ * past the system's cache, straight from the drive (▶ `silicon/file.cuh`); with `through_cache` #t every read goes
+ * through it — a load that reads a pack once, which the cache may already hold (v4 part 3, M4: ⛳ MEASURED, the 27B's
+ * program load read its 12 GB past a warm cache in 53 s, ▶ measurements/2026-12-24_part3_m4b_node03.md).
  * The path is a quoted name — spelled out as its string when it is too long to travel as a number, and looked up when
- * it travels as one. The worker's
- * family opens it: its `sys__file__read` is what later puts the bytes in its memory. */
+ * it travels as one. The worker's family opens the path as resolved, so a link changed after the check reaches nothing
+ * new: its `sys__file__read` is what later puts the bytes in its memory. A path outside every folder named, or no
+ * folder named, refused (SFFN); a file not there, or one the system would not open (SFOP). */
 static __device__ sys__heap_node sys_abi__file__open(const sys__heap_node* argv, unsigned argc,
                                                                 sys__engine__ctx* ctx) {
-    if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argc != 1u && argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argc == 2u && argv[1].dtype != SYS__KIND__VALUE_TRUE && argv[1].dtype != SYS__KIND__VALUE_FALSE)
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    const bool through_cache = argc == 2u && argv[1].dtype == SYS__KIND__VALUE_TRUE;
     sys__heap_node spelled = sys__heap_node__nothing();
     uint64_t string = 0ull;
     if (argv[0].dtype == SYS__KIND__QUOTED_STRING_NAME) {
@@ -861,19 +1041,37 @@ static __device__ sys__heap_node sys_abi__file__open(const sys__heap_node* argv,
     }
     if (sys__heap_node__carries_reference(spelled.dtype)) (void)sys__heap_object__release(spelled.args[0]);
     if (!named) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    /* ⭐ INSIDE A FOLDER THE BOOT NAMED, as a write must be (▶ `file_roots.cuh`): a folder not there is a file not there */
+    char target[SYS_BASE__FILE__PATH_MAX];
+    const uint64_t fenced = sys_base__file__target(path, target);
+    if (fenced == SYS__FILE__FAULT_FENCED) return sys__engine__abi__error(SYS__FILE__FAULT_FENCED);
+    if (fenced != 0ull) return sys__engine__abi__error(SYS__FILE__FAULT_OPEN);
     uint64_t handle = 0ull;
-    if (!sys__file__open(ctx->family, path, &handle)) return sys__engine__abi__error(SYS__FILE__FAULT_OPEN);
+    if (!sys__file__open(ctx->family, target, &handle)) return sys__engine__abi__error(SYS__FILE__FAULT_OPEN);
+    /* through the cache: the direct descriptor, the handle's high half, closed and the half left zero, so every read is
+     * the ordinary descriptor's */
+    if (through_cache && (handle >> 32) != 0ull) {
+        sys_os__file__close((int)(handle >> 32) - 1);
+        handle &= 0xFFFFFFFFull;
+    }
+    /* ⭐ ON THE LIST OF HANDLES A PROGRAM HOLDS, so a word handed one asks whether it was answered here (▶ file_handles.cuh) */
+    if (!sys_base__file__issue(handle)) {
+        sys__file__close(ctx->family, handle);
+        return sys__engine__abi__error(SYS__FILE__FAULT_OPEN);
+    }
     sys__heap_node answer = sys__heap_node__nothing();
     answer.dtype = SYS__KIND__VALUE_INT; answer.args[0] = handle;
     return answer;
 }
 SYS__ENGINE__ABI__ENTRY(sys_abi__file__open)
 
-/* `(sys__file__close handle:int) -> nothing` — the handle closed. */
+/* `(sys__file__close handle:int) -> nothing` — the handle closed; a number no open answered, or one closed already, refused
+ * (OPCT). */
 static __device__ sys__heap_node sys_abi__file__close(const sys__heap_node* argv, unsigned argc,
                                                                  sys__engine__ctx* ctx) {
     if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    if (argv[0].dtype != SYS__KIND__VALUE_INT || argv[0].args[0] == 0ull) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (argv[0].dtype != SYS__KIND__VALUE_INT || !sys_base__file__withdraw(argv[0].args[0]))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);           /* a handle no open answered, or closed */
     sys__file__close(ctx->family, argv[0].args[0]);
     return sys__heap_node__nothing();
 }
@@ -913,6 +1111,20 @@ static __device__ sys__heap_node sys_abi__garbage_collection__collect(const sys_
     return sys__opcodes__truth(true);
 }
 SYS__ENGINE__ABI__ENTRY(sys_abi__garbage_collection__collect)
+
+/* `(sys__release_defer__release_queue) -> int` — a card's verbs' deferred holds (▶ `sys__release_defer`,
+ * `garbage_collection__header.cuh`): the worker's pending list released once its card has reached its step (the thread
+ * yields while it waits; the card is never stopped), then its current list cut into the pending slot under a newly marked
+ * step; answers how many references the cut took. A program calls it once a token and once a prompt's chunk. */
+static __device__ sys__heap_node sys_abi__release_defer__release_queue(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)argv; (void)ctx;
+    if (argc != 0u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    sys__heap_node count;
+    count.dtype = SYS__KIND__VALUE_INT; count.num_args = 0u; count.op_code = 0ull;
+    count.args[0] = sys__release_defer__release_queue();
+    return count;
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__release_defer__release_queue)
 
 /* ── ⭐ A LIST SEVERAL WORKERS SHARE, AND THE SCHEDULER (▶ `list__header.cuh`, `scheduler__header.cuh`) ────────────
  * A list arrives as the datum it is — `QUOTED_LIST`, as a constructor answers it — or as any cell naming one; what
@@ -1100,49 +1312,8 @@ static __device__ sys__heap_node sys_abi__scheduler__stopped(const sys__heap_nod
 }
 SYS__ENGINE__ABI__ENTRY(sys_abi__scheduler__stopped)
 
-/* ── ⭐ A CARD'S LANDING PAD (NN-115, ▶ `silicon/pad.cuh`) ─────────────────────────────────────────────────────────────
- * `(sys__pinned_ram_pad__open up:int down:int chunk_bytes:int) -> int` — pin RAM for the calling worker's card, in chunks: `up`
- * chunks for what goes to the card and `down` for what comes back, each `chunk_bytes`; it returns how many chunks, `up
- * + down` — the same shape again returns the pad already there, and the card's tier of experts streams through it. */
-static __device__ sys__heap_node sys_abi__pinned_ram_pad__open(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    if (argc != 3u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    for (unsigned i = 0u; i < 3u; ++i)
-        if (argv[i].dtype != SYS__KIND__VALUE_INT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    if (!sys__pinned_ram_pad__open(ctx->family, ctx->device, (unsigned)argv[0].args[0], (unsigned)argv[1].args[0], argv[2].args[0]))
-        return sys__engine__abi__error(SYS__PAD__FAULT_OPEN);
-    sys__heap_node n = sys__heap_node__nothing();
-    n.dtype = SYS__KIND__VALUE_INT; n.args[0] = argv[0].args[0] + argv[1].args[0];
-    return n;
-}
-SYS__ENGINE__ABI__ENTRY(sys_abi__pinned_ram_pad__open)
+/* ── A CARD'S LANDING PAD's words are the memory words' (▶ `memory__abi.cuh`): a pad is over a region. ── */
 
-/* `(sys__pinned_ram_pad__move card_to:int host_from:int up_bytes:int host_to:int card_from:int down_bytes:int [threads:int]) ->
- * int` — RAM to the card and the card to RAM through the pad, both at once, by `threads` threads (1 when left out); the
- * bytes moved. */
-static __device__ sys__heap_node sys_abi__pinned_ram_pad__move(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    if (argc != 6u && argc != 7u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    for (unsigned i = 0u; i < argc; ++i)
-        if (argv[i].dtype != SYS__KIND__VALUE_INT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
-    const uint64_t up = argv[2].args[0], down = argv[5].args[0];
-    const unsigned threads = argc == 7u ? (unsigned)argv[6].args[0] : 1u;
-    if (!sys__pinned_ram_pad__move(sys__pinned_ram_pad__of(ctx->family, ctx->device),
-                        (void*)(uintptr_t)argv[0].args[0], (const void*)(uintptr_t)argv[1].args[0], up,
-                        (void*)(uintptr_t)argv[3].args[0], (const void*)(uintptr_t)argv[4].args[0], down, threads))
-        return sys__engine__abi__error(SYS__PAD__FAULT_MOVE);
-    sys__heap_node n = sys__heap_node__nothing();
-    n.dtype = SYS__KIND__VALUE_INT; n.args[0] = up + down;
-    return n;
-}
-SYS__ENGINE__ABI__ENTRY(sys_abi__pinned_ram_pad__move)
-
-/* `(sys__pinned_ram_pad__close) -> nothing` — the calling worker's card's pad given back, its copies reached. */
-static __device__ sys__heap_node sys_abi__pinned_ram_pad__close(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
-    (void)argv;
-    if (argc != 0u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
-    sys__pinned_ram_pad__close(ctx->family, ctx->device);
-    return sys__heap_node__nothing();
-}
-SYS__ENGINE__ABI__ENTRY(sys_abi__pinned_ram_pad__close)
 
 /* `(sys__package__init 'inits:form) -> truth` — the language's own package stood up — its call in the list of inits the
  * boot evaluates.
@@ -1261,8 +1432,20 @@ static __device__ inline uint64_t sys__opcodes__zzprivate_text_of(const sys__hea
     return sys__opcodes__zzprivate_name_string(part, held);
 }
 
-/* `(sys__string__concatenate a b …)` — a new string, the parts' texts one after another: a part a string or a quoted
- * name. ⚖ 2026-12-05 *"the function should be sys__string__concatenate and a sys__string__to_name if you really need it
+/* An int part's decimal digits, a minus before a negative one, into `digits`: their count. */
+static __device__ inline uint64_t sys__opcodes__zzprivate_digits(int64_t value, uint8_t digits[24]) {
+    uint8_t reversed[24];
+    uint64_t n = 0ull;
+    uint64_t magnitude = value < 0 ? (uint64_t)0 - (uint64_t)value : (uint64_t)value;
+    do { reversed[n++] = (uint8_t)('0' + magnitude % 10ull); magnitude /= 10ull; } while (magnitude != 0ull);
+    uint64_t at = 0ull;
+    if (value < 0) digits[at++] = '-';
+    while (n != 0ull) digits[at++] = reversed[--n];
+    return at;
+}
+
+/* `(sys__string__concatenate a b …)` — a new string, the parts' texts one after another: a part a string, a quoted
+ * name or an int (its decimal digits). ⚖ 2026-12-05 *"the function should be sys__string__concatenate and a sys__string__to_name if you really need it
  * to be a different data type"* — a generic's conversion named from two datatypes: `(sys__string__to_name
  * (sys__string__concatenate 'nn__matrix__convert_ (nn__matrix__datatype m) '_ 'tqfp16))`. Anything else refused (TYPE),
  * a text longer than SYS__OPCODES__CONCATENATE_BYTES_MAX too (OPCN). */
@@ -1273,6 +1456,14 @@ static __device__ sys__heap_node sys_abi__string__concatenate(const sys__heap_no
     uint8_t text[SYS__OPCODES__CONCATENATE_BYTES_MAX];
     uint64_t length = 0ull;
     for (unsigned i = 0u; i < argc; ++i) {
+        if (argv[i].dtype == SYS__KIND__VALUE_INT) {           /* ⚖ 2026-12-23 a string joined with a number */
+            uint8_t digits[24];
+            const uint64_t part = sys__opcodes__zzprivate_digits((int64_t)argv[i].args[0], digits);
+            if (part > SYS__OPCODES__CONCATENATE_BYTES_MAX - length) return sys__engine__abi__error(SYS__OPCODES__FAULT_TEXT_LENGTH);
+            for (uint64_t j = 0ull; j < part; ++j) text[length + j] = digits[j];
+            length += part;
+            continue;
+        }
         bool held = false;
         const uint64_t string = sys__opcodes__zzprivate_text_of(&argv[i], &held);
         if (string == 0ull) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
@@ -1307,6 +1498,123 @@ static __device__ sys__heap_node sys_abi__string__to_name(const sys__heap_node* 
     return name;
 }
 SYS__ENGINE__ABI__ENTRY(sys_abi__string__to_name)
+
+/* Two texts — a string's or a quoted name's — compared byte by byte: below 0, 0 or above 0 as the first sorts before,
+ * with or after the second, or false where either is no text. */
+static __device__ inline bool sys__opcodes__zzprivate_compare(const sys__heap_node* argv, int* order) {
+    bool held_a = false, held_b = false;
+    const uint64_t a = sys__opcodes__zzprivate_text_of(&argv[0], &held_a);
+    const uint64_t b = sys__opcodes__zzprivate_text_of(&argv[1], &held_b);
+    const bool texts = a != 0ull && b != 0ull;
+    if (texts) {
+        const uint64_t la = sys__string__length(a), lb = sys__string__length(b);
+        const uint8_t* ba = sys__string__bytes(a);
+        const uint8_t* bb = sys__string__bytes(b);
+        const uint64_t n = la < lb ? la : lb;
+        *order = 0;
+        for (uint64_t i = 0ull; *order == 0 && i < n; ++i) *order = (int)ba[i] - (int)bb[i];
+        if (*order == 0) *order = la < lb ? -1 : la > lb ? 1 : 0;
+    }
+    if (held_a) (void)sys__heap_object__release(a);
+    if (held_b) (void)sys__heap_object__release(b);
+    return texts;
+}
+
+/* `(sys__string__equal a b) -> truth` — #t where the two texts are the same bytes, a string or a quoted name each: a
+ * record's name built from parts against the one a table holds. Anything else refused (TYPE). */
+static __device__ sys__heap_node sys_abi__string__equal(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    int order = 0;
+    if (!sys__opcodes__zzprivate_compare(argv, &order)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    return sys__opcodes__truth(order == 0);
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__string__equal)
+
+/* `(sys__string__less_than a b) -> truth` — #t where the first text sorts before the second, byte by byte, a shorter one
+ * before a longer it begins: names put in order. Anything but two texts refused (TYPE). */
+static __device__ sys__heap_node sys_abi__string__less_than(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    int order = 0;
+    if (!sys__opcodes__zzprivate_compare(argv, &order)) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    return sys__opcodes__truth(order < 0);
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__string__less_than)
+
+/* `(sys__string__begins_with text prefix) -> truth` — #t where the first text's bytes begin with the second's, a string or
+ * a quoted name each: a model's type read from its config against a family's (`'qwen3_5` takes `qwen3_5_text` and
+ * `qwen3_5_moe_text`). Anything but two texts refused (TYPE). */
+static __device__ sys__heap_node sys_abi__string__begins_with(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    bool held_text = false, held_prefix = false;
+    const uint64_t text = sys__opcodes__zzprivate_text_of(&argv[0], &held_text);
+    const uint64_t prefix = sys__opcodes__zzprivate_text_of(&argv[1], &held_prefix);
+    bool begins = false;
+    if (text != 0ull && prefix != 0ull) {
+        const uint64_t lt = sys__string__length(text), lp = sys__string__length(prefix);
+        const uint8_t* bt = sys__string__bytes(text);
+        const uint8_t* bp = sys__string__bytes(prefix);
+        begins = lp <= lt;
+        for (uint64_t i = 0ull; begins && i < lp; ++i) begins = bt[i] == bp[i];
+    }
+    const bool texts = text != 0ull && prefix != 0ull;
+    if (held_text) (void)sys__heap_object__release(text);
+    if (held_prefix) (void)sys__heap_object__release(prefix);
+    if (!texts) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    return sys__opcodes__truth(begins);
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__string__begins_with)
+
+/* `(sys__string__ends_with text suffix) -> truth` — #t where the first text's bytes end with the second's, a string or a
+ * quoted name each: a record's name against a kind of record (`'norm_weight` takes every norm's gain). Anything but two
+ * texts refused (TYPE). */
+static __device__ sys__heap_node sys_abi__string__ends_with(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 2u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    bool held_text = false, held_suffix = false;
+    const uint64_t text = sys__opcodes__zzprivate_text_of(&argv[0], &held_text);
+    const uint64_t suffix = sys__opcodes__zzprivate_text_of(&argv[1], &held_suffix);
+    bool ends = false;
+    if (text != 0ull && suffix != 0ull) {
+        const uint64_t lt = sys__string__length(text), ls = sys__string__length(suffix);
+        const uint8_t* bt = sys__string__bytes(text);
+        const uint8_t* bs = sys__string__bytes(suffix);
+        ends = ls <= lt;
+        for (uint64_t i = 0ull; ends && i < ls; ++i) ends = bt[lt - ls + i] == bs[i];
+    }
+    const bool texts = text != 0ull && suffix != 0ull;
+    if (held_text) (void)sys__heap_object__release(text);
+    if (held_suffix) (void)sys__heap_object__release(suffix);
+    if (!texts) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    return sys__opcodes__truth(ends);
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__string__ends_with)
+
+/* `(sys__string__to_verb s) -> any` — the verb or the binding the text names, to call with `sys__funcall`: a verb's name
+ * where a package has a verb of it — a verb wins, as at the head of a form — else the value the name is bound to here, a
+ * procedure a program defined or any other value. ⚖ 2026-12-23 *"you should be able to manipulate strings and to cast a
+ * string to a verb"*: a loader builds an `ai_…__…` name from a model's records and calls it. A text that names neither
+ * refused (STRV), anything but a text (TYPE), a text too long to be a name (OPCN). */
+static __device__ sys__heap_node sys_abi__string__to_verb(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 1u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    bool held = false;
+    const uint64_t string = sys__opcodes__zzprivate_text_of(&argv[0], &held);
+    if (string == 0ull) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    sys__heap_node name;
+    const bool made = sys__closure_bindings__quoted_name(ctx == 0 ? 0 : ctx->base, sys__string__bytes(string),
+                                                         sys__string__length(string), &name);
+    if (held) (void)sys__heap_object__release(string);
+    if (!made) return sys__engine__abi__error(SYS__OPCODES__FAULT_TEXT_LENGTH);
+    sys__heap_node verb;
+    if (sys__opcodes__zzprivate_verb_cell(&name, &verb)) return name;
+    if (ctx == 0) return sys__engine__abi__error(SYS__STRING__FAULT_NO_VERB);
+    const uint64_t bindings = sys__closure_bindings__zzpackage_named(ctx->base, 0ull);
+    if (!sys__closure_bindings__bound(bindings, &name)) return sys__engine__abi__error(SYS__STRING__FAULT_NO_VERB);
+    return sys__closure_bindings__get(bindings, &name);               /* the binding's value, its hold handed over */
+}
+SYS__ENGINE__ABI__ENTRY(sys_abi__string__to_verb)
 
 /* `(sys__list__position list:list value:any) -> int` — where `value` first stands in `list`, counted from 0 as `nth`
  * counts, by `sys__eq`'s rule: the same kind and the same word, a name the list holds as written read as that name

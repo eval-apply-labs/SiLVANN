@@ -28,6 +28,7 @@ static inline void nn_nvidia_cuda12__silicon__launch(const void* kernel, const c
     (void)sizes; (void)count;   /* a launch by pointer needs only the address */
     if (blocks == 0u) return;
     const cudaError_t e = cudaLaunchKernel(kernel, dim3(blocks), dim3(threads), args, 0, 0);
+    nvidia_cuda12__zzpackage_queued = 1u;   /* the calling verb returns before the card has run it (▶ sys.cuh) */
     if (e != cudaSuccess) {
         fprintf(stderr, "nvidia_cuda12: %s did not launch (%u blocks of %u): %s\n", name, blocks, threads, cudaGetErrorString(e));
         nvidia_cuda12__zzpackage_launch_refused();

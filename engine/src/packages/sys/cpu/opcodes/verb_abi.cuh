@@ -6,6 +6,7 @@
 #include "../heap__header.cuh"                       /* where a verb's room comes from */
 #include "../heap_object__header.cuh"                /* holds, and the release the bridge performs */
 #include "../error.cuh"                              /* the error value a refusal answers */
+#include "../garbage_collection__header.cuh"         /* a card's verb's holds, deferred */
 /* ══ THE VERB BOUNDARY — ONE BRIDGE, USED BY EVERY VERB IN THE RULED SHAPE ══════════════════════════
  */
 /* ══ WHAT A VERB IS ═══════════════════════════════════════════════════════════════════════════════════
@@ -41,7 +42,7 @@
  * the worker its runner is (`sys__silicon__worker`); the bridge hands each call its own copy with the call's
  * arena in it, so nothing here changes under a verb that is reading it. */
 /* ⛳ EVERY ONE STARTS ON NO FAMILY — zero is the host's id, so an unbound worker must say NONE, not zero. */
-#define SYS__ENGINE__ZZPRIVATE_UNBOUND { SYS__SILICON_FAMILY__NONE, 0u, 0, 0, 0, 0, 0, 0ull }
+#define SYS__ENGINE__ZZPRIVATE_UNBOUND { SYS__SILICON_FAMILY__NONE, 0u, 0, 0, 0, 0, 0, 0ull, 0, 0 }
 static_assert(SYS__SILICON__WORKERS_MAX == 8u, "one unbound context below for each worker a machine may have");
 static sys__engine__ctx sys__engine__zzprivate_workers[SYS__SILICON__WORKERS_MAX] = {
     SYS__ENGINE__ZZPRIVATE_UNBOUND, SYS__ENGINE__ZZPRIVATE_UNBOUND, SYS__ENGINE__ZZPRIVATE_UNBOUND, SYS__ENGINE__ZZPRIVATE_UNBOUND,
@@ -59,6 +60,8 @@ static inline void sys__engine__ctx_bind(unsigned int worker, sys__silicon_famil
     c->heap_host  = 0;
     c->heap_card  = 0;
     c->heap_nodes = 0ull;
+    c->queued     = 0;   /* the bridge's to hand a call: the word is its thread's, the list its thread's */
+    c->release_defer = 0;
 }
 /* The heap as the worker's card sees it, once the boot has registered it there. ▶ the context's fields. */
 static inline void sys__engine__ctx_heap(unsigned int worker, sys__heap_node* heap_host, sys__heap_node* heap_card, uint64_t heap_nodes) {
@@ -141,7 +144,18 @@ static __device__ inline sys__heap_node sys__engine__abi__error(uint64_t code) {
          * it, so without this line `sys__list__clone` and `sys__object__create` have no arena to carve from. */     \
         sys__engine__ctx zzprivate_ctx = *sys__engine__ctx_current();                                                  \
         zzprivate_ctx.base = base;                                                                     \
+        /* ⭐ THE CALL DECIDES WHETHER IT DEFERS (⚖ 2026-12-24): it is handed the worker's deferral list and its  \
+         *   family's queued word, cleared for it — the word an enclosing call's is put back after. */             \
+        zzprivate_ctx.queued = sys__release_defer__zzpackage_queued_word(zzprivate_ctx.family);       \
+        zzprivate_ctx.release_defer = sys__release_defer__zzpackage_list();                            \
+        const uint32_t zzprivate_enclosing = sys__release_defer__zzpackage_call_starts(zzprivate_ctx.queued); \
         const sys__heap_node answer = VERB_FN(argv, argc, &zzprivate_ctx);                             \
+        /* ⭐ A CALL THAT QUEUED WORK ON ITS CARD RETURNS BEFORE THE CARD HAS DONE IT: its operands' holds, and   \
+         * its own hold on its answer, are moved onto the list it was handed, released once the card is past    \
+         * them — or, handed none, the call waits for the card here (▶ `sys__release_defer`,                     \
+         * `garbage_collection__header.cuh`). A call that queued nothing gives its holds up below, as always. */ \
+        const bool zzprivate_moved = sys__release_defer__zzpackage_call_ends(&zzprivate_ctx, zzprivate_enclosing, \
+                                                                             form, &answer);           \
         /* ⛳ THE PUBLISH IS UNCONDITIONAL, BECAUSE AN ERROR IS A VALUE. No arm here inspects the kind \
          * and takes a different road — there is nothing to correlate: what                             \
          * the program BECAME may be an exception. ▶ `cpu/error.cuh`. */                              \
@@ -149,7 +163,7 @@ static __device__ inline sys__heap_node sys__engine__abi__error(uint64_t code) {
         /* ⭐⭐⭐ AND THEN THE VERB'S OWN HOLD GOES — THE SECOND HALF OF THE OWNERSHIP RULE ABOVE.      \
          * `becomes` took the FORM's hold; this gives up the VERB's. Without it every refusal orphans \
          * one error object forever. ▶ the rule, and the measurement that found it, above. */         \
-        if (sys__heap_node__carries_reference(answer.dtype))                                         \
+        if (!zzprivate_moved && sys__heap_node__carries_reference(answer.dtype))                     \
             (void)sys__heap_object__release(answer.args[0]);                                         \
     }
 

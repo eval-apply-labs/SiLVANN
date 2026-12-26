@@ -49,34 +49,57 @@
 #define X86_AVX2__THREADS_MAX 256u
 #define X86_AVX2__DEVICES_MAX 9u                  /* the whole machine, and up to eight nodes */
 
+/* ══ ⭐⭐ A LAUNCH'S BLOCKS ARE SHARED OUT BY GROUP, EACH GROUP'S COUNTERS ON A LINE OF ITS OWN (NN-323) ══════════════════
+ * A group is up to X86_AVX2__GROUP_CORES neighbouring cores of one package: its cores in the package's CPU order, cut
+ *   in runs of eight. A launch gives each group a contiguous share of its blocks, in proportion to the group's seats (its
+ *   threads, and the caller where the caller sits); a group's threads claim runs of its share from the group's own line,
+ *   count them done there, and once it is spent take what is left of the other groups' shares. The caller waits for every
+ *   group's count. The job — the body, its argument, the blocks and the generation that wakes the threads — is a line of
+ *   its own that only the caller writes, so a waiting thread spins on a line no claim touches.
+ * ⛔⛔ ONE LINE FOR THE WHOLE POOL COST A LAUNCH ITS THREADS SQUARED. Every claim and every count was an atomic on the one
+ *   line every waiting thread spun on, so each invalidated the line in every other core, and on a 128-core socket the
+ *   claims crossed sixteen dies. `MEASURED` on the EPYC 9755's socket 0 (`launch_bench`, the pool alone,
+ *   measurements/2026-12-22_x86_pool_epyc9755.md): an empty launch of 144 blocks took 5.2 us at 16 threads, 13.2 at 32 and
+ *   144 at 126, and 4 GiB read through 126 threads in launches of 256 MiB ran at 49 GB/s against 304 at 64; the 4B's
+ *   prompt and decode ran 3x slower at 127 threads than at 32.
+ * ⛳ EIGHT CORES A GROUP IS AN EPYC CCD's (`REASONED`: Zen 3 to Zen 5 put eight cores on a die's L3, and Linux numbers
+ *   them in a run on the 9755 — `/sys/.../cache/index3/shared_cpu_list` 0-7, 8-15, …). Where a box numbers its CPUs
+ *   otherwise a group spans two L3s: the claims cost more, and the answer is the same — which thread runs a block never
+ *   changes what the block computes. */
+#define X86_AVX2__GROUP_CORES 8u
+#define X86_AVX2__GROUPS_MAX (X86_AVX2__THREADS_MAX + 1u)
+
+/* A group's line: the next block of its share, under the launch's generation, and how many of its blocks are done. */
+typedef struct x86_avx2__group {
+    alignas(64) uint64_t next;                 /* the launch's generation above, the group's next block number below */
+    uint32_t          done;                    /* blocks of the group's share finished, by whichever thread ran them */
+} x86_avx2__group;
+static_assert(sizeof(x86_avx2__group) == 64u, "a group's counters are a line of their own");
+
 typedef struct x86_avx2__pool {
     uint32_t          workers;                 /* threads beside the caller */
     int               cpu[X86_AVX2__THREADS_MAX];
     sys_os__thread   thread[X86_AVX2__THREADS_MAX];
+    uint16_t          group_of[X86_AVX2__THREADS_MAX];   /* each thread's group */
+    uint32_t          groups;                  /* how many groups */
+    uint32_t          seats[X86_AVX2__GROUPS_MAX + 1u];  /* group k's seats are [seats[k], seats[k + 1]) of seats[groups] */
+    uint32_t          caller_group;            /* the group whose share the caller takes first, on the whole machine */
     sys_os__lock     lock;
     sys_os__condition wake;
     sys_os__lock     caller;                  /* held from a launch's job written to its last block done (▶ run_body) */
-    /* the launch in flight — ⛳ ONE CACHE LINE, ALIGNED TO ITS START: a worker reads the job, claims a run of blocks and
-     *   counts it done in these few fields, so their placement decides what a launch costs. Left to the link, the line began
-     *   wherever the fields above ended, and in one build the job (`fn`, `arg`, `blocks`) fell on one line with the
-     *   caller's lock and the counters (`next`, `done`, `generation`) on the next: every claim then took two lines from
-     *   another core. `MEASURED` node03, A's int8 GEMM over 3 experts 77 x 768 with 5 pairs each, the same source linked
-     *   with the pool at an offset of 32 bytes from a line against 0: 205-250 against 77-78 us a call, the median of 200
-     *   (measurements/2026-12-17_nn286_a_gemm_x86_node03.md); and each counter on a line of its own was slower than one
-     *   line: 182-183 against 70-72 us. */
-    alignas(64) void (*fn)(void*);
-    void*             arg;
-    uint32_t          blocks;
-    uint64_t          next;                    /* the launch's generation above, the next block number below */
-    uint32_t          done;                    /* blocks finished */
-    uint32_t          generation;              /* one a launch, so a thread knows there is new work */
     int               started;
     int               node;                    /* the NUMA node it and its memory are on, or -1: every one */
     sys_os__cpus     own;                     /* the whole machine's: the CPUs of the caller's core, left free for it */
     sys_os__cpus     worked;                  /* ...and the CPUs of the cores the threads are on, siblings included */
+    /* the job: written by the caller alone, once a launch, and read by every thread it wakes */
+    alignas(64) void (*fn)(void*);
+    void*             arg;
+    uint32_t          blocks;
+    uint32_t          generation;              /* one a launch, so a thread knows there is new work */
+    x86_avx2__group   group[X86_AVX2__GROUPS_MAX];
 } x86_avx2__pool;
-static_assert(offsetof(x86_avx2__pool, node) + sizeof(int) - offsetof(x86_avx2__pool, fn) <= 64u,
-              "the launch in flight is one cache line");
+static_assert(offsetof(x86_avx2__pool, generation) + sizeof(uint32_t) - offsetof(x86_avx2__pool, fn) <= 64u,
+              "the job is one cache line");
 
 static x86_avx2__pool x86_avx2__zzprivate_pools[X86_AVX2__DEVICES_MAX];
 static sys_os__lock x86_avx2__zzprivate_pools_lock = SYS_OS__LOCK_INIT;
@@ -86,35 +109,54 @@ static __thread uint32_t x86_avx2__zzpackage_device = 0u;
 static __thread uint32_t x86_avx2__zzpackage_block  = 0u;
 static __thread uint32_t x86_avx2__zzpackage_blocks = 1u;
 
-/* Take blocks of launch `generation` until there are none left.
- * ⛔ THE CLAIM CARRIES THE GENERATION, AND THAT IS NOT DECORATION: a worker that wakes late for one launch
- *   while the caller is setting up the next would otherwise take a block number of the NEW launch from a
- *   counter being reset under it, and a block could run twice — which for an in-place door (a residual
- *   `add` into its own input) is a wrong answer, not wasted work. A claim is a compare-and-swap on
- *   (generation, block), so it succeeds only for the launch the worker woke for. */
-static inline void x86_avx2__zzprivate_take(x86_avx2__pool* scores, uint32_t generation) {
-    /* ⭐ A RUN OF BLOCKS A CLAIM, NOT ONE: a small door launches hundreds of blocks of a few elements each, and a
-     *   claim is a compare-and-swap on one line every thread wants. `MEASURED`: zeroing 8192 halves cost
-     *   58-91 us that way, most of it the claims. Four runs a thread keep a slow thread from holding the rest. */
-    const uint32_t threads = scores->workers + 1u;
+/* Group k's share of a launch of `blocks`: the blocks [*low, *high), in proportion to its seats. */
+static inline void x86_avx2__zzprivate_share(const x86_avx2__pool* scores, uint32_t k, uint32_t blocks, uint32_t* low, uint32_t* high) {
+    const uint64_t all = scores->seats[scores->groups];
+    *low  = (uint32_t)((uint64_t)blocks * scores->seats[k] / all);
+    *high = (uint32_t)((uint64_t)blocks * scores->seats[k + 1u] / all);
+}
+
+/* Take runs of group k's share of launch `generation` until there are none left.
+ * ⛔ THE CLAIM CARRIES THE GENERATION, AND THAT IS NOT DECORATION: a thread that wakes late for one launch while the
+ *   caller is setting up the next would otherwise take a block number of the NEW launch from a counter being reset under
+ *   it, and a block could run twice — which for an in-place door (a residual `add` into its own input) is a wrong answer,
+ *   not wasted work. A claim is a compare-and-swap on (generation, block), so it succeeds only for the launch the thread
+ *   woke for; a group whose share in the new launch is empty is never reset, and a late thread's share of it, reckoned
+ *   from the new launch's size, is empty too.
+ * ⭐ A RUN OF BLOCKS A CLAIM, NOT ONE: a small door launches hundreds of blocks of a few elements each, and a claim is a
+ *   compare-and-swap on a line the group's threads share. `MEASURED`: zeroing 8192 halves cost 58-91 us when each claim
+ *   was one block, most of it the claims. Four runs a seat keep a slow thread from holding the rest. */
+static inline void x86_avx2__zzprivate_take_group(x86_avx2__pool* scores, uint32_t generation, uint32_t blocks, uint32_t k) {
+    uint32_t low, high;
+    x86_avx2__zzprivate_share(scores, k, blocks, &low, &high);
+    if (low >= high) return;
+    x86_avx2__group* line = &scores->group[k];
+    const uint32_t seats = scores->seats[k + 1u] - scores->seats[k];
+    const uint32_t run = (high - low) / (4u * seats) > 1u ? (high - low) / (4u * seats) : 1u;
     for (;;) {
-        uint64_t v = __atomic_load_n(&scores->next, __ATOMIC_ACQUIRE);
-        uint32_t b, blocks, run;
+        uint64_t v = __atomic_load_n(&line->next, __ATOMIC_ACQUIRE);
+        uint32_t b;
         do {
             if ((uint32_t)(v >> 32) != generation) return;
-            /* read only once the counter names this launch: the caller writes it before the launch's size */
-            blocks = __atomic_load_n(&scores->blocks, __ATOMIC_ACQUIRE);
-            run = blocks / (4u * threads) > 1u ? blocks / (4u * threads) : 1u;
             b = (uint32_t)v;
-            if (b >= blocks) return;
-        } while (!__atomic_compare_exchange_n(&scores->next, &v, v + (uint64_t)run, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-        const uint32_t end = b + run < blocks ? b + run : blocks;
-        for (uint32_t k = b; k < end; ++k) {
-            x86_avx2__zzpackage_block = k; x86_avx2__zzpackage_blocks = blocks;
+            if (b >= high) return;
+        } while (!__atomic_compare_exchange_n(&line->next, &v, v + (uint64_t)run, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+        const uint32_t end = b + run < high ? b + run : high;
+        for (uint32_t i = b; i < end; ++i) {
+            x86_avx2__zzpackage_block = i; x86_avx2__zzpackage_blocks = blocks;
             scores->fn(scores->arg);
         }
-        __atomic_fetch_add(&scores->done, end - b, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&line->done, end - b, __ATOMIC_RELEASE);
     }
+}
+/* A thread's part of launch `generation`: its own group's share, then whatever is left of the others', the next group
+ *   first, so the threads of a group that finishes early help one that is behind. */
+static inline void x86_avx2__zzprivate_take(x86_avx2__pool* scores, uint32_t generation, uint32_t k) {
+    /* read only once the generation names this launch: the caller writes the size before it */
+    const uint32_t blocks = __atomic_load_n(&scores->blocks, __ATOMIC_ACQUIRE);
+    x86_avx2__zzprivate_take_group(scores, generation, blocks, k);
+    for (uint32_t j = 1u; j < scores->groups; ++j)
+        x86_avx2__zzprivate_take_group(scores, generation, blocks, (k + j) % scores->groups);
 }
 
 /* ⭐ HOW LONG A THREAD STAYS AWAKE AFTER ITS LAST LAUNCH — `SILVANN_CPU_SPIN_US`, 5000 unless set.
@@ -162,7 +204,7 @@ static void* x86_avx2__zzprivate_worker(void* a) {
             sys_os__lock__give(&p->lock);
         }
         seen = g;
-        x86_avx2__zzprivate_take(p, g);
+        x86_avx2__zzprivate_take(p, g, p->group_of[i]);
     }
     return 0;
 }
@@ -210,9 +252,12 @@ static inline void x86_avx2__zzprivate_core_of(int cpu, int* pkg, int* id) {
     sys_os__cpu__core(cpu, pkg, id);
     if (*pkg < 0 || *id < 0) { *pkg = 0; *id = X86_AVX2__ZZPRIVATE_CPUS + cpu; }
 }
-/* The pool's threads' CPUs into `cpus_out`, and their count. On the whole machine the caller's own core is left
+/* The pool's threads' CPUs and groups into the pool, and their count. On the whole machine the caller's own core is left
  * out, as it always was — it runs blocks too; on a node every free core has a thread, and the caller runs none. */
-static inline uint32_t x86_avx2__zzprivate_size(int* cpus_out, int node, sys_os__cpus* own, sys_os__cpus* worked) {
+static inline uint32_t x86_avx2__zzprivate_size(x86_avx2__pool* scores, int node) {
+    int* cpus_out = scores->cpu;
+    sys_os__cpus* own = &scores->own;
+    sys_os__cpus* worked = &scores->worked;
     enum { MOST = X86_AVX2__ZZPRIVATE_CPUS };
     static unsigned long long b0[MOST], t0[MOST], b1[MOST], t1[MOST];
     memset(b0, 0, sizeof b0); memset(t0, 0, sizeof t0); memset(b1, 0, sizeof b1); memset(t1, 0, sizeof t1);
@@ -236,21 +281,53 @@ static inline uint32_t x86_avx2__zzprivate_size(int* cpus_out, int node, sys_os_
         core_busy[k] |= busy;
         core_of[cpu] = k;
     }
-    /* the free cores, alternating packages: first core of package 0, of package 1, second of 0, … */
-    int order[MOST], n = 0, max_pkg = 0;
-    for (int k = 0; k < cores; ++k) if (core_pkg[k] > max_pkg) max_pkg = core_pkg[k];
-    for (int round = 0; n < cores && round < cores; ++round)
-        for (int pkg = 0; pkg <= max_pkg; ++pkg) {
-            int seen = 0;
-            for (int k = 0; k < cores; ++k)
-                if (core_pkg[k] == pkg && !core_busy[k] && seen++ == round) order[n++] = core_cpu[k];
-        }
+    /* each core's group: its package, and its place among the package's cores in CPU order cut in runs of
+     *   X86_AVX2__GROUP_CORES (▶ the groups, above) */
+    int core_group[MOST], max_pkg = 0, max_group = 0;
+    for (int k = 0; k < cores; ++k) {
+        int rank = 0;
+        for (int j = 0; j < k; ++j) rank += core_pkg[j] == core_pkg[k];
+        core_group[k] = rank / (int)X86_AVX2__GROUP_CORES;
+        if (core_pkg[k] > max_pkg) max_pkg = core_pkg[k];
+        if (core_group[k] > max_group) max_group = core_group[k];
+    }
+    /* the free cores spread over the packages and their groups: the first free core of each group, the packages in turn
+     *   (group 0 of package 0, of package 1, group 1 of package 0, …), then the second of each, … — so a pool capped below
+     *   the machine still draws on every die's link to the memory */
+    int order[MOST], n = 0;
+    for (int round = 0; n < cores && round < (int)X86_AVX2__GROUP_CORES * cores; ++round) {
+        int added = 0;
+        for (int group = 0; group <= max_group; ++group)
+            for (int pkg = 0; pkg <= max_pkg; ++pkg) {
+                int seen = 0;
+                for (int k = 0; k < cores; ++k)
+                    if (core_pkg[k] == pkg && core_group[k] == group && !core_busy[k] && seen++ == round) { order[n++] = core_cpu[k]; ++added; }
+            }
+        if (added == 0) break;
+    }
     /* on the whole machine, minus the caller's own core; capped by the setting */
     const int self = node >= 0 ? -1 : sys_os__cpu__now();
     const uint32_t caller = node >= 0 ? 0u : 1u;             /* whether the caller is one of the threads */
     uint32_t workers = 0u;
     const char* cap_s = getenv("SILVANN_CPU_THREADS");
-    const long cap = cap_s ? strtol(cap_s, 0, 10) : 0;
+    long cap = cap_s ? strtol(cap_s, 0, 10) : 0;
+    /* ⛔⛔ A PROCESS LIMITED TO A SHARE OF THE MACHINE'S TIME HAS ONLY THAT SHARE, WHATEVER CORES IT MAY RUN ON. A container's
+     *   cgroup may let it run on every core and still stop all of its threads, for the rest of each 100 ms period, once they
+     *   have used the CPUs' worth of time it was given — and threads that spin between launches use it all. A launch then
+     *   waits tens of milliseconds for a thread that is not allowed to run. `MEASURED` on the EPYC 9755 rental
+     *   (`/sys/fs/cgroup/cpu.max` "2720000 100000", 27 CPUs' worth of 256; measurements/2026-12-22_x86_pool_epyc9755.md):
+     *   a pool of 126 threads on socket 0 had empty launches of 3.3-8.7 us at the median and 83 ms at the longest, and read
+     *   4 GiB at 49 GB/s against 516 at 96 threads; the cgroup's `nr_throttled` read 29,501 of 101,934 periods since the
+     *   container started. So without the setting the pool and its caller take at most the CPUs' worth the system gives
+     *   the process (`sys_os__cpus__quota`), shared between the socket devices on a socket device; the setting, when it is
+     *   given, is the person's own. */
+    if (cap <= 0) {
+        const int quota = sys_os__cpus__quota();
+        if (quota > 0) {
+            const long devices = node >= 0 && x86_avx2__zzprivate_nodes > 0u ? (long)x86_avx2__zzprivate_nodes : 1;
+            cap = quota / devices > 0 ? quota / devices : 1;
+        }
+    }
     /* ⛔ THE CALLER'S CORE, NOT ITS CPU: `order` holds each core's first CPU, and a caller on the core's second hyperthread
      *   matched none of them — the pool then took the first cores, the caller's among them, and the caller shared a core
      *   with a pool thread for the whole run. `MEASURED` (the 35B on the CPU alone, four cores, the pool's report and the
@@ -271,6 +348,30 @@ static inline uint32_t x86_avx2__zzprivate_size(int* cpus_out, int node, sys_os_
     if (self >= 0 && self < MOST && core_of[self] >= 0 && !core_busy[core_of[self]] && !sys_os__cpus__has(worked, self))
         for (int cpu = 0; cpu < MOST && cpu < SYS_OS__CPUS_MOST; ++cpu)
             if (core_of[cpu] == core_of[self]) sys_os__cpus__add(own, cpu);
+    /* the groups the threads are in, numbered in the order they first appear, and the caller's: its own core's group when
+     *   a thread shares it, else the first */
+    int group_key[X86_AVX2__GROUPS_MAX];
+    uint32_t count[X86_AVX2__GROUPS_MAX], groups = 0u;
+    for (uint32_t w = 0u; w < workers; ++w) {
+        const int k = core_of[cpus_out[w]];
+        const int key = core_pkg[k] * MOST + core_group[k];
+        uint32_t g = 0u;
+        while (g < groups && group_key[g] != key) ++g;
+        if (g == groups) { group_key[g] = key; count[g] = 0u; ++groups; }
+        ++count[g];
+        scores->group_of[w] = (uint16_t)g;
+    }
+    if (groups == 0u) { group_key[0] = -1; count[0] = 0u; groups = 1u; }
+    scores->caller_group = 0u;
+    if (caller == 1u) {
+        if (self_core >= 0)
+            for (uint32_t g = 0u; g < groups; ++g)
+                if (group_key[g] == core_pkg[self_core] * MOST + core_group[self_core]) scores->caller_group = g;
+        ++count[scores->caller_group];
+    }
+    scores->groups = groups;
+    scores->seats[0] = 0u;
+    for (uint32_t g = 0u; g < groups; ++g) scores->seats[g + 1u] = scores->seats[g] + count[g];
     return workers;
 }
 
@@ -286,7 +387,7 @@ static inline x86_avx2__pool* x86_avx2__zzpackage_start(void) {
         sys_os__lock__init(&p->caller);
         sys_os__condition__init(&p->wake);
         p->node = x86_avx2__zzpackage_node_of(device);
-        p->workers = x86_avx2__zzprivate_size(p->cpu, p->node, &p->own, &p->worked);
+        p->workers = x86_avx2__zzprivate_size(p, p->node);
         for (uint32_t i = 0u; i < p->workers; ++i)
             if (!sys_os__thread__start(&p->thread[i], x86_avx2__zzprivate_worker, (void*)(uintptr_t)((device << 16) | i))) { p->workers = i; break; }
         /* ⛳ `SILVANN_CPU_POOL_REPORT=1` says what was chosen: the size is decided from the machine's load at
@@ -295,7 +396,9 @@ static inline x86_avx2__pool* x86_avx2__zzpackage_start(void) {
             fprintf(stderr, "x86_avx2: device %u (node %d), a pool of %u thread(s) %s, on CPUs", device, p->node, p->workers,
                     p->node >= 0 ? "and the caller waiting" : "beside the caller");
             for (uint32_t i = 0u; i < p->workers; ++i) fprintf(stderr, " %d", p->cpu[i]);
-            fprintf(stderr, "\n");
+            fprintf(stderr, "; %u group(s) of seats", p->groups);
+            for (uint32_t g = 0u; g < p->groups; ++g) fprintf(stderr, " %u", p->seats[g + 1u] - p->seats[g]);
+            fprintf(stderr, "; the system's limit %d CPUs' worth (0: none)\n", sys_os__cpus__quota());
         }
         __atomic_store_n(&p->started, 1, __ATOMIC_RELEASE);
     }
@@ -362,33 +465,43 @@ static inline void x86_avx2__zzprivate_launch(x86_avx2__pool* p, uint32_t blocks
         x86_avx2__zzpackage_block = 0u; x86_avx2__zzpackage_blocks = 1u;
         return;
     }
-    /* ⛔⛔ THE COUNTER FIRST, NAMING THE NEW GENERATION, THEN THE JOB, THEN THE GENERATION THAT WAKES THEM.
+    /* ⛔⛔ THE COUNTERS FIRST, NAMING THE NEW GENERATION, THEN THE JOB, THEN THE GENERATION THAT WAKES THEM.
      *   With the job written first, a worker still taking blocks of the LAST launch read the counter's old
      *   generation — still its own — and the NEW launch's `blocks`: a block number past the old launch's end
      *   passed the bound, the claim won, and the worker ran the NEW `fn` on it. That block then ran again in
      *   its own launch, and `done` ran ahead so the caller could return with a block still running.
      *   `MEASURED`: harmless while the doors were slow; once the layer's doors were all AVX2 and
      *   back to back, one 35B prompt in four drifted — layer 32 at 0.199 against 0.133 — because a DeltaNet
-     *   step and a residual sum write in place, and running twice is a wrong answer. Counter first: a late
+     *   step and a residual sum write in place, and running twice is a wrong answer. Counters first: a late
      *   worker sees a generation that is not its own and leaves before it reads anything else.
      * ⛔ "FIRST" IS THE FENCE'S, NOT THE STATEMENTS' ORDER. A release store orders what comes before it, not what comes
      *   after: x86 shows every core its stores in program order, but the compiler may still move the job's stores above
-     *   the counter's, and Arm's processors may show them first — `arm_base`'s pool, this one's port, ran blocks twice
-     *   and crashed for it (`MEASURED` measurements/2026-11-10_arm_pool_order_gb10.md). The fence keeps the counter
+     *   the counters', and Arm's processors may show them first — `arm_base`'s pool, this one's port, ran blocks twice
+     *   and crashed for it (`MEASURED` measurements/2026-11-10_arm_pool_order_gb10.md). The fence keeps the counters
      *   before the job, and on x86 it is no instruction: a worker that reads the new `blocks` (an acquire load) finds
-     *   the new counter in its claim, which fails. */
+     *   the new counters in its claims, which fail. */
     const uint32_t g = __atomic_load_n(&p->generation, __ATOMIC_RELAXED) + 1u;
-    __atomic_store_n(&p->next, (uint64_t)g << 32, __ATOMIC_RELEASE);
+    for (uint32_t k = 0u; k < p->groups; ++k) {
+        uint32_t low, high;
+        x86_avx2__zzprivate_share(p, k, blocks, &low, &high);
+        if (low >= high) continue;
+        __atomic_store_n(&p->group[k].done, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->group[k].next, ((uint64_t)g << 32) | low, __ATOMIC_RELEASE);
+    }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     p->fn = fn; p->arg = arg;
-    __atomic_store_n(&p->blocks, blocks, __ATOMIC_RELAXED);
-    __atomic_store_n(&p->done, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->blocks, blocks, __ATOMIC_RELEASE);
     sys_os__lock__take(&p->lock);
     __atomic_store_n(&p->generation, g, __ATOMIC_RELEASE);
     sys_os__condition__wake_all(&p->wake);
     sys_os__lock__give(&p->lock);
-    if (p->node < 0) x86_avx2__zzprivate_take(p, g);         /* on a node the caller only waits */
-    while (__atomic_load_n(&p->done, __ATOMIC_ACQUIRE) < blocks) _mm_pause();
+    if (p->node < 0) x86_avx2__zzprivate_take(p, g, p->caller_group);   /* on a node the caller only waits */
+    /* every group's share done, each counted on its own line */
+    for (uint32_t k = 0u; k < p->groups; ++k) {
+        uint32_t low, high;
+        x86_avx2__zzprivate_share(p, k, blocks, &low, &high);
+        while (__atomic_load_n(&p->group[k].done, __ATOMIC_ACQUIRE) < high - low) _mm_pause();
+    }
     x86_avx2__zzpackage_block = 0u; x86_avx2__zzpackage_blocks = 1u;
 }
 

@@ -86,7 +86,8 @@
 
 (defun (position tok pos)
   (begin (embed tok)
-         (run 0 LAYERS pos)))
+         (begin0 (run 0 LAYERS pos)
+                 (sys__release_defer__release_queue))))     ; a token's deferred holds (▶ sys's `sys__release_defer`)
 
 
 ;; ── a prompt's positions as rows ───────────────────────────────────────────────────────────────────────────────────────
@@ -158,6 +159,7 @@
     (while '(< layer_number LAYERS)
            '(begin (layer_rows layer_number from_position row_count)
                    (set! layer_number (+ layer_number 1))))
+    (sys__release_defer__release_queue)                ; a chunk's deferred holds
     (nn__vector__copy (nn__vector__view streams_rows (* (* (- row_count 1) STREAMS) HIDDEN) (* STREAMS HIDDEN)
                                         nn__vector__datatype__fp32)
                       streams)))

@@ -76,6 +76,106 @@ static inline bool x86_avx2__zzprivate_placed_write(void* to, const void* from, 
     x86_avx2__zzpackage_run((uint32_t)((bytes + piece - 1u) / piece), x86_avx2__zzprivate_placed_block, &c);
     return true;
 }
+/* ══ ⭐ fastGEMMint8's STAGED LEVELS (NN-314) ══════════════════════════════════════════════════════════════════════════
+ * A tq8 matrix the int8 doors read is staged the first time they read it: its codes as their int8 levels, `round(127 ·
+ *   level)`, a byte a code (▶ overrides/int8.cuh), kept beside the codes, which every other door goes on reading. A copy is
+ *   the matrix's while its codes are: one whose bytes are freed, written, zeroed, read into from a file or unregistered is
+ *   dropped, so an address handed out again is staged afresh (the card families read stale levels from a reused address
+ *   before their copies were dropped). One lock guards the table; the count and the span of the copies' codes are read
+ *   without it only to pass over a write that meets none of them. */
+typedef struct x86_avx2__levels_copy {
+    uint64_t codes, bytes, columns;                     /* the codes it was staged from: `bytes` of rows of `columns` codes */
+    int8_t* levels;                                     /* their int8 levels, the same layout */
+} x86_avx2__levels_copy;
+#define X86_AVX2__ZZPACKAGE_LEVELS_MOST 8192u
+static x86_avx2__levels_copy x86_avx2__zzpackage_levels[X86_AVX2__ZZPACKAGE_LEVELS_MOST];
+static uint32_t x86_avx2__zzpackage_levels_count = 0u;
+static uint64_t x86_avx2__zzpackage_levels_bytes = 0u;            /* the copies' bytes, all told */
+static uint64_t x86_avx2__zzprivate_levels_low = ~0ull;      /* the span of their codes: its first byte */
+static uint64_t x86_avx2__zzprivate_levels_high = 0u;        /* ...and past its last */
+static sys_os__lock x86_avx2__zzpackage_levels_lock = SYS_OS__LOCK_INIT;
+static inline void x86_avx2__zzprivate_release(void* at);
+/* The span recounted from the copies left. The caller holds the lock. */
+static inline void x86_avx2__zzprivate_levels_span(void) {
+    uint64_t low = ~0ull, high = 0u;
+    for (uint32_t i = 0u; i < x86_avx2__zzpackage_levels_count; ++i) {
+        const x86_avx2__levels_copy* c = &x86_avx2__zzpackage_levels[i];
+        if (c->codes < low) low = c->codes;
+        if (c->codes + c->bytes > high) high = c->codes + c->bytes;
+    }
+    __atomic_store_n(&x86_avx2__zzprivate_levels_low, low, __ATOMIC_RELEASE);
+    __atomic_store_n(&x86_avx2__zzprivate_levels_high, high, __ATOMIC_RELEASE);
+}
+/* Every copy whose codes meet the bytes `from … from + bytes` dropped; their levels freed once the lock is given back, a
+ *   round of at most 64 at a time. */
+static inline void x86_avx2__zzpackage_levels_drop(uint64_t from, uint64_t bytes) {
+    if (bytes == 0u || __atomic_load_n(&x86_avx2__zzpackage_levels_count, __ATOMIC_ACQUIRE) == 0u
+     || from >= __atomic_load_n(&x86_avx2__zzprivate_levels_high, __ATOMIC_ACQUIRE)
+     || from + bytes <= __atomic_load_n(&x86_avx2__zzprivate_levels_low, __ATOMIC_ACQUIRE)) return;
+    for (;;) {
+        int8_t* freed[64];
+        uint32_t n = 0u, kept = 0u;
+        sys_os__lock__take(&x86_avx2__zzpackage_levels_lock);
+        for (uint32_t i = 0u; i < x86_avx2__zzpackage_levels_count; ++i) {
+            const x86_avx2__levels_copy c = x86_avx2__zzpackage_levels[i];
+            if (n < 64u && c.codes < from + bytes && from < c.codes + c.bytes) {
+                freed[n++] = c.levels;
+                x86_avx2__zzpackage_levels_bytes -= c.bytes;
+            } else {
+                x86_avx2__zzpackage_levels[kept++] = c;
+            }
+        }
+        __atomic_store_n(&x86_avx2__zzpackage_levels_count, kept, __ATOMIC_RELEASE);
+        x86_avx2__zzprivate_levels_span();
+        sys_os__lock__give(&x86_avx2__zzpackage_levels_lock);
+        for (uint32_t i = 0u; i < n; ++i) x86_avx2__zzprivate_release(freed[i]);
+        if (n < 64u) return;
+    }
+}
+/* A copy holding the rows of `columns` codes at `codes … codes + bytes`: its levels for them, or none. */
+static inline const int8_t* x86_avx2__zzpackage_levels_find(uint64_t codes, uint64_t bytes, uint64_t columns) {
+    if (__atomic_load_n(&x86_avx2__zzpackage_levels_count, __ATOMIC_ACQUIRE) == 0u) return 0;
+    const int8_t* found = 0;
+    sys_os__lock__take(&x86_avx2__zzpackage_levels_lock);
+    for (uint32_t i = 0u; i < x86_avx2__zzpackage_levels_count && found == 0; ++i) {
+        const x86_avx2__levels_copy* c = &x86_avx2__zzpackage_levels[i];
+        if (c->columns == columns && c->codes <= codes && codes + bytes <= c->codes + c->bytes && (codes - c->codes) % columns == 0u)
+            found = c->levels + (codes - c->codes);
+    }
+    sys_os__lock__give(&x86_avx2__zzpackage_levels_lock);
+    return found;
+}
+/* A copy just staged, into the table: its levels, or — where another thread staged the same rows first, or the table is full —
+ *   the ones to read, the new copy freed. */
+static inline const int8_t* x86_avx2__zzpackage_levels_add(uint64_t codes, uint64_t bytes, uint64_t columns, int8_t* levels) {
+    const int8_t* found = 0;
+    bool kept = false;
+    sys_os__lock__take(&x86_avx2__zzpackage_levels_lock);
+    for (uint32_t i = 0u; i < x86_avx2__zzpackage_levels_count && found == 0; ++i) {
+        const x86_avx2__levels_copy* c = &x86_avx2__zzpackage_levels[i];
+        if (c->columns == columns && c->codes <= codes && codes + bytes <= c->codes + c->bytes && (codes - c->codes) % columns == 0u)
+            found = c->levels + (codes - c->codes);
+    }
+    if (found == 0 && x86_avx2__zzpackage_levels_count < X86_AVX2__ZZPACKAGE_LEVELS_MOST) {
+        x86_avx2__levels_copy c = { codes, bytes, columns, levels };
+        x86_avx2__zzpackage_levels[x86_avx2__zzpackage_levels_count] = c;
+        __atomic_store_n(&x86_avx2__zzpackage_levels_count, x86_avx2__zzpackage_levels_count + 1u, __ATOMIC_RELEASE);
+        x86_avx2__zzpackage_levels_bytes += bytes;
+        x86_avx2__zzprivate_levels_span();
+        found = levels; kept = true;
+    }
+    sys_os__lock__give(&x86_avx2__zzpackage_levels_lock);
+    if (!kept) x86_avx2__zzprivate_release(levels);
+    return found;
+}
+/* ⭐ THE HOST'S BUFFERS REGISTERED, by their bytes, so the copies staged from one are dropped when it is unregistered: a few
+ *   thousand registrations at the most (the models' tiers register their slabs once); past that, an unregistration drops
+ *   every copy. */
+#define X86_AVX2__ZZPRIVATE_REGISTERED_MOST 4096u
+static uint64_t x86_avx2__zzprivate_registered[X86_AVX2__ZZPRIVATE_REGISTERED_MOST][2];
+static uint32_t x86_avx2__zzprivate_registered_count = 0u;
+static bool x86_avx2__zzprivate_registered_lost = false;           /* one was not kept */
+static sys_os__lock x86_avx2__zzprivate_registered_lock = SYS_OS__LOCK_INIT;
 static inline bool sys_x86_avx2__memory__allocate(void** at, size_t bytes) {
     if (at == 0) return false;
     *at = 0;
@@ -136,6 +236,12 @@ static inline bool sys_x86_avx2__memory__allocate(void** at, size_t bytes) {
 }
 static inline void sys_x86_avx2__memory__free(void* at) {
     if (at == 0) return;
+    x86_avx2__zzpackage_levels_drop((uint64_t)(uintptr_t)at, ((const x86_avx2__held*)((uint8_t*)at - sizeof(x86_avx2__held)))->bytes);
+    x86_avx2__zzprivate_release(at);
+}
+/* An allocation given back, nothing else asked: the staged levels' own, and the end of every free. */
+static inline void x86_avx2__zzprivate_release(void* at) {
+    if (at == 0) return;
     const x86_avx2__held* h = (const x86_avx2__held*)((uint8_t*)at - sizeof(x86_avx2__held));
     if (h->mapped & X86_AVX2__ZZPRIVATE_GUARDED) {
         uint8_t* base = (uint8_t*)at - h->offset;
@@ -151,6 +257,7 @@ static inline void sys_x86_avx2__memory__free(void* at) {
 }
 static inline bool sys_x86_avx2__memory__zero(void* at, size_t bytes) {
     if (at == 0) return false;
+    x86_avx2__zzpackage_levels_drop((uint64_t)(uintptr_t)at, bytes);
     if (!x86_avx2__zzprivate_placed_write(at, 0, bytes)) memset(at, 0, bytes);
     return true;
 }
@@ -161,6 +268,7 @@ static inline bool sys_x86_avx2__memory__read(void* to, const void* from, size_t
 }
 static inline bool sys_x86_avx2__memory__write(void* to, const void* from, size_t bytes) {
     if (to == 0 || from == 0) return false;
+    x86_avx2__zzpackage_levels_drop((uint64_t)(uintptr_t)to, bytes);
     if (!x86_avx2__zzprivate_placed_write(to, from, bytes)) memmove(to, from, bytes);
     return true;
 }
@@ -190,10 +298,37 @@ static inline bool sys_x86_avx2__host_ram__allocate_mapped(void** at, void** car
 }
 static inline void sys_x86_avx2__host_ram__free(void* at) { sys_x86_avx2__memory__free(at); }
 static inline bool sys_x86_avx2__host_ram__register(void* at, size_t bytes, void** card_at) {
-    (void)bytes; *card_at = at;
-    return at != 0;
+    *card_at = at;
+    if (at == 0) return false;
+    sys_os__lock__take(&x86_avx2__zzprivate_registered_lock);
+    if (x86_avx2__zzprivate_registered_count < X86_AVX2__ZZPRIVATE_REGISTERED_MOST) {
+        x86_avx2__zzprivate_registered[x86_avx2__zzprivate_registered_count][0] = (uint64_t)(uintptr_t)at;
+        x86_avx2__zzprivate_registered[x86_avx2__zzprivate_registered_count++][1] = bytes;
+    } else {
+        x86_avx2__zzprivate_registered_lost = true;
+    }
+    sys_os__lock__give(&x86_avx2__zzprivate_registered_lock);
+    return true;
 }
-static inline void sys_x86_avx2__host_ram__unregister(void* at) { (void)at; }
+/* The copies staged from a buffer dropped as it is unregistered: its bytes as registered, or every copy where it was not kept. */
+static inline void sys_x86_avx2__host_ram__unregister(void* at) {
+    if (at == 0) return;
+    uint64_t bytes = 0u;
+    bool lost = false;
+    sys_os__lock__take(&x86_avx2__zzprivate_registered_lock);
+    for (uint32_t i = 0u; i < x86_avx2__zzprivate_registered_count; ++i)
+        if (x86_avx2__zzprivate_registered[i][0] == (uint64_t)(uintptr_t)at) {
+            bytes = x86_avx2__zzprivate_registered[i][1];
+            x86_avx2__zzprivate_registered[i][0] = x86_avx2__zzprivate_registered[x86_avx2__zzprivate_registered_count - 1u][0];
+            x86_avx2__zzprivate_registered[i][1] = x86_avx2__zzprivate_registered[x86_avx2__zzprivate_registered_count - 1u][1];
+            --x86_avx2__zzprivate_registered_count;
+            break;
+        }
+    lost = bytes == 0u && x86_avx2__zzprivate_registered_lost;
+    sys_os__lock__give(&x86_avx2__zzprivate_registered_lock);
+    if (lost) x86_avx2__zzpackage_levels_drop(0u, ~0ull);
+    else x86_avx2__zzpackage_levels_drop((uint64_t)(uintptr_t)at, bytes);
+}
 
 /* ── THE DEVICE: one, when the processors can run what this family was built for ─────────────────── */
 #ifndef X86_AVX2__NEEDS_AVX2
@@ -221,6 +356,7 @@ static inline uint32_t sys_x86_avx2__device__bound(void) { return x86_avx2__zzpr
 static inline bool sys_x86_avx2__file__open(const char* path, uint64_t* handle) { return sys_base__file__open(path, handle); }
 static inline void sys_x86_avx2__file__close(uint64_t handle) { sys_base__file__close(handle); }
 static inline bool sys_x86_avx2__file__read(uint64_t handle, uint64_t offset, uint64_t bytes, void* to) {
+    x86_avx2__zzpackage_levels_drop((uint64_t)(uintptr_t)to, bytes);
     return sys_base__file__read(handle, offset, bytes, to);
 }
 
@@ -244,5 +380,20 @@ static inline bool sys_x86_avx2__side_channel__read_queued(void* to, const void*
 }
 static inline bool sys_x86_avx2__side_channel__mark_record(void* mark, void* channel) { (void)channel; return mark != 0; }
 static inline bool sys_x86_avx2__mark__reached(void* mark) { return mark != 0; }
+
+/* ── A CARD'S MEMORY AS REGIONS (v4 part 3, R2): none here — this family computes on the processors, whose memory is the
+ * host's regions — so a card's region is refused (MECL); and its work is done when the call that asked returns. */
+static inline bool sys_x86_avx2__memory__card_room(uint64_t* free_bytes, uint64_t* total_bytes, uint64_t* piece_most,
+                                             uint64_t* alignment) {
+    (void)free_bytes; (void)total_bytes; (void)piece_most; (void)alignment;
+    return false;
+}
+static inline bool sys_x86_avx2__device__idle(void) { return true; }
+/* No steps: a launch here is done when the call that asked for it returns, so nothing waits to be released. */
+static inline bool sys_x86_avx2__step__mark(uint64_t* step) { (void)step; return false; }
+static inline bool sys_x86_avx2__step__completed(uint64_t* step) { (void)step; return false; }
+static inline bool sys_x86_avx2__step__wait(uint64_t step) { (void)step; return true; }
+/* nothing is queued: the blocks have run when the call returns (▶ sys's `sys__device__queued_word`) */
+static inline uint32_t* sys_x86_avx2__device__queued_word(void) { return 0; }
 
 #endif /* SILVANN__SILICON_FAMILIES_X86_AVX2_PRIMITIVES_SYS_CUH */

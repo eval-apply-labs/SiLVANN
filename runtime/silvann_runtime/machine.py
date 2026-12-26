@@ -222,6 +222,20 @@ if os.name == "nt":
 #   kernel writes a node in place (▶ the engine's abi/machine.cuh): RAM page-locked for the card (▶ autotune's `pinned`).
 HEAP_MB = 256
 
+# What each NUMA node's host-RAM budget leaves out of what the boot measures (▶ `Machine.boot`, the engine's
+#   `sys__memory__reserve`): the room the evaluator's heap, Python and the families' own allocations take outside every
+#   region. ⚖ 2026-12-23 *"go with your answers"* (src/docs/design/v4_part3_starting_sheet.md §8.2).
+RAM_BUDGET_MARGIN = 1 << 30
+# And what each card's budget leaves out of what its family says is free at the boot (▶ the engine's `card_room`), by
+#   default: the room the card's runtime takes as the boot's workers start on it. `REASONED`: a HIP context holds a few
+#   hundred MB of a card, most of it taken before the measurement; the pools the boot carves are not charged to it until
+#   M4. ⚖ 2026-12-23 a boot option: `Machine.card_budget_margin` (▶ `boot`), an `open_model` option `card_budget_margin_mb`,
+#   the base REPL's `--card-budget-margin-mb`.
+CARD_BUDGET_MARGIN = 256 << 20
+
+# How many folders a boot may name for a program's files (▶ the engine's SYS_BASE__FILE__ROOTS_MAX).
+FILE_ROOTS_MAX = 8
+
 # nn's element cache counters by name (`nn__element_cache__counter`), at the numbers the tests and the stats have always read
 # them by: 16 + r is card r's 'card_hits; a number that counts nothing reads 0.
 COUNTER_NAMES = {0: "misses", 1: "predicted", 2: "predicted_used", 3: "wait_ns", 4: "waits", 5: "promoted", 11: "land_ns",
@@ -293,6 +307,12 @@ class Machine:
         self.cpu = next((f for f in CPU_FAMILIES if self.e.devices(f) > 0), "x86_avx2")
         self.booted = False
         self.held_files = []                 # descriptors held as long as the machine runs (▶ `shutdown`)
+        # the folders a program may open and write a file under (`sys__file__open`, `sys__file__write`), named in the boot:
+        #   the model folder where a model is stood up and the experts' folders it names elsewhere (▶ family_base's
+        #   `file_roots`), a workspace where the boot has one; none, no file opened or written (▶ `boot`)
+        self.file_roots = []
+        # what each card's budget leaves out of what its family says is free at the boot, in bytes (▶ `boot`)
+        self.card_budget_margin = CARD_BUDGET_MARGIN
         self._abi_write = None
 
     def boot(self, device_params, alloc_mb=None, workers=None, worker_params=None, bindings=512, slice_us=SLICE_US,
@@ -307,7 +327,29 @@ class Machine:
         e = self.e
         slice_line = ("sys__scheduler__slice_cycles:%d\n" % slice_cycles if slice_cycles else
                       "sys__scheduler__slice_us:%d\n" % slice_us if slice_us else "")
-        text = "boot_commands{\nsys__alloc_size_mb:%d\n%s}\ndevice_params{\n%s}\n" % (alloc_mb, slice_line, device_params)
+        # ⭐ THE MEMORY BUDGETS: what a region of the host's RAM may take on each NUMA node, measured now less
+        #   RAM_BUDGET_MARGIN, never below 0 (▶ the engine's `sys__memory__reserve`, src/packages/sys/contracts/objects/memory.cuh)
+        from . import experts_file, system
+        budget_lines = "".join("sys__memory__host_ram_%d__bytes:%d\n" % (node, max(0, bytes_ - RAM_BUDGET_MARGIN))
+                               for node, bytes_ in sorted(system.ram_budgets(experts_file.free()).items()) if node < 16)
+        #   and what a region of a card's memory may take: each card the boot's workers are on, what its family says is free
+        #   less the machine's `card_budget_margin` (CARD_BUDGET_MARGIN unless the boot was asked another), never below 0 —
+        #   a family with no card memory (the processors') says nothing, and binds none
+        cards = sorted({(f, d) for f, d in (workers or [(self.silicon, 0)]) if f != "host" and f not in CPU_FAMILIES and d < 16})
+        for family, device in cards:
+            room = e.card_room(family, device)
+            if room is not None:
+                budget_lines += "sys__memory__card_%d__bytes:%d\n" % (device, max(0, room[0] - int(self.card_budget_margin)))
+        # ⭐ AND THE FOLDERS A PROGRAM MAY OPEN AND WRITE A FILE UNDER (▶ the engine's `sys__file__open`, `sys__file__write`):
+        #   each path's bytes in hex, so a folder with a space or any other character the settings refuse is named whole
+        if len(self.file_roots) > FILE_ROOTS_MAX:
+            from .model_folder import Refused
+            raise Refused("a boot names at most %d folders for a program's files; this one names %d"
+                          % (FILE_ROOTS_MAX, len(self.file_roots)))
+        root_lines = "".join("sys__file__root_%d__hex:%s\n" % (i, os.fsencode(root).hex())
+                             for i, root in enumerate(self.file_roots))
+        text = "boot_commands{\nsys__alloc_size_mb:%d\n%s%s%s}\ndevice_params{\n%s}\n" % (
+            alloc_mb, slice_line, budget_lines, root_lines, device_params)
         for w, params in sorted((worker_params or {}).items()):
             text += "worker%d_params{\n%s}\n" % (w, params)
         if workers:
@@ -320,6 +362,8 @@ class Machine:
         else:
             e.boot(config=text)
         self.booted = True
+        self.boot_text = text                      # what the engine was booted with, every section
+        self.booted_workers = list(workers) if workers else [(self.silicon, 0)]   # worker k: (family, device) (▶ `device_of`)
         self.K, self.V = e.kinds(), e.verbs()
         self.env = e.bindings_create(bindings)
         self.comp = Composer(e, self.env)
@@ -336,6 +380,18 @@ class Machine:
             path = os.path.join(packages, name, "init.lisp")
             if os.path.isfile(path):
                 self.load_source(path)
+
+    def device_of(self, worker=None):
+        """The device in its family of worker `worker` — the one `act_as` chose on this thread where it is None, worker 0
+        where that is none: the card a region of the card's or the registered class is reserved on."""
+        worker = self.worker if worker is None else worker
+        return self.booted_workers[max(worker, 0)][1]
+
+    def on_processor(self, worker=None):
+        """Whether worker `worker` (as `device_of` reads it) is a processor's — its family one of `CPU_FAMILIES`, its memory the
+        host's RAM, no card under it."""
+        worker = self.worker if worker is None else worker
+        return self.booted_workers[max(worker, 0)][0] in CPU_FAMILIES
 
     @property
     def worker(self):
@@ -602,6 +658,32 @@ class Machine:
                 raise EngineError("%s: a top-level form is a defun, an if, worker, closure_form or "
                                   "closure_starter_bindings — not %r" % (name, to_text(form)[:60]))
 
+    def release_deferred(self):
+        """The first worker's deferred holds cut (▶ the engine's `sys__release_defer`): what a load queued on its card — the
+        records' copies, the line's and the landings' probes — released once the card is past it, so the first prompt does
+        not start with the load's holds still on its list. The boot's last step, both boots'."""
+        self.run("(sys__release_defer__release_queue)")
+
+    def call_load(self):
+        """⭐ THE PROGRAM'S `(load)`, where it defines one (v4 part 3, the audit's V13): the entry a program that stands its
+        model up itself is called by, once it is read — the convention rather than forms that run as they are read.
+        Answers whether it was called; an error it answers is refused with its word and its sentence."""
+        kind, value = self.run("(sys__closure_bindings__has 0 'load)")
+        if kind != self.K["sys__value_true"]:
+            return False
+        kind, value = self.run("(load)")
+        if kind == self.K["sys__object_reference"] and value and \
+                self.e.sys.peek(self.e.sys.full_address(value - 1))[0] == self.K["sys__error"]:
+            payload = self.e.sys.peek(self.e.sys.full_address(value))[2]
+            word = payload[0].to_bytes(8, "big").lstrip(b"\0").decode("ascii", "replace")
+            text = self.e.string_read(payload[1])[0].decode("utf-8", "replace") if payload[1] else ""
+            self.e.release(value)
+            from .model_folder import Refused
+            raise Refused("the program's (load) refused (%s)%s" % (word, ": " + text if text else ""))
+        if kind in (self.K["sys__object_reference"], self.K["sys__quoted_list"]) and value:
+            self.e.release(value)                     # its answer's hold, the asker's to give back
+        return True
+
     def bind_values(self, values):
         """Names bound to values, `{name: value}`: an int, a float, True or False, or a form's text (a plane, say),
         evaluated once. What a model's source reads as its shape and its settings."""
@@ -613,6 +695,28 @@ class Machine:
         for at in range(0, len(items), 32):
             self.must("(begin %s (< 0 1))" % " ".join("(sys__closure_bindings__add %d '%s %s)" % (self.env, k, text(v))
                                                        for k, v in items[at:at + 32]), "the values", "sys__value_true")
+
+    def dictionary(self, name, values):
+        """A dictionary of `values`, `{key: value}`, bound by name — each key the name it spells, each value an int, a
+        float, True or False, a name (a str, quoted) or a list of them (a node array); a None left out, as a key the
+        dictionary does not hold reads. The boot's options handed to a program (NN-327, ▶ program_boot.py `start`)."""
+        def text(v):
+            if isinstance(v, bool):
+                return "(< 0 1)" if v else "(< 1 0)"
+            if isinstance(v, float):
+                return repr(v)
+            if isinstance(v, str):
+                return "'%s" % v
+            if isinstance(v, (list, tuple)):
+                return "(sys__node_array__of %s)" % " ".join(text(x) for x in v)
+            return str(int(v))
+        self.must("(begin (sys__closure_bindings__add %d '%s (sys__object__create %d)) (< 0 1))"
+                  % (self.env, name, self.K["sys__dictionary"]), "the dictionary %r" % name, "sys__value_true")
+        items = sorted((k, v) for k, v in values.items() if v is not None)
+        for at in range(0, len(items), 32):
+            self.must("(begin %s (< 0 1))" % " ".join("(sys__dictionary__put %s '%s %s)" % (name, k, text(v))
+                                                       for k, v in items[at:at + 32]),
+                      "the dictionary %r" % name, "sys__value_true")
 
     def array(self, name, items):
         """A node array of `items` — names, ints, True or False — bound by name, filled 32 at a time."""
@@ -757,8 +861,14 @@ class Machine:
             raise EngineError("a buffer of %s for %r was refused (fault %s)" % (asked, name, self.e.sys.fault()))
         at = self.e.sys.peek(self.e.sys.full_address(ref))[2][0]
         self.e.release(ref)
-        if at < (1 << 32):
-            raise EngineError("a buffer of %s for %r answered a fault word — the pool is exhausted" % (asked, name))
+        # ⛳ A REFUSED TAKE ANSWERS AN ERROR, its first word nn's fault (`NN__BUFFER__FAULT_*`), so the answer's type says
+        #   which it is. A buffer taken answers its address, which may be anywhere: a CPU worker's span under 1 GiB is the C
+        #   library's, and where a card's program was built in the process before it (Intel's compiler frees its memory
+        #   into the C library's heap) it can sit under 4 GiB (NN-316).
+        with self._evaluating():
+            typed = self.comp.run("(type %s)" % name)[1]
+        if typed == self.K["sys__error"]:
+            raise EngineError("a buffer of %s for %r was refused (%s)" % (asked, name, _word(at)))
         if payload is not None:
             self.write(at, payload)
         return at

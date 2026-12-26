@@ -20,12 +20,12 @@ static __device__ inline uint64_t nn__matrix__read(const sys__heap_node* ref, nn
     out->vector = sys__heap_object__is_type(object, NN__KIND__VECTOR);
     if (!out->vector && !sys__heap_object__is_type(object, NN__KIND__MATRIX)) return NN__MATRIX__FAULT_NOT;
     const sys__heap_node data = sys__heap_object__reference_to(object->args[NN__MATRIX__DATA]);
-    if (!nn__primitives__room(&data, &out->data_at, &out->data_room)) return SYS__OPCODES__FAULT_TYPE;
+    if (!nn__primitives__room(&data, &out->data_at, &out->data_room)) return nn__primitives__room_refusal(&data, SYS__OPCODES__FAULT_TYPE);
     out->lut_at = 0ull;
     out->lut_room = 0ull;
     if (object->args[NN__MATRIX__LUT] != 0ull) {
         const sys__heap_node lut = sys__heap_object__reference_to(object->args[NN__MATRIX__LUT]);
-        if (!nn__primitives__room(&lut, &out->lut_at, &out->lut_room)) return SYS__OPCODES__FAULT_TYPE;
+        if (!nn__primitives__room(&lut, &out->lut_at, &out->lut_room)) return nn__primitives__room_refusal(&lut, SYS__OPCODES__FAULT_TYPE);
     }
     out->rows     = object->args[NN__MATRIX__ROWS];
     out->cols     = object->args[NN__MATRIX__COLS];
@@ -37,6 +37,7 @@ static __device__ inline uint64_t nn__matrix__row_bytes(uint64_t datatype, uint6
     if (NN__DATATYPE_IS_TURBOQUANT(datatype)) return nn__turboquant__row_bytes(NN__DATATYPE_TURBOQUANT_BITS(datatype), cols);
     if (datatype == NN__DATATYPE_FP16 || datatype == NN__DATATYPE_TQFP16) return cols * 2ull;
     if (datatype == NN__DATATYPE_FP32) return cols * 4ull;
+    if (datatype == NN__DATATYPE_TQINT8) return cols;
     return 0ull;
 }
 
@@ -74,18 +75,19 @@ static __device__ SYS__NOINLINE void nn_abi__matrix__create_turboquant(sys__heap
     const sys__heap_node rows = sys__sublist__nth(form, 3ull), cols = sys__sublist__nth(form, 4ull);
     const sys__heap_node datatype = sys__sublist__nth(form, 5ull);
     uint64_t c_at = 0ull, c_room = 0ull, l_at = 0ull, l_room = 0ull;
-    if (rows.dtype != SYS__KIND__VALUE_INT || cols.dtype != SYS__KIND__VALUE_INT || datatype.dtype != SYS__KIND__VALUE_INT
-        || !nn__primitives__room(&codes, &c_at, &c_room) || !nn__primitives__room(&lut, &l_at, &l_room)) {
+    if (rows.dtype != SYS__KIND__VALUE_INT || cols.dtype != SYS__KIND__VALUE_INT || datatype.dtype != SYS__KIND__VALUE_INT) {
         sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE);
         return;
     }
+    if (!nn__primitives__room(&codes, &c_at, &c_room)) { sys__opcodes__fails(form, nn__primitives__room_refusal(&codes, SYS__OPCODES__FAULT_TYPE)); return; }
+    if (!nn__primitives__room(&lut, &l_at, &l_room)) { sys__opcodes__fails(form, nn__primitives__room_refusal(&lut, SYS__OPCODES__FAULT_TYPE)); return; }
     const uint64_t r = rows.args[0], c = cols.args[0], dt = datatype.args[0];
-    if (!NN__DATATYPE_IS_TURBOQUANT(dt)) { sys__opcodes__fails(form, NN__MATRIX__FAULT_DATATYPE); return; }
-    const uint64_t d = NN__DATATYPE_TURBOQUANT_BITS(dt);
+    if (!NN__DATATYPE_IS_TURBOQUANT(dt) && dt != NN__DATATYPE_TQINT8) { sys__opcodes__fails(form, NN__MATRIX__FAULT_DATATYPE); return; }
     if (r == 0ull || c == 0ull || r > 0xFFFFFFFFull || c > 0xFFFFFFFFull) { sys__opcodes__fails(form, NN__MATRIX__FAULT_SHAPE); return; }
-    /* ⛳ DIVISION, NOT MULTIPLICATION, SO NOTHING CAN WRAP INTO THE ROOM — the row walker's own test. */
-    if (r > c_room / nn__turboquant__row_bytes(d, c)) { sys__opcodes__fails(form, NN__MATRIX__FAULT_PLANE); return; }
-    if (r > l_room / 2ull) { sys__opcodes__fails(form, NN__MATRIX__FAULT_PLANE); return; }
+    /* ⛳ DIVISION, NOT MULTIPLICATION, SO NOTHING CAN WRAP INTO THE ROOM — the row walker's own test. A tqint8 row is a byte a
+     * column beside an fp32 scale; a TurboQuant row its codes beside an fp16 one. */
+    if (r > c_room / nn__matrix__row_bytes(dt, c)) { sys__opcodes__fails(form, NN__MATRIX__FAULT_PLANE); return; }
+    if (r > l_room / (dt == NN__DATATYPE_TQINT8 ? 4ull : 2ull)) { sys__opcodes__fails(form, NN__MATRIX__FAULT_PLANE); return; }
     const uint64_t where = nn__matrix__zzprivate_make(codes.args[0], lut.args[0], r, c, dt, false);
     /* The form answers the matrix made, its own hold taken, and the one `make` left goes back. */
     if (where == 0ull) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE); return; }
@@ -103,11 +105,14 @@ static __device__ inline uint64_t nn__matrix__zzprivate_create_elements(uint64_t
     const sys__heap_node data = sys__sublist__nth(form, 1ull);
     const sys__heap_node rows = sys__sublist__nth(form, 2ull), cols = sys__sublist__nth(form, 3ull);
     uint64_t at = 0ull, room = 0ull;
-    if (rows.dtype != SYS__KIND__VALUE_INT || cols.dtype != SYS__KIND__VALUE_INT
-        || !nn__primitives__room(&data, &at, &room)) { *fault_reason = SYS__OPCODES__FAULT_TYPE; return 0ull; }
+    if (rows.dtype != SYS__KIND__VALUE_INT || cols.dtype != SYS__KIND__VALUE_INT) { *fault_reason = SYS__OPCODES__FAULT_TYPE; return 0ull; }
+    if (!nn__primitives__room(&data, &at, &room)) { *fault_reason = nn__primitives__room_refusal(&data, SYS__OPCODES__FAULT_TYPE); return 0ull; }
     const uint64_t r = rows.args[0], c = cols.args[0];
     if (r == 0ull || c == 0ull || r > 0xFFFFFFFFull || c > 0xFFFFFFFFull) { *fault_reason = NN__MATRIX__FAULT_SHAPE; return 0ull; }
-    if (r > room / (c * NN__DATATYPE_WIDTH(datatype))) { *fault_reason = NN__MATRIX__FAULT_PLANE; return 0ull; }
+    if (r > room / (c * NN__DATATYPE_WIDTH(datatype))) {
+        *fault_reason = nn__primitives__bounds_fault(&data, NN__MATRIX__FAULT_PLANE);
+        return 0ull;
+    }
     const uint64_t where = nn__matrix__zzprivate_make(data.args[0], 0ull, r, c, datatype, false);
     if (where == 0ull) *fault_reason = SYS__OPCODES__FAULT_TYPE;
     return where;
@@ -222,15 +227,16 @@ static __device__ SYS__NOINLINE void nn_abi__vector__create_turboquant(sys__heap
     const sys__heap_node codes = sys__sublist__nth(form, 1ull), scale = sys__sublist__nth(form, 2ull);
     const sys__heap_node length = sys__sublist__nth(form, 3ull), datatype = sys__sublist__nth(form, 4ull);
     uint64_t c_at = 0ull, c_room = 0ull, s_at = 0ull, s_room = 0ull;
-    if (length.dtype != SYS__KIND__VALUE_INT || datatype.dtype != SYS__KIND__VALUE_INT
-        || !nn__primitives__room(&codes, &c_at, &c_room) || !nn__primitives__room(&scale, &s_at, &s_room)) {
+    if (length.dtype != SYS__KIND__VALUE_INT || datatype.dtype != SYS__KIND__VALUE_INT) {
         sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE);
         return;
     }
+    if (!nn__primitives__room(&codes, &c_at, &c_room)) { sys__opcodes__fails(form, nn__primitives__room_refusal(&codes, SYS__OPCODES__FAULT_TYPE)); return; }
+    if (!nn__primitives__room(&scale, &s_at, &s_room)) { sys__opcodes__fails(form, nn__primitives__room_refusal(&scale, SYS__OPCODES__FAULT_TYPE)); return; }
     const uint64_t n = length.args[0], dt = datatype.args[0];
-    if (!NN__DATATYPE_IS_TURBOQUANT(dt)) { sys__opcodes__fails(form, NN__MATRIX__FAULT_DATATYPE); return; }
+    if (!NN__DATATYPE_IS_TURBOQUANT(dt) && dt != NN__DATATYPE_TQINT8) { sys__opcodes__fails(form, NN__MATRIX__FAULT_DATATYPE); return; }
     if (n == 0ull || n > 0xFFFFFFFFull) { sys__opcodes__fails(form, NN__MATRIX__FAULT_SHAPE); return; }
-    if (c_room < nn__turboquant__row_bytes(NN__DATATYPE_TURBOQUANT_BITS(dt), n) || s_room < 2ull) {
+    if (c_room < nn__matrix__row_bytes(dt, n) || s_room < (dt == NN__DATATYPE_TQINT8 ? 4ull : 2ull)) {
         sys__opcodes__fails(form, NN__MATRIX__FAULT_PLANE);
         return;
     }

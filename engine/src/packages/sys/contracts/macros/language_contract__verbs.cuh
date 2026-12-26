@@ -165,6 +165,9 @@
     /* ⭐ AND ITS MIRROR, THE WRITE — what a boot program fills a table with: ⚖ *"plane table"*, a layer's  */ \
     /* weights as a node array one verb is handed. The array owns what it holds, so storing takes a hold. */ \
     X(PKG, 32, "sys__node_array__set", sys_abi__node_array__set,         SYS__NODE_ARRAY__SET) \
+    /* ⭐ AND THE LIST WORD — ⚖ 2026-12-21 *"go with (a), the list word"* · *"ok, node arrays then, no cons for now"* ·    */ \
+    /* *"yes sys__node_array__of"*: its arguments' values as a node array, a list of products' entries made at load.    */ \
+    X(PKG, 73, "sys__node_array__of", sys_abi__node_array__of,           SYS__NODE_ARRAY__OF) \
     /* A file, read-only, as a handle: what a verb reads an expert's bytes from.                        */ \
     /* ⭐ A FILE, READ-ONLY, AS A HANDLE — ⚖ *"sys door"*: what a boot program names a model's weights on disk */ \
     /* with, so a verb can read an expert that is not in memory. The reading itself is the family's door.  */ \
@@ -238,7 +241,52 @@
     X(PKG, 71, "sys__int__remainder", sys_abi__int__remainder, SYS__OPCODES__INT_REMAINDER) \
     /* An error: what a computation answers where it went wrong, a value like any other, carrying its fault word —    */ \
     /* asked about without a raise (▶ `cpu/error.cuh`, `cpu/opcodes/opcodes_abi.cuh`)                                  */ \
-    X(PKG, 72, "sys__error__is",              sys_abi__error__is,              SYS__ERROR__IS)
+    X(PKG, 72, "sys__error__is",              sys_abi__error__is,              SYS__ERROR__IS) \
+    /* Memory outside the heap: a region reserved within the budget the start bound, carved, held in RAM, a file's span  */ \
+    /* mapped as one — and what a program may ask of one (▶ `contracts/objects/memory.cuh`, `cpu/opcodes/memory__abi.cuh`) */ \
+    X(PKG, 74, "sys__memory__available",      sys_abi__memory__available,      SYS__MEMORY__AVAILABLE) \
+    X(PKG, 75, "sys__memory__reserve",        sys_abi__memory__reserve,        SYS__MEMORY__RESERVE) \
+    X(PKG, 76, "sys__memory__carve",          sys_abi__memory__carve,          SYS__MEMORY__CARVE) \
+    X(PKG, 77, "sys__memory__lock",           sys_abi__memory__lock,           SYS__MEMORY__LOCK) \
+    X(PKG, 78, "sys__file__map",              sys_abi__file__map,              SYS__FILE__MAP) \
+    X(PKG, 79, "sys__memory__bytes",          sys_abi__memory__bytes,          SYS__MEMORY__BYTES) \
+    X(PKG, 80, "sys__memory__worker",         sys_abi__memory__worker,         SYS__MEMORY__WORKER) \
+    /* What a model's boot from its program calls (▶ `cpu/opcodes/loader__abi.cuh`): a file's bytes into a region, its     */ \
+    /* size, a path's being there, a clock, a number spelled, a refusal in a sentence, a file of text written.            */ \
+    X(PKG, 81, "sys__file__read",             sys_abi__file__read,             SYS__FILE__READ) \
+    X(PKG, 82, "sys__file__read_rows",        sys_abi__file__read_rows,        SYS__FILE__READ_ROWS) \
+    X(PKG, 83, "sys__file__size",             sys_abi__file__size,             SYS__FILE__SIZE) \
+    X(PKG, 84, "sys__file__write",            sys_abi__file__write,            SYS__FILE__WRITE) \
+    /* A path: a place on the machine's file system, named as a program names a file.                                     */ \
+    X(PKG, 85, "sys__path__exists",           sys_abi__path__exists,           SYS__PATH__EXISTS) \
+    /* A clock: the machine's monotonic time.                                                                             */ \
+    X(PKG, 86, "sys__clock__now_ns",          sys_abi__clock__now_ns,          SYS__CLOCK__NOW_NS) \
+    X(PKG, 87, "sys__string__of_int",         sys_abi__string__of_int,         SYS__STRING__OF_INT) \
+    X(PKG, 88, "sys__error__refuse",          sys_abi__error__refuse,          SYS__ERROR__REFUSE) \
+    /* Strings as values a program works with: two compared, and the verb or binding a text names (▶ opcodes_abi.cuh)     */ \
+    X(PKG, 89, "sys__string__equal",          sys_abi__string__equal,          SYS__STRING__EQUAL) \
+    X(PKG, 90, "sys__string__less_than",      sys_abi__string__less_than,      SYS__STRING__LESS_THAN) \
+    X(PKG, 91, "sys__string__to_verb",        sys_abi__string__to_verb,        SYS__STRING__TO_VERB) \
+    /* A node array of any length from a quoted list, each element evaluated: a table longer than twelve operands      */ \
+    X(PKG, 92, "sys__node_array__of_list",    sys_abi__node_array__of_list,    SYS__NODE_ARRAY__OF_LIST) \
+    /* A host region registered with a card: the card's view of its bytes, a region of its own (▶ cpu/region.cuh)      */ \
+    X(PKG, 93, "sys__memory__register",       sys_abi__memory__register,       SYS__MEMORY__REGISTER) \
+    /* What a carve of a region can still take, and whether a region's card marks steps (v4 part 3, M4)                 */ \
+    X(PKG, 94, "sys__memory__left",           sys_abi__memory__left,           SYS__MEMORY__LEFT) \
+    X(PKG, 95, "sys__memory__steps",          sys_abi__memory__steps,          SYS__MEMORY__STEPS) \
+    /* A card's verbs' deferred holds released once the card is past them (v4 part 3, M4; ▶ garbage_collection__header) */ \
+    X(PKG, 96, "sys__release_defer__release_queue", sys_abi__release_defer__release_queue, SYS__RELEASE_DEFER__RELEASE_QUEUE) \
+    /* A model's config read by its program (NN-327): a file's text, a JSON text into values, a type's prefix, numbers   */ \
+    X(PKG, 110, "sys__file__read_text",       sys_abi__file__read_text,        SYS__FILE__READ_TEXT) \
+    /* A JSON text read into the language's values: a model's config, its objects dictionaries (▶ cpu/json.cuh)         */ \
+    X(PKG, 111, "sys__json__parse",           sys_abi__json__parse,            SYS__JSON__PARSE) \
+    X(PKG, 112, "sys__string__begins_with",   sys_abi__string__begins_with,    SYS__STRING__BEGINS_WITH) \
+    X(PKG, 113, "sys__float__of_number",      sys_abi__float__of_number,       SYS__FLOAT__OF_NUMBER) \
+    X(PKG, 114, "sys__int__of_number",        sys_abi__int__of_number,         SYS__INT__OF_NUMBER) \
+    X(PKG, 115, "sys__dictionary__has",       sys_abi__dictionary__has,        SYS__DICTIONARY__HAS) \
+    X(PKG, 116, "sys__string__ends_with",     sys_abi__string__ends_with,      SYS__STRING__ENDS_WITH) \
+    X(PKG, 117, "sys__dictionary__of_words",  sys_abi__dictionary__of_words,   SYS__DICTIONARY__OF_WORDS) \
+    X(PKG, 118, "sys__node_array__length",    sys_abi__node_array__length,     SYS__NODE_ARRAY__LENGTH)
 
 /* ── AND THE OPCODES, NAMED ──────────────────────────────────────────────────────────────────────────
  * ⚖ ARCHITECT: *"the enum addition on the opcodes."* A published verb had a number and no name, so every

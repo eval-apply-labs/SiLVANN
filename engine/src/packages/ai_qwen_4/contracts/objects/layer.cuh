@@ -48,7 +48,14 @@
  * `(ai_qwen_4__shared_rows x xr table out n shape)` -> `out`.
  * `(ai_qwen_4__route_rows m mr table logits hands n shape)` -> `logits`: `m` rotated into `mr`, the router over every
  *   row into `logits` (`n` rows of the experts' count), and each row's `mr` into its hand row (HAND_ROW bytes a row) — the
- *   picks are the program's (`nn__matrix__top_k`). */
+ *   picks are the program's (`nn__matrix__top_k`).
+ * `(ai_qwen_4__ngram_rows rows ngram_rows base table history first n shape)` -> `rows`: the n-gram site over rows
+ *   `base … base + n` of `rows` (S floats a row) and `ngram_rows` (H halves a row), at positions `first … first + n`:
+ *   the key and value maps a GEMM each, DeepSeek's gate a launch a row, the gated values (the streams after the gate
+ *   less before it) each stream normed into `history`'s rows `first … first + n`, their dilated convolution over the
+ *   history's rows, silu, added into the streams. Every step but the maps is the words' a row at a time, element for
+ *   element; the convolution reads the rows of the history the norms wrote before it. Its mixes are the shape's DIFF
+ *   and ADD, its taps and their spacing TAPS and DILATION. */
 
 /* ── a layer's table — the cells `python/silvann_runtime/qwen4_exp.py` CELLS writes, in its order. A matrix is three
  *    cells (its codes, its scales, its bits), a norm or a vector one; a cell a layer does not have is the integer 0. */
@@ -72,6 +79,12 @@
 #define AI_QWEN_4__LT__O       48u
 #define AI_QWEN_4__LT__QN      51u
 #define AI_QWEN_4__LT__KN      52u
+#define AI_QWEN_4__LT__NK      53u    /* the n-gram site's key and value maps, its values' norm (a slice a stream),  */
+#define AI_QWEN_4__LT__NV      56u    /*   its gate's weights (the two norms' gains folded, a row a stream) and its   */
+#define AI_QWEN_4__LT__NN      59u    /*   convolution's taps, a cell each — the earliest position's first            */
+#define AI_QWEN_4__LT__NG      60u
+#define AI_QWEN_4__LT__NTAP    61u
+#define AI_QWEN_4__NGRAM_TAPS   4u    /* the tap cells the table holds                                            */
 #define AI_QWEN_4__LT__GATE    65u    /* the router                                                               */
 #define AI_QWEN_4__LT__SG      68u    /* the shared expert's gate, up, down and its own gate (the MoE's)          */
 #define AI_QWEN_4__LT__SU      71u
@@ -90,29 +103,33 @@
 #define AI_QWEN_4__SH__CS       3u    /* the angles: ROT floats a position, a row each for a chunk                 */
 #define AI_QWEN_4__SH__SCORES   4u    /* the attention's scores, 2 · QH · positions halves a row                   */
 #define AI_QWEN_4__SH__MIX      5u    /* a mix a row, 2·M + M² floats — M of pre, M of post, M² of comb (▶ inject_rows) */
-#define AI_QWEN_4__SH__HIDDEN   6u    /* integers from here on                                                     */
-#define AI_QWEN_4__SH__STREAMS  7u
-#define AI_QWEN_4__SH__RANK     8u    /* the gated residual's rank, padded to the rotation's 256 and 128           */
-#define AI_QWEN_4__SH__KH       9u    /* the DeltaNet's key heads, value heads and head width                      */
-#define AI_QWEN_4__SH__VH      10u
-#define AI_QWEN_4__SH__LD      11u
-#define AI_QWEN_4__SH__QH      12u    /* the attention's query heads, key-value heads, head width, rotated width   */
-#define AI_QWEN_4__SH__KVH     13u
-#define AI_QWEN_4__SH__AD      14u
-#define AI_QWEN_4__SH__ROT     15u
-#define AI_QWEN_4__SH__INTER   16u    /* the shared expert's inner width                                           */
-#define AI_QWEN_4__SH__EXPERTS 17u    /* the router's experts                                                      */
-#define AI_QWEN_4__SH__HAND    18u    /* a hand row's bytes (ai_qwen_3's AI_QWEN_3__HAND__ROW)                    */
-#define AI_QWEN_4__SH__ROWS    19u    /* the most rows its scratch, angles, scores and mixes hold (1: a position's) */
-#define AI_QWEN_4__SH__THETA   20u    /* the rope's theta (an integer), for the angles at a block's first position */
-#define AI_QWEN_4__SH__IH      21u    /* QSA's indexer: its query heads, their width, the positions a block, and   */
-#define AI_QWEN_4__SH__ID      22u    /*   the positions it attends besides the unfinished block's (its budget)    */
-#define AI_QWEN_4__SH__RATIO   23u
-#define AI_QWEN_4__SH__BUDGET  24u
-#define AI_QWEN_4__SH__SPARSE  25u    /* the rows past the indexer's window a rows verb attends at once — its scratch */
+#define AI_QWEN_4__SH__DIFF     6u    /* the n-gram site's mixes: two streams to their difference (8 floats) and   */
+#define AI_QWEN_4__SH__ADD      7u    /*   one stream plus an answer (3 floats) (▶ the program's `ngram`)          */
+#define AI_QWEN_4__SH__HIDDEN   8u    /* integers from here on                                                     */
+#define AI_QWEN_4__SH__STREAMS  9u
+#define AI_QWEN_4__SH__RANK    10u    /* the gated residual's rank, padded to the rotation's 256 and 128           */
+#define AI_QWEN_4__SH__KH      11u    /* the DeltaNet's key heads, value heads and head width                      */
+#define AI_QWEN_4__SH__VH      12u
+#define AI_QWEN_4__SH__LD      13u
+#define AI_QWEN_4__SH__QH      14u    /* the attention's query heads, key-value heads, head width, rotated width   */
+#define AI_QWEN_4__SH__KVH     15u
+#define AI_QWEN_4__SH__AD      16u
+#define AI_QWEN_4__SH__ROT     17u
+#define AI_QWEN_4__SH__INTER   18u    /* the shared expert's inner width                                           */
+#define AI_QWEN_4__SH__EXPERTS 19u    /* the router's experts                                                      */
+#define AI_QWEN_4__SH__HAND    20u    /* a hand row's bytes (ai_qwen_3's AI_QWEN_3__HAND__ROW)                    */
+#define AI_QWEN_4__SH__ROWS    21u    /* the most rows its scratch, angles, scores and mixes hold (1: a position's) */
+#define AI_QWEN_4__SH__THETA   22u    /* the rope's theta (an integer), for the angles at a block's first position */
+#define AI_QWEN_4__SH__IH      23u    /* QSA's indexer: its query heads, their width, the positions a block, and   */
+#define AI_QWEN_4__SH__ID      24u    /*   the positions it attends besides the unfinished block's (its budget)    */
+#define AI_QWEN_4__SH__RATIO   25u
+#define AI_QWEN_4__SH__BUDGET  26u
+#define AI_QWEN_4__SH__SPARSE  27u    /* the rows past the indexer's window a rows verb attends at once — its scratch */
                                       /*   holds that many rows' scores, choices, keys and values; a position's 1     */
-#define AI_QWEN_4__SH__EPS     26u    /* a float: the norms' epsilon                                               */
-#define AI_QWEN_4__SH__TABLE   27u
+#define AI_QWEN_4__SH__TAPS    28u    /* the n-gram site's convolution: its taps, and the positions between two     */
+#define AI_QWEN_4__SH__DILATION 29u
+#define AI_QWEN_4__SH__EPS     30u    /* a float: the norms' epsilon                                               */
+#define AI_QWEN_4__SH__TABLE   31u
 
 #define AI_QWEN_4__RANK_BLOCK  128u   /* the rank a whole number of the rotation ladder's smallest block — 512s, then a 256,
                                        * then a 128, as the pack turned its columns: Flash-Next's 384 a 256 and a 128, Qwen

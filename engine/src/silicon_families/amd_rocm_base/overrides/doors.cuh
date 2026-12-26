@@ -16,10 +16,13 @@
 #include "index.cuh"
 #include "kda.cuh"
 #include "convolution.cuh"
+#include "int8.cuh"
+#include "fast.cuh"
+#include "arms.cuh"
 
 /* Into nn's table, once, when the family is first asked for it. */
 static inline void amd_rocm_base__override_doors(nn__dispatcher* nn) {
-    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16      = nn_amd_rocm_base__vector__matrix_multiply_vector_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_tq_tqfp16_fp16      = nn_amd_rocm_base__vector__matrix_multiply_vector_arm;
     nn->nn__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16 = nn_amd_rocm_base__vector__matrix_multiply_vector_int8_tq_tqfp16_fp16;
     nn->nn__vector__hadamard_blocks              = nn_amd_rocm_base__vector__hadamard_blocks;
     nn->nn__vector__attention_weights            = nn_amd_rocm_base__vector__attention_weights;
@@ -42,15 +45,17 @@ static inline void amd_rocm_base__override_doors(nn__dispatcher* nn) {
     nn->nn__vector__delta_update_readout_rmsnorm_gate                = nn_amd_rocm_base__vector__delta_update_readout_rmsnorm_gate;
     nn->nn__matrix__deltanet_gates          = nn_amd_rocm_base__matrix__deltanet_gates;
     nn->nn__vector__hadamard_rotate      = nn_amd_rocm_base__vector__hadamard_rotate;
-    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16     = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16;
-    nn->nn__matrix__matrix_multiply_grouped_tq_tqfp16_fp16   = nn_amd_rocm_base__matrix__matrix_multiply_grouped_tq_tqfp16_fp16;
-    nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16 = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_grouped_tq_tqfp16_fp16     = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_arm;
+    nn->nn__matrix__matrix_multiply_grouped_tq_tqfp16_fp16   = nn_amd_rocm_base__matrix__matrix_multiply_grouped_arm;
+    nn->nn__vector__matrix_multiply_vector_grouped_sum_tq_tqfp16_fp16 = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_sum_arm;
+    nn->nn__vector__products_tq_tqfp16_fp16 = nn_amd_rocm_base__vector__products_tq_tqfp16_fp16;
+    nn->nn__vector__products = nn_amd_rocm_base__vector__products;
     nn->nn__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16 = nn_amd_rocm_base__matrix__matrix_multiply_grouped_sum_tq8_tqfp16_fp16;
     nn->nn__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16 = nn_amd_rocm_base__matrix__matrix_multiply_grouped_sum_tq4_tqfp16_fp16;
-    nn->nn__expert__rows          = nn_amd_rocm_base__expert__rows;
+    nn->nn__expert__rows          = nn_amd_rocm_base__expert__rows_arm;
     nn->nn__expert__multiply_fp16 = nn_amd_rocm_base__expert__multiply_fp16;
-    nn->nn__expert__rows_sum      = nn_amd_rocm_base__expert__rows_sum;
-    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16        = nn_amd_rocm_base__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16;
+    nn->nn__expert__rows_sum      = nn_amd_rocm_base__expert__rows_sum_arm;
+    nn->nn__matrix__matrix_multiply_grouped_pairs_tq_tqfp16_fp16        = nn_amd_rocm_base__matrix__matrix_multiply_grouped_pairs_arm;
     nn->nn__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16     = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_int8_tq4_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16 = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_sum_int8_tq4_tqfp16_fp16;
     nn->nn__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16 = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_products_int8_tq4_tqfp16_fp16;
@@ -106,6 +111,20 @@ static inline void amd_rocm_base__override_doors(nn__dispatcher* nn) {
     nn->nn__matrix__attention_weights_tq = nn_amd_rocm_base__matrix__attention_weights_tq;
     nn->nn__matrix__attention_residual_mix_tq = nn_amd_rocm_base__matrix__attention_residual_mix_tq;
     nn->nn__vector__attention_states          = nn_amd_rocm_base__vector__attention_states;
+    nn->nn__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16 = nn_amd_rocm_base__matrix__matrix_multiply_fast_int8_tq8_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16 = nn_amd_rocm_base__matrix__matrix_multiply_fast_int8_tq4_tqfp16_fp16;
+    nn->nn__expert__rows_sum_fast_int8_tq8                    = nn_amd_rocm_base__expert__rows_sum_fast_int8_tq8;
+    nn->nn__expert__rows_sum_fast_int8_tq4                    = nn_amd_rocm_base__expert__rows_sum_fast_int8_tq4;
+    nn->nn__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16             = nn_amd_rocm_base__vector__matrix_multiply_vector_fast_int8_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16     = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_fast_int8_tq_tqfp16_fp16;
+    nn->nn__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16 = nn_amd_rocm_base__vector__matrix_multiply_vector_grouped_sum_fast_int8_tq_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_fp16_fp16_fp16 = nn_amd_rocm_base__matrix__matrix_multiply_fast_fp16_fp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_tq8_tqfp16_fp16 = nn_amd_rocm_base__matrix__matrix_multiply_fast_tq8_tqfp16_fp16;
+    nn->nn__matrix__matrix_multiply_fast_tq4_tqfp16_fp16 = nn_amd_rocm_base__matrix__matrix_multiply_fast_tq4_tqfp16_fp16;
+    nn->nn__expert__rows_sum_fast_tq8                    = nn_amd_rocm_base__expert__rows_sum_fast_tq8;
+    nn->nn__expert__rows_sum_fast_tq4                    = nn_amd_rocm_base__expert__rows_sum_fast_tq4;
+    nn->nn__expert__rows_sum_grouped_fast_tq             = nn_amd_rocm_base__expert__rows_sum_grouped_fast_tq;
+    nn->nn__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16 = nn_amd_rocm_base__matrix__matrix_multiply_grouped_pairs_fast_tq_tqfp16_fp16;
 }
 
 #endif /* SILVANN__SILICON_FAMILIES_AMD_ROCM_BASE_OVERRIDES_DOORS_CUH */

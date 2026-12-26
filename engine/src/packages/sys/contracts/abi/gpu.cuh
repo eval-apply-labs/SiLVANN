@@ -76,7 +76,13 @@
     X(PKG, bool,     sys__side_channel__write_queued, SYS__SILICON_FAMILY__OF_THIS(side_channel__write_queued), (void* to, const void* from, size_t bytes, void* channel)) \
     X(PKG, bool,     sys__side_channel__read_queued,  SYS__SILICON_FAMILY__OF_THIS(side_channel__read_queued),  (void* to, const void* from, size_t bytes, void* channel)) \
     X(PKG, bool,     sys__side_channel__mark_record,  SYS__SILICON_FAMILY__OF_THIS(side_channel__mark_record),  (void* mark, void* channel)) \
-    X(PKG, bool,     sys__mark__reached,              SYS__SILICON_FAMILY__OF_THIS(mark__reached),              (void* mark))
+    X(PKG, bool,     sys__mark__reached,              SYS__SILICON_FAMILY__OF_THIS(mark__reached),              (void* mark)) \
+    X(PKG, bool,     sys__memory__card_room,          SYS__SILICON_FAMILY__OF_THIS(memory__card_room),          (uint64_t* free_bytes, uint64_t* total_bytes, uint64_t* piece_most, uint64_t* alignment)) \
+    X(PKG, bool,     sys__device__idle,               SYS__SILICON_FAMILY__OF_THIS(device__idle),               (void)) \
+    X(PKG, bool,     sys__step__mark,                 SYS__SILICON_FAMILY__OF_THIS(step__mark),                 (uint64_t* step)) \
+    X(PKG, bool,     sys__step__completed,            SYS__SILICON_FAMILY__OF_THIS(step__completed),            (uint64_t* step)) \
+    X(PKG, bool,     sys__step__wait,                 SYS__SILICON_FAMILY__OF_THIS(step__wait),                 (uint64_t step)) \
+    X(PKG, uint32_t*, sys__device__queued_word,       SYS__SILICON_FAMILY__OF_THIS(device__queued_word),        (void))
 
 /* What each door does, in the order of the list:
  *     sys__memory__allocate / sys__memory__free       memory on the card
@@ -139,7 +145,43 @@
  *     sys__side_channel__mark_record                  place the mark after everything queued on the side channel so far.
  *                                                     The caller does not wait
  *     sys__mark__reached                              the CALLER waits until the mark's latest recording is reached —
- *                                                     the one made before this call, as `sys__mark__wait` */
+ *                                                     the one made before this call, as `sys__mark__wait`
+ *     sys__memory__card_room                          what a REGION of the bound card's memory is made of (v4 part 3, R2;
+ *                                                     ▶ `cpu/region.cuh`): the bytes free on it now and its whole memory,
+ *                                                     the largest one allocation it takes — a region larger is several,
+ *                                                     each at most that — and the alignment every allocation starts on,
+ *                                                     which a carve rounds to (256 at least, sys rounds up to it). HIP:
+ *                                                     `hipMemGetInfo`, the whole card, `textureAlignment`; CUDA the same
+ *                                                     names with `cuda`; OpenCL: `CL_DEVICE_MAX_MEM_ALLOC_SIZE` and
+ *                                                     `CL_DEVICE_MEM_BASE_ADDR_ALIGN` (bits, so / 8). A family with no
+ *                                                     memory of a card's — the processors' — answers false, and a card's
+ *                                                     region is refused there (MECL). The region's pieces are then
+ *                                                     `sys__memory__allocate`'s and `sys__memory__free`'s
+ *     sys__device__idle                               the CALLER waits until everything queued on the bound device is done
+ *                                                     — every queue, the side channels' too — with nothing else asked or
+ *                                                     answered: what a card region's release waits on before its memory is
+ *                                                     freed (a launch over it may still be queued). Unlike
+ *                                                     `sys__device__completed` it neither reads mapped RAM back nor answers
+ *                                                     a refused launch, which stays for the program's own wait. HIP
+ *                                                     `hipDeviceSynchronize`, CUDA `cudaDeviceSynchronize`, OpenCL
+ *                                                     `clFinish` on the card's queue; true at once where work is done
+ *                                                     when the call that asked for it returns
+ *     sys__step__mark                                 THE LATE RELEASER'S STEP (v4 part 3, M4; ▶ `cpu/region.cuh`): a mark
+ *                                                     placed after everything queued on the bound device so far — every
+ *                                                     queue of it, its compute queue and each side channel open on it —
+ *                                                     and its number in `*step`, the bound device's steps numbered from 1.
+ *                                                     The caller does not wait. False where the family has no marks: a
+ *                                                     release then waits for the whole device (`sys__device__idle`)
+ *     sys__step__completed                            the bound device's last step reached, in `*step` (0 for none),
+ *                                                     every step before it reached too — asked of each mark without
+ *                                                     waiting (HIP `hipEventQuery`, CUDA `cudaEventQuery`, OpenCL the
+ *                                                     marker's `CL_EVENT_COMMAND_EXECUTION_STATUS`)
+ *     sys__step__wait                                 the CALLER waits until the bound device's step `step` is reached
+ *     sys__device__queued_word                        the calling thread's QUEUED WORD (⚖ 2026-12-24, ▶ `sys__release_defer`):
+ *                                                     the family sets it to non-zero whenever it queues work on a card
+ *                                                     for the calling thread — a launch, a fill, a copy queued — and
+ *                                                     the caller clears it; null where the family queues none (the
+ *                                                     processors, the host: their work is done when the call returns) */
 
 #define SYS__DISPATCHER__ZZPRIVATE_FIELD(PKG, RET, NAME, FN, PARAMS)  RET (*NAME) PARAMS;
 typedef struct sys__dispatcher {

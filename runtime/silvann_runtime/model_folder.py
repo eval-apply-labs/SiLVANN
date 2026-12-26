@@ -2,7 +2,8 @@
 
 ```
   FOLDER/pack.json              the bundle's manifest: format, rotation, codec, policy, where it came from
-  FOLDER/global.pkl · layers/   the weights
+  FOLDER/global.pkl · layers/   the weights — or global.json and global.bin, and an index.json a layer, where the pack
+                                carries its records without a pickle (▶ nn_load_bundle's `read_records`)
   FOLDER/config.json · tokenizer.json · chat_template.jinja · generation_config.json …   what the model is
   FOLDER/loras/NAME/            an adapter merged into the matrices it adapts (`nn_lora_overlay.py`), or a rank-1 mask the
                                 verbs apply beside them (`nn_rank1_mask.py`)
@@ -212,6 +213,9 @@ RETIRED_WORDS.update({old: "%s, its name from v3.0.0" % new for old, new in (
     ("sys__bindings__has", "sys__closure_bindings__has"), ("sys__bindings__viewonly", "sys__closure_bindings__viewonly"),
     ("sys__bindings", "sys__closure_bindings"),
     ("sys__add_bindings", "sys__closure_bindings__add"), ("sys__remove_bindings", "sys__closure_bindings__remove"))})
+# ⭐ AND v4's (NN-294, ⚖ 2026-12-23 *"so it is nn__vector__add_float"*): the fp16 add as a word of its own goes for the add
+#   over any float datatypes, its operands converted to float, added and written in out's datatype.
+RETIRED_WORDS.update({"nn__vector__add_fp16_fp16_fp16": "(nn__vector__add_float first second out), its name from v4.0.0"})
 _RETIRED = re.compile(r"(?<![\w-])(%s)(?![\w-])" % "|".join(RETIRED_WORDS))
 
 

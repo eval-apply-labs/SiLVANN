@@ -446,6 +446,13 @@ PYBIND11_MODULE(SILVANN_MODULE_NAME, m) {
     }, py::arg("table"), "Hand the engine a loaded family's table, by address.");
     m.def("devices", [](const std::string& name) { return silvann_wheel_short([&] { return engine_abi__silicon__devices(name.c_str()); }); },
           py::arg("name"), "How many devices of this silicon its family counts; 0 with no family.");
+    m.def("card_room", [](const std::string& name, unsigned int index) -> py::object {
+        unsigned long long free_bytes = 0ull, total_bytes = 0ull;
+        const bool room = silvann_wheel_short([&] { return engine_abi__silicon__card_room(name.c_str(), index, &free_bytes, &total_bytes); });
+        return room ? py::object(py::make_tuple(free_bytes, total_bytes)) : py::object(py::none());
+    }, py::arg("name"), py::arg("index"),
+       "What device `index` of this silicon has free and in all, in bytes, as (free, total); None for a silicon with no family "
+       "or no card memory.");
     m.def("silicon", []() -> py::object {
         const char* s = silvann_wheel_short([] { return engine_abi__silicon__name(); });
         return s ? py::object(py::str(s)) : py::object(py::none());

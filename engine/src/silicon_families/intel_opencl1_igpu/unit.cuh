@@ -35,11 +35,17 @@
  *   53.3 and 53.4 as the base's door chose (four from 2,048 rows) — each row's sum the same bytes either way */
 #define KHRONOS_OPENCL1_BASE__GEMV_FOUR            0xFFFFFFFFu
 #define KHRONOS_OPENCL1_BASE__GEMV_SUM_FOUR        0xFFFFFFFFu
+/* ⭐ AND A CALL'S WIDER MATRICES FIRST (▶ the base's doors.cuh): `MEASURED` on the Arc Pro B70
+ *   (measurements/2026-12-20_intel_gemv_tune_b70.md), the 35B's experts' gates and ups with the shared expert's at 8 bits after
+ *   eight at 4 */
+#define KHRONOS_OPENCL1_BASE__GROUPS_HEAVY_FIRST   1
 #define KHRONOS_OPENCL1_BASE__BUILD_OPTIONS        " -D KHRONOS_OPENCL1_BASE__INLINE=__attribute__((always_inline))" \
                                                    " -D KHRONOS_OPENCL1_BASE__LEVELS_HELD"
 /* …the option for buffers past 4 GiB asked of the compiler first, and the program built without it where the compiler does
  *   not take it — an older driver's — its card then holding no buffer past its largest (▶ the base's nn.cuh) */
 #define KHRONOS_OPENCL1_BASE__BUILD_OPTIONS_LARGE  " -cl-intel-greater-than-4GB-buffer-required"
+/* …and the large register file for the kernels the family lists (▶ the base's nn.cuh, overrides/kernels.cuh's LARGE_REGISTER_ROWS) */
+#define KHRONOS_OPENCL1_BASE__LARGE_REGISTERS      " -cl-intel-256-GRF-per-thread"
 #include "../khronos_opencl1_base/manifest.cuh"   /* the answers to every package the OpenCL 1.2 families support */
 #include "../../packages/manifest__gpu.cuh"       /* every package's card side, written against them */
 #include "../khronos_opencl1_base/overrides/nn.cuh"   /* the doors run faster than the generic body */

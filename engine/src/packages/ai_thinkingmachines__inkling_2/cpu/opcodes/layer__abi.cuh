@@ -1104,14 +1104,14 @@ static sys__heap_node ai_thinkingmachines__inkling_2__before_experts_rows__zzabi
                                (const uint16_t*)(uintptr_t)(c->bias_scale), n * QH, BR, s->work_r[AI_THINKINGMACHINES__INKLING_2__WORK__BIAS_LENGTH],
                                position_scaled ? 1.0f : rank_root, s->over);
     if (position_scaled) {
+        /* the rows from `scaled_from` on, each by its position's factor, in one launch a buffer: nn's many-row body is the
+         * one-row body's product an element at a time (▶ nn's `nn__matrix__scale_by_element`) */
         const uint64_t scale = AI_THINKINGMACHINES__INKLING_2__LAYER__ZZPRIVATE_W(POSITION_SCALE);
-        for (uint64_t r = 0u; r < n; ++r) {
-            if (first + r < scaled_from) continue;
-            nn->nn__vector__scale_by_element_fp16_fp16_fp16((uint16_t*)(uintptr_t)(c->query_clipped + 2u * r * QW), (const uint16_t*)(uintptr_t)(c->query_clipped + 2u * r * QW),
-                                   (const uint16_t*)(uintptr_t)(scale), first + r, QW, s->over);
-            nn->nn__vector__scale_by_element_fp16_fp16_fp16((uint16_t*)(uintptr_t)(c->bias_clipped + 2u * r * RW), (const uint16_t*)(uintptr_t)(c->bias_clipped + 2u * r * RW),
-                                   (const uint16_t*)(uintptr_t)(scale), first + r, RW, s->over);
-        }
+        const uint64_t r0 = scaled_from > first ? scaled_from - first : 0u;
+        nn->nn__matrix__scale_by_element((uint16_t*)(uintptr_t)(c->query_clipped + 2u * r0 * QW), (const uint16_t*)(uintptr_t)(c->query_clipped + 2u * r0 * QW),
+                                         (const uint16_t*)(uintptr_t)(scale + 2u * (first + r0)), QW, n - r0, s->over);
+        nn->nn__matrix__scale_by_element((uint16_t*)(uintptr_t)(c->bias_clipped + 2u * r0 * RW), (const uint16_t*)(uintptr_t)(c->bias_clipped + 2u * r0 * RW),
+                                         (const uint16_t*)(uintptr_t)(scale + 2u * (first + r0)), RW, n - r0, s->over);
         nn->nn__vector__scale_fp16_fp16((uint16_t*)(uintptr_t)(c->bias_query), (const uint16_t*)(uintptr_t)(c->bias_clipped), n * RW, rank_root, s->over);
     }
 

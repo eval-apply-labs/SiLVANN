@@ -37,6 +37,16 @@
                      (ai_z__glm_5_3__experts_rows (nth C_HANDED_INPUTS s) (nth (nth EXR s) (nth HERE 0)) (nth C_RROWS s) (nth nrows 0))
                      (nth C_RROWS s)))
   ;; the embedding the first socket's (EMBED_ON_CPU, ▶ glm5.lisp `embed_e`): a token's row, decoded from c_embedding into c_emb
+  ;; a draft's check (▶ glm5_mtp.lisp `ck`): the first position's handed input and the second's, each socket handed the layer
+  ;;   HERE names, each answered as the buffer it computed into
+  (closure_form xfp (let ((s (- (sys__worker__id) 1)))
+                      (nn__buffer__copy handed_input (nth C_HANDED_INPUT s) HANDED_INPUT_BYTES)
+                      (ai_z__glm_5_3__experts (nth C_HANDED_INPUT s) picks (nth (nth EX s) (nth HERE 0)) (nth C_ROUTED s))
+                      (nth C_ROUTED s)))
+  (closure_form xfq (let ((s (- (sys__worker__id) 1)))
+                      (nn__buffer__copy handed_input2 (nth C_HANDED_INPUT2 s) HANDED_INPUT_BYTES)
+                      (ai_z__glm_5_3__experts (nth C_HANDED_INPUT2 s) picks2 (nth (nth EX s) (nth HERE 0)) (nth C_ROUTED2 s))
+                      (nth C_ROUTED2 s)))
   (closure_form xe (let ((tok (nth EMB_TOK 0)))
                      (nn__vector__convert (nn__vector__matrix_row c_embedding tok) c_emb)
                      c_emb)))

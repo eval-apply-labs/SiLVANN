@@ -12,6 +12,9 @@
 #include "heap__header.cuh"         /* a form is a heap object, and so is the list it names */
 #include "silicon/pad.cuh"          /* a card's landing pad, given back at the teardown */
 #include "settings.cuh"             /* the slice, out of `boot_commands` */
+#include "region.cuh"               /* the memory budgets, out of `boot_commands`, and the regions given back */
+#include "file_roots.cuh"           /* the folders a program may read and write under, out of `boot_commands` */
+#include <stdio.h>
 #include "scheduler__header.cuh"    /* where the slice is kept */
 /* ══ THE INIT LIST, WALKED AND REWRITTEN ═════════════════════════════════════════════════════════════
  * The reasoning is beside this, in the file that declares these. What is here is the three operations
@@ -262,6 +265,35 @@ static inline bool sys__package__host_init(const char* config, uint64_t length, 
     if (said == SYS__SETTINGS__READ_FOUND || timed == SYS__SETTINGS__READ_FOUND) sys__scheduler__zzpackage_set_slice(slice);
     else if (sys__settings__host_section(config, length, "boot_commands", &commands, &commands_length) == SYS__SETTINGS__READ_FOUND)
         sys__scheduler__zzpackage_set_slice(0ull);
+    /* ⭐ AND THE MEMORY BUDGETS, the machine's as the slice is: `sys__memory__host_ram_<node>__bytes` a NUMA node the host's
+     *   start measured (▶ `region.cuh`). Read only from a file with `boot_commands`, for the slice's reason; one said and
+     *   unreadable refuses the boot. */
+    if (sys__settings__host_section(config, length, "boot_commands", &commands, &commands_length) == SYS__SETTINGS__READ_FOUND) {
+        for (unsigned w = 0u; w < SYS__MEMORY__WORKERS_MAX; ++w) {
+            char key[64];
+            (void)snprintf(key, sizeof key, "%s%u%s", SYS__MEMORY__KEY_HOST_RAM_PREFIX, w, SYS__MEMORY__KEY_TAIL_BYTES);
+            uint64_t bytes = 0ull;
+            const int read = sys__settings__host_size(config, length, "boot_commands", key, &bytes);
+            if (read != SYS__SETTINGS__READ_FOUND && read != SYS__SETTINGS__READ_ABSENT) return false;
+            sys_base__memory__zzpackage_budget(SYS__MEMORY__CLASS_HOST_RAM, w, read == SYS__SETTINGS__READ_FOUND ? bytes : 0ull);
+            /* and each card's, as the start measured it free (`sys__memory__card_<card>__bytes`) */
+            (void)snprintf(key, sizeof key, "%s%u%s", SYS__MEMORY__KEY_CARD_PREFIX, w, SYS__MEMORY__KEY_TAIL_BYTES);
+            const int card_read = sys__settings__host_size(config, length, "boot_commands", key, &bytes);
+            if (card_read != SYS__SETTINGS__READ_FOUND && card_read != SYS__SETTINGS__READ_ABSENT) return false;
+            sys_base__memory__zzpackage_budget(SYS__MEMORY__CLASS_CARD, w, card_read == SYS__SETTINGS__READ_FOUND ? bytes : 0ull);
+        }
+        /* ⭐ AND THE FOLDERS A PROGRAM MAY READ AND WRITE UNDER, the same way (▶ `file_roots.cuh`): each named in hex, a root
+         *   unreadable refusing the boot, one not named cleared */
+        for (unsigned i = 0u; i < SYS_BASE__FILE__ROOTS_MAX; ++i) {
+            char key[64];
+            (void)snprintf(key, sizeof key, "%s%u%s", SYS_BASE__FILE__KEY_ROOT_PREFIX, i, SYS_BASE__FILE__KEY_TAIL_HEX);
+            const char* hex = 0;
+            uint64_t hex_length = 0ull;
+            const int read = sys__settings__host_value(commands, commands_length, key, &hex, &hex_length);
+            if (read != SYS__SETTINGS__READ_FOUND && read != SYS__SETTINGS__READ_ABSENT) return false;
+            if (!sys_base__file__zzpackage_root(i, hex, read == SYS__SETTINGS__READ_FOUND ? hex_length : 0ull)) return false;
+        }
+    }
     return true;
 }
 
@@ -273,6 +305,8 @@ static inline void sys__package__host_teardown(sys__package_room* room) {
     sys__pinned_ram_pad__close(room->family, sys__device__bound(room->family));
     room->at = 0; room->bytes = 0ull;
     sys__scheduler__zzpackage_set_slice(0ull);          /* the machine down, its slice with it */
+    sys_base__memory__zzpackage_stand_down();           /* and every region's memory it still names, and its budgets */
+    sys_base__file__zzpackage_roots_clear();            /* and the folders its programs could read and write under */
 }
 
 #endif /* SILVANN__PACKAGES_SYS_CPU_PACKAGE__IMPL_CUH */

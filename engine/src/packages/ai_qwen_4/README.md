@@ -20,6 +20,10 @@ The verbs, over a layer's table (the cells `python/silvann_runtime/qwen4_exp.py`
 A prompt's chunk, its rows at once: `ai_qwen_4__gated_pre_rows`, `ai_qwen_4__inject_rows` (each row's streams plus its
 injection weights times its answer), `ai_qwen_4__deltanet_rows`, `ai_qwen_4__attention_rows`, `ai_qwen_4__shared_rows`,
 `ai_qwen_4__route_rows` — held to a position at a time's by a bound, not bits (CLAUDE.md: two forms).
+The n-gram site over a chunk's rows, `ai_qwen_4__ngram_rows`: the key and value maps a GEMM each (held by the bound),
+every other step a row at a time's words element for element — the gate a launch a row, the gated values, their norms
+into the history, the dilated convolution over it, silu, the add — so its launches do not grow with the rows but the
+gate's.
 
 Each launches the nn doors its site's words in `lisp/qwen4_exp.lisp` launch, in their order, so a program that calls
 the verbs computes what the words compute, to the bit; the program chooses them with `VERBS` (▶ the program's header).

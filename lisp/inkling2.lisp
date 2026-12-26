@@ -179,7 +179,8 @@
     (run LOOP_FROM LOOP_TO LOOP_FROM pos ring_row)
     (pass (+ LOOP_FROM (- LOOP_TO LOOP_FROM)) pos ring_row)
     (pass (+ LOOP_FROM (* 2 (- LOOP_TO LOOP_FROM))) pos ring_row)
-    (run LOOP_TO LAYERS (+ LOOP_FROM (* 3 (- LOOP_TO LOOP_FROM))) pos ring_row)))
+    (begin0 (run LOOP_TO LAYERS (+ LOOP_FROM (* 3 (- LOOP_TO LOOP_FROM))) pos ring_row)
+            (sys__release_defer__release_queue))))     ; a token's deferred holds (▶ sys's `sys__release_defer`)
 
 
 ;; ── a prompt's positions as rows ────────────────────────────────────────────────────────────────────────────────────
@@ -283,6 +284,7 @@
          (pass_rows (+ LOOP_FROM (- LOOP_TO LOOP_FROM)) from_position row_count)
          (pass_rows (+ LOOP_FROM (* 2 (- LOOP_TO LOOP_FROM))) from_position row_count)
          (run_rows LOOP_TO LAYERS (+ LOOP_FROM (* 3 (- LOOP_TO LOOP_FROM))) from_position row_count)
+         (sys__release_defer__release_queue)           ; a chunk's deferred holds
          (nn__vector__copy (part stream_rows (- row_count 1) HIDDEN) stream)
          (nn__vector__copy (part states_rows (- row_count 1) STATES_HALVES) states)))
 ;; ── a prompt read layer-major: a slice of chunks, every application once over all of it (NN-226) ────────────────────

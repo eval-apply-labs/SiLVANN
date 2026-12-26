@@ -17,6 +17,7 @@
 #include "hyper.cuh"        /* the hyper-connections' logits and their `pre`, over halves and floats */
 #include "gated.cuh"        /* Flash-Next's gated residual: the rank's activation and rotation, the streams' gated mean */
 #include "integer.cuh"      /* the routed experts in integers, A at 4 bits: the GEMVs and the prompt's GEMM */
+#include "int8_fast.cuh"    /* fastGEMMint8: tqint8 × tqint8 on the tensor cores, nn's bytes */
 #include "doors.cuh"        /* into nn's table */
 
 /* ══ ⭐⭐ OVERRIDES — THE DOORS THIS FAMILY RUNS FASTER THAN THE GENERIC BODY ══════════════════════════

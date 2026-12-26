@@ -479,6 +479,142 @@ static __global__ AMD_ROCM_BASE__ZZPRIVATE_BOUNDS void amd_rocm_base__zzprivate_
     amd_rocm_base__zzprivate_tile<true, 1u>(&j, 64u, 64u, 4u, 4u);
 }
 
+/* ⭐ A LARGER BLOCK ON THE SAME INSTRUCTION (NN-321) — 128 matrix rows by 128 pairs, its four waves two by two, each 64 rows by 64
+ *   pairs: sixteen accumulators of four floats a lane, where the tile above gives a wave 16 rows by 64 pairs. A wave's step reads
+ *   four of A's operands and four of B's for sixteen products of 16 × 16 × 16, where the tile above reads one and four for four:
+ *   half the shared memory's reads a product. A slice is 32 columns, staged as the tile's lined staging stages them (a row's codes
+ *   through nn's levels into halves, the lower column in the lower half), so the block's ~19 KB leave three a CU where the CU has
+ *   64 KB. Each answer is the tile's own to the bit: the same instruction on the same operands in the same lanes — A's row and B's
+ *   pair `l % 16` at columns `4 (l / 16) ..` of each sixteen — every sixteen columns in order from the first onto the same
+ *   accumulator, then the same scale and the same half; only which wave and which block hold an answer change (REASONED from the
+ *   tile's code; `MEASURED` the bytes, measurements/2026-12-23_cdna_tiles_mi300x.md). Taken on the cards of the 32 × 32 tiles
+ *   whose CU has 64 KB of shared memory (kernels.cuh's `matrix_card`: gfx90a, gfx942), every matrix 4 or 8 bits, its codes on 16
+ *   bytes, the staging lined, and more than 64 pairs each. */
+#define AMD_ROCM_BASE__ZZPRIVATE_LARGE_KT 32u
+static __global__ AMD_ROCM_BASE__ZZPACKAGE_TWO_WAVES void amd_rocm_base__zzprivate_tile_large(amd_rocm_base__tile_job j) {
+#if AMD_ROCM_BASE__ZZPRIVATE_MFMA
+    const uint32_t TR = 128u, TP = 128u, KT = AMD_ROCM_BASE__ZZPRIVATE_LARGE_KT, KW = KT / 2u, SW = KW + 2u;
+    __shared__ uint32_t ws[128u * (AMD_ROCM_BASE__ZZPRIVATE_LARGE_KT / 2u + 2u)];
+    __shared__ uint32_t xs[128u * (AMD_ROCM_BASE__ZZPRIVATE_LARGE_KT / 2u + 2u)];
+    __shared__ uint16_t lev4[16], lev8[256];
+    const uint32_t t = (uint32_t)nn__silicon__lane();
+    lev8[t] = nn_base__turboquant__levels(8u)[t];
+    if (t < 16u) lev4[t] = nn_base__turboquant__levels(4u)[t];
+    __syncthreads();                                         /* a staging wait: the levels written by their lanes */
+    const uint32_t w = t / 64u, l = t % 64u, mi = l % 16u, mk = l / 16u, wr = w / 2u, wc = w % 2u;
+    for (uint64_t b = nn__silicon__block(); b < j.first[j.count]; b += nn__silicon__blocks()) {
+        uint64_t i = 0u;
+        while (b >= j.first[i + 1u]) ++i;
+        const uint64_t tiles_p = (j.pairs[i] + TP - 1u) / TP, local = b - j.first[i];
+        const uint64_t r0 = (local / tiles_p) * TR, p0 = (local % tiles_p) * TP;
+        const uint64_t d = j.d[i], row_bytes = j.cols * d / 8u, out_rows = j.out_rows[i], pairs = j.pairs[i];
+        const uint8_t* codes = (const uint8_t*)(uintptr_t)j.codes[i];
+        const uint32_t* pr = j.rows + 2u * j.pairs_at[i];
+        amd_rocm_base__float4 mf[4][4];
+#pragma unroll
+        for (uint32_t a = 0u; a < 4u; ++a)
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) mf[a][c] = amd_rocm_base__float4{0.0f, 0.0f, 0.0f, 0.0f};
+        /* the staging's loads, 16 bytes each, as offsets from the codes and from `x` (under 4 GB, as the fit check holds them):
+         *   `x` 128 pairs × 32 halves, four a pair, two a lane; the matrix 128 rows × 32 columns, two loads a row at 8 bits (a lane
+         *   one), one at 4 bits (half the lanes) */
+        uint32_t xofs[2], wofs = 0u;
+        bool xok[2], wok;
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const uint32_t p = (t + 256u * h) / 4u;
+            xok[h] = p0 + p < pairs;
+            xofs[h] = xok[h] ? (uint32_t)((uint64_t)pr[2u * (p0 + p)] * j.cols * 2u) : 0u;
+        }
+        const uint32_t wr_row = d == 8u ? t / 2u : t, wr_c = d == 8u ? t % 2u : 0u;
+        wok = wr_row < TR && r0 + wr_row < out_rows;
+        if (wok) wofs = (uint32_t)((r0 + wr_row) * row_bytes);
+        uint4 xr[2], wv;
+        auto fetch = [&](uint64_t k0) {
+#pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint32_t c = (t + 256u * h) % 4u;
+                xr[h] = xok[h] ? *(const uint4*)(const void*)((const uint8_t*)j.x + xofs[h] + 2u * (k0 + 8u * c)) : make_uint4(0u, 0u, 0u, 0u);
+            }
+            wv = wok ? *(const uint4*)(const void*)(codes + wofs + k0 * d / 8u + 16u * wr_c) : make_uint4(0u, 0u, 0u, 0u);
+        };
+        auto store = [&]() {
+#pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint32_t e = t + 256u * h, p = e / 4u, c = e % 4u;
+                uint32_t* xd = xs + p * SW + 4u * c;
+                xd[0] = xr[h].x; xd[1] = xr[h].y; xd[2] = xr[h].z; xd[3] = xr[h].w;
+            }
+            if (wr_row < TR) {
+                const uint32_t u[4] = { wv.x, wv.y, wv.z, wv.w };
+                if (d == 8u) {                                   /* sixteen codes, sixteen halves: a byte a code */
+                    uint32_t* wd = ws + wr_row * SW + 8u * wr_c;
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        const uint32_t two = (u[e / 2u] >> (16u * (e % 2u))) & 0xFFFFu;
+                        wd[e] = (uint32_t)lev8[two & 0xFFu] | ((uint32_t)lev8[two >> 8] << 16);
+                    }
+                } else {                                         /* thirty-two codes: a byte two, the lower column's in its low nibble */
+                    uint32_t* wd = ws + wr_row * SW;
+#pragma unroll
+                    for (uint32_t e = 0u; e < 16u; ++e) {
+                        const uint32_t byte = (u[e / 4u] >> (8u * (e % 4u))) & 0xFFu;
+                        wd[e] = (uint32_t)lev4[byte & 0xFu] | ((uint32_t)lev4[byte >> 4] << 16);
+                    }
+                }
+            }
+        };
+        fetch(0u);
+        for (uint64_t k0 = 0u; k0 < j.cols; k0 += KT) {
+            __syncthreads();                                 /* a staging wait: the slice before read by every lane */
+            store();
+            __syncthreads();                                 /* a staging wait: this slice written by every lane */
+            if (k0 + KT < j.cols) fetch(k0 + KT);
+#pragma unroll
+            for (uint32_t st = 0u; st < KT / 16u; ++st) {
+                const uint32_t cw = 8u * st + 2u * mk;
+                amd_rocm_base__half4 av[4], bv[4];
+#pragma unroll
+                for (uint32_t a = 0u; a < 4u; ++a) {
+                    const uint32_t* at = ws + (64u * wr + 16u * a + mi) * SW + cw;
+                    av[a] = amd_rocm_base__zzpackage_matrix_halves(at[0], at[1]);
+                }
+#pragma unroll
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    const uint32_t* at = xs + (64u * wc + 16u * c + mi) * SW + cw;
+                    bv[c] = amd_rocm_base__zzpackage_matrix_halves(at[0], at[1]);
+                }
+#pragma unroll
+                for (uint32_t a = 0u; a < 4u; ++a)
+#pragma unroll
+                    for (uint32_t c = 0u; c < 4u; ++c) mf[a][c] = amd_rocm_base__zzpackage_matrix(av[a], bv[c], mf[a][c]);
+            }
+        }
+        /* the tile's answers: rows `4 · matrix_rows(l / 16) ..` of each 16, pair `l % 16`, as the tile above writes them */
+        const uint8_t* lut = (const uint8_t*)(uintptr_t)j.luts[i];
+#pragma unroll
+        for (uint32_t a = 0u; a < 4u; ++a)
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                const uint64_t r = r0 + 64u * wr + 16u * a + 4u * amd_rocm_base__zzpackage_matrix_rows(mk) + e;
+                if (r >= out_rows) continue;
+                const float scale = nn__silicon__half_to_float((uint16_t)((uint32_t)lut[r * 2u] | ((uint32_t)lut[r * 2u + 1u] << 8)));
+#pragma unroll
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    const uint64_t p = p0 + 64u * wc + 16u * c + mi;
+                    if (p >= pairs) continue;
+                    const uint64_t at = (uint64_t)pr[2u * p + 1u] * out_rows + r;
+                    const float v = mf[a][c][e] * scale;
+                    if (j.out) (j.out + j.out_at[i])[at] = nn_base__half__from_float(v, j.over);
+                    else j.acc[at] += v * nn__silicon__half_to_float(j.w[pr[2u * p]]);
+                }
+            }
+    }
+#else
+    (void)j;
+#endif
+}
+
 /* ⭐ A FEW ROWS OF HALVES OVER A CHUNK (NN-241) — a 16-bit matrix of a few rows read by many pairs (Flash-Next's two
  *   `block_inject_weight` a layer, 4 rows of 10,240 columns over a chunk's 512 rows) took the tile above, 64 rows by 64
  *   pairs a block: 60 of its rows empty and 8 blocks for the card, each walking all 160 slices — `MEASURED` (the door bench,
@@ -565,6 +701,29 @@ static inline bool amd_rocm_base__zzprivate_tiles(amd_rocm_base__tile_job* j) {
         const size_t sizes[] = { sizeof *j };
         nn__silicon__launch((const void*)amd_rocm_base__zzprivate_few_rows_halves, "amd_rocm_base__zzprivate_few_rows_halves", blocks,
                             threads, args, sizes, 1u);
+        return true;
+    }
+    /* the larger block (▶ `tile_large`) where the card has it and every matrix meets more than 64 pairs */
+    bool small = false;
+    bool large = !halves && !few && j->lined != 0u && amd_rocm_base__zzpackage_matrix_card(&small) && small;
+    for (uint64_t i = 0u; large && i < j->count; ++i) large = j->pairs[i] > 64u && j->codes[i] % 16u == 0u;   /* a slice's codes on 16 bytes */
+    /* ⛳ AND WHERE ITS TILES FILL THREE QUARTERS OF THE CUs: fewer, and the tile of 64 by 64 — four times the blocks — is the faster.
+     *   `MEASURED` the MI300X (304 CUs, the GEMM timer, measurements/2026-12-23_cdna_tiles_mi300x.md): at 224 tiles of 128 by 128
+     *   (DeepSeek's wq_a and wkv at 2,048 pairs) 4 % slower than 64 by 64, at 160 even, at 80 and 56 20 – 24 % slower; at 256
+     *   – 288 (the 4B's gate at 512 pairs, wo_a at 512) 1.35 – 1.38 times as fast, from 320 on 1.3 – 2.0 times. */
+    if (large) {
+        uint64_t tiles = 0u;
+        for (uint64_t i = 0u; i < j->count; ++i) tiles += ((j->out_rows[i] + 127u) / 128u) * ((j->pairs[i] + 127u) / 128u);
+        large = 4u * tiles >= 3u * (uint64_t)amd_rocm_base__zzpackage_compute_units();
+    }
+    if (large) {
+        j->first[0] = 0u;
+        for (uint64_t i = 0u; i < j->count; ++i) j->first[i + 1u] = j->first[i] + ((j->out_rows[i] + 127u) / 128u) * ((j->pairs[i] + 127u) / 128u);
+        if (j->first[j->count] == 0u) return true;
+        const uint32_t blocks = j->first[j->count] < NN__KERNELS__BLOCKS_MAX ? (uint32_t)j->first[j->count] : NN__KERNELS__BLOCKS_MAX;
+        void* args[] = { j };
+        const size_t sizes[] = { sizeof *j };
+        nn__silicon__launch((const void*)amd_rocm_base__zzprivate_tile_large, "amd_rocm_base__zzprivate_tile_large", blocks, 256u, args, sizes, 1u);
         return true;
     }
     const uint64_t TP = few ? 16u : 64u;

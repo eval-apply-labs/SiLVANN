@@ -521,6 +521,13 @@ int engine_abi__machine__boot_with(unsigned int chunks, unsigned int chunk_nodes
         const uint64_t wconfig_length = own != 0 ? (uint64_t)strlen(own) : config_length;
         PACKAGE_LIST(ENGINE__MACHINE__HOST_INIT_ROW)
         free(own);
+        /* ⭐ WHAT THE PACKAGES TOOK OF A CARD, CHARGED TO ITS BUDGET (v4 part 3, M4; ▶ sys's `cpu/region.cuh`): a region a
+         *   program reserves after the boot is then bounded by what the card has left */
+        if (ok) {
+            uint64_t took = 0ull;
+            for (unsigned int id = 0u; id < engine__machine__zzprivate_rooms_taken[w]; ++id) took += engine__machine__zzprivate_rooms[w][id].bytes;
+            sys_base__memory__charge_boot(me->family, me->device, took);
+        }
         /* The worker's fault word, on its own device: what every door accumulates an overflow into. */
         if (ok && (!sys__memory__allocate(me->family, (void**)&me->fault_word, sizeof(uint32_t))
                 || !sys__memory__zero(me->family, me->fault_word, sizeof(uint32_t)))) ok = false;

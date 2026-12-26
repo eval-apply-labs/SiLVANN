@@ -10,6 +10,7 @@
 #include "../../sys/cpu/silicon/silicon__header.cuh"    /* the two arithmetic verbs the seam publishes */
 #include "../../sys/cpu/opcodes/opcodes.cuh"            /* how a verb answers, and how it refuses */
 #include "../../sys/cpu/node_array__header.cuh"         /* a plane table is a node array */
+#include "../../sys/cpu/region.cuh"                     /* a region's span, and whether the worker reaches it */
 #include "../contracts/objects/primitives.cuh" /* its constants and fault words */
 #include "../contracts/objects/matrix.cuh"     /* a TurboQuant vector's words, the matrix's layout */
 /* ══ nn — THE PRIMITIVES ═════════════════════════════════════════════════════════════════════════════
@@ -44,6 +45,42 @@ static __device__ inline uint64_t nn__primitives__owner(const sys__heap_node* re
     return 0ull;
 }
 
+/* Whether `bytes` from `at` may be read in `region` by the worker computing now: inside its span (else MOOB, raised), and a
+ * worker that reaches it — a host region, a family of the processors'; a card's memory or a registered region, the family
+ * and card it was made for (else NBOW, raised: another worker's memory). */
+static __device__ inline bool nn__primitives__zzprivate_region_admits(uint64_t region, uint64_t at, uint64_t bytes) {
+    if (!sys_base__region__holds(region, at, bytes)) {
+        sys__fault__raise(0ull, SYS__MEMORY_BOUNDS__FAULT_OUT_OF_BOUNDS);
+        return false;
+    }
+    const sys__engine__ctx* ctx = sys__engine__ctx_current();
+    if (!sys_base__region__reachable(region, ctx == 0 ? SYS__SILICON_FAMILY__NONE : ctx->family, ctx == 0 ? 0u : ctx->device)) {
+        sys__fault__raise(0ull, NN__BUFFER__FAULT_OWNER);
+        return false;
+    }
+    return true;
+}
+
+static __device__ inline uint64_t nn__primitives__region_of(const sys__heap_node* ref) {
+    if (!sys__heap_node__carries_reference(ref->dtype)) return 0ull;
+    sys__heap_node* object = sys__heap__object_full_address(ref->args[0]);
+    if (object == 0) return 0ull;
+    if (sys__heap_object__is_type(object, SYS__KIND__MEMORY)) return ref->args[0];
+    if (sys__heap_object__is_type(object, NN__KIND__WEIGHTS)) {
+        const uint64_t held = object->args[NN__WEIGHTS__HELD];
+        return held != 0ull && sys_base__region__is(held) ? held : 0ull;
+    }
+    if (sys__heap_object__is_type(object, NN__KIND__VECTOR)) {
+        const sys__heap_node data = sys__heap_object__reference_to(object->args[NN__MATRIX__DATA]);
+        return nn__primitives__region_of(&data);
+    }
+    return 0ull;
+}
+
+static __device__ inline uint64_t nn__primitives__bounds_fault(const sys__heap_node* ref, uint64_t fallback) {
+    return nn__primitives__region_of(ref) != 0ull ? SYS__MEMORY_BOUNDS__FAULT_OUT_OF_BOUNDS : fallback;
+}
+
 static __device__ inline bool nn__primitives__room_of_any(const sys__heap_node* ref, uint64_t* at, uint64_t* bytes) {
     if (ref->dtype != SYS__KIND__OBJECT_REFERENCE) return false;
     sys__heap_node* object = sys__heap__object_full_address(ref->args[0]);
@@ -68,6 +105,16 @@ static __device__ inline bool nn__primitives__room_of_any(const sys__heap_node* 
     } else if (sys__heap_object__is_type(object, NN__KIND__WEIGHTS)) {
         *at    = object->args[NN__WEIGHTS__AT];
         *bytes = NN__SHAPE__BYTES(object->args[NN__WEIGHTS__SHAPE]);
+        /* ⭐ A VIEW OVER A REGION HOLDS THE REGION ITSELF (▶ `zzpackage_view`), so its span is checked against the
+         *   region it lies in before any launch: MOOB where it leaves it. A view of a pool's buffer holds the buffer, and
+         *   passes as before with one more kind read. */
+        const uint64_t held = object->args[NN__WEIGHTS__HELD];
+        if (held != 0ull && sys_base__region__is(held) && !nn__primitives__zzprivate_region_admits(held, *at, *bytes))
+            return false;
+    } else if (sys__heap_object__is_type(object, SYS__KIND__MEMORY)) {
+        /* ⭐ A REGION IS AN OPERAND OF UNTYPED BYTES, its whole span; a view types it (`nn__vector__view`). */
+        sys_base__region__span(ref->args[0], at, bytes);
+        if (!nn__primitives__zzprivate_region_admits(ref->args[0], *at, *bytes)) return false;
     } else if (sys__heap_object__is_type(object, NN__KIND__VECTOR)) {
         /* ⛳ A TURBOQUANT VECTOR ANSWERS FOR ITS CODES: where they are and how many bytes. Its scale is the matrix verbs'. */
         const sys__heap_node data = sys__heap_object__reference_to(object->args[NN__MATRIX__DATA]);
@@ -76,6 +123,27 @@ static __device__ inline bool nn__primitives__room_of_any(const sys__heap_node* 
         return false;
     }
     return *at != 0ull && *bytes != 0ull;
+}
+
+static __device__ inline uint64_t nn__primitives__room_refusal(const sys__heap_node* ref, uint64_t fallback) {
+    const uint64_t region = nn__primitives__region_of(ref);
+    if (region == 0ull) return fallback;
+    sys__heap_node* object = sys__heap__object_full_address(ref->args[0]);
+    if (sys__heap_object__is_type(object, NN__KIND__VECTOR)) {          /* a TurboQuant vector: its codes, as `room` reads */
+        const sys__heap_node data = sys__heap_object__reference_to(object->args[NN__MATRIX__DATA]);
+        return nn__primitives__room_refusal(&data, fallback);
+    }
+    uint64_t at = 0ull, bytes = 0ull;
+    if (sys__heap_object__is_type(object, SYS__KIND__MEMORY)) sys_base__region__span(ref->args[0], &at, &bytes);
+    else if (sys__heap_object__is_type(object, NN__KIND__WEIGHTS)) {
+        at = object->args[NN__WEIGHTS__AT];
+        bytes = NN__SHAPE__BYTES(object->args[NN__WEIGHTS__SHAPE]);
+    } else return fallback;
+    if (!sys_base__region__holds(region, at, bytes)) return SYS__MEMORY_BOUNDS__FAULT_OUT_OF_BOUNDS;
+    const sys__engine__ctx* ctx = sys__engine__ctx_current();
+    if (!sys_base__region__reachable(region, ctx == 0 ? SYS__SILICON_FAMILY__NONE : ctx->family, ctx == 0 ? 0u : ctx->device))
+        return NN__BUFFER__FAULT_OWNER;
+    return fallback;
 }
 
 static __device__ inline bool nn__primitives__shape(const sys__heap_node* ref, uint64_t* datatype, uint64_t* length) {
@@ -121,6 +189,10 @@ static __device__ inline uint64_t* nn__primitives__result_slot(const sys__heap_n
     if (sys__heap_object__is_type(object, NN__KIND__WEIGHTS)) {
         *host_at = object->args[NN__WEIGHTS__HOST_AT];
         return &object->args[NN__WEIGHTS__STAMP];
+    }
+    if (sys__heap_object__is_type(object, SYS__KIND__MEMORY)) {        /* a region: where the program sees it, if it does; no stamp */
+        *host_at = sys_base__region__host_at(ref->args[0]);
+        return 0;
     }
     return 0;
 }
@@ -304,11 +376,12 @@ static __device__ SYS__NOINLINE void nn_abi__vector__view(sys__heap_node* base,
     const sys__heap_node cc = sys__sublist__nth(form, 3ull);
 
     uint64_t v_at = 0ull, v_room = 0ull, v_type = 0ull, v_length = 0ull;
-    if (sc.dtype != SYS__KIND__VALUE_INT || cc.dtype != SYS__KIND__VALUE_INT
-        || !nn__primitives__room(&vr, &v_at, &v_room) || !nn__primitives__shape(&vr, &v_type, &v_length)) {
-        sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE);
+    if (sc.dtype != SYS__KIND__VALUE_INT || cc.dtype != SYS__KIND__VALUE_INT) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE); return; }
+    if (!nn__primitives__room(&vr, &v_at, &v_room)) {
+        sys__opcodes__fails(form, nn__primitives__room_refusal(&vr, SYS__OPCODES__FAULT_TYPE));
         return;
     }
+    if (!nn__primitives__shape(&vr, &v_type, &v_length)) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE); return; }
     if (parts == 5ull) {
         const sys__heap_node dc = sys__sublist__nth(form, 4ull);
         if (dc.dtype != SYS__KIND__VALUE_INT) { sys__opcodes__fails(form, SYS__OPCODES__FAULT_TYPE); return; }
@@ -332,7 +405,7 @@ static __device__ SYS__NOINLINE void nn_abi__vector__view(sys__heap_node* base,
      * LENGTH RATHER THAN A COMPUTED ADDRESS — the same shape `plane` and the arena carve use, and for
      * the same reason: an address that has already wrapped compares as being inside. */
     if (count == 0ull || start > v_length || count > v_length - start) {
-        sys__opcodes__fails(form, NN__PRIMITIVES__FAULT_BOUNDS);
+        sys__opcodes__fails(form, nn__primitives__bounds_fault(&vr, NN__PRIMITIVES__FAULT_BOUNDS));
         return;
     }
     const uint64_t at_byte = start * width;
@@ -353,7 +426,7 @@ SYS__ENGINE__FORM__ENTRY(nn_abi__vector__view)
  * context, so it is declared nowhere a family reads. */
 static sys__heap_node nn__primitives__zzpackage_datatype_name(uint64_t datatype, sys__engine__ctx* ctx) {
     static const char* const spellings[NN__DATATYPES] = {
-        "none", "fp16", "fp32", "byte", "tq1", "tq2", "tq3", "tq4", "tq5", "tq8", "int32", "tqfp16" };
+        "none", "fp16", "fp32", "byte", "tq1", "tq2", "tq3", "tq4", "tq5", "tq8", "int32", "tqfp16", "tqint8" };
     if (datatype == NN__DATATYPE_NONE || datatype >= NN__DATATYPES) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_DATATYPE);
     const char* spelled = spellings[datatype];
     uint64_t length = 0ull;
@@ -385,8 +458,12 @@ static __device__ inline uint64_t nn__primitives__zzpackage_view(const sys__heap
      * view object are held by the view object itself."*
      * ⇒ ★★ THE DANGEROUS VERSION IS NOW THE ONE SOMEBODY WOULD HAVE TO ASK FOR, which is the whole of
      * the ruling: a borrowed span is a real optimisation and an unsafe default. */
-    (void)sys__heap_object__retain(source->args[0]);
-    made[1].args[NN__WEIGHTS__HELD]  = source->args[0];
+    /* ⛳ A VIEW OVER A REGION HOLDS THE REGION ITSELF, a view of such a view too, so the check every operand passes
+     *   (`room_of_any`) reads its region in one step. */
+    const uint64_t region = nn__primitives__region_of(source);
+    const uint64_t holds = region != 0ull ? region : source->args[0];
+    (void)sys__heap_object__retain(holds);
+    made[1].args[NN__WEIGHTS__HELD]  = holds;
     /* A cut of RAM the program can see is still RAM the program can see, at the same offset. */
     uint64_t host_at = 0ull;
     (void)nn__primitives__result_slot(source, &host_at);

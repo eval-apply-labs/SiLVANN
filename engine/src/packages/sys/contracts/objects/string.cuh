@@ -25,5 +25,6 @@ static_assert(sizeof(sys__heap_node) == 64u,
 #define SYS__STRING__FAULT_KIND     0x5354524Eull   /* "STRN" — asked of something that is Not a string */
 #define SYS__STRING__FAULT_LONG     0x5354524Cull   /* "STRL" — too Long to fit one chunk              */
 #define SYS__STRING__FAULT_NO_BYTES 0x53545242ull   /* "STRB" — text promised and no Bytes handed in   */
+#define SYS__STRING__FAULT_NO_VERB  0x53545256ull   /* "STRV" — a text that names no Verb and no binding */
 
 #endif /* SILVANN__PACKAGES_SYS_CONTRACTS_OBJECTS_STRING_CUH */

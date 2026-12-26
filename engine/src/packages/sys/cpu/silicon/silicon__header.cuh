@@ -425,6 +425,13 @@ static inline bool sys__side_channel__read_queued(sys__silicon_family__id family
                                                   void* channel);
 static inline bool sys__side_channel__mark_record(sys__silicon_family__id family, void* mark, void* channel);
 static inline bool sys__mark__reached(sys__silicon_family__id family, void* mark);
+static inline bool sys__memory__card_room(sys__silicon_family__id family, uint64_t* free_bytes, uint64_t* total_bytes,
+                                          uint64_t* piece_most, uint64_t* alignment);
+static inline bool sys__device__idle(sys__silicon_family__id family);
+static inline bool sys__step__mark(sys__silicon_family__id family, uint64_t* step);
+static inline bool sys__step__completed(sys__silicon_family__id family, uint64_t* step);
+static inline bool sys__step__wait(sys__silicon_family__id family, uint64_t step);
+static inline uint32_t* sys__device__queued_word(sys__silicon_family__id family);
 static inline uint32_t sys__device__count(sys__silicon_family__id family);
 static inline bool sys__device__bind(sys__silicon_family__id family, uint32_t index);
 static inline uint32_t sys__device__bound(sys__silicon_family__id family);

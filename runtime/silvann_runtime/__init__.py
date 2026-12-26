@@ -19,6 +19,7 @@ import os
 
 from .model_folder import ModelFolder, Refused, architecture_of, retired_options
 from .machine import Machine, EngineError, Panic
+from . import family_base
 from .entry import Engine, family_of
 # ⚖ 2026-12-05 *"the families get rebuilt from the macro composability … the model families get commented out for now in
 #   v2"*: a model family is registered as its program is on v2's verbs and its packages are in the engine's build
@@ -231,26 +232,32 @@ def open_model(path, lora=None, max_context=4096, silicon=None, progress=None, *
     folder = ModelFolder(path, lora=lora)
     arch = ARCHITECTURES.get(folder.architecture)
     if arch is None and folder.architecture in HELD:
-        raise Refused("v3 holds the %r family out of the build: nn's composites generate the model families"
+        raise Refused("v4 holds the %r family out of the build: nn's composites generate the model families"
                       % folder.architecture)
     if arch is None:
         from . import model_loader
         raise model_loader.unconfirmed(folder.path) or Refused("no runtime for a %r model" % folder.architecture)
+    # what each card's budget leaves out of what is free at the boot, in MiB: the machine's, not the family's (▶ Machine.boot)
+    card_budget_margin_mb = options.pop("card_budget_margin_mb", None)
     retired_options(options, inspect.signature(arch.__init__).parameters)
     options = experts_placement(arch, os.path.basename(folder.path), options)
     machine = Machine(silicon=silicon)
+    if card_budget_margin_mb is not None:
+        machine.card_budget_margin = int(card_budget_margin_mb) << 20
     model = arch(folder, machine, max_context=max_context, **options)
     # ⭐ THE PROGRAMS ARE READ, NOT COMPOSED, when `programs.lisp` was written for this key
     path = os.path.join(folder.path, "programs.lisp")
     key = programs_key(folder, folder.architecture, max_context, options, machine.silicon)
     machine.programs_file = (path, key)
     params = model.device_params()
+    machine.file_roots = family_base.file_roots(folder, model)   # where its program may open and write a file
     if isinstance(params, dict):          # a section a worker: the card and the CPU's
         machine.boot(params[0], workers=model.workers(), worker_params=params, bindings=getattr(model, "BINDINGS", 512))
     else:
         machine.boot(params)
     try:
         model.load(progress)
+        machine.release_deferred()        # what the load queued on the card, its holds cut once the card is past it
     except BaseException:
         # a load refused gives its cards back, so the next boot in this process finds them whole — a split refused at
         #   its group's join, say, before the same model on one card (▶ `with_cards`, num_cards "auto")

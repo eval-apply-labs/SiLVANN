@@ -31,7 +31,8 @@ the runtime's entry (▶ silvann_runtime/entry.py) — the init script plans fro
 forms then run in that environment: `HIDDEN` is the model's width, `(begin (position 1 0) (head))` the token after token
 1 at position 0. `--set KEY=VALUE` is one of the family's settings (`max_context` 4096 unless set), its value read as
 JSON where it reads as JSON, else as text. `,model FOLDER [KEY=VALUE …]` does the same at the prompt, the machine standing
-before shut down first; `,reboot` stands the last one up again. A model whose program hands its CPU worker work (an
+before shut down first; `,reboot` stands the last one up again (`,reboot card-budget-margin-mb=N` with another card budget
+margin, the process and its card's runtime kept — what the region test compares two budgets within one start by). A model whose program hands its CPU worker work (an
 embedding or experts on the CPU) runs a form on its first worker alone here. ⛳ A conversation from nothing is
 `(reset)` where the program carries a state across positions — Qwen 3.5's zeroes its DeltaNet states (⚖ 2026-12-09
 *"reset should be a word, and python can call it into the lisp vm"*) —, and a position read before it reads what the
@@ -121,7 +122,7 @@ nn__ram_buffer_table__qty:1
 """
 
 HELP = ("forms are the composer's Lisp: (+ 1 2) · (define n 5) · (define (sq x) (* x x)) · "
-        "(let ((i 0)) (while (< i 3) (set! i (+ i 1))) i) — commands: ,quit ,reboot ,load FILE ,verbs [TEXT] "
+        "(let ((i 0)) (while (< i 3) (set! i (+ i 1))) i) — commands: ,quit ,reboot [card-budget-margin-mb=N] ,load FILE ,verbs [TEXT] "
         ",model FOLDER [KEY=VALUE …] ,tools FORM ,help")
 
 def one_line(text):
@@ -152,6 +153,7 @@ class Printer:
     STORE_VALUES, HEAD_USED, HEAD_NEXT = 0, 1, 2
     SUBLIST_STORE, SUBLIST_START = 0, 1
     ERROR_CODE = 0                     # contracts/objects/error.cuh: the payload's word
+    ERROR_TEXT = 1                     # ...and the sentence it carries, a string, or 0
     MOST, DEEPEST = 1000, 32           # the cells written of one answer, and the lists inside lists, then "…"
     # the kinds whose cell holds what it names (sys's `carries_reference`): an answer of one is the asker's to release
     HOLDS = ("sys__object_reference", "sys__quoted_list", "sys__procedure_reference", "sys__quoted_array",
@@ -182,9 +184,15 @@ class Printer:
     def error_word(self, name, value):
         if name != "sys__object_reference" or not value or self.kinds.get(self.node(value - 1)[0]) != "sys__error":
             return None
-        word = self.node(value)[2][self.ERROR_CODE]
+        payload = self.node(value)[2]
+        word = payload[self.ERROR_CODE]
         spelled = word.to_bytes(8, "big").lstrip(b"\0").decode("ascii", "replace")
-        return spelled if spelled.isprintable() and 0 < len(spelled) <= 4 else "%#x" % word
+        spelled = spelled if spelled.isprintable() and 0 < len(spelled) <= 4 else "%#x" % word
+        # a sentence the program refused with (`sys__error__refuse`), written after the word
+        text = payload[self.ERROR_TEXT]
+        if text and self.kinds.get(self.node(text - 1)[0]) == "sys__string":
+            spelled += " " + self.e.string_read(text)[0].decode("utf-8", "replace")
+        return spelled
 
     def cell(self, name, op, value, depth, top=False):
         if name == "sys__value_int":
@@ -266,9 +274,13 @@ class Repl:
         or False with the reason written to stderr."""
         try:
             if self.model is None:
-                engine = Engine(silicon=self.a.silicon or "cpu").boot(self.params, heap_mb=self.a.memory_mb)
+                engine = Engine(silicon=self.a.silicon or "cpu")
+                engine.machine.file_roots = list(self.a.file_roots)
+                engine.machine.card_budget_margin = self.a.card_budget_margin_mb << 20
+                engine.boot(self.params, heap_mb=self.a.memory_mb)
             else:
                 engine = Engine(silicon=self.a.silicon)
+                engine.machine.card_budget_margin = self.a.card_budget_margin_mb << 20
                 engine.load(self.model, **self.settings)
         except Exception as ex:
             sys.stderr.write("[silvann] the machine did not boot: %s\n" % one_line(ex))
@@ -368,6 +380,12 @@ class Repl:
         if word == "help":
             self.write(HELP, VALUE)
         elif word == "reboot":
+            margin = rest.partition("card-budget-margin-mb=")[2] if rest.startswith("card-budget-margin-mb=") else None
+            if rest and (margin is None or not margin.isdigit()):
+                self.write("#<refused ,reboot [card-budget-margin-mb=N]: N whole MiB>", REFUSED)
+                return True
+            if margin is not None:
+                self.a.card_budget_margin_mb = int(margin)
             self.shutdown()
             if self.boot():
                 self.write("#t", VALUE)
@@ -465,8 +483,14 @@ def main():
     pools.add_argument("--nn", action="store_true",
                        help="nn's buffer pools, small (default: none — the language alone, nn's buffers refused)")
     pools.add_argument("--params", default=None, metavar="FILE", help="the device parameters it boots with")
+    ap.add_argument("--file-root", dest="file_roots", action="append", default=[], metavar="FOLDER",
+                    help="a folder a program may open and write files under with sys__file__open and sys__file__write "
+                         "(again for more; none, no file opened or written; with --model, the model folder)")
     ap.add_argument("--memory-mb", dest="memory_mb", type=int, default=256,
                     help="the heap, in MiB (default 256; with --model, the init script's)")
+    ap.add_argument("--card-budget-margin-mb", dest="card_budget_margin_mb", type=int, default=256,
+                    help="what each card's budget for its regions leaves out of what the card has free at the boot, in MiB "
+                         "(default 256)")
     a = ap.parse_args()
     a.interactive_notes = sys.stdin.isatty() and sys.stderr.isatty()
     if a.model is not None and (a.nn or a.params is not None):

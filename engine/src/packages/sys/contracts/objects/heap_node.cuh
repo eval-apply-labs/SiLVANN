@@ -50,9 +50,15 @@ typedef struct alignas(64) {
  * OpenCL kernel's source read those headers too. */
 #define SYS__ENGINE__ABI__ENTRY_DECLARE(ENTRY)  static __device__ SYS__NOINLINE void ENTRY##_adapter(sys__heap_node* base, uint64_t form)
 /* A form-writing entry, `(base, form)`, has the adapter's shape already: its adapter hands the form on. Here too, since
- * sys's own form-writing entries are compiled before the bridge's file. */
+ * sys's own form-writing entries are compiled before the bridge's file. ⭐ It is handed no deferral list — it writes its
+ * answer into the form itself — so where it queued work on its card it waits for the card before it returns (▶
+ * `sys__release_defer`, `cpu/garbage_collection__header.cuh`). */
 #define SYS__ENGINE__FORM__ENTRY(ENTRY)                                                                      \
-    static __device__ SYS__NOINLINE void ENTRY##_adapter(sys__heap_node* base, uint64_t form) { ENTRY(base, form); }
+    static __device__ SYS__NOINLINE void ENTRY##_adapter(sys__heap_node* base, uint64_t form) {               \
+        const uint32_t zzprivate_enclosing = sys__release_defer__zzpackage_form_starts();                     \
+        ENTRY(base, form);                                                                                   \
+        sys__release_defer__zzpackage_form_ends(zzprivate_enclosing);                                       \
+    }
 
 static_assert(sizeof(sys__heap_node) == 64,
               "sys__heap_node must stay 64 B — the heap hands out nodes and a chunk is a run of them, so this "

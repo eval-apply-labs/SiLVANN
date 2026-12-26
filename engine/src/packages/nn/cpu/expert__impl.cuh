@@ -10,6 +10,9 @@
 #include "../../sys/cpu/list__header.cuh"      /* the handed list is an ordinary list, with the ordinary atomics */
 #include "../contracts/objects/expert.cuh" /* its constants and fault words */
 #include "../contracts/objects/primitives.cuh" /* a view's shape: a page's planes are untyped bytes */
+#include "../../sys/cpu/region.cuh"                    /* an element cache over a region: its span, who reaches it */
+#include "../../sys/cpu/stack__header.cuh"             /* a dying cache hands over its region */
+#include "../../sys/cpu/opcodes/verb_abi.cuh"          /* the verb boundary, and the adapter it makes */
 #define NN__EXPERT__KEY_UP(n)    "nn__expert__type" #n "__up_bytes"
 #define NN__EXPERT__KEY_DOWN(n)  "nn__expert__type" #n "__down_bytes"
 #define NN__EXPERT__KEY_SLOTS(n) "nn__expert__type" #n "__slots"
@@ -1073,6 +1076,212 @@ static __device__ inline bool nn__expert__zzpackage_stand_handed(void) {
     (void)sys__heap_object__release(list);      /* the row took its own hold */
     return ok;
 }
+
+/* ══ ⭐⭐ THE ELEMENT CACHE AN OBJECT, OVER A REGION (v4 part 3, M4; ▶ the sheet §9) ════════════════════════════════════
+ * ⚖ 2026-12-23 *"if it is a c one that never surfaces then it should be part of the migration process into an explicit
+ * object"*: `(nn__element_cache__create region mode slices collections)` stands a worker's element cache — the arena its
+ * collections' slots lie in, the collections' table and their free lists — over `region`, the memory the program reserved
+ * for it, where the boot stood it over nn's span from `nn__expert_cache_l1__size_mb` and `nn__expert__type<n>__…`. The
+ * cache is an nn object, `nn__element_cache`: it holds its region for as long as it stands, and the worker's hatch holds it
+ * for as long as the machine is up, so a slot's memory outlives every view of it. Everything that walks the collections —
+ * `reserve`, `assign_address`, `view`, the tier — reads the same rows the boot's stand writes, so it is unchanged.
+ * ⛳ PIPELINE, ONE SLICE, FOR NOW: in pipeline mode the card owning a layer holds each of its experts whole (the sheet's L1
+ * column filled on that card alone) and S is 1; tensor mode (every card a column of slices) and S past 1 are refused with
+ * their fault words until they are built. A worker's cache is made once: one the boot stood, or a program made, refused. */
+#define NN__ELEMENT_CACHE__COLLECTION_CELLS 5u   /* up_bytes down_bytes slots lendable anchored */
+
+static __device__ SYS__NOINLINE void nn__element_cache__zzpackage_release_internal(sys__heap_node* head,
+                                                                                  uint64_t* releaser_stack) {
+    if (head == 0) return;
+    const uint64_t region = head[1].args[NN__ELEMENT_CACHE__REGION];
+    head[1].args[NN__ELEMENT_CACHE__REGION] = 0ull;   /* cleared first: a hook must not hand the same hold twice */
+    if (region != 0ull) {
+        sys__heap_node reference = sys__heap_object__reference_to(region);
+        sys__stack__transfer(releaser_stack, &reference);
+    }
+}
+
+/* A collection's five cells, from the node array `cells`: false where it is not one. */
+static __device__ inline bool nn__element_cache__zzprivate_collection(uint64_t cells, uint64_t* values) {
+    if (!sys__node_array__is(cells) || sys__node_array__length(cells) != (uint64_t)NN__ELEMENT_CACHE__COLLECTION_CELLS)
+        return false;
+    for (uint64_t i = 0ull; i < (uint64_t)NN__ELEMENT_CACHE__COLLECTION_CELLS; ++i) {
+        const sys__heap_node cell = sys__node_array__borrow(cells, i);
+        if (cell.dtype != SYS__KIND__VALUE_INT) return false;
+        values[i] = cell.args[0];
+    }
+    return true;
+}
+
+/* 0 and the cache in `*made`, or the refusal: tensor mode (NCTM), slices past 1 (NCSL), a worker whose cache stands
+ * (NCMA); no region (MENO), one the worker computing now does not reach (NBOW); collections that are not a node array of
+ * five integers each, or more than nn has (OPCT, NETY); collections the region does not hold in one span — its first
+ * piece, for a card's region of several (NERM). */
+static __device__ inline uint64_t nn__element_cache__zzprivate_create(uint64_t region, uint64_t mode, uint64_t slices,
+                                                                     uint64_t collections, uint64_t* made) {
+    *made = 0ull;
+    if (mode == NN__ELEMENT_CACHE__MODE_TENSOR) return NN__ELEMENT_CACHE__FAULT_TENSOR;
+    if (mode != NN__ELEMENT_CACHE__MODE_PIPELINE) return SYS__OPCODES__FAULT_TYPE;
+    if (slices != 1ull) return NN__ELEMENT_CACHE__FAULT_SLICES;
+    if (nn__expert__arena_bytes() != 0ull || nn__expert__zzprivate_types_array() != 0ull) return NN__ELEMENT_CACHE__FAULT_MADE;
+    if (!sys_base__region__is(region)) return SYS__MEMORY__FAULT_NOT_REGION;
+    const sys__engine__ctx* ctx = sys__engine__ctx_current();
+    if (!sys_base__region__reachable(region, ctx == 0 ? SYS__SILICON_FAMILY__NONE : ctx->family, ctx == 0 ? 0u : ctx->device))
+        return NN__BUFFER__FAULT_OWNER;
+    if (!sys__node_array__is(collections)) return SYS__OPCODES__FAULT_TYPE;
+    const uint64_t types = sys__node_array__length(collections);
+    if (types == 0ull || types > (uint64_t)NN__EXPERT__MAX_TYPES) return NN__EXPERT__FAULT_TYPES;
+
+    /* the arena: the region's span, its base pulled up to the slots' 4 KiB, as the boot's stand pulls it */
+    uint64_t base = 0ull, extent = 0ull;
+    sys_base__region__span(region, &base, &extent);
+    const uint64_t slack = base % NN__EXPERT__PAGE_ALIGN;
+    const uint64_t pad = slack == 0ull ? 0ull : NN__EXPERT__PAGE_ALIGN - slack;
+    if (pad >= extent) return NN__EXPERT__FAULT_ROOM;
+    const uint64_t arena_at = base + pad, arena_bytes = extent - pad;
+
+    const uint64_t array = sys__node_array__create(types);
+    const uint64_t all_links = array == 0ull ? 0ull : sys__node_array__create(types);
+    const uint64_t lent = all_links == 0ull ? 0ull : sys__node_array__create(types);
+    uint64_t fault_reason = lent == 0ull ? NN__EXPERT__FAULT_HEAP : 0ull;
+    uint64_t walked = 0ull;
+    for (uint64_t n = 0ull; fault_reason == 0ull && n < types; ++n) {
+        const sys__heap_node cells = sys__node_array__borrow(collections, n);
+        uint64_t values[NN__ELEMENT_CACHE__COLLECTION_CELLS];
+        if (cells.dtype != SYS__KIND__OBJECT_REFERENCE || !nn__element_cache__zzprivate_collection(cells.args[0], values)) {
+            fault_reason = SYS__OPCODES__FAULT_TYPE;
+            break;
+        }
+        sys__heap_node one;
+        uint64_t pages = 0ull;
+        if (!nn__expert__zzprivate_type_row(values[0], values[1], values[2], values[3], values[4] == 0ull,
+                                            arena_at, arena_bytes, &walked, &one, &pages))
+            fault_reason = NN__EXPERT__FAULT_ROOM;
+        if (fault_reason == 0ull && !sys__node_array__set(array, n, &one)) fault_reason = NN__EXPERT__FAULT_HEAP;
+        if (pages != 0ull) {
+            const sys__heap_node held = sys__heap_object__reference_to(pages);
+            if (fault_reason == 0ull && !sys__node_array__set(all_links, n, &held)) fault_reason = NN__EXPERT__FAULT_HEAP;
+            (void)sys__heap_object__release(pages);      /* the table holds it now, or nothing does */
+        }
+    }
+    /* ⛔ THE COLLECTIONS LIE IN ONE SPAN: a card's region of several pieces (OpenCL's, past its largest allocation) is one
+     *   span only within its first piece, and a collection's slots are arithmetic from its base — so collections that
+     *   leave the first piece are refused (NERM), never laid across two allocations. */
+    if (fault_reason == 0ull && !sys_base__region__holds(region, arena_at, walked)) fault_reason = NN__EXPERT__FAULT_ROOM;
+    const uint64_t arena_held = sys_base__region__holds(region, arena_at, arena_bytes) ? arena_bytes : walked;
+    sys__heap_node* object = fault_reason == 0ull ? sys__heap__make(NN__KIND__ELEMENT_CACHE) : 0;
+    if (fault_reason == 0ull && object == 0) fault_reason = NN__EXPERT__FAULT_HEAP;
+    if (fault_reason == 0ull) {
+        object[1] = sys__heap_node__nothing();
+        object[1].dtype = SYS__KIND__VALUE_INT; object[1].num_args = 0u; object[1].op_code = 0ull;
+        (void)sys__heap_object__retain(region);          /* the cache's hold on its region */
+        object[1].args[NN__ELEMENT_CACHE__REGION] = region;
+        object[1].args[NN__ELEMENT_CACHE__MODE]   = mode;
+        object[1].args[NN__ELEMENT_CACHE__SLICES] = slices;
+        object[1].args[NN__ELEMENT_CACHE__TYPES]  = types;
+        object[1].args[NN__ELEMENT_CACHE__OWNER]  = (uint64_t)sys__silicon__worker() + 1ull;
+        *made = sys__heap__offset(object + 1);
+        sys__heap_node row;
+        row.dtype = SYS__KIND__VALUE_INT; row.num_args = 0u; row.op_code = 0ull;
+        row.args[NN__EXPERT__ARENA_AT] = arena_at;
+        row.args[NN__EXPERT__ARENA_BYTES] = arena_held;
+        bool ok = sys__package__own_row_set(nn_pkg_id, (uint64_t)NN__HATCH__EXPERT_ARENA, &row);
+        row.dtype = SYS__KIND__OBJECT_REFERENCE;
+        row.args[0] = array;
+        ok = ok && sys__package__own_row_set(nn_pkg_id, (uint64_t)NN__HATCH__EXPERT_TYPES, &row);
+        row.args[0] = all_links;
+        ok = ok && sys__package__own_row_set(nn_pkg_id, (uint64_t)NN__HATCH__EXPERT_LINKS, &row);
+        row.args[0] = lent;
+        ok = ok && sys__package__own_row_set(nn_pkg_id, (uint64_t)NN__HATCH__EXPERT_LENT, &row);
+        row.args[0] = *made;
+        ok = ok && sys__package__own_row_set(nn_pkg_id, (uint64_t)NN__HATCH__ELEMENT_CACHE, &row);
+        ok = ok && nn__expert__zzpackage_stand_handed();
+        if (!ok) fault_reason = NN__EXPERT__FAULT_HEAP;
+    }
+    /* the rows took their own holds; these are the making's, and go back either way */
+    if (array != 0ull) (void)sys__heap_object__release(array);
+    if (all_links != 0ull) (void)sys__heap_object__release(all_links);
+    if (lent != 0ull) (void)sys__heap_object__release(lent);
+    if (fault_reason != 0ull && *made != 0ull) { (void)sys__heap_object__release(*made); *made = 0ull; }
+    return fault_reason;
+}
+
+/* `(nn__element_cache__create region mode:int slices:int collections:array) -> cache` — a worker's cache of
+ * elements stood over `region`: its collections laid in it one after another, each `collections`' node array of
+ * (up_bytes down_bytes slots lendable anchored) — a slot's two halves, how many slots, how many it may be lent, 1 where
+ * it is never evicted — its free list threaded; `mode` `nn__element_cache__mode__pipeline` (tensor mode refused for now,
+ * NCTM), `slices` 1 (more refused for now, NCSL). Made once a worker (NCMA). */
+static sys__heap_node nn_abi__element_cache__create(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    if (argv[0].dtype != SYS__KIND__OBJECT_REFERENCE || argv[1].dtype != SYS__KIND__VALUE_INT
+        || argv[2].dtype != SYS__KIND__VALUE_INT || !sys__heap_node__carries_reference(argv[3].dtype))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    uint64_t made = 0ull;
+    const uint64_t fault_reason = nn__element_cache__zzprivate_create(argv[0].args[0], argv[1].args[0], argv[2].args[0],
+                                                                      argv[3].args[0], &made);
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    return sys__heap_object__reference_to(made);   /* the making's hold, the verb's to answer */
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__element_cache__create)
+
+/* Whether `cache` names the worker's own element cache — the one its hatch holds. */
+static __device__ inline bool nn__element_cache__zzprivate_mine(const sys__heap_node* cache) {
+    if (cache->dtype != SYS__KIND__OBJECT_REFERENCE || cache->args[0] == 0ull) return false;
+    if (!sys__heap_object__is_type(sys__heap__object_full_address(cache->args[0]), NN__KIND__ELEMENT_CACHE)) return false;
+    const sys__heap_node held = sys__package__own_row(nn_pkg_id, (uint64_t)NN__HATCH__ELEMENT_CACHE);
+    return held.dtype == SYS__KIND__OBJECT_REFERENCE && held.args[0] == cache->args[0];
+}
+
+/* `(nn__element_cache__create_row cache layer:int type:int count:int) -> cache` — the row `[layer][type]` of the cache's
+ * table made, `count` empty places, once (⚖ 2026-12-24: the [layer][type][place] table's row; the places are taken by
+ * `nn__element_cache__slot`). A cache that is not the worker's own (NCNO); a row made already, of no places, wider than a
+ * row holds, of a collection the cache has not, or of a layer the index has not (NEX1), refused. */
+static sys__heap_node nn_abi__element_cache__create_row(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    for (unsigned i = 1u; i < 4u; ++i)
+        if (argv[i].dtype != SYS__KIND__VALUE_INT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (!nn__element_cache__zzprivate_mine(&argv[0])) return sys__engine__abi__error(NN__ELEMENT_CACHE__FAULT_NOT_MINE);
+    if (!nn__expert__layer_stand(argv[1].args[0], argv[2].args[0], argv[3].args[0]))
+        return sys__engine__abi__error(NN__EXPERT__FAULT_INDEX);
+    (void)sys__heap_object__retain(argv[0].args[0]);     /* the verb's hold on its answer, which the bridge gives up */
+    return argv[0];
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__element_cache__create_row)
+
+/* `(nn__element_cache__slot cache layer:int type:int place:int) -> view` — a slot of collection `type` taken from the
+ * cache and given to the place `[layer][type][place]` of a row `nn__element_cache__create_row` made, answering a view of
+ * the whole slot — what `reserve` and `assign_address` do in two calls and an address, in one and none (v4 part 3, M4). A
+ * cache that is not the worker's own (NCNO), a row not made or a place past it (NCRW), a collection with no slot free
+ * (NERL), an element the index would not take (NERF), refused. */
+static sys__heap_node nn_abi__element_cache__slot(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    (void)ctx;
+    if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    for (unsigned i = 1u; i < 4u; ++i)
+        if (argv[i].dtype != SYS__KIND__VALUE_INT) return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    if (!nn__element_cache__zzprivate_mine(&argv[0])) return sys__engine__abi__error(NN__ELEMENT_CACHE__FAULT_NOT_MINE);
+    const uint64_t layer = argv[1].args[0], type = argv[2].args[0], place = argv[3].args[0];
+    if (place >= nn__expert__layer_experts(layer, type)) return sys__engine__abi__error(NN__ELEMENT_CACHE__FAULT_NO_ROW);
+    uint64_t at = 0ull, slot = 0ull;
+    if (!nn__expert__place(type, &at, &slot)) return sys__engine__abi__error(NN__EXPERT__FAULT_ROOMLESS);
+    if (!nn__expert__admit(layer, place, at, type)) {
+        (void)nn__expert__type_give(type, slot);          /* the slot back to its collection: nobody holds it */
+        return sys__engine__abi__error(NN__EXPERT__FAULT_REFUSED);
+    }
+    sys__heap_node* made = sys__heap__make(NN__KIND__WEIGHTS);
+    if (made == 0) return sys__engine__abi__error(NN__EXPERT__FAULT_HEAP);
+    made[1] = sys__heap_node__nothing();
+    made[1].dtype = SYS__KIND__VALUE_INT; made[1].num_args = 0u; made[1].op_code = 0ull;
+    made[1].args[NN__WEIGHTS__AT]      = at;
+    made[1].args[NN__WEIGHTS__SHAPE]   = NN__SHAPE_OF_BYTES(nn__expert__type_bytes(type));
+    made[1].args[NN__WEIGHTS__HELD]    = 0ull;                         /* a page view holds nothing: the cache does */
+    made[1].args[NN__WEIGHTS__HOST_AT] = 0ull;
+    made[1].args[NN__WEIGHTS__STAMP]   = 0ull;
+    made[1].args[NN__WEIGHTS__OWNER]   = (uint64_t)sys__silicon__worker() + 1ull;
+    return sys__heap_object__reference_to(sys__heap__offset(made + 1));   /* the making's hold, the verb's to answer */
+}
+SYS__ENGINE__ABI__ENTRY(nn_abi__element_cache__slot)
 
 /* ══ ⭐⭐ THE LOAD PROTOCOL — ▶ `expert__header.cuh` for the four-line shape the host drives ═══════════ */
 

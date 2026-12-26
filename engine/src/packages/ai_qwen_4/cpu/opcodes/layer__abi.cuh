@@ -774,6 +774,111 @@ static sys__heap_node ai_qwen_4__route__zzabi_apply(const sys__heap_node* argv, 
     return nn_abi__answer__operand(&argv[4]);
 }
 
+/* ── `(ai_qwen_4__ngram_rows rows ngram_rows base table history first n shape)` -> `rows` ───────────────────────────────
+ * The program's n-gram site over a chunk's `n` rows at once — rows `base … base + n` of `rows` (S floats a row) and of
+ * `ngram_rows` (H halves a row), at positions `first … first + n` — where the words take it a row at a time
+ * (`ngram_over_rows`). Each step but the key and value maps is the words' arithmetic element for element, so the bits are
+ * a row at a time's:
+ *   · the rotation, then the key and value maps, a GEMM each over the rows (the rows sites' `gemm`) — summed in the
+ *     GEMM's own order, held to a row at a time's by a bound (CLAUDE.md: two forms);
+ *   · each row's key and value side by side, as the gate reads them; the streams before the gate copied aside, the gate a
+ *     launch a row (nn has no rows door for it), the streams after it copied beside them;
+ *   · the gated values — after less before — one post over every row's elements (nn's post is an expression an element,
+ *     whatever its width), its answer y the convolution's zeros; each stream of them normed into the history's rows
+ *     `first … first + n` by nn's rows norm, a row the one-row door's bytes;
+ *   · each tap's product over the rows whose earlier position is not before the first (the others' convolution untouched,
+ *     as the words skip the tap), its tap the same S halves on every row (`nn__matrix__copy` reading its one row again),
+ *     added in the taps' order; silu against ones laid as many rows; the add into the streams one post.
+ * The convolution of row r reads the history's rows up to `first + r`, which every row's norm writes before any tap
+ * reads them. The scratch: the pairs, the key and value rows, a block of 4·S halves a row that holds the rotation and the
+ * maps' answers, then the streams before and after the gate, then a tap's product and the tap's rows, and the
+ * convolution. */
+static sys__heap_node ai_qwen_4__ngram_rows__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    if (argc != 8u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
+    uint64_t sr = 0, sr_room = 0, nr = 0, nr_room = 0, hist = 0, hist_room = 0;
+    if (argv[2].dtype != SYS__KIND__VALUE_INT || argv[5].dtype != SYS__KIND__VALUE_INT
+     || !nn__primitives__room(&argv[0], &sr, &sr_room) || !nn__primitives__room(&argv[1], &nr, &nr_room)
+     || !nn__primitives__room(&argv[4], &hist, &hist_room))
+        return sys__engine__abi__error(SYS__OPCODES__FAULT_TYPE);
+    ai_qwen_4__table t;
+    ai_qwen_4__shape s;
+    uint64_t n = 0u;
+    const uint64_t fault_reason = ai_qwen_4__layer__zzprivate_open(argv, argc, 3u, &t, &s);
+    if (fault_reason != 0ull) return sys__engine__abi__error(fault_reason);
+    if (!ai_qwen_4__rows__zzprivate_n(&argv[6], &s, &n)) return sys__engine__abi__error(AI_QWEN_4__LAYER__FAULT_TABLE);
+    const uint64_t H = s.v[AI_QWEN_4__SH__HIDDEN], M = s.v[AI_QWEN_4__SH__STREAMS], S = M * H;
+    const uint64_t T = s.v[AI_QWEN_4__SH__TAPS], DIL = s.v[AI_QWEN_4__SH__DILATION];
+    const uint64_t base = argv[2].args[0], first = argv[5].args[0];
+    bool taps_fit = true;
+    for (uint64_t tap = 0u; tap < T && tap < AI_QWEN_4__NGRAM_TAPS; ++tap)
+        taps_fit = taps_fit && ai_qwen_4__table__zzpackage_vector(&t, AI_QWEN_4__LT__NTAP + (unsigned)tap, S);
+    if (T > AI_QWEN_4__NGRAM_TAPS || !taps_fit || M > 4u || base >= (1ull << 24) || first >= (1ull << 24)
+     || !ai_qwen_4__table__zzpackage_matrix(&t, AI_QWEN_4__LT__NK) || !ai_qwen_4__table__zzpackage_matrix(&t, AI_QWEN_4__LT__NV)
+     || !ai_qwen_4__table__zzpackage_vector(&t, AI_QWEN_4__LT__NN, S) || !ai_qwen_4__table__zzpackage_vector(&t, AI_QWEN_4__LT__NG, S))
+        return sys__engine__abi__error(AI_QWEN_4__LAYER__FAULT_TABLE);
+    const uint64_t scratch = s.at[AI_QWEN_4__SH__SCRATCH], signs = s.at[AI_QWEN_4__SH__SIGNS], ones = s.at[AI_QWEN_4__SH__ONES];
+    const uint64_t diff = s.at[AI_QWEN_4__SH__DIFF], add = s.at[AI_QWEN_4__SH__ADD];
+    uint64_t next = scratch;
+    const uint64_t pairs = ai_qwen_4__layer__zzprivate_take(&next, 4u * n), kv = ai_qwen_4__layer__zzprivate_take(&next, n * (S + H));
+    const uint64_t gs = ai_qwen_4__layer__zzprivate_take(&next, 4u * n * S), conv = ai_qwen_4__layer__zzprivate_take(&next, n * S);
+    /* inside `gs`: first the rotated rows and the two maps' answers, then the streams (before the gate at its second half),
+     * then a tap's product and its rows */
+    uint64_t inner = gs;
+    const uint64_t nrr = ai_qwen_4__layer__zzprivate_take(&inner, n * H), kb = ai_qwen_4__layer__zzprivate_take(&inner, n * S);
+    const uint64_t vb = ai_qwen_4__layer__zzprivate_take(&inner, n * H);
+    uint64_t later = gs;
+    const uint64_t ct = ai_qwen_4__layer__zzprivate_take(&later, n * S), rep = ai_qwen_4__layer__zzprivate_take(&later, n * S);
+    const uint64_t chunk = sr + 4u * base * S;
+    if (4u * (base + n) * S > sr_room || !nn__primitives__fits((base + n) * H, nr_room)
+     || !nn__primitives__fits((first + n) * S, hist_room) || 4u * 8u > s.room[AI_QWEN_4__SH__DIFF]
+     || 4u * 3u > s.room[AI_QWEN_4__SH__ADD] || inner - gs > 8u * n * S || later - gs > 8u * n * S
+     || next - scratch > s.room[AI_QWEN_4__SH__SCRATCH])
+        return sys__engine__abi__error(AI_QWEN_4__LAYER__FAULT_ROOM);
+    const nn__dispatcher* nn = nn__dispatcher__for(ctx);
+    if (nn == 0) return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
+    unsigned int* over = ctx->fault_word;
+    const float eps = s.r[AI_QWEN_4__SH__EPS];
+    /* the key (S halves a row) and the value (H) of every row, then side by side a row, as the gate reads them */
+    nn->nn__expert__pairs_rows((uint32_t*)(uintptr_t)pairs, n, 1u, 0u, 1u, 0u);
+    const uint64_t rows_in = nr + 2u * base * H;
+    nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)nrr, (const uint16_t*)(uintptr_t)rows_in, (const uint16_t*)(uintptr_t)signs, n * H, over);
+    ai_qwen_4__rows__zzprivate_gemm(nn, over, &t, AI_QWEN_4__LT__NK, rows_in, nrr, kb, pairs, n, S, H);
+    ai_qwen_4__rows__zzprivate_gemm(nn, over, &t, AI_QWEN_4__LT__NV, rows_in, nrr, vb, pairs, n, H, H);
+    nn->nn__matrix__copy((uint16_t*)(uintptr_t)kv, S + H, (const uint16_t*)(uintptr_t)kb, S, S, n);
+    nn->nn__matrix__copy((uint16_t*)(uintptr_t)(kv + 2u * S), S + H, (const uint16_t*)(uintptr_t)vb, H, H, n);
+    /* the streams before the gate into the second half of `gs`, the gate in place a row at a time, the streams after it
+     * into the first half */
+    nn->nn__vector__copy((uint16_t*)(uintptr_t)(gs + 4u * n * S), (const uint16_t*)(uintptr_t)chunk, 2u * n * S);
+    for (uint64_t r = 0u; r < n; ++r)
+        nn->nn__vector__engram_gate_fp32((float*)(uintptr_t)(chunk + 4u * r * S), (const uint16_t*)(uintptr_t)(kv + 2u * r * (S + H)),
+                                         (const uint16_t*)(uintptr_t)t.at[AI_QWEN_4__LT__NG], H, M, eps);
+    nn->nn__vector__copy((uint16_t*)(uintptr_t)gs, (const uint16_t*)(uintptr_t)chunk, 2u * n * S);
+    /* the convolution's zeros, the post's y; the gated values into the first half, each stream of them normed into the
+     * history */
+    nn->nn__vector__zero((uint16_t*)(uintptr_t)conv, n * S);
+    nn->nn__vector__attention_hyper_connection_post_fp32((float*)(uintptr_t)gs, (const float*)(uintptr_t)gs, (const uint16_t*)(uintptr_t)conv,
+                                                         (const float*)(uintptr_t)diff, n * S, 2u);
+    nn->nn__matrix__rmsnorm_fp32_fp16_fp16((uint16_t*)(uintptr_t)(hist + 2u * first * S), (const float*)(uintptr_t)gs,
+                                           (const uint16_t*)(uintptr_t)t.at[AI_QWEN_4__LT__NN], H, n * M, M, eps, over);
+    /* the dilated convolution, the earliest tap first: rows `from … n` take the tap, their earlier rows `lag` before them */
+    for (uint64_t tap = 0u; tap < T; ++tap) {
+        const uint64_t lag = (T - 1u - tap) * DIL, from = lag > first ? lag - first : 0u;
+        if (from >= n) continue;
+        const uint64_t m = n - from;
+        nn->nn__matrix__copy((uint16_t*)(uintptr_t)rep, S, (const uint16_t*)(uintptr_t)t.at[AI_QWEN_4__LT__NTAP + (unsigned)tap], 0u, S, m);
+        nn->nn__vector__pointwise_multiply_fp16_fp16_fp16((uint16_t*)(uintptr_t)ct, (const uint16_t*)(uintptr_t)(hist + 2u * (first + from - lag) * S),
+                                                         (const uint16_t*)(uintptr_t)rep, m * S, over);
+        nn->nn__vector__add_fp16_fp16_fp16((uint16_t*)(uintptr_t)(conv + 2u * from * S), (const uint16_t*)(uintptr_t)(conv + 2u * from * S),
+                                           (const uint16_t*)(uintptr_t)ct, m * S, over);
+    }
+    /* silu against ones, added into every stream of every row */
+    nn->nn__matrix__copy((uint16_t*)(uintptr_t)rep, S, (const uint16_t*)(uintptr_t)ones, 0u, S, n);
+    nn->nn__vector__silu_multiply((uint16_t*)(uintptr_t)ct, (const uint16_t*)(uintptr_t)conv, (const uint16_t*)(uintptr_t)rep, n * S, over);
+    nn->nn__vector__attention_hyper_connection_post_fp32((float*)(uintptr_t)chunk, (const float*)(uintptr_t)chunk, (const uint16_t*)(uintptr_t)ct,
+                                                         (const float*)(uintptr_t)add, n * S, 1u);
+    return nn_abi__answer__operand(&argv[0]);
+}
+
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_4__gated_pre__zzabi_adapter, ai_qwen_4__gated_pre__zzabi_apply)
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_4__attention__zzabi_adapter, ai_qwen_4__attention__zzabi_apply)
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_4__deltanet__zzabi_adapter,  ai_qwen_4__deltanet__zzabi_apply)
@@ -785,5 +890,6 @@ SYS__ENGINE__ABI__BRIDGE(ai_qwen_4__attention_rows__zzabi_adapter, ai_qwen_4__at
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_4__shared_rows__zzabi_adapter,    ai_qwen_4__shared_rows__zzabi_apply)
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_4__route_rows__zzabi_adapter,     ai_qwen_4__route_rows__zzabi_apply)
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_4__route__zzabi_adapter,          ai_qwen_4__route__zzabi_apply)
+SYS__ENGINE__ABI__BRIDGE(ai_qwen_4__ngram_rows__zzabi_adapter,     ai_qwen_4__ngram_rows__zzabi_apply)
 
 #endif /* SILVANN__PACKAGES_AI_QWEN_4_CPU_OPCODES_LAYER__ABI_CUH */

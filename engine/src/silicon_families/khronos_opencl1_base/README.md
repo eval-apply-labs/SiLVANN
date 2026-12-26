@@ -120,6 +120,22 @@ downs of 5120 × 17408 181–187 us against 149–154, the 35B's MoE gate and up
 thirty-two lanes and the partials gathered to one lane were each slower (▶
 `measurements/2026-12-19_nn290_opencl1_precision.md`).
 
+**A's prompt GEMM on Intel's matrix engines (XMX, 2026-12-19).** Where the card's OpenCL names
+`cl_intel_subgroup_matrix_multiply_accumulate` (an Arc), the program is built with the XMX kernels and A's GEMM doors
+(`…_grouped_pairs_int8_tq4_…`, `nn__expert__rows_sum_int8_tq4`) take them: A's row is an integer, the engine's int8
+product-sum (`intel_sub_group_i8_i8_matrix_mad_k32`, a sub-group of 16) is that integer exactly in any order, and the float
+steps after it are nn's — nn's bytes by construction; every group of a call one launch, its pairs quantised in one before
+it. The float GEMMs stay off the engines: their sums are nn's order, which an engine's rounding is not. `MEASURED` on an Arc
+Pro B70 (the door bench 776 · 0, 463 dumps the same bytes as without, nn's verbs 321 · 0): the gates and ups 3 – 5× the
+family's own GEMM, the downs 0.9 – 2.3× (▶ `measurements/2026-12-19_arc_xmx_gemm_b70.md`).
+
+**The fast GEMM on the same engines (NN-311, 2026-12-19).** nn's `nn__matrix__matrix_multiply_fast_fp16_fp16_fp16` and
+`…_tq8_tqfp16_fp16` — halves summed in fp32 in the hardware's order, held to nn's body within a bound rather than to the bit —
+are answered on an Arc's engines (`intel_sub_group_f16_f16_matrix_mad_k16`, a sub-group an item, every column, so one call gives
+the same bits every time), nn's body elsewhere. Nothing that ships calls them; an internal arm sends the 8-bit prompt GEMM there.
+`MEASURED` on an Arc Pro B70: the Qwen 3.5 4B's prompt 207 → 519 positions/s with the arm, HF's checks 6 · 0, a repeat bit for
+bit (▶ `measurements/2026-12-19_fast_gemm_b70.md`).
+
 **GLM's small doors and the sampler's top k (NN-137, 2026-10-28),** each nn's card body to the bit. A site's `pre` at four
 streams (halves and floats), its mix's Sinkhorn steps in the first lane's registers where nn's body sizes its arrays by
 the streams it is handed; the map's logits, a lane's sixteen reads in flight; KDA's step a row, a lane's column in its

@@ -28,7 +28,7 @@ set -euo pipefail
 
 ACTION=setup; CARD=""; DATA="$HOME/SiLVANN"; PORT=""; NAME=silvann; ENGINE=""; DRY=0; SEARCH=1; OWN_IMAGE=""; PRIVATE=0
 IMAGE_BASE=ghcr.io/eval-apply-labs/silvann
-MAJOR=3                 # the major version whose newest release the images follow (:3-amd, :3-nvidia)
+MAJOR=4                 # the major version whose newest release the images follow (:4-amd, :4-nvidia)
 while [ $# -gt 0 ]; do
     case "$1" in
         setup|update|stop|start) ACTION=$1 ;;

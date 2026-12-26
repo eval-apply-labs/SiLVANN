@@ -13,6 +13,12 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "includes.cuh"   /* which cards are this family's */
+/* ⭐ THE CALLING THREAD'S QUEUED WORD (⚖ 2026-12-24, ▶ sys's `sys__release_defer`): set whenever this family queues work on
+ *   a card for the calling thread — a launch, a fill, a copy queued — so the verb that called knows it returned before the
+ *   card did its work; the engine clears it. A thread's, as a launch is the calling thread's — `thread_local`, as nvcc's
+ *   host compiler on Windows (MSVC) has no `__thread`. */
+static thread_local uint32_t nvidia_cuda12__zzpackage_queued = 0u;
+static inline uint32_t* sys_nvidia_cuda12__device__queued_word(void) { return &nvidia_cuda12__zzpackage_queued; }
 
 
 /* ⭐ NO MORE THAN THE CARD HAS FREE. Windows' driver — and WSL2's, through it — lets `cudaMalloc` succeed past the card's
@@ -26,14 +32,32 @@ static inline bool sys_nvidia_cuda12__memory__allocate(void** at, size_t bytes) 
     if (bytes >= ((size_t)1 << 20) && cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && bytes > free_bytes) return false;
     return cudaMalloc(at, bytes) == cudaSuccess;
 }
-static inline void sys_nvidia_cuda12__memory__free(void* at)           { if (at) (void)cudaFree(at); }
-static inline bool sys_nvidia_cuda12__memory__zero(void* at, size_t bytes) { return cudaMemset(at, 0, bytes) == cudaSuccess; }
+/* What the overrides keep of a buffer — a tq8 matrix's staged int8 levels (▶ overrides/int8_fast.cuh) — dropped as the buffer is
+ *   freed or its bytes are written again: the first hook is told the address being freed, before it goes; the second the span
+ *   a copy from the host is about to write (a region's carved span is handed out again with no free, ▶ sys's `cpu/region.cuh`). */
+typedef void (*nvidia_cuda12__released_hook)(void* at);
+static nvidia_cuda12__released_hook nvidia_cuda12__zzpackage_released = 0;
+typedef void (*nvidia_cuda12__written_hook)(const void* at, size_t bytes);
+static nvidia_cuda12__written_hook nvidia_cuda12__zzpackage_written = 0;
+static inline void nvidia_cuda12__zzprivate_writing(const void* at, size_t bytes) {
+    if (nvidia_cuda12__zzpackage_written) nvidia_cuda12__zzpackage_written(at, bytes);
+}
+static inline void sys_nvidia_cuda12__memory__free(void* at) {
+    if (!at) return;
+    if (nvidia_cuda12__zzpackage_released) nvidia_cuda12__zzpackage_released(at);
+    (void)cudaFree(at);
+}
+static inline bool sys_nvidia_cuda12__memory__zero(void* at, size_t bytes) {
+    nvidia_cuda12__zzpackage_queued = 1u;
+    return cudaMemset(at, 0, bytes) == cudaSuccess;
+}
 
 static inline bool sys_nvidia_cuda12__memory__read(void* to, const void* from, size_t bytes) {
     return cudaMemcpy(to, from, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
 static inline bool sys_nvidia_cuda12__memory__write(void* to, const void* from, size_t bytes) {
+    nvidia_cuda12__zzprivate_writing(to, bytes);
     return cudaMemcpy(to, from, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
@@ -60,13 +84,112 @@ static inline bool sys_nvidia_cuda12__device__completed(void) {
     return waited;
 }
 
+/* ── ⭐ THE STEPS: WHAT THE LATE RELEASER FREES A CARD'S REGION BY (v4 part 3, M4; ▶ sys's `cpu/region.cuh`) ──────────────
+ * A step is an event recorded on each queue of the bound card after what that queue holds — its compute queue (the null
+ * stream every launch and copy of this family takes) and each side channel open on it — numbered from 1 a card; step k is
+ * reached once every one of its events is. A card keeps its steps in a ring: `completed` asks the oldest's events with
+ * `cudaEventQuery`, which never waits, and moves on while they are reached; a step past the ring's room waits for the
+ * oldest first. A card with more side channels open than the steps follow answers no steps (its releases wait for the
+ * whole card). `MEASURED` by the Precision (5060 Ti, measurements/2026-12-23_part3_r2_cuda_precision.md): an event recorded
+ * and queried after a launch +0.43 µs, a value the queue writes into mapped RAM and the host reads +1.25 µs. Compiled on
+ * node03 (CUDA 12.9), run on no card there. */
+#define NVIDIA_CUDA12__ZZPRIVATE_STEPS     64u
+#define NVIDIA_CUDA12__ZZPRIVATE_CHANNELS  15u
+typedef struct nvidia_cuda12__card_steps {
+    cudaStream_t channel[NVIDIA_CUDA12__ZZPRIVATE_CHANNELS];                           /* the side channels open on it */
+    unsigned    channels;
+    bool        untracked;                                    /* a side channel opened past the room the steps follow */
+    cudaEvent_t  event[NVIDIA_CUDA12__ZZPRIVATE_STEPS][1u + NVIDIA_CUDA12__ZZPRIVATE_CHANNELS];
+    unsigned    events[NVIDIA_CUDA12__ZZPRIVATE_STEPS];                           /* how many events each step recorded */
+    uint64_t    marked;                                                                 /* the last step numbered */
+    uint64_t    reached;                                                                /* the last step known reached */
+} nvidia_cuda12__card_steps;
+static nvidia_cuda12__card_steps nvidia_cuda12__zzprivate_steps[NVIDIA_CUDA12__ZZPRIVATE_DEVICES_SEEN];
+static sys_os__lock nvidia_cuda12__zzprivate_steps_lock = SYS_OS__LOCK_INIT;
+
+/* The steps of the card the calling thread is on, or 0. */
+static inline nvidia_cuda12__card_steps* nvidia_cuda12__zzprivate_steps_here(void) {
+    int d = -1;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= NVIDIA_CUDA12__ZZPRIVATE_DEVICES_SEEN) return 0;
+    return &nvidia_cuda12__zzprivate_steps[d];
+}
+
 static inline bool sys_nvidia_cuda12__side_channel__open(void** channel) {
-    return cudaStreamCreateWithFlags((cudaStream_t*)channel, cudaStreamNonBlocking) == cudaSuccess;
+    if (cudaStreamCreateWithFlags((cudaStream_t*)channel, cudaStreamNonBlocking) != cudaSuccess) return false;
+    nvidia_cuda12__card_steps* s = nvidia_cuda12__zzprivate_steps_here();
+    if (s != 0) {
+        sys_os__lock__take(&nvidia_cuda12__zzprivate_steps_lock);
+        if (s->channels < NVIDIA_CUDA12__ZZPRIVATE_CHANNELS) s->channel[s->channels++] = (cudaStream_t)*channel;
+        else s->untracked = true;
+        sys_os__lock__give(&nvidia_cuda12__zzprivate_steps_lock);
+    }
+    return true;
 }
 
 static inline void sys_nvidia_cuda12__side_channel__close(void* channel) {
-    if (channel) (void)cudaStreamDestroy((cudaStream_t)channel);
+    if (!channel) return;
+    sys_os__lock__take(&nvidia_cuda12__zzprivate_steps_lock);
+    for (int d = 0; d < NVIDIA_CUDA12__ZZPRIVATE_DEVICES_SEEN; ++d) {
+        nvidia_cuda12__card_steps* s = &nvidia_cuda12__zzprivate_steps[d];
+        for (unsigned i = 0u; i < s->channels; ++i)
+            if (s->channel[i] == (cudaStream_t)channel) { s->channel[i] = s->channel[--s->channels]; break; }
+    }
+    sys_os__lock__give(&nvidia_cuda12__zzprivate_steps_lock);
+    (void)cudaStreamDestroy((cudaStream_t)channel);
 }
+
+/* The oldest step not known reached, waited for (`wait`) or asked (no wait): true once it is reached. Under the lock. */
+static inline bool nvidia_cuda12__zzprivate_step_reached(nvidia_cuda12__card_steps* s, bool wait) {
+    const unsigned k = (unsigned)((s->reached + 1u) % NVIDIA_CUDA12__ZZPRIVATE_STEPS);
+    for (unsigned j = 0u; j < s->events[k]; ++j) {
+        const cudaError_t e = wait ? cudaEventSynchronize(s->event[k][j]) : cudaEventQuery(s->event[k][j]);
+        if (e == cudaErrorNotReady) return false;
+    }
+    s->reached += 1u;
+    return true;
+}
+static inline bool sys_nvidia_cuda12__step__mark(uint64_t* step) {
+    nvidia_cuda12__card_steps* s = nvidia_cuda12__zzprivate_steps_here();
+    if (s == 0) return false;
+    sys_os__lock__take(&nvidia_cuda12__zzprivate_steps_lock);
+    bool marked = !s->untracked;
+    if (marked && s->marked - s->reached >= NVIDIA_CUDA12__ZZPRIVATE_STEPS - 1u)
+        (void)nvidia_cuda12__zzprivate_step_reached(s, true);                  /* the ring full: its oldest waited for */
+    const unsigned k = (unsigned)((s->marked + 1u) % NVIDIA_CUDA12__ZZPRIVATE_STEPS);
+    unsigned n = 0u;
+    for (unsigned q = 0u; marked && q <= s->channels; ++q, ++n) {
+        if (s->event[k][n] == 0 && cudaEventCreateWithFlags(&s->event[k][n], cudaEventDisableTiming) != cudaSuccess) {
+            s->event[k][n] = 0;
+            marked = false;
+        }
+        if (marked) marked = cudaEventRecord(s->event[k][n], q == 0u ? (cudaStream_t)0 : s->channel[q - 1u]) == cudaSuccess;
+    }
+    if (marked) {
+        s->events[k] = n;
+        s->marked += 1u;
+        *step = s->marked;
+    }
+    sys_os__lock__give(&nvidia_cuda12__zzprivate_steps_lock);
+    return marked;
+}
+static inline bool sys_nvidia_cuda12__step__completed(uint64_t* step) {
+    nvidia_cuda12__card_steps* s = nvidia_cuda12__zzprivate_steps_here();
+    if (s == 0) return false;
+    sys_os__lock__take(&nvidia_cuda12__zzprivate_steps_lock);
+    while (s->reached < s->marked && nvidia_cuda12__zzprivate_step_reached(s, false)) {}
+    *step = s->reached;
+    sys_os__lock__give(&nvidia_cuda12__zzprivate_steps_lock);
+    return true;
+}
+static inline bool sys_nvidia_cuda12__step__wait(uint64_t step) {
+    nvidia_cuda12__card_steps* s = nvidia_cuda12__zzprivate_steps_here();
+    if (s == 0) return false;
+    sys_os__lock__take(&nvidia_cuda12__zzprivate_steps_lock);
+    while (s->reached < step && s->reached < s->marked) (void)nvidia_cuda12__zzprivate_step_reached(s, true);
+    sys_os__lock__give(&nvidia_cuda12__zzprivate_steps_lock);
+    return true;
+}
+
 
 static inline bool sys_nvidia_cuda12__side_channel__read(void* to, const void* from, size_t bytes, void* channel) {
     return cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToHost, (cudaStream_t)channel) == cudaSuccess
@@ -74,6 +197,7 @@ static inline bool sys_nvidia_cuda12__side_channel__read(void* to, const void* f
 }
 
 static inline bool sys_nvidia_cuda12__side_channel__write(void* to, const void* from, size_t bytes, void* channel) {
+    nvidia_cuda12__zzprivate_writing(to, bytes);
     return cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, (cudaStream_t)channel) == cudaSuccess
         && cudaStreamSynchronize((cudaStream_t)channel) == cudaSuccess;
 }
@@ -206,9 +330,12 @@ static inline void sys_nvidia_cuda12__mark__close(void* mark) { if (mark) (void)
 static inline bool sys_nvidia_cuda12__mark__record(void* mark) { return cudaEventRecord((cudaEvent_t)mark, 0) == cudaSuccess; }
 static inline bool sys_nvidia_cuda12__mark__wait(void* mark) { return cudaStreamWaitEvent(0, (cudaEvent_t)mark, 0) == cudaSuccess; }
 static inline bool sys_nvidia_cuda12__side_channel__write_queued(void* to, const void* from, size_t bytes, void* channel) {
+    nvidia_cuda12__zzprivate_writing(to, bytes);
+    nvidia_cuda12__zzpackage_queued = 1u;
     return cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, (cudaStream_t)channel) == cudaSuccess;
 }
 static inline bool sys_nvidia_cuda12__side_channel__read_queued(void* to, const void* from, size_t bytes, void* channel) {
+    nvidia_cuda12__zzpackage_queued = 1u;
     return cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToHost, (cudaStream_t)channel) == cudaSuccess;
 }
 static inline bool sys_nvidia_cuda12__side_channel__mark_record(void* mark, void* channel) {
@@ -227,5 +354,26 @@ static inline void sys_nvidia_cuda12__file__close(uint64_t handle) { sys_base__f
 static inline bool sys_nvidia_cuda12__file__read(uint64_t handle, uint64_t offset, uint64_t bytes, void* to) {
     return sys_base__file__read_through(handle, offset, bytes, to, sys_nvidia_cuda12__memory__write);
 }
+
+/* ── A REGION OF THE CARD'S MEMORY (v4 part 3, R2; ▶ sys's `contracts/abi/gpu.cuh`) ────────────────────────────────────
+ * What the bound card has free and in all, the largest one allocation — `cudaMalloc` takes the whole card at once, so a
+ * region is one piece — and the alignment its allocations start on (`textureAlignment`, 256 at least). A piece is one
+ * `sys_nvidia_cuda12__memory__allocate`, so a region past what `cudaMemGetInfo` says is free is refused as any allocation
+ * is (Windows' driver would place it partly in the PC's RAM). The free wait: `cudaDeviceSynchronize`, every stream of the
+ * card — nn's launches and the side channels' copies. */
+static inline bool sys_nvidia_cuda12__memory__card_room(uint64_t* free_bytes, uint64_t* total_bytes, uint64_t* piece_most,
+                                                        uint64_t* alignment) {
+    size_t free_now = 0u, total = 0u;
+    int d = -1;
+    cudaDeviceProp p;
+    if (cudaMemGetInfo(&free_now, &total) != cudaSuccess || cudaGetDevice(&d) != cudaSuccess
+        || cudaGetDeviceProperties(&p, d) != cudaSuccess) return false;
+    *free_bytes = (uint64_t)free_now;
+    *total_bytes = (uint64_t)total;
+    *piece_most = (uint64_t)total;
+    *alignment = p.textureAlignment > 256u ? (uint64_t)p.textureAlignment : 256u;
+    return true;
+}
+static inline bool sys_nvidia_cuda12__device__idle(void) { return cudaDeviceSynchronize() == cudaSuccess; }
 
 #endif /* SILVANN__SILICON_FAMILIES_NVIDIA_CUDA12_SYS_CUH */

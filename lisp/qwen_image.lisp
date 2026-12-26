@@ -50,5 +50,5 @@
 (defun (denoise steps)
   (let ((s 0))
     (ai_qwen_image__time sinusoids 0 modulation 0 scale QG)
-    (while '(< s steps) '(begin (step s) (set! s (+ s 1))))
+    (while '(< s steps) '(begin (step s) (sys__release_defer__release_queue) (set! s (+ s 1))))   ; a step's deferred holds
     (type latents)))

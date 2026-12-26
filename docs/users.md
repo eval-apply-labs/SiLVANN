@@ -99,7 +99,8 @@ removed or wiped — `silvann data <folder>` names another, and the installer, r
 not through `silvann`, reads the folder from `SILVANN_DATA` — which, when it is set, also wins over `silvann data`.
 
 **By hand:** you need Python 3.10 or newer with its headers (`python3-dev` on Debian and Ubuntu), `g++`, for AMD cards ROCm's `hipcc` (`/opt/rocm/bin/hipcc`), and for NVIDIA cards CUDA
-12's `nvcc` — found on the `PATH`, or named by `SILVANN_NVCC=/usr/local/cuda-12.9/bin/nvcc`.
+12's `nvcc` — found on the `PATH`, or named by `SILVANN_NVCC=/usr/local/cuda-12.9/bin/nvcc`. For the DGX Spark's GB10 (sm_121)
+use CUDA 13.0's (`SILVANN_NVCC=/usr/local/cuda-13.0/bin/nvcc`): 13.3's `ptxas` runs out of memory building NVIDIA's family for it.
 
 ```bash
 python3 -m venv venv

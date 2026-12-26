@@ -111,7 +111,11 @@ static __device__ SYS__NOINLINE void nn_abi__package__init(sys__heap_node* base,
      * ⛳ AND IT IS INSIDE THE SAME `VALUE_INT` GUARD, which is the same ruling both halves obey: a package
      * with no span carves nothing and names no arena and stands up anyway — the `e.boot()` case the whole
      * device suite runs in. What refuses later is an allocation, where there is something to say. */
-    if (room.dtype == SYS__KIND__VALUE_INT
+    /* ⭐ A SECTION NAMING NO ARENA STANDS NONE (v4 part 3, M4): its program makes the element cache over a region
+     *   (`nn__element_cache__create`), and the cartridge begins where the buffers ended. */
+    const bool arena_named = sys__settings__value(sys__settings__published(), (const uint8_t*)NN__EXPERT__KEY_ARENA,
+                                                  sizeof(NN__EXPERT__KEY_ARENA) - 1ull) != 0ull;
+    if (room.dtype == SYS__KIND__VALUE_INT && arena_named
         && !nn__expert__zzpackage_stand_arena(after_buffers,
                                               room.args[SYS__PACKAGE__HATCH_AT],
                                               room.args[SYS__PACKAGE__HATCH_BYTES])) {
@@ -129,7 +133,7 @@ static __device__ SYS__NOINLINE void nn_abi__package__init(sys__heap_node* base,
      * package with no span carves nothing and holds no conversation and stands up anyway. */
     if (room.dtype == SYS__KIND__VALUE_INT) {
         uint64_t after_cartridge = 0ull;
-        if (!nn__cartridge__zzpackage_carve(nn__expert__arena_at() + nn__expert__arena_bytes(),
+        if (!nn__cartridge__zzpackage_carve(arena_named ? nn__expert__arena_at() + nn__expert__arena_bytes() : after_buffers,
                                             room.args[SYS__PACKAGE__HATCH_AT],
                                             room.args[SYS__PACKAGE__HATCH_BYTES],
                                             &after_cartridge)) {
@@ -514,7 +518,14 @@ static inline bool nn__package__host_init(const char* config, uint64_t length, s
     }
     /* ⛔ A RAM POOL WITH NO CARD POOL HAS NOTHING TO FEED — RAM classes ride on a span, never alone. */
     if (spoken == 0u) return ram_said != SYS__SETTINGS__READ_FOUND;   /* no nn key anywhere: no span, and that stands */
-    if (spoken != NN__PACKAGE__SPAN_TERMS) return false;   /* half a span is a mistake, not a default */
+    /* ⭐ NO BUFFER CLASS IS NOT HALF A SPAN (v4 part 3, M4): a program that carves its buffers from regions boots a section
+     *   naming none — the arena, the cartridges and the layers' kinds said, the classes not — and nn then hands out no
+     *   buffer (a take refuses, NBNP). Any other term missing is still half a span. */
+    const unsigned unclassed = said[0] == SYS__SETTINGS__READ_ABSENT ? 1u : 0u;
+    /* ⭐ AND NO ARENA, the same (v4 part 3, M4): a program that makes its element cache over a region
+     *   (`nn__element_cache__create`) boots a section naming no arena and no collection. */
+    const unsigned unarenaed = said[1] == SYS__SETTINGS__READ_ABSENT ? 1u : 0u;
+    if (spoken + unclassed + unarenaed != NN__PACKAGE__SPAN_TERMS) return false;   /* half a span is a mistake, not a default */
 
     if (fullattn != 0ull && per_layer > 0xFFFFFFFFFFFFFFFFull / fullattn) return false;
     uint64_t want = 0ull;

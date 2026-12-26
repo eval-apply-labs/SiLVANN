@@ -13,7 +13,7 @@ static inline uint64_t nn__hyper__zzprivate_pre_operands(const sys__heap_node* a
                                                          uint64_t* room, uint64_t* hidden, uint64_t* mult, uint64_t* iters) {
     if (argc != 11u) return SYS__OPCODES__FAULT_ARITY;
     for (unsigned i = 0u; i < 6u; ++i)
-        if (!nn__primitives__room(&argv[i], &at[i], &room[i])) return SYS__OPCODES__FAULT_TYPE;
+        if (!nn__primitives__room(&argv[i], &at[i], &room[i])) return nn__primitives__room_refusal(&argv[i], SYS__OPCODES__FAULT_TYPE);
     if (argv[6].dtype != SYS__KIND__VALUE_INT || argv[7].dtype != SYS__KIND__VALUE_INT || argv[8].dtype != SYS__KIND__VALUE_INT
      || argv[9].dtype != SYS__KIND__VALUE_FLOAT || argv[10].dtype != SYS__KIND__VALUE_FLOAT)
         return SYS__OPCODES__FAULT_TYPE;
@@ -71,7 +71,7 @@ static inline uint64_t nn__hyper__zzprivate_post_operands(const sys__heap_node* 
                                                           uint64_t* room, uint64_t* hidden, uint64_t* mult) {
     if (argc != 6u) return SYS__OPCODES__FAULT_ARITY;
     for (unsigned i = 0u; i < 4u; ++i)
-        if (!nn__primitives__room(&argv[i], &at[i], &room[i])) return SYS__OPCODES__FAULT_TYPE;
+        if (!nn__primitives__room(&argv[i], &at[i], &room[i])) return nn__primitives__room_refusal(&argv[i], SYS__OPCODES__FAULT_TYPE);
     if (argv[4].dtype != SYS__KIND__VALUE_INT || argv[5].dtype != SYS__KIND__VALUE_INT) return SYS__OPCODES__FAULT_TYPE;
     *hidden = argv[4].args[0]; *mult = argv[5].args[0];
     if (*hidden == 0ull || *hidden > (1ull << 24) || *mult == 0ull || *mult > NN__HYPER__MULT_MAX) return SYS__OPCODES__FAULT_TYPE;

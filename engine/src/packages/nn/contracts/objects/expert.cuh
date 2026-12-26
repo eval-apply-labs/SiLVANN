@@ -4,6 +4,7 @@
 /* What this file needs, named where a reader — and an editor — can follow it. */
 #include "../../../sys/contracts/objects/heap.cuh"
 #include "../../../sys/contracts/objects/package.cuh"
+#include "element_cache.cuh"                       /* the element cache an object: its words, its modes and fault words */
 #define NN__EXPERT__FAULT_CONFIG  0x4E454346ull   /* "NECF" — the card cannot read what the host summed */
 #define NN__EXPERT__FAULT_ROOM    0x4E45524Dull   /* "NERM" — the arena does not fit what is left       */
 
@@ -532,6 +533,7 @@ typedef struct nn__expert_tier {
 #define NN__WEIGHTS__STAMP  4u   /* the stamp a value written here must carry, or 0 — ▶ `result.cuh`  */
 #define NN__WEIGHTS__OWNER  5u   /* the owning worker plus one, or 0 — ▶ NN__BUFFER__OWNER            */
 #define NN__WEIGHTS__NODES  2u   /* the head, and one node holding the words above                    */
+
 
 /* ⛳ A SHAPE THE OPERANDS CANNOT HOLD, kept apart from `FAULT_ROOM` (the arena) and `FAULT_BOUNDS`-style
  * codes elsewhere: the caller gave `rows`/`cols` that do not fit the buffers it also gave, which is a

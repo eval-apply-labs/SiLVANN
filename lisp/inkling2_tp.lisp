@@ -79,6 +79,7 @@
     (run_group LOOP_TO LAYERS (+ LOOP_FROM (* 3 (- LOOP_TO LOOP_FROM))) pos ring_row)
     (set! card 1)
     (while '(< card CARDS) '(begin (sys__answer__wait (nth TP_ASKED card)) (set! card (+ card 1))))
+    (sys__release_defer__release_queue)                ; a token's deferred holds, card 0's (▶ sys's `sys__release_defer`)
     (type stream)))
 
 
@@ -112,6 +113,7 @@
                 (nth (nth APPLICATION_TABLES_OF (sys__worker__id)) (nth TP_A (sys__worker__id))) (nth WORK_OF (sys__worker__id))
                 (nth ROUTED_OF (sys__worker__id)))
               (sys__node_array__set TP_A (sys__worker__id) (+ (nth TP_A (sys__worker__id)) 1))))
+    (sys__release_defer__release_queue)                ; this card's deferred holds, a token's or a chunk's (▶ sys's `sys__release_defer`)
     (type stream)))
 
 
@@ -162,6 +164,7 @@
     (nn__vector__copy (part states_rows (- row_count 1) STATES_HALVES) states)
     (set! card 1)
     (while '(< card CARDS) '(begin (sys__answer__wait (nth TP_ASKED card)) (set! card (+ card 1))))
+    (sys__release_defer__release_queue)                ; a chunk's deferred holds, card 0's
     (type stream_rows)))
 
 ;; every other card: zeros where card 0 has the chunk's embeddings, the group's reduce of them its rows, then the
@@ -202,6 +205,7 @@
                 (nth (nth APPLICATION_TABLES_OF (sys__worker__id)) (nth TP_A (sys__worker__id))) (nth WORK_ROWS_OF (sys__worker__id))
                 (nth ROUTED_ROWS_OF (sys__worker__id)) (nth TP_N 0))
               (sys__node_array__set TP_A (sys__worker__id) (+ (nth TP_A (sys__worker__id)) 1))))
+    (sys__release_defer__release_queue)                ; this card's deferred holds, a token's or a chunk's (▶ sys's `sys__release_defer`)
     (type stream)))
 
 ;; ── a prompt read layer-major over the group (`stream`, ⚖ 2026-11-30 *"the setup is the same as the single card one as

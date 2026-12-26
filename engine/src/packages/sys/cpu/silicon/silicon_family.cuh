@@ -164,6 +164,27 @@ static inline bool sys__side_channel__mark_record(sys__silicon_family__id family
 static inline bool sys__mark__reached(sys__silicon_family__id family, void* mark)
     { SYS__SILICON__ZZPRIVATE_DOOR(sys__mark__reached, false)               return d->sys__mark__reached(mark); }
 
+/* ⭐ A CARD'S MEMORY AS REGIONS (v4 part 3, R2): what a region of the bound card is made of, and the wait its release
+ * makes. A family without them answers false: no card regions there. */
+static inline bool sys__memory__card_room(sys__silicon_family__id family, uint64_t* free_bytes, uint64_t* total_bytes,
+                                          uint64_t* piece_most, uint64_t* alignment)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__memory__card_room, false)           return d->sys__memory__card_room(free_bytes, total_bytes, piece_most, alignment); }
+static inline bool sys__device__idle(sys__silicon_family__id family)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__device__idle, false)                return d->sys__device__idle(); }
+/* ⭐ THE BOUND DEVICE'S STEPS (v4 part 3, M4): a mark after what is queued, numbered; the last reached, asked without
+ * waiting; one waited for — what the late releaser frees a card region by (▶ `cpu/region.cuh`). False where a family
+ * has no marks. */
+static inline bool sys__step__mark(sys__silicon_family__id family, uint64_t* step)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__step__mark, false)                  return d->sys__step__mark(step); }
+static inline bool sys__step__completed(sys__silicon_family__id family, uint64_t* step)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__step__completed, false)             return d->sys__step__completed(step); }
+static inline bool sys__step__wait(sys__silicon_family__id family, uint64_t step)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__step__wait, false)                  return d->sys__step__wait(step); }
+/* ⭐ THE CALLING THREAD'S QUEUED WORD (▶ `sys__release_defer`): set by the family whenever it queues work on a card; null
+ * where it queues none. */
+static inline uint32_t* sys__device__queued_word(sys__silicon_family__id family)
+    { SYS__SILICON__ZZPRIVATE_DOOR(sys__device__queued_word, 0)             return d->sys__device__queued_word(); }
+
 /* How many devices of a family this machine has, as its family counts them; zero with no family. */
 static inline uint32_t sys__device__count(sys__silicon_family__id family)
     { SYS__SILICON__ZZPRIVATE_DOOR(sys__device__count, 0u)                  return d->sys__device__count(); }

@@ -2,6 +2,7 @@
 #define SILVANN__PACKAGES_AI_QWEN_3_CPU_OPCODES_PREFILL__ABI_CUH
 
 /* What this file needs, named where a reader — and an editor — can follow it. */
+#include <stdlib.h>                                /* the round's host lists: malloc, free */
 #include "../../../../operating_systems/os.cuh"   /* the streaming's own clock: the system's */
 #include "../../../nn/cpu/doors.cuh"            /* nn's doors, launched on the worker's silicon */
 #include "../../../nn/cpu/expert__header.cuh"   /* where a routed expert's slot is */
@@ -49,11 +50,6 @@ static bool ai_qwen_3__prefill__zzprivate_positions(const sys__heap_node* argv, 
     if ((argc != 7u && argc != 8u) || argv[6].dtype != SYS__KIND__VALUE_INT || !nn__primitives__room(&argv[5], positions, &room)) return false;
     *sections = argv[6].args[0];
     return rows <= room / 12u;
-}
-
-/* The bytes of `rows` rows of a matrix at width `d` and `cols` columns, and of their scales. */
-static uint64_t ai_qwen_3__prefill__zzprivate_codes(uint64_t d, uint64_t rows, uint64_t cols) {
-    return rows * nn__turboquant__row_bytes(d, cols);
 }
 
 /* `(ai_qwen_3__deltanet_rows x planes h1 rows [group])` -> `h1`, `rows` positions after the state's. ⭐ With a
@@ -513,7 +509,7 @@ static sys__heap_node ai_qwen_3__stream_counts__zzabi_apply(const sys__heap_node
 }
 
 /* One round of routed experts — `u` from `k · GROUP`, their slots in `slot_of` — over their picks: the gate_ups in
- * one launch, the swiglus and rotations over their rows (contiguous: listing order), each down into the sum. */
+ * one launch, the swiglus and rotations over their rows (contiguous: listing order), their downs into the sum in one. */
 static void ai_qwen_3__moe__zzprivate_round(const nn__dispatcher* nn, unsigned int* over, const uint64_t* slot_of, const uint64_t* first_at,
                                             const uint64_t* count_of, uint64_t k, uint64_t n_used, uint64_t up_lut, uint64_t dn,
                                             uint64_t dn_lut, uint64_t ed, uint64_t H, uint64_t I, uint64_t gu, uint64_t act, uint64_t actr,
@@ -532,12 +528,16 @@ static void ai_qwen_3__moe__zzprivate_round(const nn__dispatcher* nn, unsigned i
     nn->nn__matrix__silu_multiply((uint16_t*)(uintptr_t)(act + 2u * j0 * I), (const uint16_t*)(uintptr_t)(gu + 2u * j0 * 2u * I), jn, I, over);
     nn->nn__vector__hadamard_rotate((uint16_t*)(uintptr_t)(actr + 2u * j0 * I), (const uint16_t*)(uintptr_t)(act + 2u * j0 * I),
                            (const uint16_t*)(uintptr_t)signs, jn * I, over);
-    const uint64_t down_bytes = ai_qwen_3__prefill__zzprivate_codes(ed, H, I);
-    for (uint64_t u = u0; u < u1; ++u)
-        nn->nn__expert__rows_sum((float*)(uintptr_t)acc, (const uint8_t*)(uintptr_t)(slot_of[u] + dn), down_bytes,
-                               (const uint8_t*)(uintptr_t)(slot_of[u] + dn_lut), 2u * H, (const uint16_t*)(uintptr_t)actr,
-                               (const uint32_t*)(uintptr_t)(p_id + 8u * (at_down + first_at[u])), (const uint16_t*)(uintptr_t)wj,
-                               count_of[u], ed, H, I);
+    /* the round's downs in one call (▶ nn's `nn__expert__rows_sum_grouped`): each pick's sum its own row of `acc` */
+    nn__expert_groups dg = {};
+    for (uint64_t u = u0; u < u1; ++u) {
+        const uint64_t i = u - u0;
+        dg.codes[i] = slot_of[u] + dn; dg.luts[i] = slot_of[u] + dn_lut; dg.d[i] = ed; dg.out_rows[i] = H; dg.out_at[i] = 0u;
+        dg.pairs_at[i] = at_down + first_at[u]; dg.pairs[i] = count_of[u];
+    }
+    dg.count = u1 - u0;
+    nn->nn__expert__rows_sum_grouped((float*)(uintptr_t)acc, dg, (const uint16_t*)(uintptr_t)actr, (const uint32_t*)(uintptr_t)p_id,
+                                     (const uint16_t*)(uintptr_t)wj, I);
 }
 
 /* `(ai_qwen_3__moe_rows h1 planes out rows)` -> `out = h1 + MoE(h1)`, row by row, over the fused verb's table and
@@ -547,7 +547,21 @@ static void ai_qwen_3__moe__zzprivate_round(const nn__dispatcher* nn, unsigned i
  *   that order, so an expert's rows are contiguous; the shared expert's row for position `r` is `P + r`. Twelve
  *   experts a round: their gate_ups in one launch, their swiglus and rotations over their rows, each one's down
  *   weighted into the fp32 sum. The sum is rounded once onto `h1`. */
-static sys__heap_node ai_qwen_3__moe_rows__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+/* The round's host lists — the picks of a chunk's rows, `ROWS_MAX · TOP_K_MAX` at the most — on the heap, one block a call: at
+ * 1,024 rows they are about a megabyte, a Windows thread's whole stack. */
+typedef struct ai_qwen_3__round_lists {
+    uint64_t chosen[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+    uint16_t weight[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+    uint64_t used[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+    uint64_t first_at[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+    uint64_t count_of[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+    uint32_t all[2u * (2u * AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX + 4u * AI_QWEN_3__ROWS_MAX)];
+    uint16_t wlist[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+    uint64_t slot_of[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+    uint32_t ej[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+} ai_qwen_3__round_lists;
+static sys__heap_node ai_qwen_3__moe_rows__zzprivate_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx,
+                                                           ai_qwen_3__round_lists* lists) {
     if (argc != 4u) return sys__engine__abi__error(SYS__OPCODES__FAULT_ARITY);
     uint64_t h1_at = 0, h1_room = 0, out_at = 0, out_room = 0;
     if (!sys__heap_node__carries_reference(argv[1].dtype) || !sys__node_array__is(argv[1].args[0]) || argv[3].dtype != SYS__KIND__VALUE_INT
@@ -608,18 +622,19 @@ static sys__heap_node ai_qwen_3__moe_rows__zzabi_apply(const sys__heap_node* arg
     nn->nn__expert__rows((uint16_t*)(uintptr_t)logits, (const uint8_t*)(uintptr_t)at[AI_QWEN_3__MOE__ROUTER], room[AI_QWEN_3__MOE__ROUTER],
                        (const uint8_t*)(uintptr_t)at[AI_QWEN_3__MOE__ROUTER_LUT], room[AI_QWEN_3__MOE__ROUTER_LUT],
                        (const uint16_t*)(uintptr_t)normed, (const uint32_t*)(uintptr_t)p_id, T, v[AI_QWEN_3__MOE__ROUTER_D], E, H, over);
-    uint64_t chosen[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
-    uint16_t weight[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+    uint64_t* chosen = lists->chosen;
+    uint16_t* weight = lists->weight;
     if (!ai_qwen_3__table__zzpackage_top_k_rows(ctx, nn, landing, w, logits, E, K, T, chosen)
      || !sys__memory__read(ctx->family, weight, (const void*)(uintptr_t)w, (size_t)(2u * P)))
         return sys__engine__abi__error(NN__PRIMITIVES__FAULT_NO_DEVICE);
 
     /* ③ inverted: the experts used, in order of first use, each with its picks in listing order — its up pairs
      *   (row, j), its down pairs (j, row), and the weights in the same order */
-    uint64_t used[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX], first_at[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
-    uint64_t count_of[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
-    uint32_t all[2u * (2u * AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX + 4u * AI_QWEN_3__ROWS_MAX)];
-    uint16_t wlist[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+    uint64_t* used = lists->used;
+    uint64_t* first_at = lists->first_at;
+    uint64_t* count_of = lists->count_of;
+    uint32_t* all = lists->all;
+    uint16_t* wlist = lists->wlist;
     for (uint64_t r = 0u; r < T; ++r) { all[2u * r] = (uint32_t)r; all[2u * r + 1u] = (uint32_t)r; }
     uint64_t n_used = 0u, j = 0u;
     for (uint64_t p = 0u; p < P; ++p) {
@@ -681,7 +696,7 @@ static sys__heap_node ai_qwen_3__moe_rows__zzabi_apply(const sys__heap_node* arg
      *   the streamed prompt parted from the resident one until this order). */
     const uint64_t up_lut = v[AI_QWEN_3__MOE__EXPERT_UP_LUT], dn = v[AI_QWEN_3__MOE__EXPERT_DOWN], dn_lut = v[AI_QWEN_3__MOE__EXPERT_DOWN_LUT];
     const uint64_t rounds = (n_used + AI_QWEN_3__STREAM_GROUP - 1u) / AI_QWEN_3__STREAM_GROUP;
-    uint64_t slot_of[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+    uint64_t* slot_of = lists->slot_of;
     for (uint64_t u = 0u; u < n_used && !streams; ++u) {
         sys__heap_node me;
         if (!nn__expert__slot(layer, type, used[u], &me) || me.args[NN__EXPERT__SLOT_AT] == 0ull
@@ -716,7 +731,7 @@ static sys__heap_node ai_qwen_3__moe_rows__zzabi_apply(const sys__heap_node* arg
     if (masked) {
         if (!nn__primitives__fits(H, mroom[0]) || !nn__primitives__fits(E * I, mroom[1]) || mroom[2] < 8u * P)
             return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_TABLE);
-        uint32_t ej[AI_QWEN_3__ROWS_MAX * AI_QWEN_3__TOP_K_MAX];
+        uint32_t* ej = lists->ej;
         for (uint64_t u = 0u; u < n_used; ++u)
             for (uint64_t c = 0u; c < count_of[u]; ++c) ej[first_at[u] + c] = (uint32_t)used[u];
         if (!sys__memory__write(ctx->family, (void*)(uintptr_t)mk[2], ej, (size_t)(4u * P)))
@@ -737,6 +752,13 @@ static sys__heap_node ai_qwen_3__moe_rows__zzabi_apply(const sys__heap_node* arg
     }
     nn->nn__expert__rows_finish((uint16_t*)(uintptr_t)out_at, (float*)(uintptr_t)acc, (const uint16_t*)(uintptr_t)h1_at, T * H, over);
     return nn_abi__answer__operand(&argv[2]);
+}
+static sys__heap_node ai_qwen_3__moe_rows__zzabi_apply(const sys__heap_node* argv, unsigned argc, sys__engine__ctx* ctx) {
+    ai_qwen_3__round_lists* lists = (ai_qwen_3__round_lists*)malloc(sizeof(ai_qwen_3__round_lists));
+    if (lists == 0) return sys__engine__abi__error(AI_QWEN_3__MOE__FAULT_ROOM);
+    const sys__heap_node answer = ai_qwen_3__moe_rows__zzprivate_apply(argv, argc, ctx, lists);
+    free(lists);
+    return answer;
 }
 
 SYS__ENGINE__ABI__BRIDGE(ai_qwen_3__deltanet_rows__zzabi_adapter,  ai_qwen_3__deltanet_rows__zzabi_apply)

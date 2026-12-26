@@ -120,7 +120,7 @@
     X(PKG, SYS__KIND__COMPUTING_BASE,   sys__computing_base__zzpackage_never_release_internal,              \
       SYS__COMPUTING_BASE__NO_PROVIDER,  sys__heap_object__clone__default,                               \
       sys__heap_object__create_refusal,   2u)                                                            \
-    X(PKG, SYS__KIND__ERROR,            sys__heap_object__release__default,                                  \
+    X(PKG, SYS__KIND__ERROR,            sys__error__zzpackage_release_internal,                              \
       SYS__COMPUTING_BASE__OBJECTS,      sys__heap_object__clone__default,                               \
       sys__error__zzpackage_construct,   2u)                                                            \
     /* ⛳ TEXT HOLDS NOTHING, SO ITS RELEASE IS THE DEFAULT, and a program cannot build one: strings are */ \
@@ -195,6 +195,11 @@
     X(PKG, SYS__KIND__SUBLIST,          sys__sublist__zzpackage_release_internal,                           \
       SYS__COMPUTING_BASE__OBJECTS,      sys__list__zzpackage_clone_object,                                   \
       sys__heap_object__create_refusal,   SYS__SUBLIST__NODES)                                                \
+    /* ⛳ A REGION NAMES MEMORY OUTSIDE THE HEAP, and its release gives that memory back — a child its hold on its parent.  */ \
+    /*   A program asks `sys__memory__reserve`, `sys__memory__carve` or `sys__file__map` for one, never `create`.          */ \
+    X(PKG, SYS__KIND__MEMORY,           sys_base__region__zzpackage_release_internal,                       \
+      SYS__COMPUTING_BASE__OBJECTS,      sys__heap_object__clone__default,                               \
+      sys__heap_object__create_refusal,   SYS__MEMORY__NODES)                                                 \
     X(PKG, SYS__KIND__CHUNK_PROVIDER,   sys__heap_chunk__zzpackage_release_internal,                        \
       SYS__COMPUTING_BASE__NO_PROVIDER,  sys__heap_object__clone__default,                               \
       sys__heap_object__create_refusal,   0u)
