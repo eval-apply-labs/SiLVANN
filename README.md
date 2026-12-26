@@ -77,7 +77,7 @@ A model's tool draws with the picture model, opens subagents and keeps skills of
 
 ## Quick start
 
-Three ways in; each ends with the chat in your browser.
+Two ways in, and a third from source; each ends with the chat in your browser.
 
 ### Linux: a container (recommended)
 
@@ -110,43 +110,10 @@ saves them and ends everything it started ([`docs/users.md`](docs/users.md#the-p
 `SiLVANN.exe` and its libraries are signed by Eval Apply Consulting LTD, and Windows 11's Smart App Control lets them
 run.
 
-### Windows: the installer
+### From source, on Windows or Linux
 
-You need Python 3.11 to 3.14, Git and your card's driver; if Python or Git is missing, `winget install -e --id
-Python.Python.3.12` and `winget install -e --id Git.Git`, then open a new PowerShell. In PowerShell — your own, not an
-administrator's, which starts in Windows' own folder — in the folder SiLVANN should go under:
-
-```powershell
-curl.exe -fsSLO https://raw.githubusercontent.com/eval-apply-labs/SiLVANN/HEAD/install.ps1
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-The installer ends by asking for this machine's account: a name and a password of your own, SiLVANN's sign-in. Then,
-in a new PowerShell (the `silvann` command is on the path from there), `silvann ui`: the chat opens at
-http://localhost:8090 and you sign in; in **Options**, **Download models** fetches a model and **start** runs it. To update,
-`silvann update`; the models and the conversations stay.
-
-The libraries GitHub built for the release are signed by Eval Apply Consulting LTD from v1.0.0, and Windows 11's Smart
-App Control lets them load. Libraries built on the PC are not signed: where Smart App Control is on, some PCs let them
-load and others do not. `.\install.ps1 -FromSource` builds them on the PC, with Visual Studio's Build Tools and their
-Clang tools, and CUDA's toolkit for an NVIDIA card ([`docs/users.md`](docs/users.md#on-windows), which has the line that
-installs them).
-On Windows the model's shell starts switched off ([`docs/tools.md`](docs/tools.md#where-the-models-commands-reach)).
-
-### Linux, from source
-
-One line builds SiLVANN in `./silvann` for this machine's CPU and card, installs nothing system-wide, asks for no
-system password, and leaves a `silvann` command. It ends by asking for this machine's account — a name and a password
-of your own, SiLVANN's sign-in ([`docs/users.md`](docs/users.md#several-people-on-one-server-a-user-each)); `silvann ui`
-then opens the chat at http://localhost:8090, where you sign in and **Options** downloads a model and starts it:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/eval-apply-labs/SiLVANN/HEAD/install.sh | bash
-silvann ui
-```
-
-`silvann help` lists the rest; `silvann update` updates, and the models and the conversations stay. The compilers a
-card needs, building by hand, and keeping the models on another drive: [`docs/users.md`](docs/users.md).
+The installer on Windows and the build on Linux — your machine's own compilers, the `silvann` command, updating in place:
+[`docs/from_source.md`](docs/from_source.md).
 
 ### The Lisp, at a prompt
 
