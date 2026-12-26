@@ -113,6 +113,14 @@ take before 1.11 (rented)
   3.4 tokens a second, where the PC's 8-core Xeon E-2388G alone runs it at 6.5; on Linux the GPU is used when asked for
   (`SILVANN_IGPU_CPU=1`)
 
+**OpenCL 1.2 through Intel's OpenCL: an Arc Pro B70 (32 GB), OpenCL 3.0 NEO** — `intel_opencl1_igpu` (rented)
+- nn's verbs and the family's doors, each against nn's reference (879 of 879), and sys's memory regions; Qwen 3.5 4B, Ministral
+  3 14B and Qwen 4 35B-A3B checked against Hugging Face — the Qwen 3.6 35B-A3B whole on its 32 GB at 62 tokens a second, the 4B
+  at 62
+- a prompt's integer GEMMs on its XMX matrix engines with nn's bytes: the experts' GEMM 2.8 times as fast
+- Ministral 3 through the program's boot, its logits the Python boot's bit for bit (Qwen's program does not stand up OpenCL 1.2
+  yet)
+
 **Windows with an NVIDIA card, natively** (an RTX 5070 Ti, a Ryzen 7 5800X)
 - built from source with CUDA 13.4, Ministral 3 14B `D4` on the card ([`users.md`](users.md#on-windows))
 - a GTX 1080 Ti through OpenCL 1.2 (the portable app, two Xeon E5-2620 v4; rented): Qwen 3.6 35B-A3B `D8E4`, its
@@ -150,9 +158,9 @@ take before 1.11 (rented)
   RDNA3 goes to OpenCL 2.0
 
 **OpenCL on other devices**
-- Intel's GPUs other than the one above: `intel_opencl2` takes those whose OpenCL shares memory with the CPU finely
+- Intel's GPUs other than the two above: `intel_opencl2` takes those whose OpenCL shares memory with the CPU finely
   (fine-grained SVM — Gen9 to Gen11, by Intel's published versions), and every other Intel GPU goes on to
-  `intel_opencl1_igpu`: those before Gen9, and from Gen12 on, whose OpenCL shares it coarsely alone — an Arc too. On an
+  `intel_opencl1_igpu`: those before Gen9, and from Gen12 on, whose OpenCL shares it coarsely alone, the Arcs among them. On an
   integrated GPU the model's memory is read where it is, not copied to the GPU
 - an integrated GPU computing a model's experts read from the disk, with a card's tier filled from their cache in RAM
   (v1.8.0): run with the processor's own OpenCL (PoCL) standing in for the integrated GPU, beside an MI50 — Qwen 3.6

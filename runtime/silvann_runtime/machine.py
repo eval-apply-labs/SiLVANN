@@ -16,6 +16,15 @@ import threading
 
 from .composer import Composer, read_all, to_text
 
+# ⭐ CUDA LOADS EVERY KERNEL'S CODE WHEN IT STARTS, NOT AT EACH KERNEL'S FIRST LAUNCH (⚖ 2026-12-26 the user: "we can do
+#   the python fix"): CUDA 12's default (lazy) loads a kernel's code onto the card at its first launch, after the boot and
+#   autotune have measured what the card has free; a card autotune fills to its margin then has no room for the code the
+#   prompt's first launches load. Set before any family starts CUDA, and kept where the environment already names it.
+#   `MEASURED` the precision's 5060 Ti, v4.0.0, Inkling 2 Mini under 16G, 7,680 MiB of the card held, auto: lazy, the
+#   context 260,096 and the prompt's first slice "nvidia_cuda12__zzprivate_scores_nn did not launch … out of memory"; with
+#   every module loaded at the start, the context 258,048 and the 20k prompt at 319.9 positions/s.
+os.environ.setdefault("CUDA_MODULE_LOADING", "EAGER")
+
 # ⭐ THE PROCESS'S MEMORY POLICY IS MPOL_LOCAL, SET WHEN THIS MODULE IS FIRST IMPORTED: a page is placed on the node of
 #   the thread that first touches it, as the default places it, but without the default's migrate-on-fault flag, so on
 #   a machine of several NUMA nodes the kernel's NUMA balancing never samples this process. Its sampling faults on the

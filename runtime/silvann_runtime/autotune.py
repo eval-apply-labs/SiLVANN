@@ -92,8 +92,16 @@ STREAM_ROWS = 4096
 #   *"ernie 16384"*). `MEASURED` the precision's 5060 Ti, ERNIE 5.5 Flash 20k cold under 32G, experts from the disk: 4096
 #   132.4 · 8192 167.8 · 16384 187.4 positions/s, the context 504,832 · 385,024 · 120,832
 STREAM_ROWS_OF = {"ernie5_5_moe": 16384}
+# ⭐ A SLICE LARGER THAN STREAM_ROWS LEAVES THE CONTEXT A LONG CONVERSATION, OR IT IS HALVED (⚖ 2026-12-26 the user: *"do
+#   the fix"*): the larger slice's buffers take the card's memory from the context, so a model's own slice is taken only
+#   while the context beside it holds SLICE_CONTEXT positions (or the length asked, where that is less), and halved toward
+#   STREAM_ROWS until it does. `MEASURED` the precision's 5060 Ti, Qwen 4 35B-A3B under 8G from the disk, 7,680 MiB of the
+#   card held: 16384 rows a slice leave a context of 48,128, 8192 78,848 and 4096 94,208, where the 90k prompt reads at
+#   490.6 positions/s; on the whole 16 GB card 16384 leaves 247,808 and stays. `REASONED`, from their choices of the same
+#   day: Flash-Next under 12G (126,976), ERNIE under 32G (120,832) and DeepSeek (8192, 768,000) keep their slice.
+SLICE_CONTEXT = 100000
 FREED_GB = 1             # a card this much emptier than when a kept choice was made chooses again (`_freed`)
-RULES = 15               # the rules' version, in what a kept choice was made for: a change to them chooses again
+RULES = 16               # the rules' version, in what a kept choice was made for: a change to them chooses again
 REGISTER_TABLES = 512    # registered RAM over the card memory that maps it: an 8-byte page-table entry a 4 KiB page.
                          # MEASURED node03 2026-10-26: GLM's 142 GiB registered took 281 MiB more of the MI50 at its peak
                          # (measurements/2026-10-26_v0200_r730_rows_node03.md, vram_register.sh); held beside the margin,
@@ -722,6 +730,18 @@ def choose(path, max_context, options=None, silicon=None, fresh=False, log=print
     #   the disk at 62 GB, measurements/2026-11-08_owed_rows_precision.md ②d): 100,384 asked was halved to 50,192 and a
     #   4.5 GB tier, where 90,973 boots with none.
     found = _setup(p, top, options, takes, grow=True)
+    # the model's own slice larger than STREAM_ROWS, and the context beside it short of SLICE_CONTEXT: halved and chosen
+    #   again (▶ SLICE_CONTEXT), the first that leaves the context that long, else STREAM_ROWS's
+    rows = _own_stream_rows(p)
+    while (found is not None and "stream" not in options and found[0].get("stream") == rows and rows > STREAM_ROWS
+           and found[1] < min(top, SLICE_CONTEXT)):
+        rows = max(STREAM_ROWS, rows // 2)
+        log("[autotune] %d rows a slice left a context of %d: tried again with %d" % (found[0]["stream"], found[1], rows))
+        p.slice_rows, before = rows, found
+        found = _setup(p, top, options, takes, grow=True)
+        if found is None:
+            p.slice_rows, found = before[0]["stream"], before
+            break
     # ⭐ WHERE THE WORKER BESIDE THE CARD DOES NOT RUN HERE (▶ `boots`): the integrated GPU's place the CPU's again, and —
     #   where that worker was the embedding's alone, a dense model's on an OpenCL 1.2 card (▶ qwen3_5.py `embed_on`) — no
     #   worker beside the card, the table read on the card. A PC with no AVX2 and an integrated GPU whose compiler does not
@@ -986,10 +1006,15 @@ def _takes_tier(p, options):
         return False
 
 
-def _stream_rows(p):
-    """The rows a slice for this model: its class's own `STREAM_ROWS` where it names one (Qwen 4's program and DeepSeek, ▶
-    qwen4_exp.py, deepseek4.py), else its model type's in STREAM_ROWS_OF, else STREAM_ROWS."""
+def _own_stream_rows(p):
+    """The rows a slice the model asks for: its class's own `STREAM_ROWS` where it names one (Qwen 4's program and
+    DeepSeek, ▶ qwen4_exp.py, deepseek4.py), else its model type's in STREAM_ROWS_OF, else STREAM_ROWS."""
     return getattr(p.arch, "STREAM_ROWS", None) or STREAM_ROWS_OF.get(p.folder.architecture, STREAM_ROWS)
+
+
+def _stream_rows(p):
+    """The rows a slice for this choice: the model's own, or the smaller one `choose` halved it to (`p.slice_rows`)."""
+    return getattr(p, "slice_rows", None) or _own_stream_rows(p)
 
 
 def _streams(p, options):
