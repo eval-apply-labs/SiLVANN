@@ -1,11 +1,10 @@
 # SiLVANN
 
-> **Public beta, v4.0.2.** The normal path has been tested on a reasonable sample of cards, but a bug-free experience is
-> not expected yet. It is shared for enthusiasts with patience, who can follow a guide and do some troubleshooting. The
-> cards it has run on — NVIDIA's from a GTX 1080 Ti to a B200, AMD's MI50, MI300X, MI350X and MI355X and RDNA3 and RDNA4
-> Radeons, Intel's Arc Pro B70, and Windows natively on one PC — are in [`docs/platforms.md`](docs/platforms.md); less common
-> setups may not behave as expected, and a report from one is welcome (Issues → **Hardware report**). macOS is not
-> supported.
+> **Public beta, v4.0.2.** It has been tested on a fairly wide range of cards, and their runs are recorded in
+> [`docs/platforms.md`](docs/platforms.md). Anything not tested there may not work, and a report from one is welcome
+> (Issues → **Hardware report**). macOS is not supported. For what each release changed, see
+> [`docs/release_logs/main_versions.md`](docs/release_logs/main_versions.md): what each major version changed, and a link
+> to its release log.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/silvann_dark.svg">
@@ -18,18 +17,19 @@
 **Silicon Linked Virtualized Architecture for Neural Networks** — a from-scratch inference engine for large language
 models, and the three things it is made of:
 
-- **a virtualized architecture, as the JVM is one** — the Eval-Apply Generalized Interpreter: a machine of its own, run
-  over the host's. Its programs are written in a small Lisp and evaluated on the CPU, which hands their arithmetic to
-  whichever silicon holds the data. It keeps its own heap of reference-counted objects and a run queue on every worker —
-  a CPU socket, a graphics card — and a program hands work to a worker with the answer that work will fill. Its
-  multitasking is **preemptive, but not protected**: a computation gives its worker up, at the end of a verb, once it
-  has run 50 ms and something else waits there (the slice every machine boots with; booted with none, a step runs until
-  it ends or queues the step that continues it); a computation waiting on an answer not there yet is parked, and its
-  worker runs other work until it fills; an idle worker sleeps until work is queued for it; a process can be killed, its
-  queued work answered with an error. Not protected: a verb runs to its end, and every program shares one heap. Of the
-  host it asks only primitive calls — threads, locks and conditions, a clock, memory, files, and opening a library: a
-  silicon family is such a library, wrapping a driver's functions (HIP, CUDA, OpenCL) or the CPU's vector units —
-  answered for Linux and for Windows in one file each;
+- **a virtualized architecture, as the JVM is one** — the Eval-Apply Generalized Interpreter: a virtual machine built
+  from scratch, running on the host's operating system. Its programs are written in a small Lisp and evaluated on the
+  CPU, which hands their arithmetic to whichever silicon holds the data. It keeps its own heap of reference-counted
+  objects and a run queue on every worker — a CPU socket, a graphics card — and a program hands work to a worker with
+  the answer that work will fill. Its multitasking is **preemptive, but not protected**: a computation gives its worker
+  up, at the end of a verb, once it has run 50 ms and something else waits there (the slice every machine boots with;
+  booted with none, a step runs until it ends or queues the step that continues it); a computation waiting on an answer
+  not there yet is parked, and its worker runs other work until it fills; an idle worker sleeps until work is queued for
+  it; a process can be killed, its queued work answered with an error. Not protected: a verb runs to its end, and every
+  program shares one heap. It is the same distinction as Rust's `unsafe`: what is unsafe is written in C, and what is
+  safe is written in Lisp. Of the host it asks only primitive calls — threads, locks and conditions, a clock, memory,
+  files, and opening a library: a silicon family is such a library, wrapping a driver's functions (HIP, CUDA, OpenCL) or
+  the CPU's vector units — answered for Linux and for Windows in one file each;
 - **its language's verbs** (`sys`) — what a program says to that machine: names and environments, objects, arrays and
   lists, a dictionary, files, and computations — handed to a worker, waited on, moved to another worker, run without
   being preempted, killed;
@@ -49,12 +49,6 @@ The list of tested and suggested configurations, from a CPU-only machine up to r
 reads a prompt and answers at 20k and 100k positions, and every model measured there. Every machine one model was measured on,
 its packs and its notes: [`docs/models.md`](docs/models.md). A model whose config names no setup chooses its own when the server
 starts, by trying it on the card ([`docs/config.md`](docs/config.md)).
-
-**New in v4.0.2**: [`docs/release_logs/v4.md`](docs/release_logs/v4.md#v402); the 3.x releases:
-[`docs/release_logs/v3.md`](docs/release_logs/v3.md); the 2.x releases:
-[`docs/release_logs/v2.md`](docs/release_logs/v2.md); the 1.x releases:
-[`docs/release_logs/v1.md`](docs/release_logs/v1.md); every 0.x release before them:
-[`docs/release_logs/v0.md`](docs/release_logs/v0.md).
 
 ## Platforms
 
@@ -186,7 +180,8 @@ docs/               users.md — running it; ui.md — the chat in the browser; 
                     concepts.md — the concepts it is built on; inspiration.md — what inspired it;
                     compression.md — how the weights are packed;
                     directions.md — where it could go; local_ai.md — why AI on your own machine;
-                    release_logs/v3.md, v2.md, v1.md and v0.md — what each release brought, newest first
+                    release_logs/main_versions.md — what each major version changed; release_logs/v4.md … v0.md —
+                    what each release brought, newest first
 ```
 
 ## Contact
