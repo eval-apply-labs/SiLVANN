@@ -1,6 +1,6 @@
 # SiLVANN
 
-> **Public beta, v4.0.2.** It has been tested on a fairly wide range of cards, and their runs are recorded in
+> **Public beta, v4.0.3.** It has been tested on a fairly wide range of cards, and their runs are recorded in
 > [`docs/platforms.md`](docs/platforms.md). Anything not tested there may not work, and a report from one is welcome
 > (Issues → **Hardware report**). macOS is not supported. For what each release changed, see
 > [`docs/release_logs/main_versions.md`](docs/release_logs/main_versions.md): what each major version changed, and a link

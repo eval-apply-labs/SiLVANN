@@ -27,10 +27,20 @@ if (Test-Path $Root) { Remove-Item -Recurse -Force $Root }
 New-Item -ItemType Directory -Force $Win | Out-Null
 
 # ① the release's tree, without what only a repository has
-$skip = @(".git", ".github", "portable", "built", "lib", "venv", "models", "user_sessions", "engine", "docker")   # the engine's source and the image's: neither runs here
+$skip = @(".git", ".github", "portable", "built", "lib", "venv", "models", "user_sessions", "engine", "docker")   # the engine's C source and the image's: neither runs here
 Get-ChildItem $Tree -Force | Where-Object { $skip -notcontains $_.Name } | ForEach-Object {
     Copy-Item $_.FullName -Destination $Win -Recurse -Force
 }
+# and of the engine's tree its packages' Lisp, engine\src\packages\<package>\*.lisp: a boot reads each package's
+#   init.lisp from it before any model's program (▶ machine.py `boot`), and refuses where the folder is not there
+$Packages = (Resolve-Path (Join-Path $Tree "engine\src\packages")).Path
+Get-ChildItem $Packages -Recurse -File -Filter "*.lisp" | ForEach-Object {
+    $to = Join-Path $Win ("engine\src\packages\" + $_.FullName.Substring($Packages.Length + 1))
+    New-Item -ItemType Directory -Force (Split-Path -Parent $to) | Out-Null
+    Copy-Item $_.FullName $to
+}
+$NnInit = Join-Path $Win "engine\src\packages\nn\init.lisp"
+if (-not (Test-Path $NnInit)) { throw "the release's tree has no engine\src\packages\nn\init.lisp" }
 
 # ② the libraries: the evaluator for this Python, the families, their notices
 New-Item -ItemType Directory -Force (Join-Path $Win "lib\silicon_families") | Out-Null
@@ -83,6 +93,15 @@ if ($Launcher) {
 } else {
     & (Join-Path $Here "build_launcher.ps1") -Exe $exe
 }
+
+# the machine booted from the folder with no model, as the server boots it first: it reads each package's init.lisp, so the
+#   first name nn's defines is bound — a folder the boot refuses, or one without that file, stops the build here
+$first = (Select-String -Path $NnInit -Pattern '^\(defun \(([a-z0-9_]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
+$said = & (Join-Path $Py "python.exe") (Join-Path $Win "silvann_base_repl.py") -e "(sys__error__is $first)"
+if ($LASTEXITCODE -ne 0 -or "$($said | Select-Object -Last 1)".Trim() -ne "#f") {
+    throw "the folder's machine did not boot with nn's init.lisp read: (sys__error__is $first) said '$said' (exit $LASTEXITCODE)"
+}
+"the machine boots from the folder, nn's init.lisp read ($first bound)"
 
 # ⑥ the zip: Windows' part, SiLVANN\windows\
 $archive = Join-Path $Out "silvann_portable_windows_part.zip"

@@ -6,7 +6,7 @@ that major is listed, newest first.
 
 ## 4.x: a model stands itself up by its own program
 
-[`v4.md`](v4.md): the newest is v4.0.2.
+[`v4.md`](v4.md): the newest is v4.0.3.
 
 - A model's Lisp program reads its `config.json`, reserves the card's memory and reads its weights, which the Python
   loader did before. A 4.x engine reads only a 4.x program. A model downloaded under 3.x keeps its weights and fetches its

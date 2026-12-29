@@ -37,10 +37,14 @@ rm -rf "$ROOT"; mkdir -p "$PART"
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 
 echo "== ① the release's tree, without what only a repository has, into linux/"
-# as build_portable.ps1 leaves out: the engine's source and the image's (neither runs here), and what a build writes
+# as build_portable.ps1 leaves out: the engine's C source and the image's (neither runs here), and what a build writes
 (cd "$TREE" && tar -cf - --exclude=./.git --exclude=./.github --exclude=./portable --exclude=./built --exclude=./lib \
     --exclude=./venv --exclude=./models --exclude=./user_sessions --exclude=./engine --exclude=./docker \
     --exclude='__pycache__' .) | (cd "$PART" && tar -xf -)
+# and of the engine's tree its packages' Lisp, engine/src/packages/<package>/*.lisp: a boot reads each package's init.lisp
+#   from it before any model's program (▶ machine.py `boot`), and refuses where the folder is not there
+(cd "$TREE" && find engine/src/packages -name '*.lisp' -print0 | tar --null -T - -cf -) | (cd "$PART" && tar -xf -)
+[ -f "$PART/engine/src/packages/nn/init.lisp" ] || { echo "the release's tree has no engine/src/packages/nn/init.lisp" >&2; exit 1; }
 
 echo "== ② Python $PBS_PYTHON, standalone ($PBS_RELEASE), into linux/python/"
 curl -fsSL -o "$WORK/$PBS_FILE" "$PBS_URL"
@@ -88,6 +92,12 @@ import pypdf, safetensors, ssl, sqlite3, ctypes, curses, readline          # (tk
 print("   the app's packages import without them")
 PY
 )
+# the machine booted from the folder with no model, as the server boots it first: it reads each package's init.lisp, so
+#   the first name nn's defines is bound — a folder the boot refuses, or one without that file, stops the build here
+FIRST=$(grep -m1 -oE '^\(defun \([a-z0-9_]+' "$PART/engine/src/packages/nn/init.lisp" | cut -c9-)
+SAID=$(cd "$WORK" && PYTHONNOUSERSITE=1 "$PY" -I "$PART/silvann_base_repl.py" -e "(sys__error__is $FIRST)" 2>&1 | tail -1 || true)
+[ "$SAID" = "#f" ] || { echo "the folder's machine did not boot with nn's init.lisp read: (sys__error__is $FIRST) said '$SAID'" >&2; exit 1; }
+echo "   the machine boots from the folder, nn's init.lisp read ($FIRST bound)"
 cp "$TREE/scripts/portable/SiLVANN.sh" "$PART/SiLVANN.sh"
 chmod +x "$PART/SiLVANN.sh" "$PART/python/bin/"*
 find "$ROOT" -name __pycache__ -type d -prune -exec rm -rf {} +
